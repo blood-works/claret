@@ -1,0 +1,88 @@
+namespace claret_cli
+
+priv fn env(key: str) -> str needs { std.sys.Env } fails { claret.DbError } {
+    let .Some(value) = std.sys.Env.var(key) else { fail .Configuration }
+    value
+}
+
+priv fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { claret.DbError, std.sys.IoError, std.Malformed, claret.SchemaError, claret.RolloutError } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "--help" {
+        std.sys.Stdio.write_out("Claret — Native SurrealDB toolkit for Blood\n\n  claret check SCHEMA [QUERY]\n  claret typegen SCHEMA blood|json|ts\n  claret plan ID BEFORE AFTER\n  claret query 'RETURN 42' [JSON bindings]\n\nLocal SurrealDB only. See README.md for environment variables.\n")?
+        return
+    }
+    if args[0] == "check" && (args.len() == 2 || args.len() == 3) {
+        let schema = claret.schema_parse(std.sys.Fs.read_text(args[1])?)?
+        let query = if args.len() == 3 { std.sys.Fs.read_text(args[2])? } else { "" }
+        let issues = claret.schema_check(schema, query)?
+        std.sys.Stdio.write_out("${std.json.encode(issues)}\n")?
+        if !issues.is_empty() { fail claret.DbError.Rejected }
+        return
+    }
+    if args[0] == "typegen" && args.len() == 3 {
+        let schema = claret.schema_parse(std.sys.Fs.read_text(args[1])?)?
+        let fmt: claret.SchemaFormat = match args[2] {
+            "blood" => .Blood,
+            "json" => .Json,
+            "ts" => .TypeScript,
+            _ => fail claret.DbError.Configuration,
+        }
+        std.sys.Stdio.write_out("${claret.schema_typegen(schema, fmt)?}\n")?
+        return
+    }
+    if args[0] == "plan" && args.len() == 4 {
+        let before = claret.schema_snapshot(std.sys.Fs.read_text(args[2])?)?
+        let after = claret.schema_snapshot(std.sys.Fs.read_text(args[3])?)?
+        let plan = claret.plan_rollout(args[1], before, after, false)?
+        std.sys.Stdio.write_out("${std.json.encode(plan)}\n")?
+        return
+    }
+    if args[0] != "query" { fail claret.DbError.Configuration }
+    let port = std.num.parse_u64(env("SURREALDB_PORT")?) ?? 0
+    let db = env("SURREALDB_NAME")?
+    if port == 0 || port > 65535 || !db.starts_with("dev_") { fail claret.DbError.Configuration }
+    let session = claret.connect_local(.{
+        port: port.to_u16(), ns: env("SURREALDB_NAMESPACE")?, db,
+        user: env("SURREALDB_USER")?, password: env("SURREALDB_PASSWORD")?,
+    })?
+    defer session.close()
+    if args[0] == "query" && args.len() >= 2 && args.len() <= 3 {
+        let st = claret.Statement { sql: args[1].clone() }
+        if args.len() == 3 {
+            let bindings = std.json.decode<Map<str, std.json.Value>>(args[2]) catch { _ => fail claret.DbError.Configuration }
+            bindings.for_each { k, v => st.vars.insert(k.clone(), v.encode()) }
+        }
+        let output = session.execute(st)?
+        std.sys.Stdio.write_out("${std.json.encode(output)}\n")?
+        return
+    }
+    fail claret.DbError.Configuration
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_cli()?
+            0
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("file or output error"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid UTF-8 input"); 1 },
+            claret.SchemaError.Syntax { .. } | claret.SchemaError.Duplicate { .. } | claret.SchemaError.Unsupported { .. } => { std.sys.Stdio.eprintln("invalid or unsupported schema"); 1 },
+            claret.RolloutError { .. } => { std.sys.Stdio.eprintln("invalid rollout"); 1 },
+            err => {
+                let reason = match err {
+                    .Configuration => "invalid command or configuration",
+                    .Transport => "connection failed",
+                    .Protocol => "unexpected server response",
+                    .Rejected => "request rejected",
+                    .StatementFailed { index } => "statement ${index + 1} failed",
+                    .Decode => "result type mismatch",
+                    .UnknownCommit => "write outcome unknown, reconcile before retrying",
+                }
+                std.sys.Stdio.eprintln(reason)
+                1
+            },
+        }
+    }
+}

@@ -1,0 +1,30 @@
+namespace claret
+
+test "RPC bindings are data, including hostile strings" {
+    let name = "\"}; DELETE accounts; --"
+    let st = Statement { sql: "RETURN $$name", writes: false }.bind("name", name)
+    let request = std.json.Value.parse(st.parameters()?)?
+    assert request.at(0)?.as_str() == .Some("RETURN $$name")
+    assert request.at(1)?.get("name")?.as_str() == .Some(name)
+}
+
+test "invalid JSON cannot escape the bindings object" {
+    let st = Statement { sql: "RETURN 42" }
+    st.vars.insert("v", "null},{}")
+    let bad = try st.parameters()
+    assert bad is .Err(.Configuration)
+}
+
+test "statement errors survive a successful RPC envelope" {
+    let body = std.json.Value.parse("[{\"status\":\"OK\",\"result\":[]},{\"status\":\"ERR\",\"result\":\"private\"}]")?
+    let outcome = try results(body, true)
+    assert outcome is .Err(.StatementFailed { index: 1 })
+}
+
+test "malformed write receipts require reconciliation" {
+    let body = std.json.Value.parse("[{\"status\":\"OK\"}]")?
+    let write = try results(body, true)
+    let read = try results(body, false)
+    assert write is .Err(.UnknownCommit)
+    assert read is .Err(.Protocol)
+}

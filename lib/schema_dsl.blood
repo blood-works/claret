@@ -1,0 +1,202 @@
+namespace claret
+
+@derive(Copy)
+pub enum SchemaTableMode {
+    Full,
+    Flexible,
+}
+
+pub enum SchemaPermissions {
+    None,
+    Full,
+    Rules(str),
+}
+
+pub struct SchemaTableOptions {
+    mode: SchemaTableMode = .Full,
+    permissions: SchemaPermissions = .None,
+    comment: Option<str> = .None,
+    changefeed: Option<str> = .None,
+    // Trusted view projection, including SELECT and FROM.
+    view_query: Option<str> = .None,
+}
+
+pub struct SchemaFieldOptions {
+    // Native SurrealQL type expression, e.g. option<array<record<person>>>.
+    type_name: str,
+    flexible: bool = false,
+    read_only: bool = false,
+    default_value: Option<str> = .None,
+    default_always: bool = false,
+    value: Option<str> = .None,
+    assertion: Option<str> = .None,
+    reference: Option<str> = .None,
+    permissions: Option<SchemaPermissions> = .None,
+    comment: Option<str> = .None,
+}
+
+pub enum SchemaIndexKind {
+    Standard,
+    Unique,
+    Count,
+    FullText { analyzer: str, tuning: str = "" },
+    Vector { method: str, dimensions: u64, tuning: str = "" },
+    Spatial,
+}
+
+priv fn schema_identifier(name: str) -> str fails { SchemaError } {
+    if name.is_empty() {
+        fail .Syntax { offset: 0, message: "empty identifier" }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 {
+            fail .Syntax { offset: i, message: "invalid identifier character" }
+        }
+    }
+    let out = "`"
+    out.push(name.replace("\\", "\\\\").replace("`", "\\`"))
+    out.push("`")
+    out
+}
+
+priv fn schema_field_path(name: str) -> str fails { SchemaError } {
+    let parts = name.split(".")
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(".") }
+        if i > 0 && parts[i] == "*" {
+            out.push("*")
+        } else {
+            out.push(schema_identifier(parts[i])?)
+        }
+    }
+    out
+}
+
+priv fn schema_set_clause(mut sql: str, clause: str, option: Option<str>) {
+    if option is .Some(expr) {
+        sql.push(" $clause $expr")
+    }
+}
+
+priv fn schema_permissions_sql(permissions: SchemaPermissions) -> str {
+    match permissions {
+        .None => " PERMISSIONS NONE",
+        .Full => " PERMISSIONS FULL",
+        .Rules(rules) => " PERMISSIONS $rules",
+    }
+}
+
+priv fn schema_table_tail(mut sql: str, options: SchemaTableOptions) {
+    sql.push(match options.mode {
+        .Full => " SCHEMAFULL",
+        .Flexible => " SCHEMALESS",
+    })
+    schema_set_clause(mut sql, "AS", options.view_query)
+    schema_set_clause(mut sql, "CHANGEFEED", options.changefeed)
+    sql.push(schema_permissions_sql(options.permissions))
+    if options.comment is .Some(comment) { sql.push(" COMMENT ${std.json.encode(comment)}") }
+}
+
+priv fn schema_one_definition(sql: str) -> SchemaDefinition fails { SchemaError } {
+    let schema = schema_parse(sql)?
+    if schema.definitions.len() != 1 {
+        fail .Syntax { offset: 0, message: "expected exactly one definition" }
+    }
+    schema.definitions[0].clone()
+}
+
+pub fn schema_table(name: str, options: SchemaTableOptions) -> SchemaDefinition fails { SchemaError } {
+    let sql = "DEFINE TABLE ${schema_identifier(name)?}"
+    schema_table_tail(mut sql, options)
+    schema_one_definition(sql)?
+}
+
+priv fn schema_table_union(tables: Vec<str>) -> str fails { SchemaError } {
+    let names: Vec<str> = []
+    for table in tables { names.push(schema_identifier(table)?) }
+    std.text.join(names, " | ")
+}
+
+pub fn schema_relation(name: str, from_tables: Vec<str>, to_tables: Vec<str>, enforced: bool, options: SchemaTableOptions) -> SchemaDefinition fails { SchemaError } {
+    let sql = "DEFINE TABLE ${schema_identifier(name)?} TYPE RELATION"
+    if !from_tables.is_empty() { sql.push(" IN ${schema_table_union(from_tables)?}") }
+    if !to_tables.is_empty() { sql.push(" OUT ${schema_table_union(to_tables)?}") }
+    if enforced { sql.push(" ENFORCED") }
+    schema_table_tail(mut sql, options)
+    schema_one_definition(sql)?
+}
+
+pub fn schema_field(table: str, path: str, options: SchemaFieldOptions) -> SchemaDefinition fails { SchemaError } {
+    let sql = "DEFINE FIELD ${schema_field_path(path)?} ON TABLE ${schema_identifier(table)?} TYPE ${options.type_name}"
+    if options.flexible { sql.push(" FLEXIBLE") }
+    if options.read_only { sql.push(" READONLY") }
+    if options.default_always {
+        schema_set_clause(mut sql, "DEFAULT ALWAYS", options.default_value)
+    } else {
+        schema_set_clause(mut sql, "DEFAULT", options.default_value)
+    }
+    schema_set_clause(mut sql, "VALUE", options.value)
+    schema_set_clause(mut sql, "ASSERT", options.assertion)
+    schema_set_clause(mut sql, "REFERENCE", options.reference)
+    if options.permissions is .Some(permissions) { sql.push(schema_permissions_sql(permissions)) }
+    if options.comment is .Some(comment) { sql.push(" COMMENT ${std.json.encode(comment)}") }
+    schema_one_definition(sql)?
+}
+
+pub fn schema_index(table: str, name: str, fields: Vec<str>, kind: SchemaIndexKind) -> SchemaDefinition fails { SchemaError } {
+    let sql = "DEFINE INDEX ${schema_identifier(name)?} ON TABLE ${schema_identifier(table)?}"
+    let columns: Vec<str> = []
+    for field in fields { columns.push(schema_field_path(field)?) }
+    if !columns.is_empty() { sql.push(" FIELDS ${std.text.join(columns, ", ")}") }
+    let option = match kind {
+        .Standard => "",
+        .Unique => " UNIQUE",
+        .Count => " COUNT",
+        .FullText { analyzer, tuning } => " FULLTEXT ANALYZER ${schema_identifier(analyzer)?} $tuning",
+        .Vector { method, dimensions, tuning } => {
+            let upper = schema_upper(method)
+            if !(upper == "HNSW" || upper == "DISKANN" || upper == "MTREE" || upper == "BRUTEFORCE") || dimensions == 0 {
+                fail .Unsupported { message: "unsupported vector index method or dimension" }
+            }
+            " $upper DIMENSION $dimensions $tuning"
+        },
+        .Spatial => " SPATIAL",
+    }
+    sql.push(option)
+    schema_one_definition(sql)?
+}
+
+pub struct EventOptions {
+    when: str,
+    body: str,
+}
+
+pub fn schema_event(table: str, name: str, options: EventOptions) -> SchemaDefinition fails { SchemaError } {
+    schema_one_definition("DEFINE EVENT ${schema_identifier(name)?} ON TABLE ${schema_identifier(table)?} WHEN ${options.when} THEN { ${options.body} }")?
+}
+
+pub fn schema_access(name: str, clauses: str) -> SchemaDefinition fails { SchemaError } {
+    schema_one_definition("DEFINE ACCESS ${schema_identifier(name)?} ON DATABASE $clauses")?
+}
+
+pub fn schema_function(name: str, signature_and_body: str) -> SchemaDefinition fails { SchemaError } {
+    schema_one_definition("DEFINE FUNCTION fn::${schema_identifier(name)?}$signature_and_body")?
+}
+
+pub fn schema_define(sql: str) -> SchemaDefinition fails { SchemaError } {
+    schema_one_definition(sql)?
+}
+
+pub fn Schema.with_definition(schema: Schema, definition: SchemaDefinition) -> Schema fails { SchemaError } {
+    let key = schema_entity_key(definition)
+    for existing in schema.definitions {
+        if schema_entity_key(existing) == key {
+            fail .Duplicate { kind: definition.kind.clone(), name: definition.name.clone(), scope: definition.scope.clone() }
+        }
+    }
+    let next = schema.clone()
+    next.definitions.push(definition.clone())
+    next
+}

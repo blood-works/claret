@@ -1,0 +1,110 @@
+namespace claret
+
+@derive(std.Json, Eq)
+pub struct SchemaModule {
+    name: str,
+    dependencies: Vec<str> = [],
+    entities: Vec<SchemaEntity> = [],
+}
+
+/// Resolves selected modules and their transitive dependencies in dependency order.
+/// An empty selection resolves all modules in declaration order.
+pub fn resolve_schema_modules(modules: Vec<SchemaModule>, selected: Vec<str>) -> Vec<SchemaEntity> fails { RolloutError } {
+    let indexes: Map<str, u64> = Map.new()
+    for i in 0..modules.len() {
+        let entry = modules[i]
+        if !rollout_identity(entry.name) || indexes.contains(entry.name) {
+            fail RolloutError { message: "invalid or duplicate schema module name" }
+        }
+        indexes.insert(entry.name.clone(), i)
+    }
+    let roots: Vec<u64> = []
+    if selected.is_empty() {
+        for i in 0..modules.len() { roots.push(i) }
+    } else {
+        for i in 0..selected.len() {
+            let .Some(at) = indexes.lookup(selected[i]) else { fail RolloutError { message: "unknown selected schema module" } }
+            roots.push(at)
+        }
+    }
+    let loaded: Set<u64> = Set.new()
+    let visiting: Set<u64> = Set.new()
+    let entities: Vec<SchemaEntity> = []
+    for i in 0..roots.len() {
+        append_schema_module(modules, indexes, roots[i], mut loaded, mut visiting, mut entities)?
+    }
+    let _ = rollout_catalog_index(entities)?
+    entities
+}
+
+priv fn append_schema_module(modules: Vec<SchemaModule>, indexes: Map<str, u64>, index: u64, mut loaded: Set<u64>, mut visiting: Set<u64>, mut entities: Vec<SchemaEntity>) fails { RolloutError } {
+    if loaded.contains(index) { return }
+    if !visiting.insert(index) { fail RolloutError { message: "schema module dependencies contain a cycle" } }
+    let entry = modules[index]
+    for i in 0..entry.dependencies.len() {
+        let .Some(dependency) = indexes.lookup(entry.dependencies[i]) else {
+            fail RolloutError { message: "unknown dependency of schema module ${entry.name}" }
+        }
+        append_schema_module(modules, indexes, dependency, mut loaded, mut visiting, mut entities)?
+    }
+    for i in 0..entry.entities.len() { entities.push(entry.entities[i].clone()) }
+    let _ = visiting.remove(index)
+    let _ = loaded.insert(index)
+}
+
+/// Applies case-insensitive template variables to trusted schema or seed SQL.
+/// A doubled dollar sign escapes an opening placeholder. Values are inserted literally.
+pub fn expand_schema_template(sql: str, variables: Map<str, str>) -> str fails { RolloutError } {
+    let normalized: Map<str, str> = Map.new()
+    for key in variables.keys_view() {
+        let upper = std.text.ascii_upper_str(key)
+        if !rollout_identity(upper) || normalized.contains(upper) {
+            fail RolloutError { message: "invalid or duplicate template variable name" }
+        }
+        let .Some(value) = variables.lookup(key) else { fail RolloutError { message: "template variable has no value" } }
+        normalized.insert(move upper, move value)
+    }
+    let rendered = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < sql.len() {
+        if sql.byte(i) == 36 && i + 2 < sql.len() && sql.byte(i + 1) == 36 && sql.byte(i + 2) == 123 {
+            rendered.push_byte(36)
+            rendered.push_byte(123)
+            i += 3
+            continue
+        }
+        if sql.byte(i) != 36 || i + 1 >= sql.len() || sql.byte(i + 1) != 123 {
+            rendered.push_byte(sql.byte(i))
+            i += 1
+            continue
+        }
+        let from = i + 2
+        let end = from
+        while end < sql.len() && sql.byte(end) != 125 { end += 1 }
+        if end == sql.len() { fail RolloutError { message: "unclosed schema template placeholder" } }
+        let name = sql[from..end].clone()
+        let key = std.text.ascii_upper_str(name)
+        let .Some(value) = normalized.lookup(key) else { fail RolloutError { message: "schema template variable is undefined" } }
+        rendered.push_str(value)
+        i = end + 1
+    }
+    rendered.to_str() catch {
+        std.Malformed { .. } => fail RolloutError { message: "invalid UTF-8 after schema template substitution" },
+    }
+}
+
+/// Lints manifests before deployment. The first manifest may follow a pre-existing baseline.
+pub fn lint_rollout_chain(plans: Vec<RolloutPlan>) fails { RolloutError } {
+    let ids: Set<str> = Set.new()
+    for i in 0..plans.len() {
+        let plan = plans[i]
+        if !ids.insert(plan.id.clone()) { fail RolloutError { message: "rollout chain repeats a manifest ID" } }
+        let preview = preview_rollout(plan)?
+        if preview.expand.is_empty() && preview.contract.is_empty() {
+            fail RolloutError { message: "rollout chain contains an empty manifest" }
+        }
+        if i > 0 && !rollout_catalog_equal(plans[i - 1].after, plan.before)? {
+            fail RolloutError { message: "rollout source does not match its predecessor's target" }
+        }
+    }
+}

@@ -1,0 +1,151 @@
+namespace claret
+
+@derive(std.Json)
+priv struct QueryFixturePerson {
+    name: str,
+    score: i64,
+}
+
+test "select builds an immutable scope with all predicates bound" {
+    let name = field<str>("name")?
+    let score = field<i64>("score")?
+    let base = select("people")?
+    let suspect = "x'); DELETE people; --"
+    let q = base.where(name.eq(suspect))
+        .where(or(score.gte(9), score.lt(0)))
+        .project([name.erase(), score.erase()])
+        .order_by(score, .Desc)
+        .start(4)
+        .limit(2)
+    let stmt = q.build()?
+    assert !stmt.writes
+    assert stmt.sql == "SELECT `name`, `score` FROM `people` WHERE ((`name` = $$q0) AND ((`score` >= $$q1) OR (`score` < $$q2))) ORDER BY `score` DESC LIMIT 2 START 4"
+    assert stmt.vars.len() == 3
+    assert stmt.vars.get("q0")? == std.json.encode(suspect)
+    assert stmt.vars.get("q1")? == "9"
+    assert stmt.vars.get("q2")? == "0"
+    assert base.build()?.sql == "SELECT * FROM `people`"
+}
+
+test "invalid identifier and prefix cannot enter query text" {
+    let bad_table = try select("x`; RETURN 42")
+    let bad_path = try field<str>("scope..key")
+    let bad_fn = try call<str>("string::len()", [])
+    let q = select("people")?
+    let bad_prefix = try q.build_named("x.y")
+    assert bad_table is .Err(.InvalidIdentifier)
+    assert bad_path is .Err(.InvalidIdentifier)
+    assert bad_fn is .Err(.InvalidIdentifier)
+    assert bad_prefix is .Err(.InvalidIdentifier)
+}
+
+test "model writes and decodes using the same Blood row type" {
+    let model = Model.named<QueryFixturePerson>("people")?
+    let row = QueryFixturePerson { name: "Ada", score: 7 }
+    let stmt = model.create(row).build_named("insert_one")?
+    assert stmt.writes
+    assert stmt.sql == "CREATE `people` CONTENT $$insert_one_q0"
+    let payload = stmt.vars.get("insert_one_q0")?
+    let decoded = model.decode(payload)?
+    assert decoded.name == "Ada"
+    assert decoded.score == 7
+    let invalid = try model.decode("{\"name\":false,\"score\":7}")
+    assert invalid.is_err()
+}
+
+test "record lookup keeps compound IDs, SQL and values separate" {
+    let people = Table.named("people")?
+    let id = RecordId.compound(people, std.json.Value.parse("[\"firm\",12]")?)?
+    let stmt = select_from(id.target()).only().build()?
+    assert stmt.sql == "SELECT * FROM ONLY type::record($$q0, $$q1)"
+    assert stmt.vars.get("q0")? == "\"people\""
+    assert stmt.vars.get("q1")? == "[\"firm\",12]"
+    let bad_key = try RecordId.compound(people, std.json.Value.parse("false")?)
+    assert bad_key is .Err(.InvalidRecordKey)
+}
+
+test "guarded update preserves scope and explicit return mode" {
+    let tenant = field<str>("tenant")?
+    let score = field<i64>("score")?
+    let target = record_integer("people", 7)?
+    let command = update(target).set([assign("score", .Add, param<i64>(1))?])
+        .where(and(tenant.eq("tenant_a"), score.eq(8)))
+        .returning(.After)
+    let stmt = command.build()?
+    assert stmt.sql == "UPDATE type::record($$q0, $$q1) SET `score` += $$q2 WHERE ((`tenant` = $$q3) AND (`score` = $$q4)) RETURN AFTER"
+    assert stmt.vars.get("q1")? == "7"
+    assert stmt.vars.get("q2")? == "1"
+    assert stmt.vars.get("q3")? == "\"tenant_a\""
+    assert stmt.writes
+    let bad_update = try update(target).build()
+    let bad_delete = try delete(target).set([set_field("name", "wrong")?]).build()
+    assert bad_update is .Err(.MissingWriteData)
+    assert bad_delete is .Err(.InvalidClause)
+}
+
+test "typed subquery and graph bind operands without collisions" {
+    let people = Table.named("people")?
+    let links = Traversal.begin()
+        .then_where(.Outgoing, "knows", "people", field<i64>("score")?.gte(3))?
+        .target()?
+    let neighbor_select = select_from(links)
+        .value(field<str>("name")?)
+        .where(field<str>("tenant")?.eq("a"))
+    let id = RecordId.text(people, "root")
+    let graph = select_from(id.target())
+        .project([neighbor_select.subquery<Vec<str>>().as_field("neighbors")?])
+        .build()?
+    assert graph.sql == "SELECT (SELECT VALUE `name` FROM ->`knows`->(`people` WHERE (`score` >= $$q0)) WHERE (`tenant` = $$q1)) AS `neighbors` FROM type::record($$q2, $$q3)"
+    assert graph.vars.get("q0")? == "3"
+    assert graph.vars.get("q1")? == "\"a\""
+    assert graph.vars.get("q3")? == "\"root\""
+}
+
+test "bind search and vector operands independently of operators" {
+    let title = field<str>("title")?
+    let embedding = field<Vec<f64>>("embedding")?
+    let lexical = select("article")?.where(title.matches(1, "battery"))
+        .project([title.erase(), search_score(1).as_field("score")?]).build()?
+    assert lexical.sql == "SELECT `title`, search::score(1) AS `score` FROM `article` WHERE (`title` @1@ $$q0)"
+    assert lexical.vars.get("q0")? == "\"battery\""
+    let vector: Vec<f64> = [0.5, 0.25]
+    let semantic = select("article")?.where(embedding.knn(5, .Some(50), vector)?).build()?
+    assert semantic.sql == "SELECT * FROM `article` WHERE (`embedding` <|5,50|> $$q0)"
+    assert semantic.vars.len() == 1
+    let bad_neighbors = try embedding.knn(0, .None, vector)
+    assert bad_neighbors is .Err(.InvalidClause)
+}
+
+test "insert batches can apply conditional duplicate updates" {
+    let people = Table.named("people")?
+    let row = QueryFixturePerson { name: "Grace", score: 3 }
+    let rows: Vec<QueryFixturePerson> = [row]
+    let stmt = insert(people, rows)
+        .on_duplicate([assign("score", .Add, insert_input<i64>("score")?)?])
+        .returning(.After)
+        .build()?
+    assert stmt.sql == "INSERT INTO `people` $$q0 ON DUPLICATE KEY UPDATE `score` += $$input.`score` RETURN AFTER"
+    assert stmt.vars.len() == 1
+}
+
+test "bound SQL function parameters and special SurrealQL values" {
+    let label = field<str>("label")?
+    let distance_expr = distance(field<Point>("where")?, point(12.5, 41.9)?)
+    let stmt = select("places")?
+        .where(and(label.starts_with("x"), distance_expr.lt(5_000.0)))
+        .build()?
+    assert stmt.sql == "SELECT * FROM `places` WHERE (string::starts_with(`label`, $$q0) AND (geo::distance(`where`, type::point($$q1)) < $$q2))"
+    assert stmt.vars.get("q0")? == "\"x\""
+    assert stmt.vars.len() == 3
+    let missing = select("places")?.where(label.is_none()).build()?
+    assert missing.sql == "SELECT * FROM `places` WHERE (`label` = NONE)"
+    assert missing.vars.is_empty()
+}
+
+test "expression builder rejects invalid recursive bounds" {
+    let step = Traversal.begin().then(.Outgoing, "knows", "people")?
+    let invalid = try recurse(step, 1, 257)
+    assert invalid is .Err(.InvalidClause)
+    let valid = evaluate(collect(step, 3)?)
+    assert valid.sql == "RETURN `id`.{1..3+collect}(->`knows`->`people`)"
+}

@@ -1,0 +1,66 @@
+namespace scripts_verify_offline
+
+priv fn build_env(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let key = pair.0
+        let replaced = false
+        for ov in overrides {
+            if ov.0 == key {
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            entries.push("$key=${pair.1}")
+        }
+    }
+    for ov in overrides {
+        entries.push("${ov.0}=${ov.1}")
+    }
+    entries
+}
+
+priv fn run_step(label: str, program: str, args: Vec<str>, overrides: Vec<(str, str)>)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Stdio.write_out("==> $label\n")?
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    if !overrides.is_empty() {
+        cmd.env = .Some(build_env(overrides))
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_step("blood --frozen check", "blood", ["--frozen", "check"], [])?
+            run_step("blood --frozen lint", "blood", ["--frozen", "lint"], [])?
+            run_step("verify scripts/blood/live_smoke.blood", "blood", ["run", "scripts/blood/live_smoke.blood", "--", "--check"], [])?
+            run_step(
+                "blood --frozen test (offline)",
+                "blood",
+                ["--frozen", "test"],
+                [("CLARET_INTEGRATION", "0"), ("BLOOD_NO_VERDICT_CACHE", "1")],
+            )?
+            std.sys.Fs.make_dir_all("build")?
+            run_step("blood --frozen build claret_cli.main", "blood", ["--frozen", "build", "claret_cli.main", "-o", "build/claret"], [])?
+            run_step("claret --help", "./build/claret", ["--help"], [])?
+            std.sys.Stdio.write_out("ok: offline verification passed\n")?
+            0
+        } catch {
+            std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("offline verification step exited non-zero")
+                1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("offline verification I/O error")
+                1
+            },
+        }
+    }
+}

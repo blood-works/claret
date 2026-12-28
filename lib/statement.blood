@@ -1,0 +1,7 @@
+namespace claret
+
+pub struct Statement {
+    sql: str,
+    vars: Map<str, str> = Map.new(),
+    writes: bool = true,
+}

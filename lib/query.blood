@@ -1,0 +1,1092 @@
+namespace claret
+
+
+@derive(Copy)
+
+pub enum QueryError {
+    InvalidIdentifier
+    InvalidRecordKey
+    MissingWriteData
+    InvalidClause
+}
+
+priv fn query_identifier(name: str) -> str fails { QueryError } {
+    if name.is_empty() { fail .InvalidIdentifier }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        let digit = c >= '0' && c <= '9'
+        if !letter && !(i > 0 && digit) { fail .InvalidIdentifier }
+    }
+    "`$name`"
+}
+
+priv fn query_path(path: str) -> str fails { QueryError } {
+    let parts: Vec<str> = []
+    for name in path.split(".") {
+        parts.push(query_identifier(name)?)
+    }
+    std.text.join(parts, ".")
+}
+
+priv struct QueryPart {
+    syntax: str = "",
+    json: Option<str> = .None,
+}
+
+/// An assembled SQL expression with separate bound values.
+pub struct Expression {
+    priv parts: Vec<QueryPart> = [],
+}
+
+/// A SurrealQL expression with a Blood type for comparisons and assignments.
+pub struct Expr<T> {
+    priv expression: Expression,
+}
+
+pub fn Expr.erase<T>(expr: Expr<T>) -> Expression {
+    expr.expression.clone()
+}
+
+priv fn Expression.syntax(sql: str) -> Expression {
+    Expression { parts: [QueryPart { syntax: sql.clone() }] }
+}
+
+priv fn Expression.binding(json: str) -> Expression {
+    Expression { parts: [QueryPart { json: .Some(json.clone()) }] }
+}
+
+priv fn Expression.append(mut expr: Expression, part: Expression) {
+    for item in part.parts {
+        expr.parts.push(item.clone())
+    }
+}
+
+priv fn Expression.push_sql(mut expr: Expression, sql: str) {
+    expr.parts.push(QueryPart { syntax: sql.clone() })
+}
+
+priv fn Expression.compile(expr: Expression, prefix: str, writes: bool) -> Statement {
+    let sql = ""
+    let vars: Map<str, str> = Map.new()
+    for part in expr.parts {
+        if part.json is .Some(value) {
+            let bind = "$prefix${vars.len()}"
+            sql.push("$")
+            sql.push(bind)
+            vars.insert(bind, value.clone())
+        } else {
+            sql.push(part.syntax)
+        }
+    }
+    Statement { sql, vars, writes }
+}
+
+pub fn field<T>(path: str) -> Expr<T> fails { QueryError } {
+    Expr { expression: Expression.syntax(query_path(path)?) }
+}
+
+pub fn param<T: std.Json>(value: T) -> Expr<T> {
+    Expr { expression: Expression.binding(std.json.encode(value)) }
+}
+
+/// A SurrealQL NONE value, which is distinct from a bound JSON null.
+pub fn none<T>() -> Expr<Option<T>> {
+    Expr { expression: Expression.syntax("NONE") }
+}
+
+pub fn all_fields() -> Expression {
+    Expression.syntax("*")
+}
+
+pub fn Expression.as_field(expr: Expression, alias: str) -> Expression fails { QueryError } {
+    let expression = expr.clone()
+    expression.push_sql(" AS ")
+    expression.push_sql(query_identifier(alias)?)
+    expression
+}
+
+pub fn Expr.as_field<T>(expr: Expr<T>, alias: str) -> Expression fails { QueryError } {
+    expr.expression.as_field(alias)?
+}
+
+priv fn query_binary<T>(left: Expression, op: str, right: Expression) -> Expr<T> {
+    let expression = Expression.syntax("(")
+    expression.append(left)
+    expression.push_sql(" $op ")
+    expression.append(right)
+    expression.push_sql(")")
+    Expr { expression }
+}
+
+pub fn Expr.eq_expr<T>(left: Expr<T>, right: Expr<T>) -> Expr<bool> {
+    query_binary(left.expression, "=", right.expression)
+}
+
+pub fn Expr.eq<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+    left.eq_expr(param(value))
+}
+
+pub fn Expr.ne<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+    query_binary(left.expression, "!=", param(value).expression)
+}
+
+pub fn Expr.gt<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+    query_binary(left.expression, ">", param(value).expression)
+}
+
+pub fn Expr.gte<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+    query_binary(left.expression, ">=", param(value).expression)
+}
+
+pub fn Expr.lt<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+    query_binary(left.expression, "<", param(value).expression)
+}
+
+pub fn Expr.lte<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+    query_binary(left.expression, "<=", param(value).expression)
+}
+
+pub fn Expr.one_of<T: std.Json>(left: Expr<T>, values: Vec<T>) -> Expr<bool> {
+    query_binary(left.expression, "IN", param(values).expression)
+}
+
+pub fn Expr.contains_item<T: std.Json>(array: Expr<Vec<T>>, value: T) -> Expr<bool> {
+    query_binary(array.expression, "CONTAINS", param(value).expression)
+}
+
+pub fn Expr.contains_all<T: std.Json>(array: Expr<Vec<T>>, values: Vec<T>) -> Expr<bool> {
+    query_binary(array.expression, "CONTAINSALL", param(values).expression)
+}
+
+pub fn Expr.contains_any<T: std.Json>(array: Expr<Vec<T>>, values: Vec<T>) -> Expr<bool> {
+    query_binary(array.expression, "CONTAINSANY", param(values).expression)
+}
+
+pub fn Expr.is_none<T>(expr: Expr<T>) -> Expr<bool> {
+    query_binary(expr.expression, "=", Expression.syntax("NONE"))
+}
+
+pub fn Expr.is_null<T>(expr: Expr<T>) -> Expr<bool> {
+    query_binary(expr.expression, "=", Expression.syntax("NULL"))
+}
+
+pub fn and(left: Expr<bool>, right: Expr<bool>) -> Expr<bool> {
+    query_binary(left.expression, "AND", right.expression)
+}
+
+pub fn or(left: Expr<bool>, right: Expr<bool>) -> Expr<bool> {
+    query_binary(left.expression, "OR", right.expression)
+}
+
+pub fn negate(predicate: Expr<bool>) -> Expr<bool> {
+    let expression = Expression.syntax("!(")
+    expression.append(predicate.expression)
+    expression.push_sql(")")
+    Expr { expression }
+}
+
+pub fn Expr.between<T: std.Json>(expr: Expr<T>, low: T, high: T) -> Expr<bool> {
+    and(expr.gte(low), expr.lte(high))
+}
+
+pub fn Expr.fuzzy(expr: Expr<str>, value: str) -> Expr<bool> {
+    query_binary(expr.expression, "~", param(value).expression)
+}
+
+/// Full-text comparison uses the matching index and a numeric match reference.
+pub fn Expr.matches(expr: Expr<str>, reference: u16, terms: str) -> Expr<bool> {
+    query_binary(expr.expression, "@$reference@", param(terms).expression)
+}
+
+pub fn Expr.knn<T: std.Json>(expr: Expr<Vec<T>>, neighbors: u32, ef: Option<u32>, vector: Vec<T>) -> Expr<bool> fails { QueryError } {
+    if neighbors == 0 { fail .InvalidClause }
+    let op = "<|$neighbors"
+    if ef is .Some(ef_value) {
+        if ef_value == 0 { fail .InvalidClause }
+        op.push(",$ef_value")
+    }
+    op.push("|>")
+    query_binary(expr.expression, op, param(vector).expression)
+}
+
+/// Call a named SurrealQL function. The caller chooses its result type.
+/// Names are checked and all values still go through param().
+pub fn call<T>(name: str, args: Vec<Expression>) -> Expr<T> fails { QueryError } {
+    for part in name.split("::") {
+        let _ = query_identifier(part)?
+    }
+    query_call(name, args)
+}
+
+/// Call a custom SurrealQL function defined as fn::<name>.
+pub fn custom<T>(name: str, args: Vec<Expression>) -> Expr<T> fails { QueryError } {
+    call("fn::$name", args)?
+}
+
+pub fn count(expr: Expression) -> Expr<u64> {
+    let expression = Expression.syntax("count(")
+    expression.append(expr)
+    expression.push_sql(")")
+    Expr { expression }
+}
+
+pub fn count_rows() -> Expr<u64> {
+    Expr { expression: Expression.syntax("count()") }
+}
+
+/// Explicitly mark application-owned SurrealQL. Keep runtime values in param().
+pub fn trusted_expression<T>(sql: str) -> Expr<T> {
+    Expr { expression: Expression.syntax(sql) }
+}
+
+pub fn evaluate<T>(expr: Expr<T>) -> Statement {
+    let expression = Expression.syntax("RETURN ")
+    expression.append(expr.expression)
+    expression.compile("q", true)
+}
+
+/// A validated table identifier.
+pub struct Table {
+    priv name: str,
+    priv syntax: str,
+}
+
+pub fn Table.named(name: str) -> Table fails { QueryError } {
+    Table { name: name.clone(), syntax: query_identifier(name)? }
+}
+
+/// A record identifier whose key is independent of its table.
+pub struct RecordId {
+    priv table: Table,
+    priv key_json: str,
+}
+
+pub fn RecordId.text(table: Table, key: str) -> RecordId {
+    RecordId { table: table.clone(), key_json: std.json.encode(key) }
+}
+
+pub fn RecordId.integer(table: Table, key: i64) -> RecordId {
+    RecordId { table: table.clone(), key_json: std.json.encode(key) }
+}
+
+/// Compound keys are JSON arrays or objects. Elements use JSON types.
+pub fn RecordId.compound(table: Table, key: std.json.Value) -> RecordId fails { QueryError } {
+    if !key.is_array() && !key.is_object() { fail .InvalidRecordKey }
+    RecordId { table: table.clone(), key_json: key.encode() }
+}
+
+priv fn RecordId.expression(id: RecordId) -> Expression {
+    // SurrealDB constructs a typed record ID from an independent table and key.
+    let expression = Expression.syntax("type::record(")
+    expression.append(param(id.table.name).expression)
+    expression.push_sql(", ")
+    expression.append(Expression.binding(id.key_json))
+    expression.push_sql(")")
+    expression
+}
+
+pub fn RecordId.value(id: RecordId) -> Expr<RecordId> {
+    Expr { expression: id.expression() }
+}
+
+/// A SELECT or mutation target.
+pub struct Target {
+    priv expression: Expression,
+}
+
+pub fn Table.target(table: Table) -> Target {
+    Target { expression: Expression.syntax(table.syntax) }
+}
+
+pub fn RecordId.target(id: RecordId) -> Target {
+    Target { expression: id.expression() }
+}
+
+pub fn table_target(name: str) -> Target fails { QueryError } {
+    Table.named(name)?.target()
+}
+
+pub fn record(table: str, key: str) -> Target fails { QueryError } {
+    RecordId.text(Table.named(table)?, key).target()
+}
+
+pub fn record_integer(table: str, key: i64) -> Target fails { QueryError } {
+    RecordId.integer(Table.named(table)?, key).target()
+}
+
+pub fn Target.records(ids: Vec<RecordId>) -> Target fails { QueryError } {
+    if ids.is_empty() { fail .InvalidClause }
+    let expression = Expression.syntax("[")
+    for i in 0..ids.len() {
+        if i > 0 { expression.push_sql(", ") }
+        expression.append(ids[i].expression())
+    }
+    expression.push_sql("]")
+    Target { expression }
+}
+
+/// Model associates a table with a Blood type derived with std.Json.
+pub struct Model<Row> {
+    priv table: Table,
+}
+
+pub fn Model.named<Row>(name: str) -> Model<Row> fails { QueryError } {
+    Model { table: Table.named(name)? }
+}
+
+pub fn Model.target<Row>(model: Model<Row>) -> Target {
+    model.table.target()
+}
+
+pub fn Model.record<Row>(model: Model<Row>, key: str) -> Target {
+    RecordId.text(model.table, key).target()
+}
+
+pub fn Model.decode<Row: std.Json>(_model: Model<Row>, json: str) -> Row fails { std.json.Bad } {
+    std.json.decode<Row>(json)?
+}
+
+pub fn Model.select<Row>(model: Model<Row>) -> Select {
+    select_from(model.target())
+}
+
+pub fn Model.create<Row: std.Json>(model: Model<Row>, row: Row) -> Write {
+    create(model.target()).content(row)
+}
+
+pub fn Model.insert<Row: std.Json>(model: Model<Row>, rows: Vec<Row>) -> Insert {
+    insert(model.table, rows)
+}
+
+pub fn Model.decode_rows<Row: std.Json>(_model: Model<Row>, json: str) -> Vec<Row> fails { std.json.Bad } {
+    std.json.decode<Vec<Row>>(json)?
+}
+
+@derive(Copy)
+pub enum Direction {
+    Outgoing
+    Incoming
+    Both
+}
+
+priv fn query_arrow(direction: Direction) -> str {
+    match direction {
+        .Outgoing => "->",
+        .Incoming => "<-",
+        .Both => "<->",
+    }
+}
+
+/// Build a graph path from the current record. Use then() for additional hops.
+pub struct Traversal {
+    priv expression: Expression = Expression { },
+}
+
+pub fn Traversal.begin() -> Traversal {
+    Traversal {}
+}
+
+pub fn Traversal.then(t: Traversal, direction: Direction, via: str, node: str) -> Traversal fails { QueryError } {
+    let expression = t.expression.clone()
+    let arrow = query_arrow(direction)
+    expression.push_sql("$arrow${query_identifier(via)?}$arrow${query_identifier(node)?}")
+    Traversal { expression }
+}
+
+pub fn Traversal.then_where(t: Traversal, direction: Direction, via: str, node: str, predicate: Expr<bool>) -> Traversal fails { QueryError } {
+    let expression = t.expression.clone()
+    let arrow = query_arrow(direction)
+    expression.push_sql("$arrow${query_identifier(via)?}$arrow(${query_identifier(node)?} WHERE ")
+    expression.append(predicate.expression)
+    expression.push_sql(")")
+    Traversal { expression }
+}
+
+pub fn Traversal.edge(t: Traversal, direction: Direction, via: str) -> Traversal fails { QueryError } {
+    let expression = t.expression.clone()
+    expression.push_sql("${query_arrow(direction)}${query_identifier(via)?}")
+    Traversal { expression }
+}
+
+pub fn Traversal.expression(t: Traversal) -> Expression fails { QueryError } {
+    if t.expression.parts.is_empty() { fail .InvalidClause }
+    t.expression.clone()
+}
+
+pub fn Traversal.project(t: Traversal, path: str) -> Expression fails { QueryError } {
+    let expression = t.expression()?
+    expression.push_sql(".${query_path(path)?}")
+    expression
+}
+
+@derive(Copy)
+pub enum Sort {
+    Asc
+    Desc
+}
+
+priv fn query_push_list(mut expression: Expression, items: Vec<Expression>) {
+    for i in 0..items.len() {
+        if i > 0 { expression.push_sql(", ") }
+        expression.append(items[i])
+    }
+}
+
+/// An immutable SELECT builder. Keep the value returned by each operation.
+pub struct Select {
+    priv from: Target,
+    priv columns: Vec<Expression> = [],
+    priv value: bool = false,
+    priv single: bool = false,
+    priv predicate: Option<Expr<bool>> = .None,
+    priv sort: Vec<Expression> = [],
+    priv group: Vec<str> = [],
+    priv all_groups: bool = false,
+    priv split: Vec<str> = [],
+    priv fetch: Vec<str> = [],
+    priv omit: Vec<str> = [],
+    priv indexes: Vec<str> = [],
+    priv no_index: bool = false,
+    priv row_limit: Option<u64> = .None,
+    priv offset: Option<u64> = .None,
+    priv timeout: Option<u64> = .None,
+    priv explain: bool = false,
+    priv explain_full: bool = false,
+}
+
+pub fn select(name: str) -> Select fails { QueryError } {
+    select_from(table_target(name)?)
+}
+
+pub fn select_from(target: Target) -> Select {
+    Select { from: target.clone() }
+}
+
+pub fn Select.project(q: Select, columns: Vec<Expression>) -> Select {
+    Select { columns: columns.clone(), value: false, ..q.clone() }
+}
+
+pub fn Select.value<T>(q: Select, column: Expr<T>) -> Select {
+    Select { columns: [column.erase()], value: true, ..q.clone() }
+}
+
+pub fn Select.only(q: Select) -> Select {
+    Select { single: true, ..q.clone() }
+}
+
+pub fn Select.where(q: Select, predicate: Expr<bool>) -> Select {
+    let next = if q.predicate is .Some(existing) {
+        and(existing, predicate)
+    } else { predicate.clone() }
+    Select { predicate: .Some(next), ..q.clone() }
+}
+
+pub fn Select.order_by<T>(q: Select, key: Expr<T>, sort: Sort) -> Select {
+    let item = key.erase()
+    item.push_sql(if sort is .Desc { " DESC" } else { " ASC" })
+    let sorts = q.sort.clone()
+    sorts.push(item)
+    Select { sort: sorts, ..q.clone() }
+}
+
+pub fn Select.random_order(q: Select) -> Select {
+    Select { sort: [Expression.syntax("RAND()")], ..q.clone() }
+}
+
+priv fn query_paths(paths: Vec<str>) -> Vec<str> fails { QueryError } {
+    let result: Vec<str> = []
+    for path in paths {
+        result.push(query_path(path)?)
+    }
+    result
+}
+
+pub fn Select.group_by(q: Select, keys: Vec<str>) -> Select fails { QueryError } {
+    Select { group: query_paths(keys)?, all_groups: false, ..q.clone() }
+}
+
+pub fn Select.group_all(q: Select) -> Select {
+    Select { group: [], all_groups: true, ..q.clone() }
+}
+
+pub fn Select.split(q: Select, keys: Vec<str>) -> Select fails { QueryError } {
+    Select { split: query_paths(keys)?, ..q.clone() }
+}
+
+pub fn Select.fetch(q: Select, keys: Vec<str>) -> Select fails { QueryError } {
+    Select { fetch: query_paths(keys)?, ..q.clone() }
+}
+
+pub fn Select.omit(q: Select, keys: Vec<str>) -> Select fails { QueryError } {
+    Select { omit: query_paths(keys)?, ..q.clone() }
+}
+
+pub fn Select.with_index(q: Select, indexes: Vec<str>) -> Select fails { QueryError } {
+    let checked: Vec<str> = []
+    for index in indexes { checked.push(query_identifier(index)?) }
+    Select { indexes: checked, no_index: false, ..q.clone() }
+}
+
+pub fn Select.with_no_index(q: Select) -> Select {
+    Select { indexes: [], no_index: true, ..q.clone() }
+}
+
+pub fn Select.limit(q: Select, rows: u64) -> Select {
+    Select { row_limit: .Some(rows), ..q.clone() }
+}
+
+pub fn Select.start(q: Select, offset: u64) -> Select {
+    Select { offset: .Some(offset), ..q.clone() }
+}
+
+pub fn Select.timeout_ms(q: Select, ms: u64) -> Select {
+    Select { timeout: .Some(ms), ..q.clone() }
+}
+
+pub fn Select.explain(q: Select, full: bool = false) -> Select {
+    Select { explain: true, explain_full: full, ..q.clone() }
+}
+
+priv fn query_push_where(mut expression: Expression, predicate: Option<Expr<bool>>) {
+    if predicate is .Some(condition) {
+        expression.push_sql(" WHERE ")
+        expression.append(condition.expression)
+    }
+}
+
+priv fn query_push_timeout(mut expression: Expression, timeout: Option<u64>) {
+    if timeout is .Some(ms) { expression.push_sql(" TIMEOUT ${ms}ms") }
+}
+
+priv fn query_push_strings(mut expression: Expression, prefix: str, items: Vec<str>) {
+    if !items.is_empty() {
+        expression.push_sql(prefix)
+        expression.push_sql(std.text.join(items, ", "))
+    }
+}
+
+priv fn Select.expression(q: Select) -> Expression {
+    let expression = Expression.syntax("SELECT ")
+    if q.value { expression.push_sql("VALUE ") }
+    if q.columns.is_empty() {
+        expression.push_sql("*")
+    } else {
+        query_push_list(mut expression, q.columns)
+    }
+    query_push_strings(mut expression, " OMIT ", q.omit)
+    expression.push_sql(if q.single { " FROM ONLY " } else { " FROM " })
+    expression.append(q.from.expression)
+    query_push_strings(mut expression, " WITH INDEX ", q.indexes)
+    if q.no_index { expression.push_sql(" WITH NOINDEX") }
+    query_push_where(mut expression, q.predicate)
+    query_push_strings(mut expression, " SPLIT ", q.split)
+    query_push_strings(mut expression, " GROUP BY ", q.group)
+    if q.all_groups { expression.push_sql(" GROUP ALL") }
+    if !q.sort.is_empty() {
+        expression.push_sql(" ORDER BY ")
+        query_push_list(mut expression, q.sort)
+    }
+    if q.row_limit is .Some(n) { expression.push_sql(" LIMIT $n") }
+    if q.offset is .Some(n) { expression.push_sql(" START $n") }
+    query_push_strings(mut expression, " FETCH ", q.fetch)
+    query_push_timeout(mut expression, q.timeout)
+    if q.explain { expression.push_sql(if q.explain_full { " EXPLAIN FULL" } else { " EXPLAIN" }) }
+    expression
+}
+
+pub fn Select.build(q: Select) -> Statement fails { QueryError } {
+    q.build_named("")?
+}
+
+priv fn query_prefix(prefix: str) -> str fails { QueryError } {
+    if prefix.is_empty() { return "q" }
+    let _ = query_identifier(prefix)?
+    "${prefix}_q"
+}
+
+pub fn Select.build_named(q: Select, prefix: str) -> Statement fails { QueryError } {
+    q.expression().compile(query_prefix(prefix)?, false)
+}
+
+pub fn Select.subquery<T>(q: Select) -> Expr<T> {
+    let expression = Expression.syntax("(")
+    expression.append(q.expression())
+    expression.push_sql(")")
+    Expr { expression }
+}
+
+@derive(Copy)
+pub enum ReturnMode {
+    None
+    Before
+    After
+    Diff
+}
+
+priv enum QueryReturn {
+    Mode { mode: ReturnMode }
+    Fields { fields: Vec<Expression> }
+}
+
+priv fn query_push_return(mut expression: Expression, output: Option<QueryReturn>) {
+    if output is .Some(clause) {
+        expression.push_sql(" RETURN ")
+        match clause {
+            .Mode(mode) => expression.push_sql(match mode {
+                .None => "NONE",
+                .Before => "BEFORE",
+                .After => "AFTER",
+                .Diff => "DIFF",
+            }),
+            .Fields(fields) => query_push_list(mut expression, fields),
+        }
+    }
+}
+
+@derive(Copy)
+pub enum AssignmentOp {
+    Set
+    Add
+    Subtract
+    Extend
+}
+
+pub struct Assignment {
+    priv expression: Expression,
+}
+
+pub fn assign<T>(name: str, op: AssignmentOp, value: Expr<T>) -> Assignment fails { QueryError } {
+    let expression = Expression.syntax(query_path(name)?)
+    expression.push_sql(match op {
+        .Set => " = ",
+        .Add => " += ",
+        .Subtract => " -= ",
+        .Extend => " +?= ",
+    })
+    expression.append(value.expression)
+    Assignment { expression }
+}
+
+pub fn set_field<T: std.Json>(name: str, value: T) -> Assignment fails { QueryError } {
+    assign(name, .Set, param(value))?
+}
+
+priv fn query_push_assignments(mut expression: Expression, assignments: Vec<Assignment>) {
+    for i in 0..assignments.len() {
+        if i > 0 { expression.push_sql(", ") }
+        expression.append(assignments[i].expression)
+    }
+}
+
+@derive(Copy)
+priv enum WriteKind {
+    Create
+    Update
+    Upsert
+    Delete
+    Relate
+}
+
+priv enum WriteData {
+    Content { value: Expression }
+    Merge { value: Expression }
+    Patch { value: Expression }
+    Set { values: Vec<Assignment> }
+    Unset { fields: Vec<str> }
+}
+
+/// A CREATE, UPDATE, UPSERT, DELETE, or RELATE builder.
+pub struct Write {
+    priv kind: WriteKind,
+    priv target: Target,
+    priv single: bool = false,
+    priv or_update: bool = false,
+    priv predicate: Option<Expr<bool>> = .None,
+    priv data: Option<WriteData> = .None,
+    priv output: Option<QueryReturn> = .None,
+    priv timeout: Option<u64> = .None,
+}
+
+pub fn create(target: Target) -> Write {
+    Write { kind: .Create, target: target.clone() }
+}
+
+pub fn update(target: Target) -> Write {
+    Write { kind: .Update, target: target.clone() }
+}
+
+pub fn upsert(target: Target) -> Write {
+    Write { kind: .Upsert, target: target.clone() }
+}
+
+pub fn delete(target: Target) -> Write {
+    Write { kind: .Delete, target: target.clone() }
+}
+
+pub fn relate(from: RecordId, via: Table, to: RecordId) -> Write {
+    let expression = Expression.syntax("(")
+    expression.append(from.expression())
+    expression.push_sql(")->${via.syntax}->(")
+    expression.append(to.expression())
+    expression.push_sql(")")
+    Write { kind: .Relate, target: Target { expression } }
+}
+
+pub fn Write.content<T: std.Json>(q: Write, value: T) -> Write {
+    Write { data: .Some(.Content(param(value).erase())), ..q.clone() }
+}
+
+pub fn Write.content_expr<T>(q: Write, value: Expr<T>) -> Write {
+    Write { data: .Some(.Content(value.erase())), ..q.clone() }
+}
+
+pub fn Write.merge<T: std.Json>(q: Write, value: T) -> Write {
+    Write { data: .Some(.Merge(param(value).erase())), ..q.clone() }
+}
+
+pub fn Write.patch<T: std.Json>(q: Write, patches: Vec<T>) -> Write {
+    Write { data: .Some(.Patch(param(patches).erase())), ..q.clone() }
+}
+
+pub fn Write.set(q: Write, assignments: Vec<Assignment>) -> Write {
+    Write { data: .Some(.Set(assignments.clone())), ..q.clone() }
+}
+
+pub fn Write.unset(q: Write, fields: Vec<str>) -> Write fails { QueryError } {
+    if fields.is_empty() { fail .InvalidClause }
+    Write { data: .Some(.Unset(query_paths(fields)?)), ..q.clone() }
+}
+
+pub fn Write.where(q: Write, predicate: Expr<bool>) -> Write {
+    let next = if q.predicate is .Some(existing) {
+        and(existing, predicate)
+    } else { predicate.clone() }
+    Write { predicate: .Some(next), ..q.clone() }
+}
+
+pub fn Write.returning(q: Write, output: ReturnMode) -> Write {
+    Write { output: .Some(.Mode(output)), ..q.clone() }
+}
+
+pub fn Write.return_fields(q: Write, fields: Vec<Expression>) -> Write fails { QueryError } {
+    if fields.is_empty() { fail .InvalidClause }
+    Write { output: .Some(.Fields(fields.clone())), ..q.clone() }
+}
+
+pub fn Write.timeout_ms(q: Write, ms: u64) -> Write {
+    Write { timeout: .Some(ms), ..q.clone() }
+}
+
+pub fn Write.only(q: Write) -> Write {
+    Write { single: true, ..q.clone() }
+}
+
+pub fn Write.or_update(q: Write) -> Write {
+    Write { or_update: true, ..q.clone() }
+}
+
+priv fn query_push_data(mut expression: Expression, data: WriteData) fails { QueryError } {
+    match data {
+        .Content(value) => {
+            expression.push_sql(" CONTENT ")
+            expression.append(value)
+        }
+        .Merge(value) => {
+            expression.push_sql(" MERGE ")
+            expression.append(value)
+        }
+        .Patch(value) => {
+            expression.push_sql(" PATCH ")
+            expression.append(value)
+        }
+        .Set(values) => {
+            if values.is_empty() { fail .InvalidClause }
+            expression.push_sql(" SET ")
+            query_push_assignments(mut expression, values)
+        }
+        .Unset(fields) => query_push_strings(mut expression, " UNSET ", fields),
+    }
+}
+
+pub fn Write.build(q: Write) -> Statement fails { QueryError } {
+    q.build_named("")?
+}
+
+pub fn Write.build_named(q: Write, prefix: str) -> Statement fails { QueryError } {
+    let updating = q.kind is .Update | .Upsert
+    if updating && q.data.is_none() { fail .MissingWriteData }
+    if q.kind is .Delete && q.data.is_some() { fail .InvalidClause }
+    if !updating && q.data is .Some(.Merge(_) | .Patch(_) | .Unset(_)) { fail .InvalidClause }
+    if q.kind is .Create | .Relate && q.predicate.is_some() { fail .InvalidClause }
+    if !(q.kind is .Relate) && q.or_update { fail .InvalidClause }
+
+    let expression = Expression.syntax(match q.kind {
+        .Create => "CREATE ",
+        .Update => "UPDATE ",
+        .Upsert => "UPSERT ",
+        .Delete => "DELETE ",
+        .Relate => "RELATE ",
+    })
+    if q.single { expression.push_sql("ONLY ") }
+    if q.or_update { expression.push_sql("OR UPDATE ") }
+    expression.append(q.target.expression)
+    if q.data is .Some(data) { query_push_data(mut expression, data)? }
+    query_push_where(mut expression, q.predicate)
+    query_push_return(mut expression, q.output)
+    query_push_timeout(mut expression, q.timeout)
+    expression.compile(query_prefix(prefix)?, true)
+}
+
+/// An INSERT builder for single rows or arrays of rows.
+pub struct Insert {
+    priv table: Table,
+    priv value: Expression,
+    priv ignore: bool = false,
+    priv relation: bool = false,
+    priv duplicate: Vec<Assignment> = [],
+    priv output: Option<QueryReturn> = .None,
+    priv timeout: Option<u64> = .None,
+}
+
+pub fn insert<T: std.Json>(table: Table, value: T) -> Insert {
+    Insert { table: table.clone(), value: param(value).erase() }
+}
+
+pub fn insert_expr<T>(table: Table, value: Expr<T>) -> Insert {
+    Insert { table: table.clone(), value: value.erase() }
+}
+
+pub fn Insert.ignore(q: Insert) -> Insert {
+    Insert { ignore: true, ..q.clone() }
+}
+
+pub fn Insert.relation(q: Insert) -> Insert {
+    Insert { relation: true, ..q.clone() }
+}
+
+pub fn Insert.on_duplicate(q: Insert, assignments: Vec<Assignment>) -> Insert {
+    Insert { duplicate: assignments.clone(), ..q.clone() }
+}
+
+pub fn Insert.returning(q: Insert, output: ReturnMode) -> Insert {
+    Insert { output: .Some(.Mode(output)), ..q.clone() }
+}
+
+pub fn Insert.return_fields(q: Insert, fields: Vec<Expression>) -> Insert fails { QueryError } {
+    if fields.is_empty() { fail .InvalidClause }
+    Insert { output: .Some(.Fields(fields.clone())), ..q.clone() }
+}
+
+pub fn Insert.timeout_ms(q: Insert, ms: u64) -> Insert {
+    Insert { timeout: .Some(ms), ..q.clone() }
+}
+
+pub fn Insert.build(q: Insert) -> Statement fails { QueryError } {
+    q.build_named("")?
+}
+
+pub fn Insert.build_named(q: Insert, prefix: str) -> Statement fails { QueryError } {
+    if q.ignore && !q.duplicate.is_empty() { fail .InvalidClause }
+    let expression = Expression.syntax("INSERT ")
+    if q.relation { expression.push_sql("RELATION ") }
+    if q.ignore { expression.push_sql("IGNORE ") }
+    expression.push_sql("INTO ${q.table.syntax} ")
+    expression.append(q.value)
+    if !q.duplicate.is_empty() {
+        expression.push_sql(" ON DUPLICATE KEY UPDATE ")
+        query_push_assignments(mut expression, q.duplicate)
+    }
+    query_push_return(mut expression, q.output)
+    query_push_timeout(mut expression, q.timeout)
+    expression.compile(query_prefix(prefix)?, true)
+}
+
+/// The value submitted for the named field during INSERT duplicate handling.
+pub fn insert_input<T>(path: str) -> Expr<T> fails { QueryError } {
+    Expr { expression: Expression.syntax("$$input.${query_path(path)?}") }
+}
+
+/// Use a record or array-producing expression as the target of a nested SELECT.
+pub fn select_from_expression<T>(expr: Expr<T>) -> Select {
+    select_from(Target { expression: expr.erase() })
+}
+
+/// Link two records using the given edge record ID.
+pub fn relate_at(from: RecordId, edge: RecordId, to: RecordId) -> Write {
+    let expression = Expression.syntax("(")
+    expression.append(from.expression())
+    expression.push_sql(")->(")
+    expression.append(edge.expression())
+    expression.push_sql(")->(")
+    expression.append(to.expression())
+    expression.push_sql(")")
+    Write { kind: .Relate, target: Target { expression } }
+}
+
+pub fn Expr.search(expr: Expr<str>, terms: str) -> Expr<bool> {
+    query_binary(expr.expression, "@@", param(terms).expression)
+}
+
+pub fn search_score(reference: u16) -> Expr<f64> {
+    Expr { expression: Expression.syntax("search::score($reference)") }
+}
+
+priv fn query_call<T>(name: str, args: Vec<Expression>) -> Expr<T> {
+    let expression = Expression.syntax("$name(")
+    query_push_list(mut expression, args)
+    expression.push_sql(")")
+    Expr { expression }
+}
+
+pub fn Expr.starts_with(expr: Expr<str>, prefix: str) -> Expr<bool> {
+    query_call("string::starts_with", [expr.erase(), param(prefix).erase()])
+}
+
+pub fn Expr.ends_with(expr: Expr<str>, suffix: str) -> Expr<bool> {
+    query_call("string::ends_with", [expr.erase(), param(suffix).erase()])
+}
+
+pub fn Expr.contains_text(expr: Expr<str>, needle: str) -> Expr<bool> {
+    query_call("string::contains", [expr.erase(), param(needle).erase()])
+}
+
+pub fn Expr.lowercase(expr: Expr<str>) -> Expr<str> {
+    query_call("string::lowercase", [expr.erase()])
+}
+
+pub fn Expr.uppercase(expr: Expr<str>) -> Expr<str> {
+    query_call("string::uppercase", [expr.erase()])
+}
+
+pub fn Expr.text_length(expr: Expr<str>) -> Expr<u64> {
+    query_call("string::len", [expr.erase()])
+}
+
+pub fn Expr.array_length<T>(expr: Expr<Vec<T>>) -> Expr<u64> {
+    query_call("array::len", [expr.erase()])
+}
+
+pub fn Expr.distinct<T>(expr: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::distinct", [expr.erase()])
+}
+
+pub fn Expr.first<T>(expr: Expr<Vec<T>>) -> Expr<Option<T>> {
+    query_call("array::first", [expr.erase()])
+}
+
+pub fn Expr.last<T>(expr: Expr<Vec<T>>) -> Expr<Option<T>> {
+    query_call("array::last", [expr.erase()])
+}
+
+pub fn Expr.at<T>(expr: Expr<Vec<T>>, index: i64) -> Expr<Option<T>> {
+    query_call("array::at", [expr.erase(), param(index).erase()])
+}
+
+pub fn Expr.coalesce<T: std.Json>(expr: Expr<Option<T>>, fallback: T) -> Expr<T> {
+    query_binary(expr.expression, "??", param(fallback).expression)
+}
+
+pub fn Expr.unwrap<T>(expr: Expr<Option<T>>) -> Expr<T> {
+    Expr { expression: expr.erase() }
+}
+
+pub fn Expr.add<T: std.Json>(expr: Expr<T>, by: T) -> Expr<T> {
+    query_binary(expr.expression, "+", param(by).expression)
+}
+
+pub fn Expr.subtract<T: std.Json>(expr: Expr<T>, by: T) -> Expr<T> {
+    query_binary(expr.expression, "-", param(by).expression)
+}
+
+pub fn Expr.multiply<T: std.Json>(expr: Expr<T>, by: T) -> Expr<T> {
+    query_binary(expr.expression, "*", param(by).expression)
+}
+
+/// Type tags for SurrealQL values that need conversion at the wire boundary.
+@derive(Copy)
+
+pub struct DateTime {}
+@derive(Copy)
+
+pub struct Point {}
+
+pub fn datetime(iso8601: str) -> Expr<DateTime> {
+    query_call("type::datetime", [param(iso8601).erase()])
+}
+
+pub fn datetime_now() -> Expr<DateTime> {
+    query_call("time::now", [])
+}
+
+pub fn year(expr: Expr<DateTime>) -> Expr<i64> {
+    query_call("time::year", [expr.erase()])
+}
+
+pub fn distance(a: Expr<Point>, b: Expr<Point>) -> Expr<f64> {
+    query_call("geo::distance", [a.erase(), b.erase()])
+}
+
+pub fn point(longitude: f64, latitude: f64) -> Expr<Point> fails { QueryError } {
+    if !(longitude >= -180.0 && longitude <= 180.0 && latitude >= -90.0 && latitude <= 90.0) {
+        fail .InvalidClause
+    }
+    query_call("type::point", [param<Vec<f64>>([longitude, latitude]).erase()])
+}
+
+/// Begin a traversal at a validated record-link field of the current row.
+pub fn Traversal.from_field(path: str) -> Traversal fails { QueryError } {
+    Traversal { expression: Expression.syntax(query_path(path)?) }
+}
+
+pub fn Traversal.edge_where(t: Traversal, direction: Direction, via: str, predicate: Expr<bool>) -> Traversal fails { QueryError } {
+    let expression = t.expression.clone()
+    expression.push_sql("${query_arrow(direction)}(${query_identifier(via)?} WHERE ")
+    expression.append(predicate.expression)
+    expression.push_sql(")")
+    Traversal { expression }
+}
+
+pub fn Traversal.target(t: Traversal) -> Target fails { QueryError } {
+    Target { expression: t.expression()? }
+}
+
+pub fn Traversal.links(t: Traversal) -> Expr<Vec<RecordId>> fails { QueryError } {
+    Expr { expression: t.expression()? }
+}
+
+priv fn query_depth(minimum: u16, maximum: u16) -> str fails { QueryError } {
+    if minimum == 0 || maximum < minimum || maximum > 256 { fail .InvalidClause }
+    if minimum == maximum { return "$maximum" }
+    "$minimum..$maximum"
+}
+
+priv fn query_recursive<T>(base: Expression, depth: str, suffix: Expression, steps: Traversal) -> Expr<T> fails { QueryError } {
+    let expression = base.clone()
+    expression.push_sql(".{$depth")
+    expression.append(suffix)
+    expression.push_sql("}(")
+    expression.append(steps.expression()?)
+    expression.push_sql(")")
+    Expr { expression }
+}
+
+/// Follow a recursive path from the current record, within an explicit depth bound.
+pub fn recurse(steps: Traversal, minimum: u16, maximum: u16) -> Expr<Vec<RecordId>> fails { QueryError } {
+    query_recursive(Expression.syntax("`id`"), query_depth(minimum, maximum)?, Expression {}, steps)?
+}
+
+pub fn collect(steps: Traversal, maximum: u16, inclusive: bool = false) -> Expr<Vec<RecordId>> fails { QueryError } {
+    let depth = query_depth(1, maximum)?
+    let suffix = Expression.syntax(if inclusive { "+collect+inclusive" } else { "+collect" })
+    query_recursive(Expression.syntax("`id`"), depth, suffix, steps)?
+}
+
+pub fn shortest(steps: Traversal, to: RecordId, inclusive: bool = false) -> Expr<Option<Vec<RecordId>>> fails { QueryError } {
+    let suffix = Expression.syntax("+shortest=(")
+    suffix.append(to.expression())
+    suffix.push_sql(")")
+
+    if inclusive { suffix.push_sql("+inclusive") }
+    query_recursive(Expression.syntax("`id`"), "..", suffix, steps)?
+}

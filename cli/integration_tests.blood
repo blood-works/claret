@@ -1,0 +1,40 @@
+namespace claret_cli
+
+@derive(std.Json)
+priv struct DemoRow {
+    name: str,
+    score: i64,
+}
+
+test "native WebSocket ORM round trip on disposable loopback database" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("CLARET_INTEGRATION") != .Some("1") {
+            std.r#test.skip("requires an explicit disposable SurrealDB fixture")
+            return
+        }
+        let port = std.num.parse_u64(env("SURREALDB_PORT")?)?
+        assert port > 0 && port <= 65535
+        let db = env("SURREALDB_NAME")?
+        assert db.starts_with("dev_claret_smoke_")
+        let s = claret.connect_local(.{
+            port: port.to_u16(), ns: env("SURREALDB_NAMESPACE")?, db,
+            user: env("SURREALDB_USER")?, password: env("SURREALDB_PASSWORD")?,
+        })?
+        defer s.close()
+        let name = "Zoë'; DELETE person; -- $$q0"
+        let person = DemoRow { name: name.clone(), score: 7 }
+        let target = claret.record("person", "ada")?
+        let _ = s.execute(claret.create(target).content(person).build()?)?
+        let query = claret.select("person")?
+            .where(claret.field<str>("name")?.eq(name))
+            .project([claret.field<str>("name")?.erase(), claret.field<i64>("score")?.erase()])
+            .build()?
+        let rows = s.fetch<Vec<DemoRow>>(query)?
+        assert rows.len() == 1 && rows[0].name == name && rows[0].score == 7
+        let rollback = try s.execute(.{ sql: "BEGIN; DELETE person:ada; THROW 'stop'; COMMIT;" })
+        assert rollback is .Err(.StatementFailed { .. })
+        assert s.fetch<Vec<DemoRow>>(query)?.len() == 1
+        let _ = s.execute(claret.delete(target).build()?)?
+        assert s.fetch<Vec<DemoRow>>(query)?.is_empty()
+    }
+}

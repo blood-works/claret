@@ -1,0 +1,82 @@
+namespace claret
+
+test "schema splitter preserves statements inside blocks, strings and regex" {
+    let input = r#"
+        -- initial comment with ; 
+        DEFINE TABLE person SCHEMAFULL COMMENT "A ; { }";
+        DEFINE EVENT remember ON person WHEN $event = 'CREATE' THEN {
+            LET $test = string::matches('a;b', /[;}]/);
+            UPDATE person SET note = 'it\'s safe; still in this string';
+        };
+        /* no statement here ; */
+        DEFINE FIELD friend ON person TYPE option<record<person>>;
+    "#
+    let statements = schema_split(input)?
+    assert statements.len() == 3
+    assert statements[1].contains("LET $")
+    assert statements[2] == "DEFINE FIELD friend ON person TYPE option<record<person>>"
+    let schema = schema_parse(input)?
+    assert schema_parse(schema_render(schema))?.definitions == schema.definitions
+}
+
+test "schema splitter rejects open blocks and mismatched delimiters" {
+    assert (try schema_split("RETURN { x: [1, 2 };")) is .Err
+    assert (try schema_split("RETURN 'missing")) is .Err
+    assert (try schema_split("/* missing")) is .Err
+}
+
+test "snapshot canonicalizes definition modifiers and rejects duplicate identities" {
+    let list = schema_snapshot("define table IF NOT EXISTS thing schemafull; DEFINE FIELD age ON TABLE thing TYPE int;")?
+    assert list.len() == 2
+    assert list[0].define == "DEFINE TABLE OVERWRITE thing schemafull"
+    assert schema_create(list[0])? == "DEFINE TABLE thing schemafull"
+    assert list[1].remove == "REMOVE FIELD age ON thing"
+    assert (try schema_snapshot("DEFINE TABLE foo; DEFINE TABLE OVERWRITE `foo`;")) is .Err
+    assert (try schema_snapshot("DEFINE ACCESS example ON ROOT TYPE BEARER;")) is .Err
+    assert (try schema_snapshot("DELETE thing;")) is .Err
+}
+
+test "schema DSL covers typed fields, composite indexes and relation endpoints" {
+    let parent = schema_table("item", SchemaTableOptions { comment: .Some("inventory; current") })?
+    let edge = schema_relation("depend", ["item"], ["item"], true, SchemaTableOptions {})?
+    let field = schema_field("item", "threshold", SchemaFieldOptions { type_name: "int", assertion: .Some(r"$value >= 0"), read_only: true })?
+    let index = schema_index("item", "threshold_by_id", ["threshold", "id"], .Unique)?
+    let event = schema_event("item", "check", .{ when: r"$event = 'CREATE'", body: "THROW 'example';" })?
+    let schema = Schema { definitions: [parent, edge, field, index, event] }
+    let snapshot = schema_snapshot(schema_render(schema))?
+    assert snapshot[0].define.starts_with("DEFINE TABLE OVERWRITE `item`")
+    assert snapshot[1].define.contains("TYPE RELATION IN `item` OUT `item` ENFORCED")
+    assert snapshot[3].define.ends_with("FIELDS `threshold`, `id` UNIQUE")
+    assert schema.definitions[2].read_only
+    assert (try schema_access("test", "TYPE BEARER; DEFINE TABLE extra")) is .Err
+}
+
+test "static analysis checks known fields and simple comparisons" {
+    let schema = schema_parse("DEFINE TABLE person SCHEMAFULL; DEFINE FIELD age ON person TYPE int;")?
+    assert schema_check(schema, "SELECT age AS years FROM ONLY person:one WHERE age > 4;")?.is_empty()
+    let findings = schema_check(schema, "SELECT ages FROM person WHERE age = 'adult'; SELECT * FROM absent;")?
+    assert findings.len() == 3
+    assert findings[0].code == "unknown-field"
+    assert findings[1].code == "type-mismatch"
+    assert findings[2].code == "unknown-table"
+    assert findings[2].statement == 2
+    assert schema_check(schema, "SELECT count() AS total FROM person GROUP ALL;")?.is_empty()
+    assert schema_check(schema, r"SELECT age FROM $source;")?.is_empty()
+}
+
+test "type generation distinguishes options, arrays, literals and links" {
+    let schema = schema_parse("DEFINE TABLE item SCHEMAFULL; DEFINE FIELD weight ON item TYPE option<int>; DEFINE FIELD suppliers ON item TYPE array<record<vendor | person>, 10>; DEFINE FIELD stage ON item TYPE 'draft' | 'live'; DEFINE FIELD details.code ON item TYPE string;")?
+    let json = schema_typegen(schema, .Json)?
+    assert json.contains("\"type_name\":\"option<int>\"")
+    assert json.contains("details.code")
+    let ts = schema_typegen(schema, .TypeScript)?
+    assert ts.contains("\"id\": RecordId<\"item\">")
+    assert ts.contains("\"weight\"?: number | undefined")
+    assert ts.contains("Array<RecordId<\"vendor\" | \"person\">>")
+    assert ts.contains("\"draft\" | \"live\"")
+    let blood = schema_typegen(schema, .Blood)?
+    assert blood.contains("pub struct Row_item")
+    assert blood.contains("r#weight: Option<i64>")
+    assert blood.contains("r#suppliers: Vec<str>")
+    assert !blood.contains("details.code")
+}

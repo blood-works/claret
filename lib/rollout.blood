@@ -1,0 +1,362 @@
+namespace claret
+
+/// A rollout or metadata request could not be prepared. No database calls have been made.
+pub struct RolloutError {
+    message: str,
+}
+
+@derive(std.Json, Eq)
+pub struct RolloutPlan {
+    id: str,
+    before: Vec<SchemaEntity>,
+    after: Vec<SchemaEntity>,
+    allow_modified: bool = false,
+}
+
+/// Expansion applies added and reviewed modified definitions. Contraction removes stale
+/// definitions. Reversal undoes expansion in reverse order.
+pub struct RolloutPreview {
+    expand: Vec<Statement>,
+    contract: Vec<Statement>,
+    revert: Vec<Statement>,
+    modified: Vec<str>,
+}
+
+@derive(Copy, std.Json, Eq)
+pub enum RolloutStatus {
+    Completed,
+    RolledBack,
+}
+
+@derive(std.Json, Eq)
+pub struct RolloutRecord {
+    plan: RolloutPlan,
+    status: RolloutStatus,
+}
+
+@derive(std.Json, Eq)
+pub struct SeedRecord {
+    name: str,
+    sha256: str,
+}
+
+@derive(std.Json, Eq)
+pub struct RolloutState {
+    revision: u64 = 0,
+    catalog: Vec<SchemaEntity> = [],
+    history: Vec<RolloutRecord> = [],
+    active: Option<RolloutPlan> = .None,
+    seeds: Vec<SeedRecord> = [],
+}
+
+/// Execute all statements and save the next state in a single database transaction.
+/// Compare and update the same database metadata record to prevent concurrent application.
+pub struct RolloutChange {
+    statements: Vec<Statement>,
+    state: RolloutState,
+}
+
+@derive(Copy)
+pub struct SyncOptions {
+    prune: bool = false,
+    allow_empty: bool = false,
+    allow_modified: bool = false,
+}
+
+priv fn rollout_identity(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 || value == "." || value == ".." { return false }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if (byte < 48 || byte > 57) && (byte < 65 || byte > 90) &&
+           (byte < 97 || byte > 122) && byte != 45 && byte != 95 && byte != 46 { return false }
+    }
+    true
+}
+
+priv fn rollout_catalog_index(catalog: Vec<SchemaEntity>) -> Map<str, u64> fails { RolloutError } {
+    let keys: Map<str, u64> = Map.new()
+    for i in 0..catalog.len() {
+        let entity = catalog[i]
+        if keys.contains(entity.key) { fail RolloutError { message: "duplicate schema entity ${entity.key}" } }
+        // Schema snapshots and manifests may arrive as JSON. Validate all persisted SQL against
+        // the canonical parser instead of taking the stored identity or DROP statement on trust.
+        let parsed = schema_snapshot(entity.define) catch {
+            _ => fail RolloutError { message: "invalid schema definition" },
+        }
+        if parsed.len() != 1 || parsed[0] != entity {
+            fail RolloutError { message: "inconsistent definition or removal in schema snapshot" }
+        }
+        keys.insert(entity.key.clone(), i)
+    }
+    keys
+}
+
+priv fn rollout_catalog_equal(left: Vec<SchemaEntity>, right: Vec<SchemaEntity>) -> bool fails { RolloutError } {
+    let keys = rollout_catalog_index(left)?
+    let _ = rollout_catalog_index(right)?
+    if left.len() != right.len() { return false }
+    for i in 0..right.len() {
+        let entity = right[i]
+        let .Some(at) = keys.lookup(entity.key) else { return false }
+        if left[at] != entity { return false }
+    }
+    true
+}
+
+pub fn preview_rollout(plan: RolloutPlan) -> RolloutPreview fails { RolloutError } {
+    if !rollout_identity(plan.id) { fail RolloutError { message: "invalid rollout ID" } }
+    let before_keys = rollout_catalog_index(plan.before)?
+    let after_keys = rollout_catalog_index(plan.after)?
+    let expand: Vec<Statement> = []
+    let contract: Vec<Statement> = []
+    let inverse: Vec<Statement> = []
+    let modified: Vec<str> = []
+    for i in 0..plan.after.len() {
+        let entity = plan.after[i]
+        match before_keys.lookup(entity.key) {
+            .Some(index) => {
+                let previous = plan.before[index]
+                if previous.define != entity.define {
+                    if !plan.allow_modified {
+                        fail RolloutError { message: "modified definition requires explicit approval: ${entity.key}" }
+                    }
+                    modified.push(entity.key.clone())
+                    expand.push(Statement { sql: entity.define.clone() })
+                    inverse.push(Statement { sql: previous.define.clone() })
+                }
+            },
+            .None => {
+                let create = schema_create(entity) catch {
+                    _ => fail RolloutError { message: "invalid schema definition" },
+                }
+                expand.push(Statement { sql: create })
+                inverse.push(Statement { sql: entity.remove.clone() })
+            },
+        }
+    }
+    let revert: Vec<Statement> = []
+    for i in 0..inverse.len() {
+        let at = inverse.len() - i - 1
+        revert.push(Statement { sql: inverse[at].sql.clone() })
+    }
+    for i in 0..plan.before.len() {
+        let at = plan.before.len() - i - 1
+        let entity = plan.before[at]
+        if !after_keys.contains(entity.key) {
+            contract.push(Statement { sql: entity.remove.clone() })
+        }
+    }
+    RolloutPreview { expand, contract, revert, modified }
+}
+
+pub fn plan_rollout(id: str, before: Vec<SchemaEntity>, after: Vec<SchemaEntity>, allow_modified: bool) -> RolloutPlan fails { RolloutError } {
+    let plan = RolloutPlan { id: id.clone(), before: before.clone(), after: after.clone(), allow_modified }
+    let review = preview_rollout(plan)?
+    if review.expand.is_empty() && review.contract.is_empty() {
+        fail RolloutError { message: "schema snapshots have no changes" }
+    }
+    plan
+}
+
+priv fn rollout_next_revision(state: RolloutState) -> u64 fails { RolloutError } {
+    if state.revision == std.u64.MAX { fail RolloutError { message: "rollout revision overflow" } }
+    state.revision + 1
+}
+
+priv fn rollout_idle(state: RolloutState) fails { RolloutError } {
+    if state.active is .Some(active) {
+        fail RolloutError { message: "rollout ${active.id} is awaiting completion or rollback" }
+    }
+}
+
+priv fn rollout_merge_catalog(before: Vec<SchemaEntity>, desired: Vec<SchemaEntity>) -> Vec<SchemaEntity> fails { RolloutError } {
+    let before_keys = rollout_catalog_index(before)?
+    let desired_keys = rollout_catalog_index(desired)?
+    let merged: Vec<SchemaEntity> = []
+    for i in 0..before.len() {
+        let old = before[i]
+        match desired_keys.lookup(old.key) {
+            .Some(at) => merged.push(desired[at].clone()),
+            .None => merged.push(old.clone()),
+        }
+    }
+    for i in 0..desired.len() {
+        let entity = desired[i]
+        if !before_keys.contains(entity.key) { merged.push(entity.clone()) }
+    }
+    merged
+}
+
+/// Registers observed definitions as the initial managed schema. No SQL is executed.
+pub fn baseline_rollout(state: RolloutState, catalog: Vec<SchemaEntity>) -> RolloutChange fails { RolloutError } {
+    rollout_idle(state)?
+    if !state.catalog.is_empty() || !state.history.is_empty() {
+        fail RolloutError { message: "this database already has managed schema or rollout history" }
+    }
+    let _ = rollout_catalog_index(catalog)?
+    let next = state.clone()
+    if !catalog.is_empty() {
+        next.revision = rollout_next_revision(state)?
+        next.catalog = catalog.clone()
+    }
+    RolloutChange { statements: [], state: next }
+}
+
+/// Reports drift by comparing the managed catalog with an observed managed catalog.
+/// Unmanaged objects must be filtered or assigned to a separate schema scope by the caller.
+pub fn check_schema_drift(state: RolloutState, observed: Vec<SchemaEntity>) fails { RolloutError } {
+    if !rollout_catalog_equal(state.catalog, observed)? {
+        fail RolloutError { message: "observed schema differs from the managed snapshot" }
+    }
+}
+
+/// Reconciles desired schema with the managed catalog in one transaction.
+pub fn sync_schema(state: RolloutState, desired: Vec<SchemaEntity>, options: SyncOptions) -> RolloutChange fails { RolloutError } {
+    rollout_idle(state)?
+    if desired.is_empty() && options.prune && !options.allow_empty {
+        fail RolloutError { message: "pruning an empty schema requires explicit approval" }
+    }
+    let preview = preview_rollout(RolloutPlan {
+        id: "sync",
+        before: state.catalog.clone(),
+        after: desired.clone(),
+        allow_modified: options.allow_modified,
+    })?
+    let statements = preview.expand.clone()
+    if options.prune {
+        for i in 0..preview.contract.len() { statements.push(preview.contract[i].clone()) }
+    }
+    let next = state.clone()
+    if !statements.is_empty() {
+        next.catalog = if options.prune { desired.clone() } else { rollout_merge_catalog(state.catalog, desired)? }
+        next.revision = rollout_next_revision(state)?
+    }
+    RolloutChange { statements, state: next }
+}
+
+/// Applies expansion and reserves the rollout ID until completion or rollback.
+pub fn start_rollout(state: RolloutState, plan: RolloutPlan) -> RolloutChange fails { RolloutError } {
+    if state.active is .Some(active) {
+        if active == plan { return RolloutChange { statements: [], state: state.clone() } }
+        rollout_idle(state)?
+    }
+    for i in 0..state.history.len() {
+        let record = state.history[i]
+        if record.plan.id != plan.id { continue }
+        if record.plan != plan { fail RolloutError { message: "rollout ID already refers to a different manifest" } }
+        if record.status == .Completed { return RolloutChange { statements: [], state: state.clone() } }
+    }
+    if !rollout_catalog_equal(state.catalog, plan.before)? {
+        fail RolloutError { message: "rollout source differs from the managed snapshot" }
+    }
+    let preview = preview_rollout(plan)?
+    if preview.expand.is_empty() && preview.contract.is_empty() {
+        fail RolloutError { message: "schema snapshots have no changes" }
+    }
+    let next = state.clone()
+    next.catalog = rollout_merge_catalog(plan.before, plan.after)?
+    next.active = .Some(plan.clone())
+    next.revision = rollout_next_revision(state)?
+    RolloutChange { statements: preview.expand.clone(), state: next }
+}
+
+priv fn rollout_record(state: RolloutState, plan: RolloutPlan, status: RolloutStatus, catalog: Vec<SchemaEntity>) -> RolloutState fails { RolloutError } {
+    let next = state.clone()
+    next.catalog = catalog.clone()
+    next.active = .None
+    next.history.push(RolloutRecord { plan: plan.clone(), status })
+    next.revision = rollout_next_revision(state)?
+    next
+}
+
+priv fn rollout_latest_status(state: RolloutState, id: str) -> Option<RolloutStatus> {
+    for i in 0..state.history.len() {
+        let record = state.history[state.history.len() - i - 1]
+        if record.plan.id == id { return .Some(record.status) }
+    }
+    .None
+}
+
+pub fn complete_rollout(state: RolloutState, id: str) -> RolloutChange fails { RolloutError } {
+    let .Some(plan) = state.active else {
+        if rollout_latest_status(state, id) == .Some(.Completed) {
+            return RolloutChange { statements: [], state: state.clone() }
+        }
+        fail RolloutError { message: "rollout is not ready for completion" }
+    }
+    if plan.id != id { fail RolloutError { message: "another rollout is awaiting completion or rollback" } }
+    check_schema_drift(state, rollout_merge_catalog(plan.before, plan.after)?)?
+    let preview = preview_rollout(plan)?
+    RolloutChange {
+        statements: preview.contract.clone(),
+        state: rollout_record(state, plan, .Completed, plan.after)?,
+    }
+}
+
+pub fn rollback_rollout(state: RolloutState, id: str) -> RolloutChange fails { RolloutError } {
+    let .Some(plan) = state.active else {
+        if rollout_latest_status(state, id) == .Some(.RolledBack) {
+            return RolloutChange { statements: [], state: state.clone() }
+        }
+        fail RolloutError { message: "rollout is not ready for rollback" }
+    }
+    if plan.id != id { fail RolloutError { message: "another rollout is awaiting completion or rollback" } }
+    check_schema_drift(state, rollout_merge_catalog(plan.before, plan.after)?)?
+    let preview = preview_rollout(plan)?
+    RolloutChange {
+        statements: preview.revert.clone(),
+        state: rollout_record(state, plan, .RolledBack, plan.before)?,
+    }
+}
+
+/// Reconciles the metadata for an active rollout after independently verifying the schema.
+/// The caller must acquire a consistent observed snapshot and prevent concurrent unmanaged DDL.
+pub fn repair_rollout(state: RolloutState, id: str, outcome: RolloutStatus, observed: Vec<SchemaEntity>) -> RolloutChange fails { RolloutError } {
+    let .Some(plan) = state.active else { fail RolloutError { message: "no active rollout to repair" } }
+    if plan.id != id { fail RolloutError { message: "another rollout is awaiting completion or rollback" } }
+    let expected = if outcome == .Completed { plan.after.clone() } else { plan.before.clone() }
+    if !rollout_catalog_equal(expected, observed)? {
+        fail RolloutError { message: "observed definitions do not match the selected repair outcome" }
+    }
+    RolloutChange { statements: [], state: rollout_record(state, plan, outcome, expected)? }
+}
+
+/// Seeds are reviewed single-database DML scripts. The content digest lets changed seeds
+/// run again and lets repeat calls skip byte-identical seeds after a successful transaction.
+pub fn seed_schema(state: RolloutState, name: str, sql: str, force: bool) -> RolloutChange fails { RolloutError } {
+    rollout_idle(state)?
+    if !rollout_identity(name) { fail RolloutError { message: "invalid seed name" } }
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(sql)))
+    let found: Option<u64> = .None
+    for i in 0..state.seeds.len() {
+        let previous = state.seeds[i]
+        if previous.name == name {
+            if previous.sha256 == digest && !force { return RolloutChange { statements: [], state: state.clone() } }
+            found = .Some(i)
+            break
+        }
+    }
+    let steps = schema_split(sql) catch {
+        _ => fail RolloutError { message: "invalid seed script" },
+    }
+    if steps.is_empty() { fail RolloutError { message: "seed script is empty" } }
+    let statements: Vec<Statement> = []
+    for i in 0..steps.len() {
+        let upper = std.text.ascii_upper_str(steps[i])
+        let tokens = std.text.split_whitespace(upper)
+        if tokens.is_empty() { fail RolloutError { message: "seed statement is empty" } }
+        match tokens[0] {
+            "CREATE" | "INSERT" | "UPSERT" | "UPDATE" | "RELATE" | "DELETE" | "LET" | "SELECT" => (),
+            _ => fail RolloutError { message: "unsupported statement in seed script" },
+        }
+        statements.push(Statement { sql: steps[i].clone() })
+    }
+    let next = state.clone()
+    let seed = SeedRecord { name: name.clone(), sha256: digest }
+    match found {
+        .Some(i) => next.seeds[i] = seed,
+        .None => next.seeds.push(move seed),
+    }
+    next.revision = rollout_next_revision(state)?
+    RolloutChange { statements, state: next }
+}

@@ -1,0 +1,227 @@
+namespace scripts_live_smoke
+
+// Latest stable SurrealDB (v4.1.5, verified against download.surrealdb.com and Docker Hub `latest`).
+priv const SURREALDB_IMAGE: str = "surrealdb/surrealdb@sha256:e6be8b4861a993cf2a6214723540c090716efb95c205e8be10904d56327467dc"
+priv const EXPECTED_VERSION: str = "surrealdb-4.1.5"
+
+priv struct SmokeError {
+    message: str,
+}
+
+priv fn build_env(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let key = pair.0
+        let replaced = false
+        for ov in overrides {
+            if ov.0 == key {
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            entries.push("$key=${pair.1}")
+        }
+    }
+    for ov in overrides {
+        entries.push("${ov.0}=${ov.1}")
+    }
+    entries
+}
+
+priv fn run_capture(program: str, args: Vec<str>, overrides: Vec<(str, str)>) -> str
+    needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if !overrides.is_empty() {
+        cmd.env = .Some(build_env(overrides))
+    }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout.trim()
+}
+
+priv fn run_inherit(program: str, args: Vec<str>, overrides: Vec<(str, str)>)
+    needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    if !overrides.is_empty() {
+        cmd.env = .Some(build_env(overrides))
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn probe_version(port: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    try run_capture(
+        "curl",
+        ["-fsS", "--max-time", "2", "http://127.0.0.1:$port/version"],
+        [],
+    )
+}
+
+priv fn wait_version(port: str, attempts: u64) -> Option<str>
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    for _ in 0..attempts {
+        if probe_version(port) is .Some(v) {
+            return .Some(v)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 })
+    }
+    .None
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(n)?
+    std.enc.hex_str(bytes)
+}
+
+priv fn parse_loopback_port(mapping: str) -> str fails { SmokeError } {
+    let line = mapping.lines()[0]
+    if !line.starts_with("127.0.0.1:") {
+        fail SmokeError { message: "container port is not bound to loopback 127.0.0.1" }
+    }
+    let parts = line.split(":")
+    if parts.len() != 2 || parts[1].is_empty() {
+        fail SmokeError { message: "unexpected docker port mapping" }
+    }
+    parts[1].clone()
+}
+
+priv fn run_smoke()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock }
+    fails { SmokeError, std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    std.sys.Fs.make_dir_all("build")?
+    std.sys.Stdio.write_out("==> build claret CLI\n")?
+    run_inherit("blood", ["--frozen", "build", "claret_cli.main", "-o", "build/claret"], [])?
+
+    let password = random_hex(24)?
+    let suffix = random_hex(6)?
+    let db_name = "dev_claret_smoke_$suffix"
+    let ns_name = "claret_local"
+
+    std.sys.Stdio.write_out("==> start disposable SurrealDB 4.1.5 container\n")?
+    let container_id = run_capture(
+        "docker",
+        [
+            "run", "--rm", "--detach", "--memory", "512m",
+            "--publish", "127.0.0.1::8000",
+            "--env", "SURREAL_USER",
+            "--env", "SURREAL_PASS",
+            SURREALDB_IMAGE,
+            "start", "--bind", "0.0.0.0:8000",
+            "--no-banner", "--log", "error",
+            "memory", "--deny-net",
+        ],
+        [("SURREAL_USER", "root"), ("SURREAL_PASS", password.clone())],
+    )?
+    defer {
+        let _: Option<str> = try run_capture("docker", ["stop", container_id.clone()], [])
+    }
+
+    let port_map = run_capture("docker", ["port", container_id.clone(), "8000/tcp"], [])?
+    let port = parse_loopback_port(port_map)?
+
+    let colima_forward = false
+    let home = std.sys.Env.var("HOME") ?? ""
+    let ssh_cfg = "$home/.colima/_lima/colima/ssh.config"
+    let ssh_sock = "$home/.colima/_lima/colima/ssh.sock"
+    defer {
+        if colima_forward {
+            let _: Option<str> = try run_capture(
+                "ssh",
+                [
+                    "-F", ssh_cfg.clone(),
+                    "-S", ssh_sock.clone(),
+                    "-O", "cancel",
+                    "-L", "127.0.0.1:$port:127.0.0.1:$port",
+                    "lima-colima",
+                ],
+                [],
+            )
+        }
+    }
+
+    let version = wait_version(port, 4)
+    if version.is_none() && !home.is_empty() && std.sys.Fs.exists(ssh_cfg)? && std.sys.Fs.exists(ssh_sock)? {
+        std.sys.Stdio.write_out("==> open temporary Colima loopback forward on 127.0.0.1:$port\n")?
+        let _ = run_capture(
+            "ssh",
+            [
+                "-F", ssh_cfg.clone(),
+                "-S", ssh_sock.clone(),
+                "-O", "forward",
+                "-L", "127.0.0.1:$port:127.0.0.1:$port",
+                "lima-colima",
+            ],
+            [],
+        )?
+        colima_forward = true
+        version = wait_version(port, 12)
+    }
+
+    let .Some(actual_version) = version else {
+        fail SmokeError { message: "SurrealDB /version probe failed on 127.0.0.1:$port" }
+    }
+    if actual_version != EXPECTED_VERSION {
+        fail SmokeError { message: "unexpected SurrealDB version: $actual_version (expected $EXPECTED_VERSION)" }
+    }
+    std.sys.Stdio.write_out("==> server verified: $actual_version on 127.0.0.1:$port\n")?
+
+    let db_env: Vec<(str, str)> = [
+        ("SURREALDB_PORT", port.clone()),
+        ("SURREALDB_USER", "root"),
+        ("SURREALDB_PASSWORD", password.clone()),
+        ("SURREALDB_NAMESPACE", ns_name),
+        ("SURREALDB_NAME", db_name),
+    ]
+
+    std.sys.Stdio.write_out("==> bound CLI query smoke check\n")?
+    run_inherit("./build/claret", ["query", "RETURN $$name;", "{\"name\":\"native blood\"}"], db_env)?
+
+    std.sys.Stdio.write_out("==> run live Blood tests (verdict cache disabled)\n")?
+    let test_env = db_env.clone()
+    test_env.push(("CLARET_INTEGRATION", "1"))
+    test_env.push(("BLOOD_NO_VERDICT_CACHE", "1"))
+    let test_args: Vec<str> = ["--frozen", "test", "--all-errors"]
+    for extra in std.os.args() {
+        test_args.push(extra.clone())
+    }
+    run_inherit("blood", test_args, test_env)?
+    std.sys.Stdio.write_out("ok: live smoke test passed\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--check" {
+            let _ = try std.sys.Stdio.write_out("ok: live_smoke.blood ready ($EXPECTED_VERSION)\n")
+            return 0
+        }
+        try {
+            run_smoke()?
+            0
+        } catch {
+            SmokeError { message } => {
+                std.sys.Stdio.eprintln("live smoke error: $message")
+                1
+            },
+            std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("live smoke subprocess exited non-zero")
+                1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("live smoke I/O error")
+                1
+            },
+            std.os.Errno { .. } => {
+                std.sys.Stdio.eprintln("live smoke OS error")
+                1
+            },
+        }
+    }
+}

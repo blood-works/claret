@@ -1,0 +1,226 @@
+namespace claret
+
+@derive(Copy)
+pub enum SchemaFormat { Blood, Json, TypeScript }
+
+@derive(std.Json)
+pub struct SchemaFieldType {
+    name: str,
+    type_name: str,
+    optional: bool,
+    read_only: bool,
+}
+
+@derive(std.Json)
+pub struct SchemaTableType {
+    name: str,
+    relation: bool,
+    schemafull: bool,
+    fields: Vec<SchemaFieldType>,
+}
+
+@derive(std.Json)
+pub struct SchemaTypes {
+    tables: Vec<SchemaTableType>,
+    functions: Vec<str>,
+    params: Vec<str>,
+}
+
+priv fn schema_type_parts(s: str, separator: str) -> Vec<str> fails { SchemaError } {
+    let parts: Vec<str> = []
+    let tokens = schema_lex(s)?
+    let stack: Vec<str> = []
+    let angles: u64 = 0
+    let start: u64 = 0
+    for token in tokens {
+        schema_balanced(mut stack, token)?
+        if token.kind != .Symbol { continue }
+        if token.text == "<" { angles += 1 }
+        if token.text == ">" && angles != 0 { angles -= 1 }
+        if token.text == separator && stack.is_empty() && angles == 0 {
+            parts.push(s[start..token.start].trim())
+            start = token.end
+        }
+    }
+    parts.push(s[start..s.len()].trim())
+    parts
+}
+
+priv fn schema_type_generic(s: str, name: str) -> Option<str> {
+    let upper = schema_upper(s)
+    if upper.starts_with("$name<") && upper.ends_with(">") {
+        .Some(s[name.len() + 1..s.len() - 1].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn schema_type_optional(kind: str) -> bool fails { SchemaError } {
+    if schema_type_generic(kind, "OPTION").is_some() { return true }
+    for arm in schema_type_parts(kind, "|")? {
+        if schema_upper(arm) == "NONE" { return true }
+    }
+    false
+}
+
+pub fn schema_types(schema: Schema) -> SchemaTypes fails { SchemaError } {
+    let tables: Vec<SchemaTableType> = []
+    let functions: Vec<str> = []
+    let params: Vec<str> = []
+    // Preserve declaration order so the same schema produces the same file.
+    for table in schema.definitions {
+        if table.kind == "FUNCTION" { functions.push(table.name.clone()) }
+        if table.kind == "PARAM" { params.push(table.name.clone()) }
+        if table.kind != "TABLE" { continue }
+        let fields: Vec<SchemaFieldType> = [
+            SchemaFieldType { name: "id", type_name: "record<${table.name_sql}>", optional: false, read_only: true },
+        ]
+        if table.relation {
+            fields.push(SchemaFieldType { name: "in", type_name: "record", optional: false, read_only: true })
+            fields.push(SchemaFieldType { name: "out", type_name: "record", optional: false, read_only: true })
+        }
+        for field in schema.definitions {
+            if field.kind != "FIELD" || field.scope != table.name || field.name == "id" { continue }
+            if table.relation && (field.name == "in" || field.name == "out") { continue }
+            let kind = if field.type_name.is_empty() { "any" } else { field.type_name.clone() }
+            fields.push(SchemaFieldType { name: field.name.clone(), type_name: kind.clone(), optional: schema_type_optional(kind)?, read_only: field.read_only })
+        }
+        tables.push(SchemaTableType { name: table.name.clone(), schemafull: table.schemafull, relation: table.relation, fields })
+    }
+    SchemaTypes { tables, functions, params }
+}
+
+priv fn schema_render_type(kind: str, blood: bool, depth: u64) -> str fails { SchemaError } {
+    let fallback = if blood { "std.json.Value" } else { "unknown" }
+    if depth >= 32 { return fallback }
+    let parts = schema_type_parts(kind, "|")?
+    if parts.len() > 1 {
+        let types: Vec<str> = []
+        let has_none = false
+        for part in parts {
+            if schema_upper(part) == "NONE" {
+                has_none = true
+            } else {
+                let rendered = schema_render_type(part, blood, depth + 1)?
+                if !types.contains(rendered) { types.push(move rendered) }
+            }
+        }
+        if blood {
+            if types.len() != 1 { return fallback }
+            return if has_none { "Option<${types[0]}>" } else { types[0].clone() }
+        }
+        if has_none { types.push("undefined") }
+        return std.text.join(types, " | ")
+    }
+    if schema_type_generic(kind, "OPTION") is .Some(inner) {
+        let value = schema_render_type(inner, blood, depth + 1)?
+        return if blood { "Option<$value>" } else { "$value | undefined" }
+    }
+    let array = schema_type_generic(kind, "ARRAY")
+    let set = schema_type_generic(kind, "SET")
+    let collection = if array.is_some() { array.clone() } else { set.clone() }
+    if collection is .Some(inner) {
+        let args = schema_type_parts(inner, ",")?
+        let item = schema_render_type(args[0], blood, depth + 1)?
+        return if blood { "Vec<$item>" } else { "Array<$item>" }
+    }
+    if schema_type_generic(kind, "RECORD") is .Some(inner) {
+        if blood { return "str" }
+        let values: Vec<str> = []
+        for table in schema_type_parts(inner, "|")? {
+            values.push(std.json.encode(schema_unquote_name(table)))
+        }
+        return "RecordId<${std.text.join(values, " | ")}>"
+    }
+    if kind.starts_with("'") || kind.starts_with("\"") {
+        if blood { return "str" }
+        if kind.contains("\\") { return "string" }
+        return std.json.encode(schema_unquote_name(kind))
+    }
+    let upper = schema_upper(kind)
+    if schema_type_generic(kind, "ENUM").is_some() { return if blood { "str" } else { "string" } }
+    if blood {
+        return match upper {
+            "STRING" | "RECORD" | "DATETIME" | "DATE" | "DURATION" | "TIME" | "TIMESTAMP" | "INTERVAL" | "UUID" => "str",
+            "BOOL" | "TRUE" | "FALSE" => "bool",
+            "INT" | "I64" | "I8" | "I16" | "I32" => "i64",
+            "U64" | "U8" | "U16" | "U32" => "u64",
+            "FLOAT" | "F16" | "F32" | "F64" => "f64",
+            "ARRAY" | "SET" => "Vec<std.json.Value>",
+            _ => fallback,
+        }
+    }
+    match upper {
+        "STRING" | "DATETIME" | "DATE" | "DURATION" | "TIME" | "TIMESTAMP" | "INTERVAL" | "UUID" => "string",
+        "BOOL" => "boolean",
+        "TRUE" => "true",
+        "FALSE" => "false",
+        "INT" | "NUMBER" | "I64" | "I8" | "I16" | "I32" | "U64" | "U8" | "U16" | "U32" | "FLOAT" | "F16" | "F32" | "F64" => "number",
+        "RECORD" => "RecordId",
+        "NONE" => "undefined",
+        "NULL" => "null",
+        "OBJECT" => "Record<string, unknown>",
+        "ARRAY" | "SET" => "unknown[]",
+        _ => fallback,
+    }
+}
+
+priv fn schema_host_ident(name: str, field: bool) -> str {
+    let bytes = std.bytes.Bytes.new()
+    if !field { bytes.push_str("Row_") }
+    if name.is_empty() { bytes.push_str("_empty_") }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let alpha = b >= 65 && b <= 90 || b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        if alpha || digit && (!field || i != 0) {
+            bytes.push_byte(b)
+        } else {
+            bytes.push_str("_")
+            bytes.push_u64(b.to_u64())
+            bytes.push_str("_")
+        }
+    }
+    bytes.to_str() ?? "invalid"
+}
+
+pub fn schema_typegen(schema: Schema, format: SchemaFormat) -> str fails { SchemaError } {
+    let types = schema_types(schema)?
+    if format is .Json { return std.json.encode(types) }
+    let blood = format is .Blood
+    let out = if blood {
+        "// Generated by Claret\n\nnamespace surreal_models\n\n"
+    } else {
+        "// Generated by Claret\n\nimport type { RecordId } from \"surrealdb\";\n\n"
+    }
+    for table in types.tables {
+        let record = schema_host_ident(table.name, false)
+        if blood {
+            out.push("@derive(std.Json)\npub struct $record {\n")
+        } else {
+            out.push("export interface $record {\n")
+        }
+        for field in table.fields {
+            // Nested paths are retained in JSON metadata. Row types describe top-level keys.
+            if field.name.contains(".") || field.name.contains("*") { continue }
+            let target = schema_render_type(field.type_name, blood, 0)?
+            let key = std.json.encode(field.name)
+            if blood {
+                let identifier = schema_host_ident(field.name, true)
+                if identifier != field.name { out.push("    @std.Json(rename: $key)\n") }
+                out.push("    r#$identifier: $target,\n")
+            } else {
+                let readonly = if field.read_only { "readonly " } else { "" }
+                let optional = if field.optional { "?" } else { "" }
+                out.push("    $readonly$key$optional: $target;\n")
+            }
+        }
+        out.push("}\n\n")
+    }
+    if !blood {
+        out.push("export interface Tables {\n")
+        for table in types.tables { out.push("    ${std.json.encode(table.name)}: ${schema_host_ident(table.name, false)};\n") }
+        out.push("}\n")
+    }
+    out
+}

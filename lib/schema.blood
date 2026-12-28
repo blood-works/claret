@@ -1,0 +1,447 @@
+namespace claret
+
+@derive(std.Json, Eq)
+pub struct SchemaDefinition {
+    kind: str,
+    name: str,
+    name_sql: str,
+    scope: str = "",
+    scope_sql: str = "",
+    type_name: str = "",
+    schemafull: bool = false,
+    relation: bool = false,
+    read_only: bool = false,
+    statement: str,
+    name_start: u64,
+}
+
+@derive(std.Json, Eq)
+pub struct Schema {
+    definitions: Vec<SchemaDefinition> = [],
+}
+
+@derive(std.Json, Eq)
+pub struct SchemaEntity {
+    key: str,
+    define: str,
+    remove: str,
+}
+
+@derive(std.Json, Eq)
+pub struct SchemaDiagnostic {
+    code: str,
+    statement: u64,
+    message: str,
+}
+
+pub enum SchemaError {
+    Syntax { offset: u64, message: str },
+    Duplicate { kind: str, name: str, scope: str },
+    Unsupported { message: str },
+}
+
+pub fn schema_error(error: SchemaError) -> str {
+    match error {
+        .Syntax { offset, message } => "$message (byte $offset)",
+        .Duplicate { kind, name, scope } => "duplicate $kind $name ($scope)",
+        .Unsupported { message } => message.clone(),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SchemaTokenKind {
+    Word,
+    Quoted,
+    Symbol,
+}
+
+priv struct SchemaToken {
+    text: str,
+    start: u64,
+    end: u64,
+    kind: SchemaTokenKind,
+}
+
+priv fn schema_byte(src: str, at: u64) -> u8 {
+    if at < src.len() { src.byte(at) } else { 0 }
+}
+
+priv fn schema_space(byte: u8) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 12 || byte == 11
+}
+
+priv fn schema_word_byte(byte: u8) -> bool {
+    byte >= 128 || byte == 95 || byte >= 48 && byte <= 57 || byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122
+}
+
+priv fn schema_upper(input: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        bytes.push_byte(if b >= 97 && b <= 122 { b - 32 } else { b })
+    }
+    bytes.to_str() ?? input.clone()
+}
+
+priv fn schema_quoted_end(src: str, from: u64, delim: str, close: str) -> u64 fails { SchemaError } {
+    let i = from + delim.len()
+    while i < src.len() {
+        if std.text.matches_at(src, i, close) {
+            return i + close.len()
+        }
+        if src.byte(i) == 92 { i += 1 }
+        i += 1
+    }
+    fail .Syntax { offset: from, message: "unterminated quoted token" }
+}
+
+priv fn schema_regex_start(tokens: Vec<SchemaToken>) -> bool {
+    if tokens.is_empty() { return false }
+    let last = tokens[tokens.len() - 1].text
+    if last == "(" || last == "[" || last == "," || last == "=" || last == "~" || last == ";" || last == "{" || last == ":" {
+        return true
+    }
+    let upper = schema_upper(last)
+    upper == "RETURN" || upper == "VALUE" || upper == "ASSERT"
+}
+
+priv fn schema_lex(src: str) -> Vec<SchemaToken> fails { SchemaError } {
+    let tokens: Vec<SchemaToken> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let first = src.byte(i)
+        if schema_space(first) {
+            i += 1
+            continue
+        }
+        if std.text.matches_at(src, i, "--") || std.text.matches_at(src, i, "//") || first == 35 {
+            while i < src.len() && src.byte(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        if std.text.matches_at(src, i, "/*") {
+            let end = std.text.find_from(src, "*/", i + 2) catch {
+                NotFound { .. } => fail .Syntax { offset: i, message: "unterminated block comment" },
+            }
+            i = end + 2
+            continue
+        }
+        let start = i
+        let kind: SchemaTokenKind = .Symbol
+        if first == 39 || first == 34 || first == 96 {
+            let delimiter = src[i..i + 1].clone()
+            i = schema_quoted_end(src, i, delimiter, delimiter)?
+            kind = .Quoted
+        } else if std.text.matches_at(src, i, "⟨") {
+            i = schema_quoted_end(src, i, "⟨", "⟩")?
+            kind = .Quoted
+        } else if first == 47 && schema_regex_start(tokens) {
+            i = schema_quoted_end(src, i, "/", "/")?
+            kind = .Quoted
+        } else if schema_word_byte(first) {
+            i += 1
+            while schema_word_byte(schema_byte(src, i)) { i += 1 }
+            kind = .Word
+        } else if std.text.matches_at(src, i, "::") || std.text.matches_at(src, i, "->") || std.text.matches_at(src, i, "<-") {
+            i += 2
+        } else {
+            if first < 32 || first == 127 {
+                fail .Syntax { offset: i, message: "invalid control character" }
+            }
+            i += 1
+        }
+        tokens.push(SchemaToken { text: src[start..i].clone(), start, end: i, kind })
+    }
+    tokens
+}
+
+priv fn schema_kw(tokens: Vec<SchemaToken>, at: u64, word: str) -> bool {
+    let .Some(token) = tokens.get_view(at) else { return false }
+    token.kind == .Word && schema_upper(token.text) == word
+}
+
+priv fn schema_balanced(mut stack: Vec<str>, token: SchemaToken) fails { SchemaError } {
+    if token.kind != .Symbol { return }
+    let symbol = token.text
+    if symbol == "(" || symbol == "[" || symbol == "{" {
+        let close = match symbol {
+            "(" => ")",
+            "[" => "]",
+            _ => "}",
+        }
+        stack.push(close)
+    } else if symbol == ")" || symbol == "]" || symbol == "}" {
+        let close = stack.pop() catch {
+            NotFound { .. } => fail .Syntax { offset: token.start, message: "unexpected closing delimiter" },
+        }
+        if close != symbol {
+            fail .Syntax { offset: token.start, message: "mismatched closing delimiter" }
+        }
+    }
+}
+
+pub fn schema_split(sql: str) -> Vec<str> fails { SchemaError } {
+    let tokens = schema_lex(sql)?
+    let stack: Vec<str> = []
+    let statements: Vec<str> = []
+    let first: u64 = 0
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        schema_balanced(mut stack, token)?
+        if token.kind == .Symbol && token.text == ";" && stack.is_empty() {
+            if i > first { statements.push(sql[tokens[first].start..tokens[i - 1].end].clone()) }
+            first = i + 1
+        }
+    }
+    if !stack.is_empty() {
+        fail .Syntax { offset: sql.len(), message: "unterminated delimiter" }
+    }
+    if first < tokens.len() {
+        statements.push(sql[tokens[first].start..tokens[tokens.len() - 1].end].clone())
+    }
+    statements
+}
+
+priv fn schema_name_token(token: SchemaToken) -> bool {
+    token.kind == .Word || token.kind == .Quoted && (token.text.starts_with("`") || token.text.starts_with("⟨") || token.text.starts_with("'") || token.text.starts_with("\""))
+}
+
+priv fn schema_unquote_name(token: str) -> str {
+    let skip: u64 = if token.starts_with("⟨") { 3 } else if token.starts_with("`") || token.starts_with("'") || token.starts_with("\"") { 1 } else { 0 }
+    if skip == 0 { return token.clone() }
+    let end = token.len() - skip
+    let bytes = std.bytes.Bytes.with_capacity(end - skip)
+    let i = skip
+    while i < end {
+        if token.byte(i) == 92 && i + 1 < end { i += 1 }
+        bytes.push_byte(token.byte(i))
+        i += 1
+    }
+    bytes.to_str() ?? token.clone()
+}
+
+priv struct SchemaName {
+    canonical: str,
+    text: str,
+    next: u64,
+}
+
+priv fn schema_parse_name(tokens: Vec<SchemaToken>, start: u64, path: bool, qualified: bool, param: bool) -> SchemaName fails { SchemaError } {
+    let i = start
+    if param {
+        let .Some(first) = tokens.get_view(i) else {
+            fail .Syntax { offset: 0, message: "missing parameter name" }
+        }
+        if first.text != "$" {
+            fail .Syntax { offset: first.start, message: "expected parameter name" }
+        }
+        i += 1
+    }
+    let .Some(token) = tokens.get_view(i) else {
+        fail .Syntax { offset: 0, message: "missing definition name" }
+    }
+    if !schema_name_token(token) {
+        fail .Syntax { offset: token.start, message: "invalid definition name" }
+    }
+    let canonical = schema_unquote_name(token.text)
+    let rendered = ""
+    if param { rendered.push("$") }
+    rendered.push(token.text)
+    i += 1
+    while i + 1 < tokens.len() {
+        let separator = tokens[i].text
+        if !((path || qualified) && separator == "." || qualified && separator == "::") { break }
+        let piece = tokens[i + 1]
+        if !(schema_name_token(piece) || path && piece.text == "*") {
+            fail .Syntax { offset: piece.start, message: "invalid name segment" }
+        }
+        canonical.push(separator)
+        canonical.push(schema_unquote_name(piece.text))
+        rendered.push(separator)
+        rendered.push(piece.text)
+        i += 2
+    }
+    SchemaName { canonical, text: rendered, next: i }
+}
+
+priv fn schema_kind(kind: str) -> bool {
+    let names: Vec<str> = ["NAMESPACE", "DATABASE", "TABLE", "FIELD", "INDEX", "EVENT", "FUNCTION", "PARAM", "ACCESS", "USER", "ANALYZER", "API", "CONFIG", "BUCKET", "SEQUENCE", "TYPE", "SYSTEM", "EXTENSION"]
+    for name in names {
+        if kind == name { return true }
+    }
+    false
+}
+
+priv fn schema_scope_kind(kind: str) -> bool {
+    kind == "FIELD" || kind == "INDEX" || kind == "EVENT"
+}
+
+priv fn schema_field_clause(tokens: Vec<SchemaToken>, i: u64) -> bool {
+    let word = schema_upper(tokens[i].text)
+    word == "ASSERT" || word == "VALUE" || word == "DEFAULT" || word == "PERMISSIONS" || word == "COMMENT" ||
+        word == "READONLY" || word == "REFERENCE" || word == "FLEXIBLE" || word == "COMPUTED" || word == "GRAPHQL" ||
+        word == "INLINE" || word == "MIGRATE" || word == "SQL"
+}
+
+priv fn schema_field_type(statement: str, tokens: Vec<SchemaToken>, start: u64) -> str fails { SchemaError } {
+    if start == tokens.len() {
+        fail .Syntax { offset: statement.len(), message: "missing TYPE expression" }
+    }
+    let angles: u64 = 0
+    let stack: Vec<str> = []
+    let end = start
+    while end < tokens.len() {
+        let token = tokens[end]
+        if stack.is_empty() && angles == 0 && schema_field_clause(tokens, end) { break }
+        if token.kind == .Symbol {
+            if token.text == "<" { angles += 1 }
+            if token.text == ">" {
+                if angles == 0 {
+                    fail .Syntax { offset: token.start, message: "unexpected TYPE delimiter" }
+                }
+                angles -= 1
+            }
+        }
+        schema_balanced(mut stack, token)?
+        end += 1
+    }
+    if angles != 0 || !stack.is_empty() || end == start {
+        fail .Syntax { offset: tokens[start].start, message: "invalid TYPE expression" }
+    }
+    statement[tokens[start].start..tokens[end - 1].end].clone()
+}
+
+priv fn schema_definition(statement: str) -> SchemaDefinition fails { SchemaError } {
+    let tokens = schema_lex(statement)?
+    if !schema_kw(tokens, 0, "DEFINE") {
+        fail .Syntax { offset: 0, message: "expected a DEFINE statement" }
+    }
+    let kind_at: u64 = 1
+    let .Some(kind_token) = tokens.get_view(kind_at) else {
+        fail .Syntax { offset: statement.len(), message: "missing definition kind" }
+    }
+    let word = schema_upper(kind_token.text)
+    let kind = match word {
+        "NS" => "NAMESPACE",
+        "DB" => "DATABASE",
+        _ => word.clone(),
+    }
+    if !schema_kind(kind) {
+        fail .Unsupported { message: "unsupported definition kind $kind" }
+    }
+    let name_at = kind_at + 1
+    if schema_kw(tokens, name_at, "OVERWRITE") {
+        name_at += 1
+    } else if schema_kw(tokens, name_at, "IF") && schema_kw(tokens, name_at + 1, "NOT") && schema_kw(tokens, name_at + 2, "EXISTS") {
+        name_at += 3
+    }
+    let name = schema_parse_name(tokens, name_at, kind == "FIELD", kind == "FUNCTION", kind == "PARAM")?
+    let i = name.next
+    let scope = ""
+    let scope_sql = ""
+    if schema_scope_kind(kind) || kind == "USER" || kind == "ACCESS" {
+        if !schema_kw(tokens, i, "ON") {
+            fail .Syntax { offset: tokens[name.next - 1].end, message: "missing definition scope" }
+        }
+        i += 1
+        if schema_scope_kind(kind) {
+            if schema_kw(tokens, i, "TABLE") { i += 1 }
+            let table = schema_parse_name(tokens, i, false, false, false)?
+            scope.push(table.canonical)
+            scope_sql.push(table.text)
+            i = table.next
+        } else {
+            let .Some(scope_token) = tokens.get_view(i) else {
+                fail .Syntax { offset: statement.len(), message: "missing scope level" }
+            }
+            let level = schema_upper(scope_token.text)
+            scope = match level {
+                "NS" => "NAMESPACE",
+                "DB" => "DATABASE",
+                "ROOT" | "NAMESPACE" | "DATABASE" => level.clone(),
+                _ => fail .Syntax { offset: scope_token.start, message: "invalid scope level" },
+            }
+            scope_sql.push(scope)
+            i += 1
+        }
+    }
+    let schemafull = false
+    let relation = false
+    let read_only = false
+    let type_name = ""
+    let stack: Vec<str> = []
+    while i < tokens.len() {
+        if stack.is_empty() {
+            if kind == "TABLE" && schema_kw(tokens, i, "SCHEMAFULL") { schemafull = true }
+            if kind == "TABLE" && schema_kw(tokens, i, "TYPE") && schema_kw(tokens, i + 1, "RELATION") { relation = true }
+            if kind == "FIELD" && schema_kw(tokens, i, "READONLY") { read_only = true }
+            if kind == "FIELD" && schema_kw(tokens, i, "TYPE") && type_name.is_empty() {
+                type_name = schema_field_type(statement, tokens, i + 1)?
+            }
+        }
+        schema_balanced(mut stack, tokens[i])?
+        i += 1
+    }
+    SchemaDefinition {
+        kind, name: name.canonical.clone(), name_sql: name.text.clone(), scope, scope_sql, type_name,
+        schemafull, relation, read_only, statement: statement.clone(), name_start: tokens[name_at].start,
+    }
+}
+
+priv fn schema_entity_key(definition: SchemaDefinition) -> str {
+    "${definition.kind}:${definition.scope.len()}:${definition.scope}:${definition.name}"
+}
+
+pub fn schema_parse(sql: str) -> Schema fails { SchemaError } {
+    let definitions: Vec<SchemaDefinition> = []
+    let keys: Set<str> = Set.new()
+    for statement in schema_split(sql)? {
+        let definition = schema_definition(statement)?
+        if !keys.insert(schema_entity_key(definition)) {
+            fail .Duplicate { kind: definition.kind.clone(), name: definition.name.clone(), scope: definition.scope.clone() }
+        }
+        definitions.push(move definition)
+    }
+    Schema { definitions }
+}
+
+pub fn schema_render(schema: Schema) -> str {
+    let sql = ""
+    for definition in schema.definitions {
+        sql.push(definition.statement)
+        sql.push("\n;\n")
+    }
+    sql
+}
+
+pub fn schema_snapshot(sql: str) -> Vec<SchemaEntity> fails { SchemaError } {
+    let schema = schema_parse(sql)?
+    let entities: Vec<SchemaEntity> = []
+    for definition in schema.definitions {
+        let kind = definition.kind
+        if kind == "NAMESPACE" || kind == "DATABASE" || kind == "SYSTEM" || kind == "EXTENSION" ||
+            ((kind == "USER" || kind == "ACCESS") && definition.scope != "DATABASE") {
+            fail .Unsupported { message: "snapshot requires a database-scoped definition: $kind" }
+        }
+        let remove = "REMOVE $kind ${definition.name_sql}"
+        if !definition.scope_sql.is_empty() {
+            remove.push(" ON ${definition.scope_sql}")
+        }
+        entities.push(SchemaEntity {
+            key: schema_entity_key(definition),
+            define: "DEFINE $kind OVERWRITE ${definition.statement[definition.name_start..definition.statement.len()]}",
+            remove,
+        })
+    }
+    entities
+}
+
+pub fn schema_create(entity: SchemaEntity) -> str fails { SchemaError } {
+    let tokens = schema_lex(entity.define)?
+    if !schema_kw(tokens, 0, "DEFINE") || !schema_kw(tokens, 2, "OVERWRITE") || tokens.len() < 4 {
+        fail .Syntax { offset: 0, message: "invalid snapshot definition" }
+    }
+    let kind = tokens[1].text
+    "DEFINE $kind ${entity.define[tokens[3].start..entity.define.len()]}"
+}

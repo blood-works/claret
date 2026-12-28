@@ -1,0 +1,137 @@
+namespace claret
+
+priv fn schema_find_table(schema: Schema, name: str) -> Option<SchemaDefinition> {
+    for definition in schema.definitions {
+        if definition.kind == "TABLE" && definition.name == name { return .Some(definition.clone()) }
+    }
+    .None
+}
+
+priv fn schema_find_field(schema: Schema, table: str, path: str) -> Option<SchemaDefinition> {
+    for definition in schema.definitions {
+        if definition.kind == "FIELD" && definition.scope == table && definition.name == path { return .Some(definition.clone()) }
+    }
+    .None
+}
+
+priv fn schema_has_field(schema: Schema, table: SchemaDefinition, path: str) -> bool {
+    if path == "id" || table.relation && (path == "in" || path == "out") { return true }
+    if schema_find_field(schema, table.name, path).is_some() { return true }
+    // Field paths can dereference linked records or traverse a FLEXIBLE object.
+    let prefix = path.find(".") ?? path.len()
+    prefix != path.len() && schema_find_field(schema, table.name, path[0..prefix]).is_some()
+}
+
+priv fn schema_find_keyword(tokens: Vec<SchemaToken>, start: u64, word: str) -> u64 fails { SchemaError } {
+    let stack: Vec<str> = []
+    for i in start..tokens.len() {
+        if stack.is_empty() && schema_kw(tokens, i, word) { return i }
+        schema_balanced(mut stack, tokens[i])?
+    }
+    tokens.len()
+}
+
+priv fn schema_check_field(mut findings: Vec<SchemaDiagnostic>, schema: Schema, table: SchemaDefinition, path: str, statement: u64) {
+    if table.schemafull && !schema_has_field(schema, table, path) {
+        findings.push(SchemaDiagnostic { code: "unknown-field", statement, message: "unknown field $path on ${table.name}" })
+    }
+}
+
+priv fn schema_check_projections(mut findings: Vec<SchemaDiagnostic>, schema: Schema, table: SchemaDefinition, tokens: Vec<SchemaToken>, start: u64, end: u64, statement: u64) fails { SchemaError } {
+    let stack: Vec<str> = []
+    let first = start
+    for i in start..end + 1 {
+        let last = i == end
+        let separate = last || tokens[i].text == "," && stack.is_empty()
+        if separate {
+            if first < i && schema_name_token(tokens[first]) && !(tokens[first].text.starts_with("'") || tokens[first].text.starts_with("\"")) {
+                let name = schema_parse_name(tokens, first, true, false, false)?
+                let name_token = schema_upper(name.canonical)
+                let literal = name_token == "TRUE" || name_token == "FALSE" || name_token == "NULL" || name_token == "NONE" || (name.canonical.byte(0) >= 48 && name.canonical.byte(0) <= 57)
+                if !literal && (name.next == i || name.next + 2 == i && schema_kw(tokens, name.next, "AS")) {
+                    schema_check_field(mut findings, schema, table, name.canonical, statement)
+                }
+            }
+            first = i + 1
+        } else {
+            schema_balanced(mut stack, tokens[i])?
+        }
+    }
+}
+
+priv fn schema_check_where(mut findings: Vec<SchemaDiagnostic>, schema: Schema, table: SchemaDefinition, tokens: Vec<SchemaToken>, statement: u64) fails { SchemaError } {
+    let where = schema_find_keyword(tokens, 0, "WHERE")?
+    if where >= tokens.len() || where + 1 >= tokens.len() { return }
+    let stack: Vec<str> = []
+    for i in where + 1..tokens.len() {
+        if stack.is_empty() && (schema_kw(tokens, i, "ORDER") || schema_kw(tokens, i, "GROUP") || schema_kw(tokens, i, "LIMIT") || schema_kw(tokens, i, "RETURN")) { break }
+        if (i == where + 1 || schema_kw(tokens, i - 1, "AND") || schema_kw(tokens, i - 1, "OR") || tokens[i - 1].text == "(") &&
+            schema_name_token(tokens[i]) && !tokens[i].text.starts_with("'") && !tokens[i].text.starts_with("\"") {
+            let field = schema_parse_name(tokens, i, true, false, false)?
+            if field.next + 1 < tokens.len() && (tokens[field.next].text == "=" || tokens[field.next].text == "<" || tokens[field.next].text == ">") {
+                schema_check_field(mut findings, schema, table, field.canonical, statement)
+                if schema_find_field(schema, table.name, field.canonical) is .Some(definition) {
+                    let expected = schema_upper(definition.type_name)
+                    let right = tokens[field.next + 1]
+                    let quoted = right.text.starts_with("'") || right.text.starts_with("\"")
+                    let numeric = right.text.byte(0) >= 48 && right.text.byte(0) <= 57
+                    let boolean = schema_kw(tokens, field.next + 1, "TRUE") || schema_kw(tokens, field.next + 1, "FALSE")
+                    let right_only = field.next + 2 == tokens.len() || tokens[field.next + 2].text == ")" ||
+                        schema_kw(tokens, field.next + 2, "AND") || schema_kw(tokens, field.next + 2, "OR")
+                    if right_only && (expected == "STRING" && (boolean || numeric) || expected == "BOOL" && (quoted || numeric) ||
+                        (expected == "INT" || expected == "FLOAT" || expected == "NUMBER") && (boolean || quoted)) {
+                        findings.push(SchemaDiagnostic { code: "type-mismatch", statement, message: "literal compared with ${field.canonical} of type ${definition.type_name}" })
+                    }
+                }
+            }
+        }
+        schema_balanced(mut stack, tokens[i])?
+    }
+}
+
+pub fn schema_check(schema: Schema, sql: str) -> Vec<SchemaDiagnostic> fails { SchemaError } {
+    let findings: Vec<SchemaDiagnostic> = []
+    let statements = schema_split(sql)?
+    for i in 0..schema.definitions.len() {
+        let definition = schema.definitions[i]
+        if schema_scope_kind(definition.kind) && schema_find_table(schema, definition.scope).is_none() {
+            findings.push(SchemaDiagnostic { code: "unknown-table", statement: i + 1, message: "${definition.kind} ${definition.name} uses an undeclared table ${definition.scope}" })
+        }
+    }
+    for i in 0..statements.len() {
+        let tokens = schema_lex(statements[i])?
+        let select = schema_kw(tokens, 0, "SELECT")
+        let delete = schema_kw(tokens, 0, "DELETE")
+        let insert = schema_kw(tokens, 0, "INSERT")
+        let projected_from: u64 = 0
+        let from: u64 = 1
+        if select {
+            projected_from = schema_find_keyword(tokens, 1, "FROM")?
+            from = projected_from + 1
+        } else if insert {
+            from = schema_find_keyword(tokens, 1, "INTO")? + 1
+        } else if !delete && !schema_kw(tokens, 0, "CREATE") && !schema_kw(tokens, 0, "UPDATE") && !schema_kw(tokens, 0, "UPSERT") {
+            continue
+        }
+        if schema_kw(tokens, from, "ONLY") || delete && schema_kw(tokens, from, "FROM") { from += 1 }
+        if from >= tokens.len() {
+            findings.push(SchemaDiagnostic { code: "missing-source", statement: i + 1, message: "expected record source" })
+            continue
+        }
+        let token = tokens[from]
+        // Verify literal table names. Dynamic values require server validation.
+        if !schema_name_token(token) || token.text.starts_with("'") || token.text.starts_with("\"") { continue }
+        if from + 1 < tokens.len() && (tokens[from + 1].text == "::" || tokens[from + 1].text == "(") { continue }
+        let name = schema_unquote_name(token.text)
+        let .Some(table) = schema_find_table(schema, name) else {
+            findings.push(SchemaDiagnostic { code: "unknown-table", statement: i + 1, message: "unknown table $name" })
+            continue
+        }
+        if select {
+            let projection: u64 = if schema_kw(tokens, 1, "VALUE") { 2 } else { 1 }
+            schema_check_projections(mut findings, schema, table, tokens, projection, projected_from, i + 1)?
+        }
+        schema_check_where(mut findings, schema, table, tokens, i + 1)?
+    }
+    findings
+}

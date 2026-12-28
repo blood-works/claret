@@ -1,0 +1,165 @@
+namespace claret
+
+test "rollout phases preserve the baseline until contraction and support same-plan recovery" {
+    let source = schema_snapshot("DEFINE TABLE legacy SCHEMAFULL;")?
+    let target = schema_snapshot("DEFINE TABLE current SCHEMAFULL;")?
+    let plan = plan_rollout("001_add_current", source, target, false)?
+    let review = preview_rollout(plan)?
+    assert review.expand.len() == 1
+    assert review.expand[0].sql == "DEFINE TABLE current SCHEMAFULL"
+    assert review.contract.len() == 1
+    assert review.contract[0].sql == "REMOVE TABLE legacy"
+    assert review.revert[0].sql == "REMOVE TABLE current"
+
+    let based = baseline_rollout(RolloutState {}, source)?
+    assert based.statements.is_empty()
+    assert based.state.revision == 1
+    let started = start_rollout(based.state, plan)?
+    assert started.statements.len() == 1
+    assert started.state.catalog.len() == 2
+    assert started.state.revision == 2
+    assert started.state.active is .Some
+    let replayed = start_rollout(started.state, plan)?
+    assert replayed.statements.is_empty()
+    assert replayed.state.revision == 2
+
+    let changed = plan_rollout("001_add_current", source, schema_snapshot("DEFINE TABLE other;")?, false)?
+    assert (try start_rollout(started.state, changed)) is .Err
+    let reversed = rollback_rollout(started.state, plan.id)?
+    assert reversed.statements.len() == 1
+    assert reversed.state.catalog == source
+    assert reversed.state.history[0].status == .RolledBack
+    assert (try start_rollout(reversed.state, changed)) is .Err
+    let retry = start_rollout(reversed.state, plan)?
+    let completed = complete_rollout(retry.state, plan.id)?
+    assert completed.statements.len() == 1
+    assert completed.state.catalog == target
+    assert completed.state.active is .None
+    assert completed.state.history[1].status == .Completed
+    assert (try rollback_rollout(completed.state, plan.id)) is .Err
+    let complete_again = complete_rollout(completed.state, plan.id)?
+    assert complete_again.state == completed.state
+    assert complete_again.statements.is_empty()
+    let decoded = std.json.decode<RolloutState>(std.json.encode(completed.state))?
+    assert decoded == completed.state
+}
+
+test "catalog drift and altered removal SQL are refused" {
+    let source = schema_snapshot("DEFINE TABLE old SCHEMAFULL;")?
+    let desired = schema_snapshot("DEFINE TABLE wanted SCHEMAFULL;")?
+    let plan = plan_rollout("move", source, desired, false)?
+    let wrong = baseline_rollout(RolloutState {}, schema_snapshot("DEFINE TABLE elsewhere;")?)?
+    assert (try start_rollout(wrong.state, plan)) is .Err
+    let forged = plan.clone()
+    forged.before[0].remove = "REMOVE TABLE elsewhere"
+    assert (try preview_rollout(forged)) is .Err
+    let duplicate = source.clone()
+    duplicate.push(source[0].clone())
+    assert (try baseline_rollout(RolloutState {}, duplicate)) is .Err
+    assert (try check_schema_drift(wrong.state, source)) is .Err
+}
+
+test "modified definitions require approval and roll back in reverse expansion order" {
+    let source = schema_snapshot("DEFINE TABLE products SCHEMALESS; DEFINE FIELD description ON TABLE products TYPE string;")?
+    let target = schema_snapshot("DEFINE TABLE products SCHEMAFULL; DEFINE FIELD description ON TABLE products TYPE option<string>;")?
+    assert (try plan_rollout("tighten", source, target, false)) is .Err
+    let plan = plan_rollout("tighten", source, target, true)?
+    let review = preview_rollout(plan)?
+    assert review.modified.len() == 2
+    assert review.expand[0].sql == target[0].define
+    assert review.expand[1].sql == target[1].define
+    assert review.revert[0].sql == source[1].define
+    assert review.revert[1].sql == source[0].define
+    assert review.contract.is_empty()
+}
+
+test "sync preview supports pruning and guards an empty desired schema" {
+    let source = schema_snapshot("DEFINE TABLE a; DEFINE TABLE b;")?
+    let desired = schema_snapshot("DEFINE TABLE a; DEFINE TABLE c;")?
+    let base = baseline_rollout(RolloutState {}, source)?
+    let extend = sync_schema(base.state, desired, SyncOptions {})?
+    assert extend.statements.len() == 1
+    assert extend.state.catalog.len() == 3
+    let repeat = sync_schema(extend.state, desired, SyncOptions {})?
+    assert repeat.statements.is_empty()
+    assert repeat.state.revision == extend.state.revision
+    let prune = sync_schema(extend.state, desired, SyncOptions { prune: true })?
+    assert prune.statements.len() == 1
+    assert prune.statements[0].sql == "REMOVE TABLE b"
+    assert prune.state.catalog == desired
+    assert (try sync_schema(prune.state, [], SyncOptions { prune: true })) is .Err
+    let empty = sync_schema(prune.state, [], SyncOptions { prune: true, allow_empty: true })?
+    assert empty.statements.len() == 2
+    assert empty.statements[0].sql == "REMOVE TABLE c"
+    assert empty.state.catalog.is_empty()
+}
+
+test "metadata repair checks the observed outcome and executes no schema SQL" {
+    let before = schema_snapshot("DEFINE TABLE old;")?
+    let after = schema_snapshot("DEFINE TABLE replacement;")?
+    let base = baseline_rollout(RolloutState {}, before)?
+    let plan = plan_rollout("replacement", before, after, false)?
+    let started = start_rollout(base.state, plan)?
+    assert (try repair_rollout(started.state, plan.id, .Completed, started.state.catalog)) is .Err
+    let repaired = repair_rollout(started.state, plan.id, .Completed, after)?
+    assert repaired.statements.is_empty()
+    assert repaired.state.catalog == after
+    assert repaired.state.history[0].status == .Completed
+}
+
+test "seed tracking respects changed content force and transaction boundaries" {
+    let source = "CREATE toy:one CONTENT { note: 'in;literal' }; CREATE toy:two;"
+    let seed = seed_schema(RolloutState {}, "010_toys.surql", source, false)?
+    assert seed.statements.len() == 2
+    assert seed.state.seeds.len() == 1
+    assert seed.state.seeds[0].sha256.len() == 64
+    let same = seed_schema(seed.state, "010_toys.surql", source, false)?
+    assert same.statements.is_empty()
+    assert same.state.revision == seed.state.revision
+    let forced = seed_schema(seed.state, "010_toys.surql", source, true)?
+    assert forced.statements.len() == 2
+    assert forced.state.revision == seed.state.revision + 1
+    let updated = seed_schema(seed.state, "010_toys.surql", "UPSERT toy:one;", false)?
+    assert updated.statements.len() == 1
+    assert updated.state.seeds.len() == 1
+    assert updated.state.seeds[0].sha256 != seed.state.seeds[0].sha256
+    assert (try seed_schema(seed.state, "x", "COMMIT TRANSACTION;", false)) is .Err
+}
+
+test "rollout lint checks predecessor snapshots and stable manifest IDs" {
+    let older = schema_snapshot("DEFINE TABLE old;")?
+    let newer = schema_snapshot("DEFINE TABLE newer;")?
+    let final_schema = schema_snapshot("DEFINE TABLE final_schema;")?
+    let first = plan_rollout("001", older, newer, false)?
+    let second = plan_rollout("002", newer, final_schema, false)?
+    lint_rollout_chain([first.clone(), second.clone()])?
+    assert (try lint_rollout_chain([second.clone(), first.clone()])) is .Err
+    assert (try lint_rollout_chain([first.clone(), first.clone()])) is .Err
+}
+
+test "module selection resolves dependencies once and refuses cycles" {
+    let base = SchemaModule { name: "base", entities: schema_snapshot("DEFINE TABLE base;")? }
+    let report = SchemaModule { name: "report", dependencies: ["base"], entities: schema_snapshot("DEFINE TABLE report;")? }
+    let billing = SchemaModule { name: "billing", dependencies: ["base"], entities: schema_snapshot("DEFINE TABLE billing;")? }
+    let resolved = resolve_schema_modules([report.clone(), base.clone(), billing.clone()], ["billing", "report"])?
+    assert resolved.len() == 3
+    assert resolved[0] == base.entities[0]
+    assert resolved[1] == billing.entities[0]
+    assert resolved[2] == report.entities[0]
+    let cycle = base.clone()
+    cycle.dependencies = ["report"]
+    assert (try resolve_schema_modules([cycle, report.clone()], [])) is .Err
+    assert (try resolve_schema_modules([report.clone()], [])) is .Err
+}
+
+test "template variables are case-insensitive, escaped and required" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("PREFIX", "items")
+    let template = r"DEFINE TABLE ${prefix} COMMENT '$${literal} λ'"
+    let rendered = expand_schema_template(template, vars)?
+    assert rendered == r"DEFINE TABLE items COMMENT '${literal} λ'"
+    assert (try expand_schema_template(r"${unknown}", vars)) is .Err
+    assert (try expand_schema_template(r"${prefix", vars)) is .Err
+    vars.insert("prefix", "different")
+    assert (try expand_schema_template(template, vars)) is .Err
+}

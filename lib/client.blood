@@ -1,0 +1,148 @@
+namespace claret
+
+/// Deliberately carries no SQL, bound values, credentials or untrusted server text.
+@derive(Copy)
+pub enum DbError {
+    Configuration,
+    Transport,
+    Protocol,
+    Rejected,
+    StatementFailed { index: u64 },
+    Decode,
+    UnknownCommit,
+}
+
+pub struct Session {
+    priv socket: http.WsConn,
+    priv serial: u64 = 0,
+    priv pending: Vec<std.json.Value> = [],
+    priv broken: bool = false,
+    timeout_ms: u64 = 15000,
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    s.socket.close(.normal(), 500)
+}
+
+pub struct LocalConfig {
+    port: u16,
+    ns: str,
+    db: str,
+    user: str,
+    password: str,
+}
+
+pub fn connect_local(move config: LocalConfig) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { DbError } {
+    let LocalConfig { port, ns, db, user, password } = move config
+    if port == 0 || ns.is_empty() || db.is_empty() || user.is_empty() || password.is_empty() { fail .Configuration }
+    let socket = provide { http.DnsLookup } {
+        http.WsConn.connect("ws://127.0.0.1:$port/rpc", [], .Some("json"),
+            .{ allow_private_ips: true, allow_insecure: true }) catch { _ => fail DbError.Transport }
+    }
+    let s = Session { socket: move socket }
+    errdefer s.close()
+    let login = "[{\"user\":${std.json.encode(user)},\"pass\":${std.json.encode(password)}}]"
+    let _ = s.call("signin", login, false)?
+    let _ = s.call("use", std.json.encode<Vec<str>>([ns.clone(), db.clone()]), false)?
+    s
+}
+
+priv fn Session.receive(mut s: Session, deadline: u64) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
+    loop {
+        let event = s.socket.next_event(deadline) catch { _ => fail DbError.Transport }
+        match event {
+            .Some(.Message(.Text(text))) => return std.json.Value.parse(text) catch { _ => fail DbError.Protocol },
+            .Some(.Ping(_)) | .Some(.Pong(_)) | .Some(.Opened { .. }) => continue,
+            _ => fail .Transport,
+        }
+    }
+}
+
+priv fn Session.exchange(mut s: Session, request: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), s.timeout_ms)
+    s.socket.send_text(request, deadline) catch { _ => fail DbError.Transport }
+    loop {
+        let frame = s.receive(deadline)?
+        if frame.get_view("id") is .Some(id) {
+            if id.as_u64() != .Some(s.serial) { fail .Protocol }
+            if frame.get_view("error").is_some() { fail .Rejected }
+            return frame.get("result") catch { _ => fail DbError.Protocol }
+        }
+        if s.pending.len() >= 1024 { fail .Protocol }
+        s.pending.push(frame.get("result") catch { _ => fail DbError.Protocol })
+    }
+}
+
+priv fn Session.call(mut s: Session, method: str, params: str, writes: bool) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
+    if s.broken { fail .Transport }
+    s.serial += 1
+    let request = "{\"id\":${s.serial},\"method\":${std.json.encode(method)},\"params\":$params}"
+    s.exchange(request) catch {
+        DbError.Rejected => fail DbError.Rejected,
+        err => {
+            s.broken = true
+            if writes { fail DbError.UnknownCommit }
+            fail err
+        },
+    }
+}
+
+pub fn Statement.bind<T: std.Json>(move st: Statement, name: str, value: T) -> Statement {
+    st.vars.insert(name.clone(), std.json.encode(value))
+    st
+}
+
+pub fn Statement.parameters(st: Statement) -> str fails { DbError } {
+    let pairs: Vec<str> = []
+    for k in st.vars.keys_view() {
+        let value = st.vars.get(k) catch { _ => fail DbError.Configuration }
+        let json = std.json.Value.parse(value) catch { _ => fail DbError.Configuration }
+        pairs.push("${std.json.encode(k)}:${json.encode()}")
+    }
+    "[${std.json.encode(st.sql)},{${std.text.join(pairs, ",")}}]"
+}
+
+pub fn results(reply: std.json.Value, writes: bool) -> Vec<std.json.Value> fails { DbError } {
+    let invalid = if writes { DbError.UnknownCommit } else { DbError.Protocol }
+    if !reply.is_array() || reply.len() == 0 { fail invalid }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..reply.len() {
+        let row = reply.at(i) catch { _ => fail invalid }
+        let status = row.get("status") catch { _ => fail invalid }
+        if status.as_str() == .Some("ERR") { fail .StatementFailed { index: i } }
+        if status.as_str() != .Some("OK") { fail invalid }
+        rows.push(row.get("result") catch { _ => fail invalid })
+    }
+    rows
+}
+
+pub fn Session.execute(mut s: Session, st: Statement) -> Vec<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let reply = s.call("query", st.parameters()?, st.writes)?
+    results(reply, st.writes)?
+}
+
+pub fn Session.fetch<T: std.Json>(mut s: Session, st: Statement) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let rows = s.execute(st)?
+    if rows.len() != 1 { fail .Decode }
+    std.json.decode<T>(rows[0].encode()) catch { _ => fail DbError.Decode }
+}
+
+pub fn Session.next_change(mut s: Session) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
+    if s.broken { fail .Transport }
+    if !s.pending.is_empty() { return s.pending.remove(0) catch { _ => fail DbError.Protocol } }
+    let frame = s.receive(http.read_deadline(std.sys.Clock.now(), s.timeout_ms))?
+    frame.get("result") catch { _ => fail DbError.Protocol }
+}
+
+pub fn Session.kill(mut s: Session, subscription: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
+    let _ = s.call("kill", std.json.encode<Vec<str>>([subscription.clone()]), false)?
+}

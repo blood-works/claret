@@ -1,0 +1,9 @@
+# Independent source forks, each with its own Git history
+/references/surqlize/
+/references/surrealkit/
+/build/
+/.blood/
+/.swarm/
+/.swarm-worktrees/
+.env
+.DS_Store
