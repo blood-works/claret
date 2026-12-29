@@ -13,7 +13,7 @@
   <a href="assets/README.md">Artwork</a>
 </p>
 
-Build a typed query in Blood, inspect the SurrealQL it produces and fetch rows over a local WebSocket. The same [library](lib/) powers the `claret` CLI, so you can check a query, generate models and preview schema changes before starting a database.
+Build a typed query in Blood, inspect the SurrealQL it produces and fetch rows over native Blood gRPC + Protobuf (`pkg/grpc` + `pkg/proto`). The same [library](lib/) powers the `claret` CLI, so you can check a query, generate models and preview schema changes before starting a database.
 
 **Local development preview** · Blood 0.0.25 · SurrealDB 4.1.5 · Fictional data only
 
@@ -66,14 +66,14 @@ All three read the same schema. The Blood model includes a record ID, a string n
 
 ### Preview a schema change
 
-> [!WARNING]
-> Use fictional inputs. `claret plan` prints definitions from **both** files, including any inline access keys or user credentials.
+> [!NOTE]
+> Use fictional inputs. `claret plan` validates both files with `schema_review_snapshot` and emits non-executable `ReviewPlan` JSON (`ReviewEntity` / `ReviewStep`). It refuses `DEFINE`/`ALTER` `ACCESS` or `USER` statements, escaped keyword bypasses, invalid string escapes, and `[REDACTED]` / `<redacted>` markers before writing anything to stdout, reporting only a static redacted error on stderr.
 
 ```sh
 ./build/claret plan demo examples/before.surql examples/schema.surql
 ```
 
-Compare the two snapshots in the JSON output. The `after` catalog adds `name`, `score` and the unique `by_name` index to `person`. The [planner](ROLLOUT.md) leaves the database untouched.
+Compare the `before` and `after` snapshots and `expand` steps in the JSON output. The target schema adds `name`, `score` and the unique `by_name` index to `person`. The [planner](ROLLOUT.md) leaves the database untouched.
 
 ## Disposable live test
 
@@ -85,7 +85,7 @@ blood run scripts/blood/live_smoke.blood
 
 The [fixture](scripts/blood/live_smoke.blood) starts SurrealDB 4.1.5 in memory on loopback with a random password and outbound connections disabled. It verifies the server version, runs a bound CLI query and disables Blood’s verdict cache for the test run. It closes the temporary Colima forward if one was needed and stops the container on exit.
 
-The [integration test](cli/integration_tests.blood) stores a name containing a quote, a semicolon and SQL text. It reads the name back unchanged, checks that an aborted delete left the row intact, then deletes it and confirms it’s gone.
+The [integration suite](cli/integration_tests.blood) runs 13 isolated per-case database tests covering connection guards and `--deny-net` egress refusal, multi-principal scoped auth/token lifecycle/permissions/introspection (`C02`, `Q28`, `Q50`), session isolation/forking and concurrent reset-verified `SessionPool` (`C03`), hostile strings and full lossless `claret.Value` fidelity plus `ObjectReader` presence (`C05`, `C10`, `C11`, `Q01`), multi-statement vs. atomic `batch` accounting, decode-after-write and request cancellation/timeouts, stored writes and enforced graph relations, interactive gRPC transactions, real MVCC write conflicts, and lost `CommitTransaction` / writing-`SELECT` replies through a loopback gRPC fault proxy.
 
 <details>
 <summary>Manual Docker setup and CLI environment variables</summary>
@@ -120,13 +120,13 @@ The CLI requires a database name beginning with `dev_`. The test requires `dev_c
 
 | Area | Available now | Still open |
 | --- | --- | --- |
-| [Client](lib/client.blood) | Local JSON WebSocket sessions, bound requests and typed decoding | Scoped sign-in, lossless codecs, pooling, reconnect and live queries |
-| [ORM](QUERY.md) | Immutable builders, typed comparisons, CRUD, relations and graph traversal | Schema-derived field checks, result inference and broader server coverage |
-| [Schema](SCHEMA.md) | SurrealQL parser, Blood definitions, diagnostics and offline generation | Full grammar, live catalog comparison and watch mode |
-| [Rollouts](ROLLOUT.md) | Snapshot plans, module ordering and in-memory transitions for rollback, repair and drift checks | Durable execution, recovery and project commands |
-| [CLI](cli/main.blood) | `check`, `typegen`, `plan`, `query` | Applying migrations and managing multiple targets |
+| [Client](lib/client.blood) | Native Blood gRPC + Protobuf sessions (`pkg/grpc` + `pkg/proto`, `surrealdb-protocol` `v0.15.0`), `EndpointConfig`, multi-principal `AuthSpec` (root/NS/DB/bearer/record/token) and token lifecycle, `Session.fork`, reset-verified concurrent `SessionPool` (`pkg/pool`), `pkg/decimal` and full lossless `claret.Value` / `ToValue` / `FromValue` / `ObjectReader` codecs, per-statement `ExecutionReport`, atomic `batch`, request deadlines/cancellation, `retry_on_conflict`, linear/scoped interactive transactions and phase-aware redacted `DbError` (`WriteState`) | Optional HTTP `/api`, WebSocket+CBOR v2 and Arrow transports, typed `Run` RPC wrapper and live `Subscribe` queries (M2c / M5) |
+| [ORM](QUERY.md) | Immutable builders, conservative `may_write` propagation, lossless `param_value`, `SET` accumulation/`UNSET` folding, `CREATE MERGE`/`PATCH`/`REPLACE`, table-wide bulk-write guard, enforced relations and bidirectional traversal | Schema-derived field checks, result inference and broader `SELECT`/FTS/vector live coverage |
+| [Schema](SCHEMA.md) | SurrealQL parser, hardened `schema_review_snapshot` secret/escape/redaction guard, Blood definitions, diagnostics and offline generation | Full grammar, live `INFO` catalog comparison and watch mode |
+| [Rollouts](ROLLOUT.md) | Compile-time separated `ReviewPlan` previews, guarded `RolloutState` transitions, module ordering, rollback, repair and drift checks | Durable on-DB execution, persistent-engine recovery and project commands |
+| [CLI](cli/main.blood) | `check`, `typegen`, secret-guarded `plan`, pre-validated gRPC `query` | Applying migrations and managing multiple targets |
 
-**Write safety.** A `SELECT` that calls a function with side effects needs `writes = true` on the statement. If a write returns `DbError.UnknownCommit`, check the result from a fresh session before retrying. Blood’s pre-alpha TLS and crypto remain unaudited.
+**Write safety.** Write potential propagates automatically through `custom`, `fn::*`/`http::*` calls, `trusted_expression` and subqueries (`writes = true`; hand-constructed `Statement` defaults to `writes = true`, while `trusted_read_expression` marks audited read-only SQL). If a write or `COMMIT` returns `DbError` with `kind: .UnknownCommit` (`write_state: .Unknown`), reconcile state from a fresh session before retrying. Blood’s pre-alpha TLS and crypto remain unaudited.
 
 ### Verification
 
@@ -135,6 +135,10 @@ blood run scripts/blood/verify_offline.blood
 ./build/claret --help
 ```
 
-The [offline check](scripts/blood/README.md) runs frozen checks, lint and tests, then builds the CLI. The Claret verification run exited 0 with zero lint findings, 29 passes and one expected live skip. The disposable run exited 0 with all 30 tests passing, including the one database test.
+The [offline check](scripts/blood/README.md) verifies `.proto` checksums, frozen `check`, `lint`, `live_smoke.blood -- --check`, offline tests, CLI build, `verify_preview.blood` safety probes and `--help`. The Milestone 2a offline run exited 0 with 0 lint errors/warnings (2 `swappable_str_params` advice notices in `lib/auth.blood`), 11/11 preview safety probes passing, 122 passes and 13 expected live skips (`135` total). The VM fuzz sweep (`--engine vm --seeds 0:64 -k "fuzz"`) passed 3/3 suites (`192` cases). Disposable live runs against fresh SurrealDB 4.1.5 servers (`BLOOD_NO_VERDICT_CACHE=1`) exited 0 with all 135 tests passing (`0` failed, `0` skipped, `0` refused).
 
-See the [project brief](PROJECT_BRIEF.md), [delivery plan](PLAN.md), [original baseline](docs/baseline.md) and [reference sources](references/README.md) for the remaining Surqlize and SurrealKit comparisons.
+See the [project brief](PROJECT_BRIEF.md), [delivery plan](PLAN.md), [verification baseline](docs/baseline.md) and [reference sources](references/README.md) for the Milestone 2a and Milestone 1 exit demonstrations and remaining Surqlize and SurrealKit comparisons.
+
+## License
+
+Dual-licensed under your choice of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

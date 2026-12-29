@@ -2,6 +2,58 @@ namespace claret
 
 pub struct Statement {
     sql: str,
-    vars: Map<str, str> = Map.new(),
+    vars: Map<str, Value> = Map.new(),
     writes: bool = true,
+}
+
+priv fn value_from_encodable<T: std.Json>(value: T) -> Value {
+    let encoded = std.json.encode(value)
+    Value.from_json_str(encoded) catch { std.json.Bad { .. } => Value.Unsupported { kind_tag: "json_encode_error" } }
+}
+
+pub fn Statement.bind<T: std.Json>(move st: Statement, name: str, value: T) -> Statement {
+    let bound = value_from_encodable(value)
+    st.vars.insert(name.clone(), move bound)
+    st
+}
+
+pub fn Statement.bind_value(move st: Statement, name: str, value: Value) -> Statement {
+    st.vars.insert(name.clone(), value.clone())
+    st
+}
+
+pub fn Statement.bind_typed<T: ToValue>(move st: Statement, name: str, value: T) -> Statement {
+    let bound = T.to_value(value)
+    st.vars.insert(name.clone(), move bound)
+    st
+}
+
+priv fn statement_valid_var_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        let digit = c >= '0' && c <= '9'
+        if !letter && !(i > 0 && digit) { return false }
+    }
+    true
+}
+
+priv fn statement_to_variables(st: Statement) -> surrealdb.protocol.v1.Variables fails { ValueError } {
+    let keys: Vec<str> = []
+    for k in st.vars.keys_view() {
+        if !statement_valid_var_name(k) { fail .InvalidVariableName }
+        keys.push(k.clone())
+    }
+    keys.sort_by { a, b => std.text.cmp(a, b) }
+    let items: Vec<surrealdb.protocol.v1.KeyValue> = []
+    for k in keys {
+        let val = st.vars.get(k) catch { NotFound { .. } => fail ValueError.InvalidVariableName }
+        let pv = value_to_proto(val)?
+        items.push(surrealdb.protocol.v1.KeyValue {
+            key: k.clone(),
+            value: .Some(move pv),
+        })
+    }
+    surrealdb.protocol.v1.Variables { variables: move items }
 }

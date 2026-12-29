@@ -1,0 +1,359 @@
+namespace claret
+
+/// Secret-bearing authentication specification. Deliberately omits `Show` and `std.Json`.
+pub enum AuthSpec {
+    Root { username: str, priv password: Vec<u8> }
+    Namespace { ns: str, username: str, priv password: Vec<u8>, access: Option<str> = .None }
+    Database { ns: str, db: str, username: str, priv password: Vec<u8>, access: Option<str> = .None }
+    Record { ns: str, db: str, access: str, vars: Map<str, Value> }
+    Bearer { ns: str, db: str, access: str, priv key: Vec<u8> }
+    Token { priv token: Vec<u8> }
+}
+
+/// Secret-bearing access/refresh token pair. Deliberately omits `Show` and `std.Json`.
+pub struct TokenPair {
+    priv access: Vec<u8>,
+    priv refresh: Vec<u8>,
+    expires_at: Option<Datetime> = .None,
+    refresh_expires_at: Option<Datetime> = .None,
+}
+
+/// Authentication outcome. Deliberately omits `Show` and `std.Json` because it may carry `TokenPair`.
+pub struct AuthResult {
+    tokens: Option<TokenPair>,
+    expires_at: Option<Datetime>,
+    rotated: bool,
+}
+
+pub fn AuthSpec.root(username: str, password: str) -> AuthSpec {
+    .Root {
+        username: username.clone(),
+        password: std.bytes.of_str(password),
+    }
+}
+
+pub fn AuthSpec.namespace_user(
+    ns: str,
+    username: str,
+    password: str,
+    access: Option<str> = .None,
+) -> AuthSpec {
+    .Namespace {
+        ns: ns.clone(),
+        username: username.clone(),
+        password: std.bytes.of_str(password),
+        access: access.clone(),
+    }
+}
+
+pub fn AuthSpec.database_user(
+    ns: str,
+    db: str,
+    username: str,
+    password: str,
+    access: Option<str> = .None,
+) -> AuthSpec {
+    .Database {
+        ns: ns.clone(),
+        db: db.clone(),
+        username: username.clone(),
+        password: std.bytes.of_str(password),
+        access: access.clone(),
+    }
+}
+
+pub fn AuthSpec.record(
+    ns: str,
+    db: str,
+    access: str,
+    vars: Map<str, Value>,
+) -> AuthSpec {
+    .Record {
+        ns: ns.clone(),
+        db: db.clone(),
+        access: access.clone(),
+        vars: vars.clone(),
+    }
+}
+
+pub fn AuthSpec.bearer(
+    ns: str,
+    db: str,
+    access: str,
+    key: str,
+) -> AuthSpec {
+    .Bearer {
+        ns: ns.clone(),
+        db: db.clone(),
+        access: access.clone(),
+        key: std.bytes.of_str(key),
+    }
+}
+
+pub fn AuthSpec.token(token: str) -> AuthSpec {
+    .Token {
+        token: std.bytes.of_str(token),
+    }
+}
+
+priv fn wipe_secret_bytes(mut bs: Vec<u8>) {
+    std.crypto.Wipe.wipe_in_place(mut bs)
+    bs.clear()
+}
+
+pub fn AuthSpec.wipe(mut a: AuthSpec) {
+    let prev = std.mem.replace(mut a, .Token { token: [] })
+    match move prev {
+        .Root { password, .. } => {
+            let p = password
+            wipe_secret_bytes(mut p)
+        },
+        .Namespace { password, .. } => {
+            let p = password
+            wipe_secret_bytes(mut p)
+        },
+        .Database { password, .. } => {
+            let p = password
+            wipe_secret_bytes(mut p)
+        },
+        .Record { vars, .. } => {
+            // Blood 0.0.25 `str` is not `Wipe`; clear map entries so references drop immediately.
+            let v = vars
+            v.clear()
+        },
+        .Bearer { key, .. } => {
+            let k = key
+            wipe_secret_bytes(mut k)
+        },
+        .Token { token } => {
+            let t = token
+            wipe_secret_bytes(mut t)
+        },
+    }
+}
+
+pub fn TokenPair.access_token(t: TokenPair) -> str {
+    let decoded = try std.text.from_utf8_slice(t.access.view_of())
+    match move decoded {
+        .Ok(s) => s,
+        .Err(std.Malformed { .. }) => "",
+    }
+}
+
+pub fn TokenPair.refresh_token(t: TokenPair) -> Option<str> {
+    if t.refresh.is_empty() {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(t.refresh.view_of()) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(s)
+}
+
+pub fn TokenPair.expires_at(t: TokenPair) -> Option<Datetime> {
+    t.expires_at
+}
+
+pub fn TokenPair.refresh_expires_at(t: TokenPair) -> Option<Datetime> {
+    t.refresh_expires_at
+}
+
+pub fn TokenPair.wipe(mut t: TokenPair) {
+    wipe_secret_bytes(mut t.access)
+    wipe_secret_bytes(mut t.refresh)
+    t.expires_at = .None
+    t.refresh_expires_at = .None
+}
+
+priv fn validate_non_empty_utf8(bs: Vec<u8>, phase: Phase) -> str fails { DbError } {
+    if bs.is_empty() {
+        fail DbError { kind: .InvalidInput, phase, write_state: .None }
+    }
+    std.text.from_utf8_slice(bs.view_of()) catch {
+        std.Malformed { .. } => fail DbError { kind: .InvalidInput, phase, write_state: .None },
+    }
+}
+
+priv fn validate_optional_access(access: Option<str>, phase: Phase) fails { DbError } {
+    if access is .Some(a) {
+        if a.is_empty() {
+            fail DbError { kind: .InvalidInput, phase, write_state: .None }
+        }
+    }
+}
+
+priv fn validate_record_vars(vars: Map<str, Value>, phase: Phase) -> surrealdb.protocol.v1.Variables fails { DbError } {
+    statement_to_variables(Statement { sql: "", vars: vars.clone(), writes: false }) catch {
+        _ => fail DbError { kind: .InvalidInput, phase, write_state: .None },
+    }
+}
+
+priv fn validate_auth_spec(auth: AuthSpec, phase: Phase) fails { DbError } {
+    match auth {
+        .Root { username, password } => {
+            if username.is_empty() {
+                fail DbError { kind: .InvalidInput, phase, write_state: .None }
+            }
+            let _ = validate_non_empty_utf8(password, phase)?
+        },
+        .Namespace { ns, username, password, access } => {
+            if ns.is_empty() || username.is_empty() {
+                fail DbError { kind: .InvalidInput, phase, write_state: .None }
+            }
+            validate_optional_access(access, phase)?
+            let _ = validate_non_empty_utf8(password, phase)?
+        },
+        .Database { ns, db, username, password, access } => {
+            if ns.is_empty() || db.is_empty() || username.is_empty() {
+                fail DbError { kind: .InvalidInput, phase, write_state: .None }
+            }
+            validate_optional_access(access, phase)?
+            let _ = validate_non_empty_utf8(password, phase)?
+        },
+        .Record { ns, db, access, vars } => {
+            if ns.is_empty() || db.is_empty() || access.is_empty() {
+                fail DbError { kind: .InvalidInput, phase, write_state: .None }
+            }
+            let _ = validate_record_vars(vars, phase)?
+        },
+        .Bearer { ns, db, access, key } => {
+            if ns.is_empty() || db.is_empty() || access.is_empty() {
+                fail DbError { kind: .InvalidInput, phase, write_state: .None }
+            }
+            let _ = validate_non_empty_utf8(key, phase)?
+        },
+        .Token { token } => {
+            let _ = validate_non_empty_utf8(token, phase)?
+        },
+    }
+}
+
+priv fn record_creds_to_proto(
+    ns: str,
+    db: str,
+    access: str,
+    vars: Map<str, Value>,
+    phase: Phase,
+) -> surrealdb.protocol.rpc.v1.RecordCredentials fails { DbError } {
+    if ns.is_empty() || db.is_empty() || access.is_empty() {
+        fail DbError { kind: .InvalidInput, phase, write_state: .None }
+    }
+    let proto_vars = validate_record_vars(vars, phase)?
+    surrealdb.protocol.rpc.v1.RecordCredentials {
+        r#namespace: ns.clone(),
+        database: db.clone(),
+        access: access.clone(),
+        variables: .Some(move proto_vars),
+    }
+}
+
+priv fn auth_spec_to_access_method(
+    auth: AuthSpec,
+    phase: Phase,
+) -> surrealdb.protocol.rpc.v1.AccessMethod fails { DbError } {
+    match auth {
+        .Root { username, password } => {
+            if username.is_empty() {
+                fail DbError { kind: .InvalidInput, phase, write_state: .None }
+            }
+            let pw = validate_non_empty_utf8(password, phase)?
+            surrealdb.protocol.rpc.v1.AccessMethod {
+                method: .Some(.User(surrealdb.protocol.rpc.v1.UserCredentials {
+                    username: username.clone(),
+                    password: move pw,
+                })),
+            }
+        },
+        .Namespace { ns, username, password, access } => {
+            if ns.is_empty() || username.is_empty() {
+                fail DbError { kind: .InvalidInput, phase, write_state: .None }
+            }
+            validate_optional_access(access, phase)?
+            let pw = validate_non_empty_utf8(password, phase)?
+            surrealdb.protocol.rpc.v1.AccessMethod {
+                method: .Some(.User(surrealdb.protocol.rpc.v1.UserCredentials {
+                    r#namespace: ns.clone(),
+                    username: username.clone(),
+                    password: move pw,
+                    access: match access { .Some(a) => a.clone(), .None => "" },
+                })),
+            }
+        },
+        .Database { ns, db, username, password, access } => {
+            if ns.is_empty() || db.is_empty() || username.is_empty() {
+                fail DbError { kind: .InvalidInput, phase, write_state: .None }
+            }
+            validate_optional_access(access, phase)?
+            let pw = validate_non_empty_utf8(password, phase)?
+            surrealdb.protocol.rpc.v1.AccessMethod {
+                method: .Some(.User(surrealdb.protocol.rpc.v1.UserCredentials {
+                    r#namespace: ns.clone(),
+                    database: db.clone(),
+                    username: username.clone(),
+                    password: move pw,
+                    access: match access { .Some(a) => a.clone(), .None => "" },
+                })),
+            }
+        },
+        .Record { ns, db, access, vars } => {
+            let rc = record_creds_to_proto(ns, db, access, vars, phase)?
+            surrealdb.protocol.rpc.v1.AccessMethod {
+                method: .Some(.Record(move rc)),
+            }
+        },
+        .Bearer { ns, db, access, key } => {
+            if ns.is_empty() || db.is_empty() || access.is_empty() {
+                fail DbError { kind: .InvalidInput, phase, write_state: .None }
+            }
+            let k = validate_non_empty_utf8(key, phase)?
+            surrealdb.protocol.rpc.v1.AccessMethod {
+                method: .Some(.Bearer(surrealdb.protocol.rpc.v1.BearerCredentials {
+                    r#namespace: ns.clone(),
+                    database: db.clone(),
+                    access: access.clone(),
+                    key: move k,
+                })),
+            }
+        },
+        .Token { .. } => fail DbError { kind: .InvalidInput, phase, write_state: .None },
+    }
+}
+
+priv fn auth_token_string(auth: AuthSpec, phase: Phase) -> Option<str> fails { DbError } {
+    match auth {
+        .Token { token } => .Some(validate_non_empty_utf8(token, phase)?),
+        _ => .None,
+    }
+}
+
+priv fn token_pair_access_and_refresh(pair: TokenPair, phase: Phase) -> (str, str) fails { DbError } {
+    let access = validate_non_empty_utf8(pair.access, phase)?
+    let refresh = validate_non_empty_utf8(pair.refresh, phase)?
+    (move access, move refresh)
+}
+
+priv fn proto_datetime_opt(dt: Option<surrealdb.protocol.v1.Datetime>) -> Option<Datetime> fails { ValueError } {
+    match dt {
+        .None => .None,
+        .Some(d) => {
+            if d.nanos >= 1_000_000_000 {
+                fail .InvalidNanos
+            }
+            .Some(Datetime { seconds: d.seconds, nanos: d.nanos })
+        },
+    }
+}
+
+priv fn token_pair_from_proto(tokens: surrealdb.protocol.rpc.v1.Tokens) -> TokenPair fails { ValueError } {
+    if tokens.access.is_empty() {
+        fail .UnsetOneof
+    }
+    let expires_at = proto_datetime_opt(tokens.expires_at)?
+    let refresh_expires_at = proto_datetime_opt(tokens.refresh_expires_at)?
+    TokenPair {
+        access: std.bytes.of_str(tokens.access),
+        refresh: std.bytes.of_str(tokens.refresh),
+        expires_at,
+        refresh_expires_at,
+    }
+}

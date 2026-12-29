@@ -1,0 +1,110 @@
+namespace scripts_gen_protocol
+
+priv struct WrapperError {
+    message: str,
+}
+
+priv fn parse_args(raw: Vec<str>) -> (Vec<str>, bool) fails { WrapperError } {
+    let check_only = false
+    let after_dd = false
+    let pos: Vec<str> = []
+    for arg in raw {
+        if !after_dd && arg == "--" {
+            after_dd = true
+        } else if !after_dd && arg == "--check" {
+            check_only = true
+        } else if !after_dd && arg.starts_with("-") {
+            fail WrapperError { message: "unknown flag: $arg" }
+        } else {
+            if arg.is_empty() {
+                fail WrapperError { message: "path argument must not be empty" }
+            }
+            pos.push(arg.clone())
+        }
+    }
+    if pos.len() > 2 {
+        fail WrapperError { message: "usage: gen_protocol.blood [--check] [proto_root] [out_dir]" }
+    }
+    (pos, check_only)
+}
+
+priv fn rebase_for_proto_gen(path: str) -> str {
+    if std.path.is_abs(path) {
+        std.path.normalize(path)
+    } else {
+        std.path.normalize(std.path.join("../../..", path))
+    }
+}
+
+priv fn verify_proto_sources(proto_root: str) needs { std.sys.Fs } fails { WrapperError, std.sys.IoError } {
+    let rel_paths: Vec<str> = [
+        "surrealdb/protocol/rpc/v1/common.proto",
+        "surrealdb/protocol/rpc/v1/rpc.proto",
+        "surrealdb/protocol/v1/error.proto",
+        "surrealdb/protocol/v1/value.proto",
+    ]
+    for rel in rel_paths {
+        let full = std.path.join(proto_root, rel)
+        if !std.sys.Fs.exists(full)? {
+            fail WrapperError { message: "missing proto source: $full" }
+        }
+    }
+}
+
+priv fn run_generator(extra_args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { WrapperError, std.sys.IoError, std.sys.Nonzero } {
+    if !std.sys.Fs.exists("scripts/blood/proto_gen/package.blood")? {
+        fail WrapperError { message: "run from the repository root (missing scripts/blood/proto_gen/package.blood)" }
+    }
+    let (pos, check_only) = parse_args(extra_args)?
+    let effective_proto_root = if pos.len() >= 1 { pos[0].clone() } else { "proto" }
+    verify_proto_sources(effective_proto_root)?
+
+    let args: Vec<str> = ["--frozen", "run"]
+    if check_only || !pos.is_empty() {
+        args.push("--")
+        if check_only {
+            args.push("--check")
+        }
+        if !pos.is_empty() {
+            args.push("--")
+            for p in pos {
+                args.push(rebase_for_proto_gen(p))
+            }
+        }
+    }
+    let cmd = std.sys.command("blood")
+    cmd.cwd = "scripts/blood/proto_gen"
+    cmd.args = move args
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let _ = std.sys.Process.run(cmd)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let extra_args = std.os.args()
+            run_generator(extra_args)?
+            0
+        } catch {
+            WrapperError { message } => {
+                std.sys.Stdio.eprintln("gen_protocol: $message")
+                1
+            },
+            std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("gen_protocol: generator exited non-zero")
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                if path.is_empty() {
+                    std.sys.Stdio.eprintln("gen_protocol: I/O error")
+                } else {
+                    std.sys.Stdio.eprintln("gen_protocol: I/O error ($path)")
+                }
+                1
+            },
+        }
+    }
+}

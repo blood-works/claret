@@ -1,0 +1,791 @@
+namespace claret
+
+/// Lossless conversion from a Blood value into a `claret.Value` without JSON round-trips.
+pub trait ToValue {
+    fn to_value(x: Self) -> Value
+}
+
+/// Strict, lossless conversion from a `claret.Value` into a Blood value with zero silent coercion.
+pub trait FromValue {
+    fn from_value(v: Value) -> Self fails { DecodeError }
+}
+
+/// Decode a `claret.Value` directly via `FromValue` without passing through JSON text.
+pub fn Value.decode_value<T: FromValue>(v: Value) -> T fails { DecodeError } {
+    T.from_value(v)?
+}
+
+priv fn check_record_key_no_unsupported(key: RecordKey, depth: u64) fails { DecodeError } {
+    if depth > MAX_VALUE_DEPTH {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    match key {
+        .Array(xs) => {
+            for i in 0..xs.len() {
+                check_value_no_unsupported(xs[i], depth + 1) catch {
+                    err => fail err.at_index(i),
+                }
+            }
+        },
+        .Object(pairs) => {
+            for pair in pairs {
+                check_value_no_unsupported(pair.1, depth + 1) catch {
+                    err => fail err.at_field(pair.0),
+                }
+            }
+        },
+        .Range(r) => {
+            match r.view().start {
+                .Inclusive(rk) | .Exclusive(rk) => check_record_key_no_unsupported(rk.view(), depth + 1)?,
+                .Unbounded => (),
+            }
+            match r.view().end {
+                .Inclusive(rk) | .Exclusive(rk) => check_record_key_no_unsupported(rk.view(), depth + 1)?,
+                .Unbounded => (),
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn check_value_no_unsupported(v: Value, depth: u64) fails { DecodeError } {
+    if depth > MAX_VALUE_DEPTH {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    match v {
+        .Unsupported { .. } => fail DecodeError { kind: .UnsupportedValue },
+        .RecordId(rid) => check_record_key_no_unsupported(rid.key(), depth + 1)?,
+        .Range(r) => {
+            match r.start.view() {
+                .Inclusive(iv) | .Exclusive(iv) => check_value_no_unsupported(iv, depth + 1)?,
+                .Unbounded => (),
+            }
+            match r.end.view() {
+                .Inclusive(ev) | .Exclusive(ev) => check_value_no_unsupported(ev, depth + 1)?,
+                .Unbounded => (),
+            }
+        },
+        .Array(xs) | .Set(xs) => {
+            for i in 0..xs.len() {
+                check_value_no_unsupported(xs[i], depth + 1) catch {
+                    err => fail err.at_index(i),
+                }
+            }
+        },
+        .Object(pairs) => {
+            for pair in pairs {
+                check_value_no_unsupported(pair.1, depth + 1) catch {
+                    err => fail err.at_field(pair.0),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn check_geometry_depth(g: Geometry, depth: u64) fails { DecodeError } {
+    if depth > MAX_VALUE_DEPTH {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    if g is .Collection(gs) {
+        for item in gs {
+            check_geometry_depth(item, depth + 1)?
+        }
+    }
+}
+
+priv fn value_to_i64_checked(v: Value) -> i64 fails { DecodeError } {
+    match v {
+        .I8(n) => n.to_i64(),
+        .I16(n) => n.to_i64(),
+        .I32(n) => n.to_i64(),
+        .Int(n) => n,
+        .U8(n) => n.to_i64(),
+        .U16(n) => n.to_i64(),
+        .U32(n) => n.to_i64(),
+        .Uint(u) => {
+            if u > std.i64.MAX.to_u64() {
+                fail DecodeError { kind: .OutOfRange }
+            }
+            u.to_i64()
+        },
+        _ => fail DecodeError { kind: .TypeMismatch },
+    }
+}
+
+priv fn value_to_u64_checked(v: Value) -> u64 fails { DecodeError } {
+    match v {
+        .U8(n) => n.to_u64(),
+        .U16(n) => n.to_u64(),
+        .U32(n) => n.to_u64(),
+        .Uint(u) => u,
+        .I8(n) => {
+            if n < 0 { fail DecodeError { kind: .OutOfRange } }
+            n.to_u64()
+        },
+        .I16(n) => {
+            if n < 0 { fail DecodeError { kind: .OutOfRange } }
+            n.to_u64()
+        },
+        .I32(n) => {
+            if n < 0 { fail DecodeError { kind: .OutOfRange } }
+            n.to_u64()
+        },
+        .Int(n) => {
+            if n < 0 { fail DecodeError { kind: .OutOfRange } }
+            n.to_u64()
+        },
+        _ => fail DecodeError { kind: .TypeMismatch },
+    }
+}
+
+// ============================================================================
+// Built-in ToValue / FromValue implementations (Spec Section 5.4B)
+// ============================================================================
+
+impl ToValue for Value {
+    fn to_value(x: Value) -> Value {
+        x.clone()
+    }
+}
+
+impl FromValue for Value {
+    fn from_value(v: Value) -> Value fails { DecodeError } {
+        check_value_no_unsupported(v, 0)?
+        v.clone()
+    }
+}
+
+impl ToValue for bool {
+    fn to_value(x: bool) -> Value {
+        .Bool(x)
+    }
+}
+
+impl FromValue for bool {
+    fn from_value(v: Value) -> bool fails { DecodeError } {
+        match v {
+            .Bool(b) => b,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for i8 {
+    fn to_value(x: i8) -> Value {
+        .I8(x)
+    }
+}
+
+impl FromValue for i8 {
+    fn from_value(v: Value) -> i8 fails { DecodeError } {
+        let n = value_to_i64_checked(v)?
+        if n < -128 || n > 127 {
+            fail DecodeError { kind: .OutOfRange }
+        }
+        n.to_i8()
+    }
+}
+
+impl ToValue for i16 {
+    fn to_value(x: i16) -> Value {
+        .I16(x)
+    }
+}
+
+impl FromValue for i16 {
+    fn from_value(v: Value) -> i16 fails { DecodeError } {
+        let n = value_to_i64_checked(v)?
+        if n < -32768 || n > 32767 {
+            fail DecodeError { kind: .OutOfRange }
+        }
+        n.to_i16()
+    }
+}
+
+impl ToValue for i32 {
+    fn to_value(x: i32) -> Value {
+        .I32(x)
+    }
+}
+
+impl FromValue for i32 {
+    fn from_value(v: Value) -> i32 fails { DecodeError } {
+        let n = value_to_i64_checked(v)?
+        if n < -2_147_483_648 || n > 2_147_483_647 {
+            fail DecodeError { kind: .OutOfRange }
+        }
+        n.to_i32()
+    }
+}
+
+impl ToValue for i64 {
+    fn to_value(x: i64) -> Value {
+        .Int(x)
+    }
+}
+
+impl FromValue for i64 {
+    fn from_value(v: Value) -> i64 fails { DecodeError } {
+        value_to_i64_checked(v)?
+    }
+}
+
+impl ToValue for u8 {
+    fn to_value(x: u8) -> Value {
+        .U8(x)
+    }
+}
+
+impl FromValue for u8 {
+    fn from_value(v: Value) -> u8 fails { DecodeError } {
+        let u = value_to_u64_checked(v)?
+        if u > 255 {
+            fail DecodeError { kind: .OutOfRange }
+        }
+        u.to_u8()
+    }
+}
+
+impl ToValue for u16 {
+    fn to_value(x: u16) -> Value {
+        .U16(x)
+    }
+}
+
+impl FromValue for u16 {
+    fn from_value(v: Value) -> u16 fails { DecodeError } {
+        let u = value_to_u64_checked(v)?
+        if u > 65535 {
+            fail DecodeError { kind: .OutOfRange }
+        }
+        u.to_u16()
+    }
+}
+
+impl ToValue for u32 {
+    fn to_value(x: u32) -> Value {
+        .U32(x)
+    }
+}
+
+impl FromValue for u32 {
+    fn from_value(v: Value) -> u32 fails { DecodeError } {
+        let u = value_to_u64_checked(v)?
+        if u > std.u32.MAX.to_u64() {
+            fail DecodeError { kind: .OutOfRange }
+        }
+        u.to_u32()
+    }
+}
+
+impl ToValue for u64 {
+    fn to_value(x: u64) -> Value {
+        .Uint(x)
+    }
+}
+
+impl FromValue for u64 {
+    fn from_value(v: Value) -> u64 fails { DecodeError } {
+        value_to_u64_checked(v)?
+    }
+}
+
+impl ToValue for f32 {
+    fn to_value(x: f32) -> Value {
+        .F32(x)
+    }
+}
+
+impl FromValue for f32 {
+    fn from_value(v: Value) -> f32 fails { DecodeError } {
+        match v {
+            .F16(h) => {
+                if !h.is_finite() { fail DecodeError { kind: .OutOfRange } }
+                h.to_f32()
+            },
+            .F32(x) => {
+                if !std.f32.is_finite(x) { fail DecodeError { kind: .OutOfRange } }
+                x
+            },
+            .Float(x) => {
+                if !std.f64.is_finite(x) { fail DecodeError { kind: .OutOfRange } }
+                let narrowed = x.to_f32()
+                if !std.f32.is_finite(narrowed) { fail DecodeError { kind: .OutOfRange } }
+                narrowed
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for f64 {
+    fn to_value(x: f64) -> Value {
+        .Float(x)
+    }
+}
+
+impl FromValue for f64 {
+    fn from_value(v: Value) -> f64 fails { DecodeError } {
+        match v {
+            .F16(h) => {
+                if !h.is_finite() { fail DecodeError { kind: .OutOfRange } }
+                h.to_f64()
+            },
+            .F32(x) => {
+                if !std.f32.is_finite(x) { fail DecodeError { kind: .OutOfRange } }
+                x.to_f64()
+            },
+            .Float(x) => {
+                if !std.f64.is_finite(x) { fail DecodeError { kind: .OutOfRange } }
+                x
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for decimal.Decimal {
+    fn to_value(x: decimal.Decimal) -> Value {
+        .Decimal(x)
+    }
+}
+
+impl FromValue for decimal.Decimal {
+    fn from_value(v: Value) -> decimal.Decimal fails { DecodeError } {
+        match v {
+            .Decimal(d) => d,
+            .BigDecimal(b) => b.to_decimal()?,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for BigDecimal {
+    fn to_value(x: BigDecimal) -> Value {
+        .BigDecimal(x.clone())
+    }
+}
+
+impl FromValue for BigDecimal {
+    fn from_value(v: Value) -> BigDecimal fails { DecodeError } {
+        match v {
+            .BigDecimal(b) => b.clone(),
+            .Decimal(d) => BigDecimal.parse(d.to_str())?,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for str {
+    fn to_value(x: str) -> Value {
+        .Str(x.clone())
+    }
+}
+
+impl FromValue for str {
+    fn from_value(v: Value) -> str fails { DecodeError } {
+        match v {
+            .Str(s) => s.clone(),
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for ByteBuf {
+    fn to_value(x: ByteBuf) -> Value {
+        .Bytes(x.bytes.clone())
+    }
+}
+
+impl FromValue for ByteBuf {
+    fn from_value(v: Value) -> ByteBuf fails { DecodeError } {
+        match v {
+            .Bytes(bs) => ByteBuf { bytes: bs.clone() },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for Uuid {
+    fn to_value(x: Uuid) -> Value {
+        let out: Vec<u8> = Vec.with_capacity(16)
+        for b in x.as_bytes() {
+            out.push(b)
+        }
+        .Uuid(move out)
+    }
+}
+
+impl FromValue for Uuid {
+    fn from_value(v: Value) -> Uuid fails { DecodeError } {
+        match v {
+            .Uuid(bs) => Uuid.from_bytes(bs)?,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for Datetime {
+    fn to_value(x: Datetime) -> Value {
+        .Datetime { seconds: x.seconds, nanos: x.nanos }
+    }
+}
+
+impl FromValue for Datetime {
+    fn from_value(v: Value) -> Datetime fails { DecodeError } {
+        match v {
+            .Datetime { seconds, nanos } => Datetime.new(seconds, nanos)?,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for Duration {
+    fn to_value(x: Duration) -> Value {
+        .Duration { seconds: x.seconds, nanos: x.nanos }
+    }
+}
+
+impl FromValue for Duration {
+    fn from_value(v: Value) -> Duration fails { DecodeError } {
+        match v {
+            .Duration { seconds, nanos } => Duration.new(seconds, nanos)?,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for PlainDate {
+    fn to_value(x: PlainDate) -> Value {
+        .PlainDate { days: x.days }
+    }
+}
+
+impl FromValue for PlainDate {
+    fn from_value(v: Value) -> PlainDate fails { DecodeError } {
+        match v {
+            .PlainDate { days } => PlainDate.new(days)?,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for PlainTime {
+    fn to_value(x: PlainTime) -> Value {
+        .PlainTime { nanos: x.nanos }
+    }
+}
+
+impl FromValue for PlainTime {
+    fn from_value(v: Value) -> PlainTime fails { DecodeError } {
+        match v {
+            .PlainTime { nanos } => PlainTime.new(nanos)?,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for NaiveTimestamp {
+    fn to_value(x: NaiveTimestamp) -> Value {
+        .NaiveTimestamp { seconds: x.seconds, nanos: x.nanos }
+    }
+}
+
+impl FromValue for NaiveTimestamp {
+    fn from_value(v: Value) -> NaiveTimestamp fails { DecodeError } {
+        match v {
+            .NaiveTimestamp { seconds, nanos } => NaiveTimestamp.new(seconds, nanos)?,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for Interval {
+    fn to_value(x: Interval) -> Value {
+        .Interval { months: x.months, days: x.days, micros: x.micros }
+    }
+}
+
+impl FromValue for Interval {
+    fn from_value(v: Value) -> Interval fails { DecodeError } {
+        match v {
+            .Interval { months, days, micros } => Interval { months, days, micros },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for Geometry {
+    fn to_value(x: Geometry) -> Value {
+        .Geometry(x.clone())
+    }
+}
+
+impl FromValue for Geometry {
+    fn from_value(v: Value) -> Geometry fails { DecodeError } {
+        match v {
+            .Geometry(g) => {
+                check_geometry_depth(g, 0)?
+                if geometry_has_non_finite(g) {
+                    fail DecodeError { kind: .OutOfRange }
+                }
+                g.clone()
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for Point {
+    fn to_value(x: Point) -> Value {
+        .Geometry(.Point(x))
+    }
+}
+
+impl FromValue for Point {
+    fn from_value(v: Value) -> Point fails { DecodeError } {
+        match v {
+            .Geometry(.Point(p)) => Point.new(p.x, p.y)?,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for FileRef {
+    fn to_value(x: FileRef) -> Value {
+        .File(x.clone())
+    }
+}
+
+impl FromValue for FileRef {
+    fn from_value(v: Value) -> FileRef fails { DecodeError } {
+        match v {
+            .File(f) => f.clone(),
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for RegexPattern {
+    fn to_value(x: RegexPattern) -> Value {
+        .Regex(x.pattern.clone())
+    }
+}
+
+impl FromValue for RegexPattern {
+    fn from_value(v: Value) -> RegexPattern fails { DecodeError } {
+        match v {
+            .Regex(p) => RegexPattern { pattern: p.clone() },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for ValueRange {
+    fn to_value(x: ValueRange) -> Value {
+        .Range(x.clone())
+    }
+}
+
+impl FromValue for ValueRange {
+    fn from_value(v: Value) -> ValueRange fails { DecodeError } {
+        match v {
+            .Range(r) => {
+                check_value_no_unsupported(v, 0)?
+                r.clone()
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl ToValue for RecordId {
+    fn to_value(x: RecordId) -> Value {
+        .RecordId(x.clone())
+    }
+}
+
+impl FromValue for RecordId {
+    fn from_value(v: Value) -> RecordId fails { DecodeError } {
+        match v {
+            .RecordId(rid) => RecordId.new(rid.table(), rid.key())?,
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl<T: ToValue> ToValue for Option<T> {
+    fn to_value(x: Option<T>) -> Value {
+        match x {
+            .None => .None,
+            .Some(inner) => T.to_value(inner),
+        }
+    }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    fn from_value(v: Value) -> Option<T> fails { DecodeError } {
+        match v {
+            .None | .Null => .None,
+            other => .Some(T.from_value(other)?),
+        }
+    }
+}
+
+impl<T: ToValue> ToValue for Vec<T> {
+    fn to_value(x: Vec<T>) -> Value {
+        let out: Vec<Value> = Vec.with_capacity(x.len())
+        for item in x {
+            out.push(T.to_value(item))
+        }
+        .Array(move out)
+    }
+}
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(v: Value) -> Vec<T> fails { DecodeError } {
+        match v {
+            .Array(xs) => {
+                let out: Vec<T> = Vec.with_capacity(xs.len())
+                for i in 0..xs.len() {
+                    let item = T.from_value(xs[i]) catch {
+                        err => fail err.at_index(i),
+                    }
+                    out.push(move item)
+                }
+                out
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl<T: ToValue> ToValue for ValueSet<T> {
+    fn to_value(x: ValueSet<T>) -> Value {
+        let out: Vec<Value> = Vec.with_capacity(x.items.len())
+        for item in x.items {
+            out.push(T.to_value(item))
+        }
+        .Set(move out)
+    }
+}
+
+impl<T: FromValue> FromValue for ValueSet<T> {
+    fn from_value(v: Value) -> ValueSet<T> fails { DecodeError } {
+        match v {
+            .Set(xs) => {
+                let out: Vec<T> = Vec.with_capacity(xs.len())
+                for i in 0..xs.len() {
+                    let item = T.from_value(xs[i]) catch {
+                        err => fail err.at_index(i),
+                    }
+                    out.push(move item)
+                }
+                ValueSet { items: move out }
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+// ============================================================================
+// FieldPresence<T> & ObjectReader (distinguishing Absent vs NONE vs NULL)
+// ============================================================================
+
+/// Exact four-way wire state for a field in a decoded `Value.Object`.
+@derive(Copy, Eq)
+pub enum FieldPresence<T> {
+    Absent
+    None
+    Null
+    Present(T)
+}
+
+/// Lossless object decoder that preserves field presence and never interprets tag-like keys.
+pub struct ObjectReader {
+    priv pairs: Vec<(str, Value)>,
+}
+
+pub fn ObjectReader.from_value(v: Value) -> ObjectReader fails { DecodeError } {
+    match v {
+        .Object(pairs) => {
+            let sorted = sort_unique_object_pairs(pairs)?
+            ObjectReader { pairs: move sorted }
+        },
+        _ => fail DecodeError { kind: .TypeMismatch },
+    }
+}
+
+priv fn object_reader_find(pairs: Vec<(str, Value)>, key: str) -> Option<Value> {
+    for pair in pairs {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn ObjectReader.presence<T: FromValue>(r: ObjectReader, key: str) -> FieldPresence<T> fails { DecodeError } {
+    let .Some(val) = object_reader_find(r.pairs, key) else {
+        return .Absent
+    }
+    match val {
+        .None => .None,
+        .Null => .Null,
+        other => {
+            let decoded = T.from_value(other) catch {
+                err => fail err.at_field(key),
+            }
+            .Present(move decoded)
+        },
+    }
+}
+
+pub fn ObjectReader.require<T: FromValue>(r: ObjectReader, key: str) -> T fails { DecodeError } {
+    match r.presence<T>(key)? {
+        .Absent => fail (DecodeError { kind: .MissingField }).at_field(key),
+        .None => fail (DecodeError { kind: .UnexpectedNone }).at_field(key),
+        .Null => fail (DecodeError { kind: .UnexpectedNull }).at_field(key),
+        .Present(val) => val,
+    }
+}
+
+pub fn ObjectReader.optional<T: FromValue>(r: ObjectReader, key: str) -> Option<T> fails { DecodeError } {
+    match r.presence<T>(key)? {
+        .Absent | .None => .None,
+        .Null => fail (DecodeError { kind: .UnexpectedNull }).at_field(key),
+        .Present(val) => .Some(move val),
+    }
+}
+
+pub fn ObjectReader.nullable<T: FromValue>(r: ObjectReader, key: str) -> Option<T> fails { DecodeError } {
+    match r.presence<T>(key)? {
+        .Absent | .None | .Null => .None,
+        .Present(val) => .Some(move val),
+    }
+}
+
+pub fn ObjectReader.reject_unknown(r: ObjectReader, allowed: [str]) fails { DecodeError } {
+    for pair in r.pairs {
+        let found = for name in allowed {
+            if name == pair.0 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail (DecodeError { kind: .InvalidFormat }).at_field(pair.0)
+        }
+    }
+}
+
+priv fn decode_fetch_value_result<T: FromValue>(rows: Vec<Value>, ws: WriteState) -> T fails { DbError } {
+    if rows.len() != 1 {
+        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: ws }
+    }
+    Value.decode_value<T>(rows[0]) catch {
+        DecodeError { .. } => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: ws },
+    }
+}

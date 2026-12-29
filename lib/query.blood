@@ -1,13 +1,13 @@
 namespace claret
 
 
-@derive(Copy)
-
+@derive(Copy, Eq)
 pub enum QueryError {
     InvalidIdentifier
     InvalidRecordKey
     MissingWriteData
     InvalidClause
+    UnguardedBulkWrite
 }
 
 priv fn query_identifier(name: str) -> str fails { QueryError } {
@@ -31,12 +31,13 @@ priv fn query_path(path: str) -> str fails { QueryError } {
 
 priv struct QueryPart {
     syntax: str = "",
-    json: Option<str> = .None,
+    value: Option<Value> = .None,
 }
 
 /// An assembled SQL expression with separate bound values.
 pub struct Expression {
     priv parts: Vec<QueryPart> = [],
+    priv may_write: bool = false,
 }
 
 /// A SurrealQL expression with a Blood type for comparisons and assignments.
@@ -49,14 +50,15 @@ pub fn Expr.erase<T>(expr: Expr<T>) -> Expression {
 }
 
 priv fn Expression.syntax(sql: str) -> Expression {
-    Expression { parts: [QueryPart { syntax: sql.clone() }] }
+    Expression { parts: [QueryPart { syntax: sql.clone() }], may_write: false }
 }
 
-priv fn Expression.binding(json: str) -> Expression {
-    Expression { parts: [QueryPart { json: .Some(json.clone()) }] }
+priv fn Expression.binding(value: Value) -> Expression {
+    Expression { parts: [QueryPart { value: .Some(value.clone()) }], may_write: false }
 }
 
 priv fn Expression.append(mut expr: Expression, part: Expression) {
+    if part.may_write { expr.may_write = true }
     for item in part.parts {
         expr.parts.push(item.clone())
     }
@@ -68,9 +70,9 @@ priv fn Expression.push_sql(mut expr: Expression, sql: str) {
 
 priv fn Expression.compile(expr: Expression, prefix: str, writes: bool) -> Statement {
     let sql = ""
-    let vars: Map<str, str> = Map.new()
+    let vars: Map<str, Value> = Map.new()
     for part in expr.parts {
-        if part.json is .Some(value) {
+        if part.value is .Some(value) {
             let bind = "$prefix${vars.len()}"
             sql.push("$")
             sql.push(bind)
@@ -79,7 +81,7 @@ priv fn Expression.compile(expr: Expression, prefix: str, writes: bool) -> State
             sql.push(part.syntax)
         }
     }
-    Statement { sql, vars, writes }
+    Statement { sql, vars, writes: writes || expr.may_write }
 }
 
 pub fn field<T>(path: str) -> Expr<T> fails { QueryError } {
@@ -87,7 +89,11 @@ pub fn field<T>(path: str) -> Expr<T> fails { QueryError } {
 }
 
 pub fn param<T: std.Json>(value: T) -> Expr<T> {
-    Expr { expression: Expression.binding(std.json.encode(value)) }
+    Expr { expression: Expression.binding(value_from_encodable(value)) }
+}
+
+pub fn param_value<T>(value: Value) -> Expr<T> {
+    Expr { expression: Expression.binding(value) }
 }
 
 /// A SurrealQL NONE value, which is distinct from a bound JSON null.
@@ -210,13 +216,37 @@ pub fn Expr.knn<T: std.Json>(expr: Expr<Vec<T>>, neighbors: u32, ef: Option<u32>
     query_binary(expr.expression, op, param(vector).expression)
 }
 
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn starts_with_ascii_ci(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower_byte(text.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn query_is_writing_call(name: str) -> bool {
+    starts_with_ascii_ci(name, "fn::") || starts_with_ascii_ci(name, "http::")
+}
+
 /// Call a named SurrealQL function. The caller chooses its result type.
-/// Names are checked and all values still go through param().
+/// Names are checked and all values still go through param() / param_value().
 pub fn call<T>(name: str, args: Vec<Expression>) -> Expr<T> fails { QueryError } {
     for part in name.split("::") {
         let _ = query_identifier(part)?
     }
-    query_call(name, args)
+    let result = query_call<T>(name, args)
+    if query_is_writing_call(name) {
+        let expression = result.expression
+        expression.may_write = true
+        return Expr { expression }
+    }
+    result
 }
 
 /// Call a custom SurrealQL function defined as fn::<name>.
@@ -235,15 +265,22 @@ pub fn count_rows() -> Expr<u64> {
     Expr { expression: Expression.syntax("count()") }
 }
 
-/// Explicitly mark application-owned SurrealQL. Keep runtime values in param().
+/// Explicitly mark application-owned SurrealQL. Conservatively treated as potentially writing.
+/// Keep runtime values in param() / param_value().
 pub fn trusted_expression<T>(sql: str) -> Expr<T> {
+    Expr { expression: Expression { parts: [QueryPart { syntax: sql.clone() }], may_write: true } }
+}
+
+/// Explicitly mark audited read-only application-owned SurrealQL.
+/// Caller asserts the expression has no write side effects. Keep runtime values in param() / param_value().
+pub fn trusted_read_expression<T>(sql: str) -> Expr<T> {
     Expr { expression: Expression.syntax(sql) }
 }
 
 pub fn evaluate<T>(expr: Expr<T>) -> Statement {
     let expression = Expression.syntax("RETURN ")
     expression.append(expr.expression)
-    expression.compile("q", true)
+    expression.compile("q", false)
 }
 
 /// A validated table identifier.
@@ -256,32 +293,70 @@ pub fn Table.named(name: str) -> Table fails { QueryError } {
     Table { name: name.clone(), syntax: query_identifier(name)? }
 }
 
-/// A record identifier whose key is independent of its table.
-pub struct RecordId {
-    priv table: Table,
-    priv key_json: str,
-}
-
 pub fn RecordId.text(table: Table, key: str) -> RecordId {
-    RecordId { table: table.clone(), key_json: std.json.encode(key) }
+    RecordId { table: table.name.clone(), key: .Str(key.clone()) }
 }
 
 pub fn RecordId.integer(table: Table, key: i64) -> RecordId {
-    RecordId { table: table.clone(), key_json: std.json.encode(key) }
+    RecordId { table: table.name.clone(), key: .Int(key) }
 }
 
 /// Compound keys are JSON arrays or objects. Elements use JSON types.
 pub fn RecordId.compound(table: Table, key: std.json.Value) -> RecordId fails { QueryError } {
-    if !key.is_array() && !key.is_object() { fail .InvalidRecordKey }
-    RecordId { table: table.clone(), key_json: key.encode() }
+    let val = Value.from_json(key)
+    if Value.contains_unsupported(val) { fail .InvalidRecordKey }
+    match move val {
+        .Array(xs) => RecordId { table: table.name.clone(), key: .Array(move xs) },
+        .Object(pairs) => RecordId { table: table.name.clone(), key: .Object(move pairs) },
+        _ => fail .InvalidRecordKey,
+    }
+}
+
+pub fn RecordId.uuid(table: Table, key: Uuid) -> RecordId {
+    RecordId { table: table.name.clone(), key: .Uuid(key.clone()) }
+}
+
+pub fn RecordId.decimal(table: Table, key: decimal.Decimal) -> RecordId {
+    RecordId { table: table.name.clone(), key: .Decimal(key) }
+}
+
+pub fn RecordId.range(table: Table, key: RecordKeyRange) -> RecordId fails { QueryError } {
+    RecordId.new(table.name, .Range(Box.new(key.clone()))) catch {
+        DecodeError { .. } => fail QueryError.InvalidRecordKey,
+    }
+}
+
+pub fn RecordId.array(table: Table, key: Vec<Value>) -> RecordId fails { QueryError } {
+    RecordId.new(table.name, .Array(key.clone())) catch {
+        DecodeError { .. } => fail QueryError.InvalidRecordKey,
+    }
+}
+
+pub fn RecordId.object(table: Table, key: Vec<(str, Value)>) -> RecordId fails { QueryError } {
+    RecordId.new(table.name, .Object(key.clone())) catch {
+        DecodeError { .. } => fail QueryError.InvalidRecordKey,
+    }
 }
 
 priv fn RecordId.expression(id: RecordId) -> Expression {
+    if id.key is .Range(_) {
+        return Expression.binding(.RecordId(id.clone()))
+    }
+    let key_val: Value = match id.key {
+        .Int(n) => .Int(n),
+        .Str(s) => .Str(s.clone()),
+        .Uuid(u) => .Uuid(u.as_bytes().to_vec()),
+        .Array(xs) => .Array(xs.clone()),
+        .Object(pairs) => .Object(pairs.clone()),
+        .Float(x) => .Float(x),
+        .Decimal(d) => .Decimal(d),
+        .Range(_) => .None,
+    }
     // SurrealDB constructs a typed record ID from an independent table and key.
     let expression = Expression.syntax("type::record(")
-    expression.append(param(id.table.name).expression)
+    expression.append(Expression.binding(.Str(id.table.clone())))
     expression.push_sql(", ")
-    expression.append(Expression.binding(id.key_json))
+    expression.append(Expression.binding(key_val))
     expression.push_sql(")")
     expression
 }
@@ -293,10 +368,11 @@ pub fn RecordId.value(id: RecordId) -> Expr<RecordId> {
 /// A SELECT or mutation target.
 pub struct Target {
     priv expression: Expression,
+    priv table_wide: bool = false,
 }
 
 pub fn Table.target(table: Table) -> Target {
-    Target { expression: Expression.syntax(table.syntax) }
+    Target { expression: Expression.syntax(table.syntax), table_wide: true }
 }
 
 pub fn RecordId.target(id: RecordId) -> Target {
@@ -653,6 +729,7 @@ pub enum AssignmentOp {
 }
 
 pub struct Assignment {
+    priv path: str,
     priv expression: Expression,
 }
 
@@ -665,7 +742,7 @@ pub fn assign<T>(name: str, op: AssignmentOp, value: Expr<T>) -> Assignment fail
         .Extend => " +?= ",
     })
     expression.append(value.expression)
-    Assignment { expression }
+    Assignment { path: name.clone(), expression }
 }
 
 pub fn set_field<T: std.Json>(name: str, value: T) -> Assignment fails { QueryError } {
@@ -688,12 +765,27 @@ priv enum WriteKind {
     Relate
 }
 
+priv struct UnsetField {
+    path: str,
+    syntax: str,
+}
+
 priv enum WriteData {
     Content { value: Expression }
     Merge { value: Expression }
     Patch { value: Expression }
-    Set { values: Vec<Assignment> }
-    Unset { fields: Vec<str> }
+    Replace { value: Expression }
+    SetUnset { sets: Vec<Assignment>, unsets: Vec<UnsetField> }
+}
+
+priv fn write_data_mode(data: WriteData) -> u8 {
+    match data {
+        .Content(_) => 0,
+        .Merge(_) => 1,
+        .Patch(_) => 2,
+        .Replace(_) => 3,
+        .SetUnset { .. } => 4,
+    }
 }
 
 /// A CREATE, UPDATE, UPSERT, DELETE, or RELATE builder.
@@ -702,6 +794,9 @@ pub struct Write {
     priv target: Target,
     priv single: bool = false,
     priv or_update: bool = false,
+    priv allow_bulk_write: bool = false,
+    priv mode_conflict: bool = false,
+    priv invalid_data: bool = false,
     priv predicate: Option<Expr<bool>> = .None,
     priv data: Option<WriteData> = .None,
     priv output: Option<QueryReturn> = .None,
@@ -733,29 +828,87 @@ pub fn relate(from: RecordId, via: Table, to: RecordId) -> Write {
     Write { kind: .Relate, target: Target { expression } }
 }
 
+priv fn Write.with_single_data(q: Write, move next: WriteData) -> Write {
+    let conflict = q.mode_conflict || (if q.data is .Some(existing) {
+        write_data_mode(existing) != write_data_mode(next)
+    } else {
+        false
+    })
+    Write { data: .Some(move next), mode_conflict: conflict, ..q.clone() }
+}
+
 pub fn Write.content<T: std.Json>(q: Write, value: T) -> Write {
-    Write { data: .Some(.Content(param(value).erase())), ..q.clone() }
+    q.with_single_data(move WriteData.Content { value: param(value).erase() })
 }
 
 pub fn Write.content_expr<T>(q: Write, value: Expr<T>) -> Write {
-    Write { data: .Some(.Content(value.erase())), ..q.clone() }
+    q.with_single_data(move WriteData.Content { value: value.erase() })
 }
 
 pub fn Write.merge<T: std.Json>(q: Write, value: T) -> Write {
-    Write { data: .Some(.Merge(param(value).erase())), ..q.clone() }
+    q.with_single_data(move WriteData.Merge { value: param(value).erase() })
 }
 
 pub fn Write.patch<T: std.Json>(q: Write, patches: Vec<T>) -> Write {
-    Write { data: .Some(.Patch(param(patches).erase())), ..q.clone() }
+    q.with_single_data(move WriteData.Patch { value: param(patches).erase() })
+}
+
+pub fn Write.replace<T: std.Json>(q: Write, value: T) -> Write {
+    q.with_single_data(move WriteData.Replace { value: param(value).erase() })
 }
 
 pub fn Write.set(q: Write, assignments: Vec<Assignment>) -> Write {
-    Write { data: .Some(.Set(assignments.clone())), ..q.clone() }
+    let empty = assignments.is_empty()
+    let conflict = q.mode_conflict
+    let sets: Vec<Assignment> = []
+    let unsets: Vec<UnsetField> = []
+    if q.data is .Some(existing) {
+        match existing {
+            .SetUnset { sets: prev_sets, unsets: prev_unsets } => {
+                sets = prev_sets.clone()
+                unsets = prev_unsets.clone()
+            }
+            _ => { conflict = true }
+        }
+    }
+    for item in assignments {
+        sets.push(item.clone())
+    }
+    Write {
+        data: .Some(.SetUnset { sets, unsets }),
+        mode_conflict: conflict,
+        invalid_data: q.invalid_data || empty,
+        ..q.clone()
+    }
 }
 
 pub fn Write.unset(q: Write, fields: Vec<str>) -> Write fails { QueryError } {
     if fields.is_empty() { fail .InvalidClause }
-    Write { data: .Some(.Unset(query_paths(fields)?)), ..q.clone() }
+    let parsed: Vec<UnsetField> = []
+    for path in fields {
+        let syntax = query_path(path)?
+        parsed.push(UnsetField { path: path.clone(), syntax })
+    }
+    let conflict = q.mode_conflict
+    let sets: Vec<Assignment> = []
+    let unsets: Vec<UnsetField> = []
+    if q.data is .Some(existing) {
+        match existing {
+            .SetUnset { sets: prev_sets, unsets: prev_unsets } => {
+                sets = prev_sets.clone()
+                unsets = prev_unsets.clone()
+            }
+            _ => { conflict = true }
+        }
+    }
+    for item in parsed {
+        unsets.push(item.clone())
+    }
+    Write {
+        data: .Some(.SetUnset { sets, unsets }),
+        mode_conflict: conflict,
+        ..q.clone()
+    }
 }
 
 pub fn Write.where(q: Write, predicate: Expr<bool>) -> Write {
@@ -786,7 +939,64 @@ pub fn Write.or_update(q: Write) -> Write {
     Write { or_update: true, ..q.clone() }
 }
 
-priv fn query_push_data(mut expression: Expression, data: WriteData) fails { QueryError } {
+pub fn Write.allow_bulk(q: Write) -> Write {
+    Write { allow_bulk_write: true, ..q.clone() }
+}
+
+priv fn is_ancestor_path(parent: str, child: str) -> bool {
+    if child.len() <= parent.len() { return false }
+    child.starts_with(parent) && child.byte(parent.len()) == '.'
+}
+
+priv fn validate_set_unset(kind: WriteKind, sets: Vec<Assignment>, unsets: Vec<UnsetField>) fails { QueryError } {
+    if sets.is_empty() && unsets.is_empty() { fail .InvalidClause }
+    let updating = kind is .Update | .Upsert
+    if !updating && !unsets.is_empty() { fail .InvalidClause }
+
+    for i in 0..sets.len() {
+        for j in (i + 1)..sets.len() {
+            if sets[i].path == sets[j].path { fail .InvalidClause }
+        }
+    }
+    for i in 0..unsets.len() {
+        for j in (i + 1)..unsets.len() {
+            if unsets[i].path == unsets[j].path { fail .InvalidClause }
+        }
+    }
+    for s in sets {
+        for u in unsets {
+            if s.path == u.path { fail .InvalidClause }
+        }
+    }
+
+    if kind is .Create | .Relate {
+        for i in 0..sets.len() {
+            let s = sets[i]
+            if (try s.path.find(".")) is .Ok(dot) {
+                let root = s.path[0..dot]
+                let has_prior_root = for j in 0..i {
+                    if sets[j].path == root { break true }
+                } else { false }
+                if !has_prior_root { fail .InvalidClause }
+            }
+        }
+    }
+
+    if updating {
+        let all_paths: Vec<str> = []
+        for s in sets { all_paths.push(s.path.clone()) }
+        for u in unsets { all_paths.push(u.path.clone()) }
+        for i in 0..all_paths.len() {
+            for j in (i + 1)..all_paths.len() {
+                if is_ancestor_path(all_paths[i], all_paths[j]) || is_ancestor_path(all_paths[j], all_paths[i]) {
+                    fail .InvalidClause
+                }
+            }
+        }
+    }
+}
+
+priv fn query_push_data(mut expression: Expression, kind: WriteKind, data: WriteData) fails { QueryError } {
     match data {
         .Content(value) => {
             expression.push_sql(" CONTENT ")
@@ -800,12 +1010,26 @@ priv fn query_push_data(mut expression: Expression, data: WriteData) fails { Que
             expression.push_sql(" PATCH ")
             expression.append(value)
         }
-        .Set(values) => {
-            if values.is_empty() { fail .InvalidClause }
-            expression.push_sql(" SET ")
-            query_push_assignments(mut expression, values)
+        .Replace(value) => {
+            expression.push_sql(" REPLACE ")
+            expression.append(value)
         }
-        .Unset(fields) => query_push_strings(mut expression, " UNSET ", fields),
+        .SetUnset { sets, unsets } => {
+            validate_set_unset(kind, sets, unsets)?
+            if !sets.is_empty() {
+                expression.push_sql(" SET ")
+                query_push_assignments(mut expression, sets)
+                for item in unsets {
+                    expression.push_sql(", ${item.syntax} = NONE")
+                }
+            } else {
+                expression.push_sql(" UNSET ")
+                for i in 0..unsets.len() {
+                    if i > 0 { expression.push_sql(", ") }
+                    expression.push_sql(unsets[i].syntax)
+                }
+            }
+        }
     }
 }
 
@@ -816,10 +1040,13 @@ pub fn Write.build(q: Write) -> Statement fails { QueryError } {
 pub fn Write.build_named(q: Write, prefix: str) -> Statement fails { QueryError } {
     let updating = q.kind is .Update | .Upsert
     if updating && q.data.is_none() { fail .MissingWriteData }
+    if q.mode_conflict || q.invalid_data { fail .InvalidClause }
     if q.kind is .Delete && q.data.is_some() { fail .InvalidClause }
-    if !updating && q.data is .Some(.Merge(_) | .Patch(_) | .Unset(_)) { fail .InvalidClause }
     if q.kind is .Create | .Relate && q.predicate.is_some() { fail .InvalidClause }
     if !(q.kind is .Relate) && q.or_update { fail .InvalidClause }
+    if q.kind is .Update | .Upsert | .Delete && q.target.table_wide && q.predicate.is_none() && !q.allow_bulk_write {
+        fail .UnguardedBulkWrite
+    }
 
     let expression = Expression.syntax(match q.kind {
         .Create => "CREATE ",
@@ -831,7 +1058,7 @@ pub fn Write.build_named(q: Write, prefix: str) -> Statement fails { QueryError 
     if q.single { expression.push_sql("ONLY ") }
     if q.or_update { expression.push_sql("OR UPDATE ") }
     expression.append(q.target.expression)
-    if q.data is .Some(data) { query_push_data(mut expression, data)? }
+    if q.data is .Some(data) { query_push_data(mut expression, q.kind, data)? }
     query_push_where(mut expression, q.predicate)
     query_push_return(mut expression, q.output)
     query_push_timeout(mut expression, q.timeout)
@@ -845,6 +1072,7 @@ pub struct Insert {
     priv ignore: bool = false,
     priv relation: bool = false,
     priv duplicate: Vec<Assignment> = [],
+    priv invalid_duplicate: bool = false,
     priv output: Option<QueryReturn> = .None,
     priv timeout: Option<u64> = .None,
 }
@@ -866,6 +1094,9 @@ pub fn Insert.relation(q: Insert) -> Insert {
 }
 
 pub fn Insert.on_duplicate(q: Insert, assignments: Vec<Assignment>) -> Insert {
+    if assignments.is_empty() {
+        return Insert { invalid_duplicate: true, ..q.clone() }
+    }
     Insert { duplicate: assignments.clone(), ..q.clone() }
 }
 
@@ -887,6 +1118,7 @@ pub fn Insert.build(q: Insert) -> Statement fails { QueryError } {
 }
 
 pub fn Insert.build_named(q: Insert, prefix: str) -> Statement fails { QueryError } {
+    if q.invalid_duplicate { fail .InvalidClause }
     if q.ignore && !q.duplicate.is_empty() { fail .InvalidClause }
     let expression = Expression.syntax("INSERT ")
     if q.relation { expression.push_sql("RELATION ") }
@@ -1003,23 +1235,15 @@ pub fn Expr.multiply<T: std.Json>(expr: Expr<T>, by: T) -> Expr<T> {
     query_binary(expr.expression, "*", param(by).expression)
 }
 
-/// Type tags for SurrealQL values that need conversion at the wire boundary.
-@derive(Copy)
-
-pub struct DateTime {}
-@derive(Copy)
-
-pub struct Point {}
-
-pub fn datetime(iso8601: str) -> Expr<DateTime> {
+pub fn datetime(iso8601: str) -> Expr<Datetime> {
     query_call("type::datetime", [param(iso8601).erase()])
 }
 
-pub fn datetime_now() -> Expr<DateTime> {
+pub fn datetime_now() -> Expr<Datetime> {
     query_call("time::now", [])
 }
 
-pub fn year(expr: Expr<DateTime>) -> Expr<i64> {
+pub fn year(expr: Expr<Datetime>) -> Expr<i64> {
     query_call("time::year", [expr.erase()])
 }
 

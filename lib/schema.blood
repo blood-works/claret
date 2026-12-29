@@ -27,6 +27,20 @@ pub struct SchemaEntity {
     remove: str,
 }
 
+/// Safe for display, stdout, JSON export, and human review.
+/// Intentionally NOT accepted by executable rollout or client APIs.
+@derive(std.Json, Eq)
+pub struct ReviewEntity {
+    key: str,
+    define: str,
+    remove: str,
+}
+
+@derive(std.Json, Eq)
+pub struct ReviewSnapshot {
+    entities: Vec<ReviewEntity> = [],
+}
+
 @derive(std.Json, Eq)
 pub struct SchemaDiagnostic {
     code: str,
@@ -83,14 +97,27 @@ priv fn schema_upper(input: str) -> str {
     bytes.to_str() ?? input.clone()
 }
 
+priv fn schema_utf8_step(src: str, at: u64) -> u64 {
+    if at >= src.len() { return 0 }
+    let b = src.byte(at)
+    let step: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+    if at + step <= src.len() { step } else { src.len() - at }
+}
+
 priv fn schema_quoted_end(src: str, from: u64, delim: str, close: str) -> u64 fails { SchemaError } {
     let i = from + delim.len()
     while i < src.len() {
         if std.text.matches_at(src, i, close) {
             return i + close.len()
         }
-        if src.byte(i) == 92 { i += 1 }
-        i += 1
+        if src.byte(i) == 92 {
+            if i + 1 >= src.len() {
+                fail .Syntax { offset: from, message: "unterminated quoted token" }
+            }
+            i += 1 + schema_utf8_step(src, i + 1)
+        } else {
+            i += schema_utf8_step(src, i)
+        }
     }
     fail .Syntax { offset: from, message: "unterminated quoted token" }
 }
@@ -115,7 +142,7 @@ priv fn schema_lex(src: str) -> Vec<SchemaToken> fails { SchemaError } {
             continue
         }
         if std.text.matches_at(src, i, "--") || std.text.matches_at(src, i, "//") || first == 35 {
-            while i < src.len() && src.byte(i) != 10 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 {
                 i += 1
             }
             continue
@@ -416,6 +443,8 @@ pub fn schema_render(schema: Schema) -> str {
 }
 
 pub fn schema_snapshot(sql: str) -> Vec<SchemaEntity> fails { SchemaError } {
+    let tokens = schema_lex(sql)?
+    schema_reject_redacted_tokens(tokens)?
     let schema = schema_parse(sql)?
     let entities: Vec<SchemaEntity> = []
     for definition in schema.definitions {
@@ -437,11 +466,278 @@ pub fn schema_snapshot(sql: str) -> Vec<SchemaEntity> fails { SchemaError } {
     entities
 }
 
-pub fn schema_create(entity: SchemaEntity) -> str fails { SchemaError } {
-    let tokens = schema_lex(entity.define)?
+priv fn schema_create_define(define: str) -> str fails { SchemaError } {
+    let tokens = schema_lex(define)?
+    schema_reject_redacted_tokens(tokens)?
     if !schema_kw(tokens, 0, "DEFINE") || !schema_kw(tokens, 2, "OVERWRITE") || tokens.len() < 4 {
         fail .Syntax { offset: 0, message: "invalid snapshot definition" }
     }
     let kind = tokens[1].text
-    "DEFINE $kind ${entity.define[tokens[3].start..entity.define.len()]}"
+    "DEFINE $kind ${define[tokens[3].start..define.len()]}"
+}
+
+pub fn schema_create(entity: SchemaEntity) -> str fails { SchemaError } {
+    schema_create_define(entity.define)?
+}
+
+priv fn schema_review_has_non_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 128 { return true }
+    }
+    false
+}
+
+priv fn schema_review_hash_prefix(src: str, at: u64, to: u64) -> bool {
+    let next = at + 1
+    if next >= to { return false }
+    let byte = src.byte(next)
+    byte == 35 || byte == 34 || byte == 39 || byte == 96 || std.text.matches_at(src, next, "⟨")
+}
+
+priv fn schema_review_gap(src: str, from: u64, to: u64, attach_prev: bool, in_statement: bool) fails { SchemaError } {
+    let i = from
+    while i < to {
+        let first = src.byte(i)
+        if first == 32 || first == 9 || first == 10 {
+            i += 1
+            continue
+        }
+        if first == 13 {
+            if i + 1 < to && src.byte(i + 1) == 10 {
+                i += 2
+                continue
+            }
+            fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+        }
+        if in_statement {
+            fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+        }
+        if std.text.matches_at(src, i, "--") || std.text.matches_at(src, i, "//") || first == 35 {
+            if first == 35 && (attach_prev && i == from || schema_review_hash_prefix(src, i, to)) {
+                fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+            }
+            let k = if first == 35 { i + 1 } else { i + 2 }
+            while k < to && src.byte(k) != 10 {
+                let byte = src.byte(k)
+                if byte == 13 {
+                    if k + 1 >= to || src.byte(k + 1) != 10 {
+                        fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+                    }
+                } else if byte == 11 || byte == 12 || byte < 32 && byte != 9 || byte == 127 {
+                    fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+                } else if byte == 194 && k + 1 < to && src.byte(k + 1) == 133 {
+                    fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+                } else if byte == 226 && k + 2 < to && src.byte(k + 1) == 128 && (src.byte(k + 2) == 168 || src.byte(k + 2) == 169) {
+                    fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+                }
+                k += 1
+            }
+            i = k
+            continue
+        }
+        if std.text.matches_at(src, i, "/*") {
+            let end = std.text.find_from(src, "*/", i + 2) catch {
+                NotFound { .. } => fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" },
+            }
+            if end + 2 > to {
+                fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+            }
+            let nested = std.text.find_from(src, "/*", i + 2) catch {
+                NotFound { .. } => end,
+            }
+            if nested < end {
+                fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+            }
+            for k in i + 2..end {
+                let byte = src.byte(k)
+                if byte == 13 {
+                    if k + 1 >= end || src.byte(k + 1) != 10 {
+                        fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+                    }
+                } else if byte < 32 && byte != 9 && byte != 10 || byte == 127 {
+                    fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+                }
+            }
+            i = end + 2
+            continue
+        }
+        fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+    }
+}
+
+priv fn schema_review_keyword(token: SchemaToken) -> str {
+    if token.kind == .Word {
+        return schema_upper(token.text)
+    }
+    if token.kind == .Quoted && (token.text.starts_with("`") || token.text.starts_with("⟨")) {
+        return schema_upper(schema_unquote_name(token.text))
+    }
+    ""
+}
+
+priv fn schema_review_sensitive_at(tokens: Vec<SchemaToken>, at: u64) -> bool {
+    let head = schema_review_keyword(tokens[at])
+    if head != "DEFINE" && head != "ALTER" { return false }
+    let i = at + 1
+    while i < tokens.len() {
+        let word = schema_review_keyword(tokens[i])
+        if word == "OVERWRITE" {
+            i += 1
+        } else if word == "IF" && i + 2 < tokens.len() &&
+            schema_review_keyword(tokens[i + 1]) == "NOT" &&
+            schema_review_keyword(tokens[i + 2]) == "EXISTS" {
+            i += 3
+        } else if word == "IF" && i + 1 < tokens.len() &&
+            schema_review_keyword(tokens[i + 1]) == "EXISTS" {
+            i += 2
+        } else {
+            break
+        }
+    }
+    if i >= tokens.len() { return false }
+    let kind = schema_review_keyword(tokens[i])
+    kind == "ACCESS" || kind == "USER"
+}
+
+priv fn schema_unquote_string_literal(token: str) -> Option<str> {
+    if token.len() < 2 { return .None }
+    let first = token.byte(0)
+    if first != 39 && first != 34 { return .None }
+    let end = token.len() - 1
+    if token.byte(end) != first { return .None }
+    let out = std.bytes.Bytes.with_capacity(end - 1)
+    let i: u64 = 1
+    while i < end {
+        let b = token.byte(i)
+        if b == 92 {
+            if i + 1 >= end { return .None }
+            let next = token.byte(i + 1)
+            let decoded: u8 = match next {
+                92 => 92,
+                39 => 39,
+                34 => 34,
+                110 => 10,
+                114 => 13,
+                116 => 9,
+                48 => 0,
+                _ => return .None,
+            }
+            out.push_byte(decoded)
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    match try out.to_str() {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn schema_review_validate_quoted(token: str) fails { SchemaError } {
+    if token.starts_with("/") {
+        fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+    }
+    if token.starts_with("`") || token.starts_with("⟨") {
+        if token.contains("\\") {
+            fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+        }
+        return
+    }
+    if token.starts_with("'") || token.starts_with("\"") {
+        let .Some(unquoted) = schema_unquote_string_literal(token) else {
+            fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+        }
+        if schema_upper(unquoted) == "[REDACTED]" {
+            fail .Unsupported { message: "redacted markers are not allowed in review mode" }
+        }
+        return
+    }
+    fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+}
+
+priv fn schema_review_redacted_at(tokens: Vec<SchemaToken>, at: u64) -> bool {
+    if at + 2 >= tokens.len() { return false }
+    tokens[at].kind == .Symbol && tokens[at].text == "<" &&
+        schema_review_keyword(tokens[at + 1]) == "REDACTED" &&
+        tokens[at + 2].kind == .Symbol && tokens[at + 2].text == ">"
+}
+
+priv fn schema_reject_redacted_tokens(tokens: Vec<SchemaToken>) fails { SchemaError } {
+    for i in 0..tokens.len() {
+        if schema_review_redacted_at(tokens, i) {
+            fail .Unsupported { message: "redacted markers are not allowed in schema definitions" }
+        }
+        let token = tokens[i]
+        if token.kind == .Quoted && (token.text.starts_with("'") || token.text.starts_with("\"")) {
+            let unquoted = schema_unquote_string_literal(token.text) ?? schema_unquote_name(token.text)
+            if schema_upper(unquoted) == "[REDACTED]" {
+                fail .Unsupported { message: "redacted markers are not allowed in schema definitions" }
+            }
+        }
+    }
+}
+
+priv fn schema_guard_review_sql(sql: str) fails { SchemaError } {
+    let tokens = schema_lex(sql) catch {
+        _ => fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" },
+    }
+    let stack: Vec<str> = []
+    let prev_end: u64 = 0
+    let prev_attach = false
+    let in_statement = false
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        schema_review_gap(sql, prev_end, token.start, prev_attach, in_statement)?
+        if token.kind == .Word {
+            if schema_review_has_non_ascii(token.text) {
+                fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+            }
+        } else if token.kind == .Quoted {
+            schema_review_validate_quoted(token.text)?
+        } else if token.text == "/" || token.text == "\\" {
+            fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+        }
+        if i > 0 && prev_end == token.start {
+            let prev = tokens[i - 1]
+            let adjacent_quote = prev.kind == .Word && token.kind == .Quoted ||
+                prev.kind == .Quoted && (token.kind == .Quoted || token.kind == .Word)
+            if adjacent_quote {
+                fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+            }
+        }
+        schema_balanced(mut stack, token) catch {
+            _ => fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" },
+        }
+        if schema_review_redacted_at(tokens, i) {
+            fail .Unsupported { message: "redacted markers are not allowed in review mode" }
+        }
+        if schema_review_sensitive_at(tokens, i) {
+            fail .Unsupported { message: "sensitive ACCESS or USER statements are not supported in review mode" }
+        }
+        prev_end = token.end
+        prev_attach = token.kind == .Word || token.kind == .Quoted
+        in_statement = !(token.kind == .Symbol && token.text == ";" && stack.is_empty())
+    }
+    schema_review_gap(sql, prev_end, sql.len(), prev_attach, in_statement)?
+    if !stack.is_empty() {
+        fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
+    }
+}
+
+pub fn schema_review_snapshot(sql: str) -> ReviewSnapshot fails { SchemaError } {
+    schema_guard_review_sql(sql)?
+    let raw = schema_snapshot(sql) catch {
+        _ => fail .Unsupported { message: "schema snapshot could not be prepared for review" },
+    }
+    let entities: Vec<ReviewEntity> = []
+    for entity in raw {
+        entities.push(ReviewEntity {
+            key: entity.key.clone(),
+            define: entity.define.clone(),
+            remove: entity.remove.clone(),
+        })
+    }
+    ReviewSnapshot { entities }
 }

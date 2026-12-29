@@ -1,40 +1,2479 @@
 namespace claret_cli
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 priv struct DemoRow {
     name: str,
     score: i64,
 }
 
-test "native WebSocket ORM round trip on disposable loopback database" {
-    provide { std.sys.Host } {
-        if std.sys.Env.var("CLARET_INTEGRATION") != .Some("1") {
-            std.r#test.skip("requires an explicit disposable SurrealDB fixture")
-            return
+@derive(Copy, std.Json, Eq)
+priv struct IncompatibleRow {
+    required_count: i64,
+    active_flag: bool,
+}
+
+@derive(Copy, std.Json, Eq)
+priv struct CounterRow {
+    count: i64,
+}
+
+@derive(Copy, std.Json, Eq)
+priv struct MarkerHitsRow {
+    hits: i64,
+}
+
+@derive(std.Json, Eq)
+priv struct PatchStrOp {
+    op: str,
+    path: str,
+    value: str,
+}
+
+@derive(std.Json, Eq)
+priv struct InvRow {
+    sku: str,
+    qty: i64,
+    label: str,
+}
+
+@derive(std.Json, Eq)
+priv struct DiffPatchOp {
+    op: str,
+    path: str,
+    value: i64,
+}
+
+@derive(std.Json, Eq)
+priv struct PersonNameRow {
+    name: str,
+}
+
+@derive(std.Json, Eq)
+priv struct OutgoingGraphRow {
+    friends: Vec<str>,
+    since_list: Vec<i64>,
+}
+
+@derive(std.Json, Eq)
+priv struct IncomingGraphRow {
+    known_by: Vec<str>,
+    weights: Vec<i64>,
+}
+
+@derive(std.Json, Eq)
+priv struct TwoHopRow {
+    two_hop: Vec<str>,
+}
+
+@derive(Copy, Eq)
+priv enum ReconcileStatus {
+    AlreadyPresent
+    Applied
+    ObservedAbsent
+}
+
+priv fn value_obj_field(v: claret.Value, key: str) -> Option<claret.Value> {
+    if v is .Object(pairs) {
+        for pair in pairs {
+            if pair.0 == key {
+                return .Some(pair.1.clone())
+            }
         }
-        let port = std.num.parse_u64(env("SURREALDB_PORT")?)?
-        assert port > 0 && port <= 65535
-        let db = env("SURREALDB_NAME")?
-        assert db.starts_with("dev_claret_smoke_")
-        let s = claret.connect_local(.{
-            port: port.to_u16(), ns: env("SURREALDB_NAMESPACE")?, db,
-            user: env("SURREALDB_USER")?, password: env("SURREALDB_PASSWORD")?,
-        })?
-        defer s.close()
-        let name = "Zoë'; DELETE person; -- $$q0"
-        let person = DemoRow { name: name.clone(), score: 7 }
-        let target = claret.record("person", "ada")?
-        let _ = s.execute(claret.create(target).content(person).build()?)?
-        let query = claret.select("person")?
-            .where(claret.field<str>("name")?.eq(name))
+    }
+    .None
+}
+
+priv fn count_table_rows(mut s: claret.Session, table: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError, claret.QueryError } {
+    let st = claret.select(table)?.build()?
+    let out = s.execute(st)?
+    if out.len() != 1 {
+        fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    }
+    match out[0] {
+        .Array(rows) => rows.len(),
+        _ => fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+    }
+}
+
+priv fn fetch_counter(mut s: claret.Session, key: str) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError, claret.QueryError } {
+    let st = claret.select_from(claret.record("counter", key)?)
+        .only()
+        .project([claret.field<i64>("count")?.erase()])
+        .build()?
+    let row = s.fetch<CounterRow>(st)?
+    row.count
+}
+
+priv fn fetch_marker_hits(mut s: claret.Session, key: str) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError, claret.QueryError } {
+    let st = claret.select_from(claret.record("marker", key)?)
+        .only()
+        .project([claret.field<i64>("hits")?.erase()])
+        .build()?
+    let row = s.fetch<MarkerHitsRow>(st)?
+    row.hits
+}
+
+priv fn marker_exists(mut s: claret.Session, marker_key: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError, claret.QueryError } {
+    let st = claret.select_from(claret.record("op_marker", marker_key)?).build()?
+    let out = s.execute(st)?
+    if out.len() != 1 {
+        fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    }
+    match out[0] {
+        .Array(rows) => !rows.is_empty(),
+        _ => fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+    }
+}
+
+priv fn reconcile_observe(
+    mut obs: claret.Session,
+    marker_key: str,
+) -> (ReconcileStatus, i64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError, claret.QueryError } {
+    let present = marker_exists(mut obs, marker_key)?
+    let total_markers = count_table_rows(mut obs, "op_marker")?
+    let count = fetch_counter(mut obs, "one")?
+    let status: ReconcileStatus = if present { .AlreadyPresent } else { .ObservedAbsent }
+    (status, count, total_markers)
+}
+
+priv fn reconcile_apply_idempotent(
+    mut obs: claret.Session,
+    marker_key: str,
+) -> ReconcileStatus
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError, claret.QueryError } {
+    let check_st = claret.select_from(claret.record("op_marker", marker_key)?).build()?
+    let inc_st = claret.update(claret.record("counter", "one")?)
+        .set([claret.assign("count", .Add, claret.param<i64>(1))?])
+        .build()?
+    let mark_st = claret.create(claret.record("op_marker", marker_key)?)
+        .set([claret.set_field("op", marker_key)?])
+        .build()?
+    obs.transaction(claret.RequestOptions {}) { mut s, sc =>
+        try {
+            let check_out = s.scope_execute(sc, check_st)?
+            let exists = if check_out.len() == 1 {
+                match check_out[0] {
+                    .Array(rows) => !rows.is_empty(),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+            if exists {
+                ReconcileStatus.AlreadyPresent
+            } else {
+                let _ = s.scope_execute(sc, inc_st)?
+                let _ = s.scope_execute(sc, mark_st)?
+                ReconcileStatus.Applied
+            }
+        }
+    }?
+}
+
+priv fn poll_uncommitted_cleanup(
+    mut obs: claret.Session,
+    timeout_ms: u64,
+) -> (i64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError, claret.QueryError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let probe_st = claret.update(claret.record("counter", "one")?)
+        .set([claret.assign("count", .Add, claret.param<i64>(0))?])
+        .where(claret.field<i64>("count")?.eq(0))
+        .build()?
+    loop {
+        let total_markers = count_table_rows(mut obs, "op_marker")?
+        let count = fetch_counter(mut obs, "one")?
+        if total_markers == 0 && count == 0 {
+            let probe_res: Result<(), claret.DbError> = try obs.transaction(claret.RequestOptions {}) { mut s, sc =>
+                try {
+                    let _ = s.scope_execute(sc, probe_st)?
+                    ()
+                }
+            }
+            match probe_res {
+                .Ok(()) => {
+                    let final_markers = count_table_rows(mut obs, "op_marker")?
+                    let final_count = fetch_counter(mut obs, "one")?
+                    return (final_count, final_markers)
+                },
+                .Err(e) if e.kind != .Conflict => fail e,
+                .Err(_) => (),
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail claret.DbError { kind: .Timeout, phase: .Query, write_state: .None }
+        }
+        std.tasks.sleep(std.time.millis(25)) catch {
+            std.tasks.Cancelled { .. } => fail claret.DbError { kind: .Cancelled, phase: .Query, write_state: .None },
+        }
+    }
+}
+
+priv fn assert_connect_fails(
+    move cfg: claret.LocalConfig,
+    expected: claret.DbError,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.r#test.Asserts } {
+    match try claret.connect_local(move cfg) {
+        .Ok(s) => {
+            claret.Session.close(move s)
+            assert false
+        },
+        .Err(e) => assert e == expected,
+    }
+}
+
+// ============================================================================
+// Step 1: Task 2 live tests (C01, C04-C05, Q01, egress denial)
+// ============================================================================
+
+test "C01 C04 connection guards, bad auth denial, and egress denial" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("c01_c04")? else { return }
+        defer live_fixture_close(move f)
+
+        // C01: Invalid LocalConfig fails at Phase.Open before any network call
+        let expected_open_invalid = claret.DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+        assert_connect_fails(.{
+            port: 0, ns: f.ns.clone(), db: f.db.clone(), user: f.user.clone(), password: f.password.clone(),
+        }, expected_open_invalid)
+        assert_connect_fails(.{
+            port: f.port, ns: "", db: f.db.clone(), user: f.user.clone(), password: f.password.clone(),
+        }, expected_open_invalid)
+        assert_connect_fails(.{
+            port: f.port, ns: f.ns.clone(), db: "", user: f.user.clone(), password: f.password.clone(),
+        }, expected_open_invalid)
+        assert_connect_fails(.{
+            port: f.port, ns: f.ns.clone(), db: f.db.clone(), user: "", password: f.password.clone(),
+        }, expected_open_invalid)
+        assert_connect_fails(.{
+            port: f.port, ns: f.ns.clone(), db: f.db.clone(), user: f.user.clone(), password: "",
+        }, expected_open_invalid)
+
+        // C01 / C04: Wrong password fails Denied at Phase.Open and cleans up channel cleanly
+        assert_connect_fails(.{
+            port: f.port,
+            ns: f.ns.clone(),
+            db: f.db.clone(),
+            user: f.user.clone(),
+            password: "wrong_password_for_claret_c01_check",
+        }, claret.DbError { kind: .Denied, phase: .Open, write_state: .None })
+
+        // C04: Owned session opens, executes, and closes once cleanly
+        let owned = live_fixture_fresh_observer(f)?
+        let ping = try owned.execute(claret.evaluate(claret.param<i64>(1)))
+        claret.Session.close(move owned)
+        assert ping == .Ok([claret.Value.Int(1)])
+
+        // Egress denial under --deny-net fails ErrorKind.Denied while keeping session healthy
+        let egress_st = claret.evaluate(claret.call<str>("http::get", [claret.param("https://example.com").erase()])?)
+        assert egress_st.writes
+        let egress_res = try f.actor.execute(egress_st)
+        assert egress_res == .Err(claret.DbError {
+            kind: .Denied,
+            phase: .Query,
+            write_state: .None,
+            statement_index: .Some(0),
+        })
+        assert !f.actor.is_broken()
+        assert f.actor.execute(claret.evaluate(claret.param<i64>(42)))? == [claret.Value.Int(42)]
+    }
+}
+
+test "C05 Q01 hostile strings, base query reuse, lossless values, and second tenant isolation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("c05_q01")? else { return }
+        defer live_fixture_close(move f)
+
+        // Pre-populate a second isolated tenant database
+        let tenant = live_fixture_open_tenant(f, "c05_tenant")?
+        defer claret.Session.close(move tenant)
+        let tenant_row = DemoRow { name: "Tenant Ada", score: 99 }
+        let _ = tenant.execute(claret.create(claret.record("person", "tenant_ada")?).content(tenant_row).build()?)?
+
+        // Hostile strings containing quotes, Unicode, SQL comments, and literal $ tokens
+        let hostile1 = "Zoë'; DELETE person; -- $$q0"
+        let hostile2 = "O'Reilly \"λ\" $$q1; DROP TABLE person; --"
+        assert !hostile1.contains("$$$$q0")
+        assert hostile1.contains("$$q0")
+
+        let row1 = DemoRow { name: hostile1.clone(), score: 7 }
+        let row2 = DemoRow { name: hostile2.clone(), score: 11 }
+        let _ = f.actor.execute(claret.create(claret.record("person", "ada")?).content(row1.clone()).build()?)?
+        let _ = f.actor.execute(claret.create(claret.record("person", "bob")?).content(row2.clone()).build()?)?
+
+        // Reuse one immutable base Select twice with different quoted Unicode & $ bindings
+        let name_field = claret.field<str>("name")?
+        let score_field = claret.field<i64>("score")?
+        let base = claret.select("person")?
+            .project([name_field.erase(), score_field.erase()])
+        let q1 = base.where(name_field.eq(hostile1.clone())).build()?
+        let q2 = base.where(name_field.eq(hostile2.clone())).build()?
+        let q_all = base.order_by(score_field, .Asc).build()?
+        assert !q1.writes && !q2.writes && !q_all.writes
+
+        assert f.actor.fetch<Vec<DemoRow>>(q1.clone())? == [row1.clone()]
+        assert f.observer.fetch<Vec<DemoRow>>(q1)? == [row1.clone()]
+        assert f.actor.fetch<Vec<DemoRow>>(q2.clone())? == [row2.clone()]
+        assert f.observer.fetch<Vec<DemoRow>>(q2)? == [row2.clone()]
+        assert f.observer.fetch<Vec<DemoRow>>(q_all.clone())? == [row1, row2]
+
+        // Lossless claret.Value round-trips: NONE, NULL, RecordId, Decimal("123.4500"), Bytes, Uuid, Datetime, Duration
+        let rid_val = claret.Value.RecordId(claret.RecordId.new("person", .Str("ada"))?)
+        let dec_val = claret.Value.Decimal(claret.BigDecimal.parse("123.4500")?.to_decimal()?)
+        let bytes_val = claret.Value.Bytes([0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff])
+        let uuid_val = claret.Value.Uuid([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+            0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+        ])
+        let dt_val = claret.Value.Datetime { seconds: 1_700_000_000, nanos: 123_456_789 }
+        let dur_val = claret.Value.Duration { seconds: 60, nanos: 500_000_000 }
+
+        assert f.actor.execute(claret.evaluate(claret.param_value<i64>(.None)))? == [claret.Value.None]
+        assert f.actor.execute(claret.evaluate(claret.param_value<i64>(.Null)))? == [claret.Value.Null]
+        assert claret.Value.None != claret.Value.Null
+        assert f.actor.execute(claret.evaluate(claret.param_value<i64>(rid_val.clone())))? == [rid_val.clone()]
+        assert f.actor.execute(claret.evaluate(claret.param_value<i64>(dec_val.clone())))? == [dec_val.clone()]
+        assert f.actor.execute(claret.evaluate(claret.param_value<i64>(bytes_val.clone())))? == [bytes_val.clone()]
+        assert f.actor.execute(claret.evaluate(claret.param_value<i64>(uuid_val.clone())))? == [uuid_val.clone()]
+        assert f.actor.execute(claret.evaluate(claret.param_value<i64>(dt_val.clone())))? == [dt_val.clone()]
+        assert f.actor.execute(claret.evaluate(claret.param_value<i64>(dur_val.clone())))? == [dur_val.clone()]
+
+        // Persist lossless values on a stored record and verify via independent observer
+        let store_st = claret.create(claret.record("lossless_box", "one")?)
+            .set([
+                claret.assign("none_f", .Set, claret.param_value<i64>(.None))?,
+                claret.assign("null_f", .Set, claret.param_value<i64>(.Null))?,
+                claret.assign("rid_f", .Set, claret.param_value<i64>(rid_val.clone()))?,
+                claret.assign("dec_f", .Set, claret.param_value<i64>(dec_val.clone()))?,
+                claret.assign("bytes_f", .Set, claret.param_value<i64>(bytes_val.clone()))?,
+                claret.assign("uuid_f", .Set, claret.param_value<i64>(uuid_val.clone()))?,
+                claret.assign("dt_f", .Set, claret.param_value<i64>(dt_val.clone()))?,
+                claret.assign("dur_f", .Set, claret.param_value<i64>(dur_val.clone()))?,
+            ])
+            .build()?
+        let _ = f.actor.execute(store_st)?
+        let read_box = f.observer.execute(claret.select_from(claret.record("lossless_box", "one")?).only().build()?)?
+        assert read_box.len() == 1
+        assert value_obj_field(read_box[0], "none_f").is_none()
+        assert value_obj_field(read_box[0], "null_f") == .Some(claret.Value.Null)
+        assert value_obj_field(read_box[0], "rid_f") == .Some(rid_val)
+        assert value_obj_field(read_box[0], "dec_f") == .Some(dec_val)
+        assert value_obj_field(read_box[0], "bytes_f") == .Some(bytes_val)
+        assert value_obj_field(read_box[0], "uuid_f") == .Some(uuid_val)
+        assert value_obj_field(read_box[0], "dt_f") == .Some(dt_val)
+        assert value_obj_field(read_box[0], "dur_f") == .Some(dur_val)
+
+        // Lossless geometry<point> round-trips as Value.Geometry, while fetch<Option<str>> still fails Decode (never Option.None)
+        let geom_raw = f.actor.execute(claret.evaluate(claret.point(1.0, 2.0)?))?
+        assert geom_raw.len() == 1
+        assert geom_raw[0] == claret.Value.Geometry(.Point(claret.Point { x: 1.0, y: 2.0 }))
+        let geom_decode = try f.actor.fetch<Option<str>>(claret.evaluate(claret.point(1.0, 2.0)?))
+        assert geom_decode == .Err(claret.DbError {
+            kind: .InvalidResponse,
+            phase: .Decode,
+            write_state: .None,
+        })
+        assert !f.actor.is_broken()
+
+        // Mutate/delete primary DB and verify second tenant DB is completely untouched
+        let _ = f.actor.execute(claret.delete(claret.record("person", "ada")?).build()?)?
+        let _ = f.actor.execute(claret.delete(claret.record("person", "bob")?).build()?)?
+        assert f.observer.fetch<Vec<DemoRow>>(q_all.clone())?.is_empty()
+        assert tenant.fetch<Vec<DemoRow>>(q_all)? == [tenant_row]
+    }
+}
+
+// ============================================================================
+// Step 2: Task 3 live tests (C06-C09, C12, Q30)
+// ============================================================================
+
+test "C06 decode failure after acknowledged write vs open transaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("c06")? else { return }
+        defer live_fixture_close(move f)
+
+        // 1. Non-transactional acknowledged write decoded into incompatible struct -> WriteState.Committed
+        let persisted_row = DemoRow { name: "Ada", score: 7 }
+        let create_st = claret.create(claret.record("person", "persisted")?)
+            .only()
+            .content(persisted_row.clone())
+            .build()?
+        let decode_after_write = try f.actor.fetch<IncompatibleRow>(create_st)
+        assert decode_after_write == .Err(claret.DbError {
+            kind: .InvalidResponse,
+            phase: .Decode,
+            write_state: .Committed,
+        })
+        assert !f.actor.is_broken()
+
+        let select_person = claret.select("person")?
             .project([claret.field<str>("name")?.erase(), claret.field<i64>("score")?.erase()])
             .build()?
-        let rows = s.fetch<Vec<DemoRow>>(query)?
-        assert rows.len() == 1 && rows[0].name == name && rows[0].score == 7
-        let rollback = try s.execute(.{ sql: "BEGIN; DELETE person:ada; THROW 'stop'; COMMIT;" })
-        assert rollback is .Err(.StatementFailed { .. })
-        assert s.fetch<Vec<DemoRow>>(query)?.len() == 1
-        let _ = s.execute(claret.delete(target).build()?)?
-        assert s.fetch<Vec<DemoRow>>(query)?.is_empty()
+        assert f.observer.fetch<Vec<DemoRow>>(select_person)? == [persisted_row]
+
+        // 2. Pure read decode failure -> WriteState.None
+        let read_one = claret.select_from(claret.record("person", "persisted")?).only().build()?
+        let read_decode = try f.actor.fetch<IncompatibleRow>(read_one)
+        assert read_decode == .Err(claret.DbError {
+            kind: .InvalidResponse,
+            phase: .Decode,
+            write_state: .None,
+        })
+
+        // 3. Same decode failure inside open interactive transaction -> WriteState.InOpenTransaction
+        let _ = f.actor.execute(claret.Statement { sql: "DEFINE TABLE tx_person SCHEMALESS;", writes: true })?
+        let tx_create = claret.create(claret.record("tx_person", "uncommitted")?)
+            .only()
+            .content(DemoRow { name: "Grace", score: 9 })
+            .build()?
+        let tx = f.actor.begin()?
+        let tx_decode = try f.actor.tx_fetch<IncompatibleRow>(tx, tx_create)
+        let cancel_res = try f.actor.cancel(move tx)
+        assert tx_decode == .Err(claret.DbError {
+            kind: .InvalidResponse,
+            phase: .Decode,
+            write_state: .InOpenTransaction,
+        })
+        assert cancel_res.is_ok()
+        assert !f.actor.is_broken()
+        assert count_table_rows(mut f.observer, "tx_person")? == 0
+    }
+}
+
+test "C07 C12 multi-statement script outside vs inside atomic batch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("c07_c12")? else { return }
+        defer live_fixture_close(move f)
+
+        // C07: Outside transaction via Session.run -> [Ok, Failed, Ok] and BOTH writes persist
+        let script_run = claret.Statement {
+            sql: "CREATE note_run:a SET tag = 'first'; THROW 'stop'; CREATE note_run:b SET tag = 'second';",
+            writes: true,
+        }
+        let rep = f.actor.run(script_run)?
+        assert !rep.in_transaction
+        assert rep.writes
+        assert rep.outcomes.len() == 3
+        assert rep.outcomes[0] is .Ok { .. }
+        assert rep.outcomes[1] is .Failed { kind: .Failed, not_executed: false }
+        assert rep.outcomes[2] is .Ok { .. }
+        assert count_table_rows(mut f.observer, "note_run")? == 2
+
+        // C07: Outside transaction via Session.execute -> statement_index: Some(1), WriteState.Committed, BOTH persist
+        let script_exec = claret.Statement {
+            sql: "CREATE note_exec:a SET tag = 'first'; THROW 'stop'; CREATE note_exec:b SET tag = 'second';",
+            writes: true,
+        }
+        let exec_res = try f.actor.execute(script_exec)
+        assert exec_res == .Err(claret.DbError {
+            kind: .Failed,
+            phase: .Query,
+            write_state: .Committed,
+            statement_index: .Some(1),
+        })
+        assert !f.actor.is_broken()
+        assert count_table_rows(mut f.observer, "note_exec")? == 2
+
+        // C12: Same 3-statement script inside atomic batch_run / batch -> causal failure at slot 1, 0 rows persisted
+        let _ = f.actor.execute(claret.Statement {
+            sql: "DEFINE TABLE note_batch SCHEMALESS; DEFINE TABLE note_bad SCHEMALESS;",
+            writes: true,
+        })?
+        let batch_stmts: Vec<claret.Statement> = [
+            claret.create(claret.record("note_batch", "a")?).set([claret.set_field("tag", "first")?]).build()?,
+            claret.Statement { sql: "THROW 'stop'", writes: true },
+            claret.create(claret.record("note_batch", "b")?).set([claret.set_field("tag", "second")?]).build()?,
+        ]
+        let batch_rep = f.actor.batch_run(batch_stmts)?
+        assert batch_rep.in_transaction
+        assert batch_rep.writes
+        assert batch_rep.outcomes.len() == 3
+        assert batch_rep.outcomes[0] is .Failed { kind: .StatementFailed, not_executed: true }
+        assert batch_rep.outcomes[1] is .Failed { kind: .Failed, not_executed: false }
+        // SurrealDB 4.1.5 marks statements after the causal THROW in an aborted transaction as Query/Cancelled.
+        assert batch_rep.outcomes[2] is .Failed { kind: .Cancelled, not_executed: false }
+        assert batch_rep.first_causal_failure() == .Some((1, .Failed))
+        assert count_table_rows(mut f.observer, "note_batch")? == 0
+
+        let batch_res = try f.actor.batch(batch_stmts)
+        assert batch_res == .Err(claret.DbError {
+            kind: .Failed,
+            phase: .Query,
+            write_state: .None,
+            statement_index: .Some(1),
+        })
+        assert !f.actor.is_broken()
+        assert count_table_rows(mut f.observer, "note_batch")? == 0
+
+        // C12: Successful atomic batch with colliding $q0 bindings & literal $q0 string value
+        let literal_dollar = "literal $$q0 preserved"
+        let ok_batch: Vec<claret.Statement> = [
+            claret.create(claret.record("note_ok", "a")?).set([claret.set_field("tag", literal_dollar.clone())?]).build()?,
+            claret.create(claret.record("note_ok", "b")?).set([claret.set_field("tag", "second")?]).build()?,
+        ]
+        let ok_vals = f.actor.batch(ok_batch)?
+        assert ok_vals.len() == 2
+        assert count_table_rows(mut f.observer, "note_ok")? == 2
+        let read_a = f.observer.execute(claret.select_from(claret.record("note_ok", "a")?).only().build()?)?
+        assert value_obj_field(read_a[0], "tag") == .Some(claret.Value.Str(literal_dollar))
+        let read_b = f.observer.execute(claret.select_from(claret.record("note_ok", "b")?).only().build()?)?
+        assert value_obj_field(read_b[0], "tag") == .Some(claret.Value.Str("second"))
+
+        // C12: Atomic batch ending in bare RETURN commits preceding write and returns final value
+        let ret_batch: Vec<claret.Statement> = [
+            claret.create(claret.record("note_ret", "a")?).set([claret.set_field("tag", "kept")?]).build()?,
+            claret.evaluate(claret.param<i64>(42)),
+        ]
+        let ret_vals = f.actor.batch(ret_batch)?
+        assert ret_vals.len() == 2
+        assert ret_vals[1] == claret.Value.Int(42)
+        assert count_table_rows(mut f.observer, "note_ret")? == 1
+
+        // C12: Preflight rejects multi-statement batch item at Phase.Build with zero RPCs
+        let bad_batch = try f.actor.batch([claret.Statement {
+            sql: "CREATE note_bad:a SET tag = 'x'; CREATE note_bad:b SET tag = 'y';",
+            writes: true,
+        }])
+        assert bad_batch == .Err(claret.DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        assert !f.actor.is_broken()
+        assert count_table_rows(mut f.observer, "note_bad")? == 0
+    }
+}
+
+test "Q30 writing SELECT custom function lost reply returns UnknownCommit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("q30")? else { return }
+        defer live_fixture_close(move f)
+
+        // Setup dummy target row, initial marker row, and side-effecting custom function
+        let _ = f.actor.execute(claret.Statement {
+            sql: "CREATE dummy:one SET x = 1; CREATE marker:one SET hits = 0; DEFINE FUNCTION fn::bump_marker() { UPSERT marker:one SET hits += 1; RETURN 1; };",
+            writes: true,
+        })?
+
+        // 1. Writing SELECT invoking fn::bump_marker() -> stmt.writes == true -> UnknownCommit + WriteState.Unknown
+        let write_select = claret.select("dummy")?
+            .project([claret.custom<i64>("bump_marker", [])?.as_field("n")?])
+            .build()?
+        assert write_select.writes
+
+        let (write_res, write_stats) = run_with_grpc_relay(f.port, .DropAfterWritingQueryForward) { proxy_port =>
+            let s = live_fixture_connect_port(f, proxy_port)?
+            defer claret.Session.close(move s)
+            let r = try s.execute(write_select)
+            assert s.is_broken()
+            r
+        }?
+        assert write_res == .Err(claret.DbError {
+            kind: .UnknownCommit,
+            phase: .Query,
+            write_state: .Unknown,
+        })
+        assert write_stats == RelayStats { commit_attempts: 0, cancel_attempts: 0, upstream_commit_ok: false }
+        assert fetch_marker_hits(mut f.observer, "one")? == 1
+
+        // 2. Pure read SELECT through same drop mode -> Unavailable / InvalidResponse + WriteState.None (never UnknownCommit)
+        let read_select = claret.select("dummy")?
+            .project([claret.field<i64>("x")?.erase()])
+            .build()?
+        assert !read_select.writes
+
+        let (read_res, read_stats) = run_with_grpc_relay(f.port, .DropAfterWritingQueryForward) { proxy_port =>
+            let s = live_fixture_connect_port(f, proxy_port)?
+            defer claret.Session.close(move s)
+            let r = try s.execute(read_select)
+            assert s.is_broken()
+            r
+        }?
+        assert read_res is .Err(e)
+            && e.phase == .Query
+            && e.write_state == .None
+            && (e.kind == .Unavailable || e.kind == .InvalidResponse)
+        assert read_stats == RelayStats { commit_attempts: 0, cancel_attempts: 0, upstream_commit_ok: false }
+        assert fetch_marker_hits(mut f.observer, "one")? == 1
+    }
+}
+
+test "C08 per-request timeout vs SQL TIMEOUT, mid-flight cancel, and retry_on_conflict" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("c08")? else { return }
+        defer live_fixture_close(move f)
+
+        let _ = f.actor.execute(claret.Statement {
+            sql: "CREATE dummy:one SET x = 1; CREATE counter:retry SET count = 0; DEFINE TABLE pre_cancel SCHEMALESS;",
+            writes: true,
+        })?
+
+        // Bad bindings fail at Phase.Build without touching network or breaking session
+        let bad_json = try claret.Statement.bind_json(
+            claret.Statement { sql: "RETURN $$x", writes: false },
+            "x",
+            "{invalid",
+        )
+        assert bad_json.err() == .Some(claret.DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        let bad_uuid = claret.Statement.bind_value(
+            claret.Statement { sql: "RETURN $$u", writes: false },
+            "u",
+            claret.Value.Uuid([1, 2, 3]),
+        )
+        assert (try f.actor.execute(bad_uuid)) == .Err(claret.DbError {
+            kind: .InvalidInput,
+            phase: .Build,
+            write_state: .None,
+        })
+        assert !f.actor.is_broken()
+
+        // 1. Pre-send CancelToken sends zero RPCs and keeps session healthy
+        let pre_src = std.tasks.CancelSource.new()
+        defer pre_src.close()
+        pre_src.cancel()
+        let pre_write = claret.create(claret.record("pre_cancel", "one")?)
+            .set([claret.set_field("v", 1i64)?])
+            .build()?
+        let pre_res = try f.actor.execute(pre_write, claret.RequestOptions { cancel: .Some(pre_src.token()) })
+        assert pre_res == .Err(claret.DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+        assert !f.actor.is_broken()
+        assert count_table_rows(mut f.observer, "pre_cancel")? == 0
+
+        // 2. Mid-flight CancelToken aborts slow read promptly; sibling observer unaffected
+        let cancel_s = live_fixture_connect_port(f, f.port)?
+        defer claret.Session.close(move cancel_s)
+        let mid_src = std.tasks.CancelSource.new()
+        defer mid_src.close()
+        let mid_tok = mid_src.token()
+        let stop_flag = std.sync.WaitFlag.new()
+        defer stop_flag.close()
+        let t0 = std.sys.Clock.now()
+        let mid_res: Result<Vec<claret.Value>, claret.DbError> = scope {
+            let canceller = fork {
+                let h = mid_src.share()
+                defer h.close()
+                if !stop_flag.wait_timeout(60_000_000u64) {
+                    h.cancel()
+                }
+            }
+            defer {
+                stop_flag.notify_all()
+                std.tasks.Task.join_ok(move canceller)
+            }
+            try cancel_s.execute(
+                claret.Statement { sql: "SLEEP 2s; RETURN 1;", writes: false },
+                claret.RequestOptions { cancel: .Some(mid_tok) },
+            )
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert mid_res == .Err(claret.DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+        assert elapsed_ns < 1_500_000_000u64
+        assert cancel_s.is_broken()
+        assert !f.observer.is_broken()
+        assert f.observer.execute(claret.evaluate(claret.param<i64>(9)))? == [claret.Value.Int(9)]
+
+        // 2b. Mid-flight CancelToken on non-transactional write -> UnknownCommit + WriteState.Unknown + quarantine
+        let cancel_w_s = live_fixture_connect_port(f, f.port)?
+        defer claret.Session.close(move cancel_w_s)
+        let mid_w_src = std.tasks.CancelSource.new()
+        defer mid_w_src.close()
+        let mid_w_tok = mid_w_src.token()
+        let stop_w_flag = std.sync.WaitFlag.new()
+        defer stop_w_flag.close()
+        let mid_w_res: Result<Vec<claret.Value>, claret.DbError> = scope {
+            let canceller = fork {
+                let h = mid_w_src.share()
+                defer h.close()
+                if !stop_w_flag.wait_timeout(60_000_000u64) {
+                    h.cancel()
+                }
+            }
+            defer {
+                stop_w_flag.notify_all()
+                std.tasks.Task.join_ok(move canceller)
+            }
+            try cancel_w_s.execute(
+                claret.Statement { sql: "SLEEP 2s; CREATE cancel_write:one SET v = 1;", writes: true },
+                claret.RequestOptions { cancel: .Some(mid_w_tok) },
+            )
+        }
+        assert mid_w_res == .Err(claret.DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown })
+        assert cancel_w_s.is_broken()
+        assert !f.observer.is_broken()
+
+        // 3. Client options.timeout_ms on slow read -> Timeout, WriteState.None, session healthy
+        let client_to = try f.actor.execute(
+            claret.Statement { sql: "SLEEP 2s; RETURN 1;", writes: false },
+            claret.RequestOptions { timeout_ms: .Some(80) },
+        )
+        assert client_to == .Err(claret.DbError { kind: .Timeout, phase: .Query, write_state: .None })
+        assert !f.actor.is_broken()
+        assert f.actor.execute(claret.evaluate(claret.param<i64>(10)))? == [claret.Value.Int(10)]
+
+        // 3b. Client options.timeout_ms on slow non-transactional write -> UnknownCommit + WriteState.Unknown + quarantine
+        let to_w_s = live_fixture_connect_port(f, f.port)?
+        defer claret.Session.close(move to_w_s)
+        let client_to_w = try to_w_s.execute(
+            claret.Statement { sql: "SLEEP 2s; CREATE timeout_write:one SET v = 1;", writes: true },
+            claret.RequestOptions { timeout_ms: .Some(80) },
+        )
+        assert client_to_w == .Err(claret.DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown })
+        assert to_w_s.is_broken()
+        assert !f.actor.is_broken()
+
+        // 4. SQL TIMEOUT on slow query -> Timeout, WriteState.None, session healthy
+        let sql_to_st = claret.select("dummy")?
+            .project([claret.trusted_read_expression<i64>("{ SLEEP 500ms; RETURN 1; }").as_field("n")?])
+            .timeout_ms(25)
+            .build()?
+        assert !sql_to_st.writes
+        let sql_to = try f.actor.execute(sql_to_st)
+        assert sql_to == .Err(claret.DbError {
+            kind: .Timeout,
+            phase: .Query,
+            write_state: .None,
+            statement_index: .Some(0),
+        })
+        assert !f.actor.is_broken()
+        assert f.actor.execute(claret.evaluate(claret.param<i64>(11)))? == [claret.Value.Int(11)]
+
+        // 5. retry_on_conflict resolves a real scripted live SurrealDB 4.1.5 write conflict on retry
+        let contender = live_fixture_fresh_observer(f)?
+        defer claret.Session.close(move contender)
+        let inc_one = claret.update(claret.record("counter", "retry")?)
+            .set([claret.assign("count", .Add, claret.param<i64>(1))?])
+            .build()?
+        let inc_ten = claret.update(claret.record("counter", "retry")?)
+            .set([claret.assign("count", .Add, claret.param<i64>(10))?])
+            .build()?
+
+        let attempts: u64 = 0
+        let final_ok = claret.retry_on_conflict(
+            claret.RetryPolicy { max_attempts: 4, base_delay_ms: 5, max_delay_ms: 50 },
+            claret.RequestOptions {},
+        ) {
+            attempts += 1
+            try f.actor.transaction(claret.RequestOptions {}) { mut s, sc =>
+                try {
+                    let _ = s.scope_execute(sc, inc_one)?
+                    if attempts == 1 {
+                        // Force a real MVCC commit conflict before attempt 1 commits
+                        contender.transaction(claret.RequestOptions {}) { mut cs, csc =>
+                            try {
+                                let _ = cs.scope_execute(csc, inc_ten)?
+                                ()
+                            }
+                        }?
+                    }
+                    true
+                }
+            }
+        }?
+        assert final_ok
+        assert attempts == 2
+        assert !f.actor.is_broken()
+        assert fetch_counter(mut f.observer, "retry")? == 11
+    }
+}
+
+// ============================================================================
+// Step 3: Task 4 live tests (Q02-Q11, Q18)
+// ============================================================================
+
+test "Q02 Q03 Q04 Q05 Q06 Q07 Q08 Q10 Q11 stored row writes and return shapes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("q02_q11")? else { return }
+        defer live_fixture_close(move f)
+
+        let item_s1 = claret.record("item", "s1")?
+        let item_m1 = claret.record("item", "m1")?
+        let item_p1 = claret.record("item", "p1")?
+        let item_r1 = claret.record("item", "r1")?
+        let item_u1 = claret.record("item", "u1")?
+
+        // Q04: Repeated .set(...).set(...) preserves every distinct assignment
+        let create_s1 = claret.create(item_s1)
+            .set([claret.set_field("name", "Alpha")?])
+            .set([claret.set_field("score", 10i64)?])
+            .set([claret.set_field("note", "temp")?])
+            .build()?
+        let _ = f.actor.execute(create_s1)?
+        let obs_s1 = f.observer.execute(claret.select_from(item_s1).only().build()?)?
+        assert value_obj_field(obs_s1[0], "name") == .Some(claret.Value.Str("Alpha"))
+        assert value_obj_field(obs_s1[0], "score") == .Some(claret.Value.Int(10))
+        assert value_obj_field(obs_s1[0], "note") == .Some(claret.Value.Str("temp"))
+
+        // Q04: .set(...).unset(...) folds cleanly and persists via observer
+        let set_unset = claret.update(item_s1)
+            .set([claret.set_field("score", 20i64)?])
+            .unset(["note"])?
+            .returning(.After)
+            .only()
+            .build()?
+        let after_unset = f.actor.execute(set_unset)?
+        assert value_obj_field(after_unset[0], "score") == .Some(claret.Value.Int(20))
+        assert value_obj_field(after_unset[0], "note").is_none()
+        let obs_after_unset = f.observer.execute(claret.select_from(item_s1).only().build()?)?
+        assert value_obj_field(obs_after_unset[0], "name") == .Some(claret.Value.Str("Alpha"))
+        assert value_obj_field(obs_after_unset[0], "score") == .Some(claret.Value.Int(20))
+        assert value_obj_field(obs_after_unset[0], "note").is_none()
+
+        // Q04 / Q05: Arithmetic += and -=
+        let _ = f.actor.execute(
+            claret.update(item_s1)
+                .set([claret.assign("score", .Add, claret.param<i64>(5))?])
+                .build()?,
+        )?
+        let _ = f.actor.execute(
+            claret.update(item_s1)
+                .set([claret.assign("score", .Subtract, claret.param<i64>(3))?])
+                .build()?,
+        )?
+        let obs_arith = f.observer.execute(claret.select_from(item_s1).only().build()?)?
+        assert value_obj_field(obs_arith[0], "score") == .Some(claret.Value.Int(22))
+
+        // Q03 / Q05: CREATE MERGE, CREATE PATCH, CREATE REPLACE, and UPDATE REPLACE
+        let _ = f.actor.execute(
+            claret.create(item_m1).merge(DemoRow { name: "Merged", score: 1 }).build()?,
+        )?
+        let obs_m1 = f.observer.execute(claret.select_from(item_m1).only().build()?)?
+        assert value_obj_field(obs_m1[0], "name") == .Some(claret.Value.Str("Merged"))
+        assert value_obj_field(obs_m1[0], "score") == .Some(claret.Value.Int(1))
+
+        let patches: Vec<PatchStrOp> = [
+            PatchStrOp { op: "add", path: "/name", value: "Patched" },
+            PatchStrOp { op: "add", path: "/tag", value: "v1" },
+        ]
+        let _ = f.actor.execute(claret.create(item_p1).patch(patches).build()?)?
+        let obs_p1 = f.observer.execute(claret.select_from(item_p1).only().build()?)?
+        assert value_obj_field(obs_p1[0], "name") == .Some(claret.Value.Str("Patched"))
+        assert value_obj_field(obs_p1[0], "tag") == .Some(claret.Value.Str("v1"))
+
+        let _ = f.actor.execute(
+            claret.create(item_r1).replace(DemoRow { name: "InitReplace", score: 5 }).build()?,
+        )?
+        let _ = f.actor.execute(
+            claret.update(item_r1).set([claret.set_field("extra", "gone_after_replace")?]).build()?,
+        )?
+        let _ = f.actor.execute(
+            claret.update(item_r1).replace(DemoRow { name: "Replaced", score: 9 }).build()?,
+        )?
+        let obs_r1 = f.observer.execute(claret.select_from(item_r1).only().build()?)?
+        assert value_obj_field(obs_r1[0], "name") == .Some(claret.Value.Str("Replaced"))
+        assert value_obj_field(obs_r1[0], "score") == .Some(claret.Value.Int(9))
+        assert value_obj_field(obs_r1[0], "extra").is_none()
+
+        // Q07: Duplicate INSERT IGNORE and ON DUPLICATE KEY UPDATE with insert_input
+        let _ = f.actor.execute(claret.Statement {
+            sql: "DEFINE TABLE inv SCHEMALESS; DEFINE INDEX inv_sku ON TABLE inv FIELDS sku UNIQUE;",
+            writes: true,
+        })?
+        let inv_tbl = claret.Table.named("inv")?
+        let inv_init: Vec<InvRow> = [InvRow { sku: "k1", qty: 5, label: "orig" }]
+        let _ = f.actor.execute(claret.insert(inv_tbl.clone(), inv_init).build()?)?
+        let inv_ignore: Vec<InvRow> = [
+            InvRow { sku: "k1", qty: 99, label: "ignored" },
+            InvRow { sku: "k2", qty: 2, label: "fresh" },
+        ]
+        let _ = f.actor.execute(claret.insert(inv_tbl.clone(), inv_ignore).ignore().build()?)?
+        let inv_select = claret.select("inv")?
+            .project([
+                claret.field<str>("sku")?.erase(),
+                claret.field<i64>("qty")?.erase(),
+                claret.field<str>("label")?.erase(),
+            ])
+            .order_by(claret.field<str>("sku")?, .Asc)
+            .build()?
+        assert f.observer.fetch<Vec<InvRow>>(inv_select.clone())? == [
+            InvRow { sku: "k1", qty: 5, label: "orig" },
+            InvRow { sku: "k2", qty: 2, label: "fresh" },
+        ]
+
+        let inv_dup: Vec<InvRow> = [InvRow { sku: "k1", qty: 3, label: "bumped" }]
+        let _ = f.actor.execute(
+            claret.insert(inv_tbl, inv_dup)
+                .on_duplicate([
+                    claret.assign("qty", .Add, claret.insert_input<i64>("qty")?)?,
+                    claret.assign("label", .Set, claret.insert_input<str>("label")?)?,
+                ])
+                .returning(.After)
+                .build()?,
+        )?
+        assert f.observer.fetch<Vec<InvRow>>(inv_select)? == [
+            InvRow { sku: "k1", qty: 8, label: "bumped" },
+            InvRow { sku: "k2", qty: 2, label: "fresh" },
+        ]
+
+        // Q05 / Q06: Unguarded bulk-write guard plus guarded UPDATE and UPSERT
+        assert (try claret.update(claret.table_target("item")?).set([claret.set_field("score", 0i64)?]).build()) is .Err(.UnguardedBulkWrite)
+        assert (try claret.upsert(claret.table_target("item")?).set([claret.set_field("score", 0i64)?]).build()) is .Err(.UnguardedBulkWrite)
+        assert (try claret.delete(claret.table_target("item")?).build()) is .Err(.UnguardedBulkWrite)
+
+        let _ = f.actor.execute(
+            claret.update(claret.table_target("item")?)
+                .set([claret.assign("score", .Add, claret.param<i64>(100))?])
+                .where(claret.field<str>("name")?.eq("Alpha"))
+                .build()?,
+        )?
+        let obs_s1_guarded = f.observer.execute(claret.select_from(item_s1).only().build()?)?
+        let obs_m1_untouched = f.observer.execute(claret.select_from(item_m1).only().build()?)?
+        assert value_obj_field(obs_s1_guarded[0], "score") == .Some(claret.Value.Int(122))
+        assert value_obj_field(obs_m1_untouched[0], "score") == .Some(claret.Value.Int(1))
+
+        let _ = f.actor.execute(
+            claret.upsert(item_u1)
+                .set([claret.set_field("name", "Upserted")?, claret.set_field("score", 30i64)?])
+                .build()?,
+        )?
+        let _ = f.actor.execute(
+            claret.upsert(item_u1)
+                .set([claret.assign("score", .Add, claret.param<i64>(1))?])
+                .where(claret.field<i64>("score")?.eq(30))
+                .build()?,
+        )?
+        let _ = f.actor.execute(
+            claret.upsert(item_u1)
+                .set([claret.assign("score", .Add, claret.param<i64>(50))?])
+                .where(claret.field<i64>("score")?.eq(999))
+                .build()?,
+        )?
+        let obs_u1 = f.observer.execute(claret.select_from(item_u1).only().build()?)?
+        assert value_obj_field(obs_u1[0], "score") == .Some(claret.Value.Int(31))
+
+        // Q08: DELETE (record and guarded table) leaves sibling survivor completely intact
+        let keep_row = DemoRow { name: "Survivor", score: 1 }
+        let drop_row = DemoRow { name: "DropMe", score: 2 }
+        let drop_where_row = DemoRow { name: "DropByWhere", score: 3 }
+        let _ = f.actor.execute(claret.create(claret.record("survivor", "keep")?).content(keep_row.clone()).build()?)?
+        let _ = f.actor.execute(claret.create(claret.record("survivor", "drop")?).content(drop_row.clone()).build()?)?
+        let _ = f.actor.execute(claret.create(claret.record("survivor", "drop_where")?).content(drop_where_row).build()?)?
+        let deleted_before = f.actor.fetch<DemoRow>(
+            claret.delete(claret.record("survivor", "drop")?).returning(.Before).only().build()?,
+        )?
+        assert deleted_before == drop_row
+        let _ = f.actor.execute(
+            claret.delete(claret.table_target("survivor")?)
+                .where(claret.field<str>("name")?.eq("DropByWhere"))
+                .build()?,
+        )?
+        let remaining_survivors = f.observer.fetch<Vec<DemoRow>>(
+            claret.select("survivor")?
+                .project([claret.field<str>("name")?.erase(), claret.field<i64>("score")?.erase()])
+                .build()?,
+        )?
+        assert remaining_survivors == [keep_row]
+
+        // Q10 / Q11: Return modes NONE, BEFORE, AFTER, DIFF, return_fields, ONLY vs array
+        let ret_none = f.actor.execute(
+            claret.update(item_s1).set([claret.set_field("score", 123i64)?]).returning(.None).build()?,
+        )?
+        assert ret_none == [claret.Value.Array([])]
+        let ret_none_only = f.actor.execute(
+            claret.update(item_s1).set([claret.set_field("score", 123i64)?]).returning(.None).only().build()?,
+        )?
+        assert ret_none_only == [claret.Value.None]
+
+        let ret_before = f.actor.fetch<DemoRow>(
+            claret.update(item_s1).set([claret.set_field("score", 124i64)?]).returning(.Before).only().build()?,
+        )?
+        assert ret_before == DemoRow { name: "Alpha", score: 123 }
+
+        let ret_after_only = f.actor.fetch<DemoRow>(
+            claret.update(item_s1).set([claret.set_field("score", 125i64)?]).returning(.After).only().build()?,
+        )?
+        assert ret_after_only == DemoRow { name: "Alpha", score: 125 }
+
+        let ret_after_vec = f.actor.fetch<Vec<DemoRow>>(
+            claret.update(item_s1).set([claret.set_field("score", 126i64)?]).returning(.After).build()?,
+        )?
+        assert ret_after_vec == [DemoRow { name: "Alpha", score: 126 }]
+
+        let ret_diff = f.actor.fetch<Vec<DiffPatchOp>>(
+            claret.update(item_s1).set([claret.set_field("score", 127i64)?]).returning(.Diff).only().build()?,
+        )?
+        assert ret_diff == [DiffPatchOp { op: "replace", path: "/score", value: 127 }]
+
+        let ret_fields = f.actor.execute(
+            claret.update(item_s1)
+                .set([claret.set_field("score", 128i64)?])
+                .return_fields([claret.field<str>("name")?.erase(), claret.field<i64>("score")?.erase()])?
+                .only()
+                .build()?,
+        )?
+        assert ret_fields.len() == 1
+        assert ret_fields[0] == claret.Value.Object([
+            ("name", claret.Value.Str("Alpha")),
+            ("score", claret.Value.Int(128)),
+        ])
+        let obs_s1_final = f.observer.execute(claret.select_from(item_s1).only().build()?)?
+        assert value_obj_field(obs_s1_final[0], "score") == .Some(claret.Value.Int(128))
+    }
+}
+
+test "Q09 Q18 enforced relation creation, missing endpoint refusal, and bidirectional traversal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("q09_q18")? else { return }
+        defer live_fixture_close(move f)
+
+        let _ = f.actor.execute(claret.Statement {
+            sql: "DEFINE TABLE person SCHEMALESS; DEFINE TABLE knows TYPE RELATION IN person OUT person ENFORCED;",
+            writes: true,
+        })?
+
+        let person_tbl = claret.Table.named("person")?
+        let knows_tbl = claret.Table.named("knows")?
+        let ada_id = claret.RecordId.text(person_tbl, "ada")
+        let grace_id = claret.RecordId.text(person_tbl, "grace")
+        let linus_id = claret.RecordId.text(person_tbl, "linus")
+        let ghost_id = claret.RecordId.text(person_tbl, "ghost")
+        let edge_id = claret.RecordId.text(knows_tbl, "ada_grace")
+
+        let _ = f.actor.execute(claret.create(ada_id.target()).content(PersonNameRow { name: "Ada" }).build()?)?
+        let _ = f.actor.execute(claret.create(grace_id.target()).content(PersonNameRow { name: "Grace" }).build()?)?
+        let _ = f.actor.execute(claret.create(linus_id.target()).content(PersonNameRow { name: "Linus" }).build()?)?
+
+        // Create valid keyed edge (relate_at) and unkeyed edge (relate) with properties
+        let _ = f.actor.execute(
+            claret.relate_at(ada_id, edge_id, grace_id)
+                .set([claret.set_field("since", 2020i64)?, claret.set_field("weight", 5i64)?])
+                .build()?,
+        )?
+        let _ = f.actor.execute(
+            claret.relate(grace_id, knows_tbl, linus_id)
+                .set([claret.set_field("since", 2024i64)?, claret.set_field("weight", 8i64)?])
+                .build()?,
+        )?
+        assert count_table_rows(mut f.observer, "knows")? == 2
+
+        // Bidirectional traversal: Outgoing from Ada (endpoints + edge properties)
+        let out_q = claret.select_from(ada_id.target())
+            .only()
+            .project([
+                claret.Traversal.begin().then(.Outgoing, "knows", "person")?.project("name")?.as_field("friends")?,
+                claret.Traversal.begin().edge(.Outgoing, "knows")?.project("since")?.as_field("since_list")?,
+            ])
+            .build()?
+        assert f.observer.fetch<OutgoingGraphRow>(out_q)? == OutgoingGraphRow {
+            friends: ["Grace"],
+            since_list: [2020],
+        }
+
+        // Bidirectional traversal: Incoming to Grace (endpoints + edge properties)
+        let in_q = claret.select_from(grace_id.target())
+            .only()
+            .project([
+                claret.Traversal.begin().then(.Incoming, "knows", "person")?.project("name")?.as_field("known_by")?,
+                claret.Traversal.begin().edge(.Incoming, "knows")?.project("weight")?.as_field("weights")?,
+            ])
+            .build()?
+        assert f.observer.fetch<IncomingGraphRow>(in_q)? == IncomingGraphRow {
+            known_by: ["Ada"],
+            weights: [5],
+        }
+
+        // Multi-hop outgoing traversal: Ada -> knows -> Grace -> knows -> Linus
+        let two_hop_q = claret.select_from(ada_id.target())
+            .only()
+            .project([
+                claret.Traversal.begin()
+                    .then(.Outgoing, "knows", "person")?
+                    .then(.Outgoing, "knows", "person")?
+                    .project("name")?
+                    .as_field("two_hop")?,
+            ])
+            .build()?
+        assert f.observer.fetch<TwoHopRow>(two_hop_q)? == TwoHopRow { two_hop: ["Linus"] }
+
+        // Missing endpoint refusal under ENFORCED leaves edge count unchanged
+        let bad_relate = try f.actor.execute(
+            claret.relate(ada_id, knows_tbl, ghost_id)
+                .set([claret.set_field("since", 2026i64)?])
+                .build()?,
+        )
+        assert bad_relate is .Err(e) && e.phase == .Query && e.write_state == .None
+        assert !f.actor.is_broken()
+        assert count_table_rows(mut f.observer, "knows")? == 2
+    }
+}
+
+// ============================================================================
+// Step 4: Task 5 live tests (C13-C15)
+// ============================================================================
+
+test "C13 C14 interactive visibility, explicit cancel, callback rollback, and interruption-safe commit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("c13_c14")? else { return }
+        defer live_fixture_close(move f)
+
+        let _ = f.actor.execute(claret.Statement { sql: "DEFINE TABLE tx_item SCHEMALESS;", writes: true })?
+
+        let select_tx_items = claret.select("tx_item")?
+            .project([claret.field<str>("name")?.erase(), claret.field<i64>("score")?.erase()])
+            .build()?
+
+        // 1. C13: Uncommitted visibility inside tx, invisibility to observer, active-tx guardrails, explicit cancel
+        let vis_row = DemoRow { name: "InTx", score: 1 }
+        let create_vis = claret.create(claret.record("tx_item", "vis")?).content(vis_row.clone()).build()?
+        let tx = f.actor.begin()?
+        let w_res = try f.actor.tx_execute(tx, create_vis)
+        let in_tx_rows = try f.actor.tx_fetch<Vec<DemoRow>>(tx, select_tx_items)
+        let obs_during_tx = try f.observer.fetch<Vec<DemoRow>>(select_tx_items)
+        let non_tx_exec = try f.actor.execute(select_tx_items)
+        let non_tx_batch = try f.actor.batch([select_tx_items.clone()])
+        let raw_commit_res = try f.actor.tx_run(tx, claret.Statement { sql: "COMMIT;", writes: true })
+        let cancel_res = try f.actor.cancel(move tx)
+
+        assert w_res.is_ok()
+        assert in_tx_rows == .Ok([vis_row])
+        assert obs_during_tx == .Ok([])
+        assert non_tx_exec == .Err(claret.DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+        assert non_tx_batch == .Err(claret.DbError { kind: .InvalidInput, phase: .Begin, write_state: .None })
+        assert raw_commit_res == .Err(claret.DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        assert cancel_res.is_ok()
+        assert !f.actor.is_broken()
+        assert f.actor.fetch<Vec<DemoRow>>(select_tx_items.clone())?.is_empty()
+        assert f.observer.fetch<Vec<DemoRow>>(select_tx_items.clone())?.is_empty()
+
+        // 2. C14: Callback failure auto-cancels and downgrades WriteState.InOpenTransaction -> WriteState.None
+        let create_cb1 = claret.create(claret.record("tx_item", "cb1")?)
+            .content(DemoRow { name: "Cb1", score: 2 })
+            .build()?
+        let create_cb2 = claret.create(claret.record("tx_item", "cb2")?)
+            .only()
+            .content(DemoRow { name: "Cb2", score: 3 })
+            .build()?
+        let cb_fail: Result<IncompatibleRow, claret.DbError> = try f.actor.transaction(claret.RequestOptions {}) { mut s, sc =>
+            try {
+                let _ = s.scope_execute(sc, create_cb1)?
+                s.scope_fetch<IncompatibleRow>(sc, create_cb2)?
+            }
+        }
+        assert cb_fail == .Err(claret.DbError {
+            kind: .InvalidResponse,
+            phase: .Decode,
+            write_state: .None,
+        })
+        assert !f.actor.is_broken()
+        assert f.observer.fetch<Vec<DemoRow>>(select_tx_items.clone())?.is_empty()
+
+        // 3. C14: Mid-body client options.timeout_ms triggers unmasked CancelTransaction on healthy channel
+        let create_to1 = claret.create(claret.record("tx_item", "to1")?)
+            .content(DemoRow { name: "To1", score: 4 })
+            .build()?
+        let slow_tx_write = claret.Statement {
+            sql: "SLEEP 500ms; CREATE tx_item:to2 SET name = 'Slow', score = 5;",
+            writes: true,
+        }
+        let tx_timeout: Result<i64, claret.DbError> = try f.actor.transaction(
+            claret.RequestOptions { timeout_ms: .Some(80) },
+        ) { mut s, sc =>
+            try {
+                let _ = s.scope_execute(sc, create_to1)?
+                let _ = s.scope_execute(sc, slow_tx_write)?
+                1i64
+            }
+        }
+        assert tx_timeout == .Err(claret.DbError {
+            kind: .Timeout,
+            phase: .Query,
+            write_state: .None,
+        })
+        assert !f.actor.is_broken()
+        assert f.observer.fetch<Vec<DemoRow>>(select_tx_items.clone())?.is_empty()
+
+        // 4. C14: Cancelling CancelToken pre-begin sends zero RPCs and never invokes body
+        let pre_src = std.tasks.CancelSource.new()
+        defer pre_src.close()
+        pre_src.cancel()
+        let body_ran = false
+        let pre_tx: Result<i64, claret.DbError> = try f.actor.transaction(
+            claret.RequestOptions { cancel: .Some(pre_src.token()) },
+        ) { _s, _sc =>
+            body_ran = true
+            .Ok(1i64)
+        }
+        assert !body_ran
+        assert pre_tx == .Err(claret.DbError { kind: .Cancelled, phase: .Begin, write_state: .None })
+        assert !f.actor.is_broken()
+
+        // 5. C14: Cancelling CancelToken mid-body rolls back cleanly
+        let mid_src = std.tasks.CancelSource.new()
+        defer mid_src.close()
+        let create_mid1 = claret.create(claret.record("tx_item", "mid1")?)
+            .content(DemoRow { name: "Mid1", score: 6 })
+            .build()?
+        let create_mid2 = claret.create(claret.record("tx_item", "mid2")?)
+            .content(DemoRow { name: "Mid2", score: 7 })
+            .build()?
+        let mid_tx: Result<i64, claret.DbError> = try f.actor.transaction(
+            claret.RequestOptions { cancel: .Some(mid_src.token()) },
+        ) { mut s, sc =>
+            try {
+                let _ = s.scope_execute(sc, create_mid1)?
+                mid_src.cancel()
+                let _ = s.scope_execute(sc, create_mid2)?
+                1i64
+            }
+        }
+        assert mid_tx == .Err(claret.DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+        assert !f.actor.is_broken()
+        assert f.observer.fetch<Vec<DemoRow>>(select_tx_items.clone())?.is_empty()
+
+        // 6. C14: Cancelling CancelToken & ambient scope right before unmasked commit still commits cleanly
+        let unmasked_row = DemoRow { name: "UnmaskedCommit", score: 77 }
+        let create_unmasked = claret.create(claret.record("tx_item", "committed")?)
+            .content(unmasked_row.clone())
+            .build()?
+        let commit_src = std.tasks.CancelSource.new()
+        defer commit_src.close()
+        let commit_val: i64 = scope {
+            f.actor.transaction(claret.RequestOptions { cancel: .Some(commit_src.token()) }) { mut s, sc =>
+                try {
+                    let _ = s.scope_execute(sc, create_unmasked)?
+                    commit_src.cancel()
+                    std.tasks.scope_token().cancel()
+                    77i64
+                }
+            }?
+        }
+        assert commit_val == 77
+        assert !f.actor.is_broken()
+        assert f.observer.fetch<Vec<DemoRow>>(select_tx_items.clone())? == [unmasked_row.clone()]
+
+        // 7. C14: Mid-flight CancelToken during blocked SLEEP inside interactive transaction aborts promptly,
+        //    reclaims the durable server session via close_and_detach (rolling back the open tx so synchronous
+        //    DEFINE INDEX remains unblocked), and leaves 0 uncommitted rows
+        let create_inflight = claret.create(claret.record("tx_item", "mid_flight_abort")?)
+            .content(DemoRow { name: "MidFlightAbort", score: 13 })
+            .build()?
+        let (inflight_res, elapsed_ns, broken_after_cancel, detached_ok): (Result<i64, claret.DbError>, u64, bool, bool) = {
+            let live_s = live_fixture_connect_port(f, f.port)?
+            let tx_cancel_src = std.tasks.CancelSource.new()
+            defer tx_cancel_src.close()
+            let tx_cancel_tok = tx_cancel_src.token()
+            let step_cancel_src = std.tasks.CancelSource.new()
+            defer step_cancel_src.close()
+            let step_cancel_tok = step_cancel_src.token()
+            let t0 = std.sys.Clock.now()
+            let res: Result<i64, claret.DbError> = try live_s.transaction(
+                claret.RequestOptions { cancel: .Some(tx_cancel_tok) },
+            ) { mut s, sc =>
+                try {
+                    let _ = s.scope_execute(sc, create_inflight)?
+                    let stop_flag = std.sync.WaitFlag.new()
+                    defer stop_flag.close()
+                    let _ = scope {
+                        let trigger = fork {
+                            let h = tx_cancel_src.share()
+                            defer h.close()
+                            if !stop_flag.wait_timeout(80_000_000u64) {
+                                h.cancel()
+                            }
+                        }
+                        defer {
+                            stop_flag.notify_all()
+                            std.tasks.Task.join_ok(move trigger)
+                        }
+                        s.scope_execute_with(
+                            sc,
+                            claret.Statement { sql: "SLEEP 2s", writes: false },
+                            claret.RequestOptions { timeout_ms: .Some(5000), cancel: .Some(step_cancel_tok) },
+                        )?
+                    }
+                    1i64
+                }
+            }
+            let dt = std.sys.Clock.now() - t0
+            let is_br = live_s.is_broken()
+            let det = claret.Session.close_and_detach(move live_s)
+            (move res, dt, is_br, det)
+        }
+        assert inflight_res == .Err(claret.DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+        assert elapsed_ns < 1_500_000_000u64
+        assert broken_after_cancel
+        assert detached_ok
+        // Prove the server-side open transaction was cancelled by running a synchronous DEFINE INDEX promptly
+        let _ = f.actor.execute(
+            claret.Statement {
+                sql: "DEFINE TABLE idx_after_c13 SCHEMALESS; DEFINE INDEX idx_after_c13_k ON TABLE idx_after_c13 FIELDS k UNIQUE;",
+                writes: true,
+            },
+            claret.RequestOptions { timeout_ms: .Some(3_000) },
+        )?
+        assert f.observer.fetch<Vec<DemoRow>>(select_tx_items)? == [unmasked_row]
+    }
+}
+
+test "C15 real write conflict vs lost CommitTransaction reply before and after forwarding" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // ---- Scenario A: DropAfterCommitForward ----
+        let .Some(fa) = live_fixture_open("c15_after")? else { return }
+        defer live_fixture_close(move fa)
+
+        let _ = fa.actor.execute(claret.Statement {
+            sql: "CREATE counter:one SET count = 0; DEFINE TABLE op_marker SCHEMALESS;",
+            writes: true,
+        })?
+
+        let inc_a = claret.update(claret.record("counter", "one")?)
+            .set([claret.assign("count", .Add, claret.param<i64>(1))?])
+            .build()?
+        let mark_a = claret.create(claret.record("op_marker", "op_after")?)
+            .set([claret.set_field("op", "op_after")?])
+            .build()?
+
+        let (res_a, stats_a) = run_with_grpc_relay(fa.port, .DropAfterCommitForward) { proxy_port =>
+            let s = live_fixture_connect_port(fa, proxy_port)?
+            defer claret.Session.close(move s)
+            let commit_res: Result<(), claret.DbError> = try s.transaction(claret.RequestOptions {}) { mut s, sc =>
+                try {
+                    let _ = s.scope_execute(sc, inc_a)?
+                    let _ = s.scope_execute(sc, mark_a)?
+                    ()
+                }
+            }
+            assert s.is_broken()
+            commit_res
+        }?
+        assert res_a == .Err(claret.DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown })
+        assert stats_a == RelayStats { commit_attempts: 1, cancel_attempts: 0, upstream_commit_ok: true }
+
+        let obs_a = live_fixture_fresh_observer(fa)?
+        defer claret.Session.close(move obs_a)
+        assert reconcile_observe(mut obs_a, "op_after")? == (.AlreadyPresent, 1, 1)
+        // Running idempotent reconciliation twice leaves 1 marker and counter:one.count == 1
+        assert reconcile_apply_idempotent(mut obs_a, "op_after")? == .AlreadyPresent
+        assert reconcile_apply_idempotent(mut obs_a, "op_after")? == .AlreadyPresent
+        assert reconcile_observe(mut obs_a, "op_after")? == (.AlreadyPresent, 1, 1)
+
+        // ---- Scenario B: DropBeforeCommitForward ----
+        let .Some(fb) = live_fixture_open("c15_before")? else { return }
+        defer live_fixture_close(move fb)
+
+        let _ = fb.actor.execute(claret.Statement {
+            sql: "CREATE counter:one SET count = 0; DEFINE TABLE op_marker SCHEMALESS;",
+            writes: true,
+        })?
+
+        let inc_b = claret.update(claret.record("counter", "one")?)
+            .set([claret.assign("count", .Add, claret.param<i64>(1))?])
+            .build()?
+        let mark_b = claret.create(claret.record("op_marker", "op_before")?)
+            .set([claret.set_field("op", "op_before")?])
+            .build()?
+
+        let (res_b, stats_b) = run_with_grpc_relay(fb.port, .DropBeforeCommitForward) { proxy_port =>
+            let s = live_fixture_connect_port(fb, proxy_port)?
+            defer claret.Session.close(move s)
+            let commit_res: Result<(), claret.DbError> = try s.transaction(claret.RequestOptions {}) { mut s, sc =>
+                try {
+                    let _ = s.scope_execute(sc, inc_b)?
+                    let _ = s.scope_execute(sc, mark_b)?
+                    ()
+                }
+            }
+            assert s.is_broken()
+            commit_res
+        }?
+        assert res_b == .Err(claret.DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown })
+        assert stats_b == RelayStats { commit_attempts: 1, cancel_attempts: 0, upstream_commit_ok: false }
+
+        let obs_b = live_fixture_fresh_observer(fb)?
+        defer claret.Session.close(move obs_b)
+        assert poll_uncommitted_cleanup(mut obs_b, 5_000)? == (0, 0)
+        // Repeated reconciliation leaves state unchanged (0 markers, count == 0)
+        assert reconcile_observe(mut obs_b, "op_before")? == (.ObservedAbsent, 0, 0)
+        assert reconcile_observe(mut obs_b, "op_before")? == (.ObservedAbsent, 0, 0)
+
+        // ---- Scenario C: Real write conflict (no fault proxy) ----
+        let .Some(fc) = live_fixture_open("c15_conflict")? else { return }
+        defer live_fixture_close(move fc)
+
+        let _ = fc.actor.execute(claret.Statement {
+            sql: "CREATE counter:one SET count = 0;",
+            writes: true,
+        })?
+
+        let s1 = live_fixture_fresh_observer(fc)?
+        defer claret.Session.close(move s1)
+        let s2 = live_fixture_fresh_observer(fc)?
+        defer claret.Session.close(move s2)
+        let inc_c = claret.update(claret.record("counter", "one")?)
+            .set([claret.assign("count", .Add, claret.param<i64>(1))?])
+            .build()?
+
+        let tx1 = s1.begin()?
+        let tx2_res = try s2.begin()
+        let tx2 = match move tx2_res {
+            .Ok(t) => t,
+            .Err(e) => {
+                let _ = try s1.cancel(move tx1)
+                fail e
+            },
+        }
+        let u1_res = try s1.tx_execute(tx1, inc_c)
+        let u2_res = try s2.tx_execute(tx2, inc_c)
+        let c1_res = try s1.commit(move tx1)
+        let c2_res = try s2.commit(move tx2)
+
+        assert u1_res.is_ok()
+        assert u2_res.is_ok()
+        assert c1_res.is_ok()
+        assert c2_res == .Err(claret.DbError { kind: .Conflict, phase: .Commit, write_state: .None })
+        assert !s2.is_broken()
+        assert fetch_counter(mut s2, "one")? == 1
+        assert fetch_counter(mut fc.observer, "one")? == 1
+    }
+}
+
+// ============================================================================
+// Step 5: Milestone 2a live tests (C02, C03, C10, C11, Q28, Q50)
+// ============================================================================
+
+priv fn vec_str_contains(xs: Vec<str>, needle: str) -> bool {
+    for item in xs {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_vars_email_pw(email: str, password: str) -> Map<str, claret.Value> {
+    let vars: Map<str, claret.Value> = Map.new()
+    vars.insert("email", .Str(email.clone()))
+    vars.insert("password", .Str(password.clone()))
+    vars
+}
+
+priv fn assert_err_hides_secrets(err: claret.DbError, secrets: [str]) {
+    let msg = format_db_error(err)
+    for secret in secrets {
+        if !secret.is_empty() {
+            assert !msg.contains(secret)
+        }
+    }
+}
+
+priv fn seed_q28_schema(
+    mut actor: claret.Session,
+    alice_pw: str,
+    bob_pw: str,
+    admin_pw: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+  fails { claret.DbError } {
+    let setup_sql = "DEFINE TABLE user SCHEMALESS PERMISSIONS FOR select WHERE id = $$auth.id, FOR create NONE, FOR update NONE, FOR delete NONE;"
+    setup_sql.push(" DEFINE INDEX user_email ON TABLE user FIELDS email UNIQUE;")
+    setup_sql.push(" DEFINE TABLE note SCHEMALESS PERMISSIONS FOR select FULL, FOR create WHERE $$auth != NONE, FOR update WHERE owner = $$auth.id OR $$auth.role = 'admin', FOR delete NONE;")
+    setup_sql.push(" DEFINE FIELD secret ON TABLE note TYPE option<string> PERMISSIONS FOR select WHERE owner = $$auth.id OR $$auth.role = 'admin', FOR update WHERE owner = $$auth.id OR $$auth.role = 'admin';")
+    setup_sql.push(" DEFINE ACCESS account ON DATABASE TYPE RECORD SIGNUP (CREATE user SET email = $$email, role = 'member', password = crypto::argon2::generate($$password)) SIGNIN (SELECT * FROM user WHERE email = $$email AND crypto::argon2::compare(password, $$password)) WITH REFRESH DURATION FOR TOKEN 1h, FOR SESSION 1h;")
+    setup_sql.push(" CREATE user:alice SET email = 'alice@example.test', role = 'member', password = crypto::argon2::generate($$alice_pw);")
+    setup_sql.push(" CREATE user:bob SET email = 'bob@example.test', role = 'member', password = crypto::argon2::generate($$bob_pw);")
+    setup_sql.push(" CREATE user:admin SET email = 'admin@example.test', role = 'admin', password = crypto::argon2::generate($$admin_pw);")
+    setup_sql.push(" CREATE note:a SET owner = user:alice, title = 'Alice note', secret = 'alice-secret';")
+    setup_sql.push(" CREATE note:b SET owner = user:bob, title = 'Bob note', secret = 'bob-secret';")
+    let st = claret.Statement { sql: move setup_sql, writes: true }
+        .bind_value("alice_pw", .Str(alice_pw.clone()))
+        .bind_value("bob_pw", .Str(bob_pw.clone()))
+        .bind_value("admin_pw", .Str(admin_pw.clone()))
+    let _ = actor.execute(st)?
+}
+
+priv fn assert_session_is_uuid(v: claret.Value) {
+    match v {
+        .Uuid(bs) => assert bs.len() == 16,
+        _ => assert false,
+    }
+}
+
+priv fn query_session_info(mut s: claret.Session) -> (claret.Value, claret.Value, claret.Value, claret.Value, claret.Value, claret.Value, claret.Value)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError } {
+    let out = s.execute(claret.Statement {
+        sql: "RETURN [$$session, session::ac(), session::db(), session::id(), session::ns(), session::rd(), session::token()];",
+        writes: false,
+    })?
+    assert out.len() == 1
+    let .Array(parts) = out[0] else {
+        fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    }
+    assert parts.len() == 7
+    (
+        parts[0].clone(),
+        parts[1].clone(),
+        parts[2].clone(),
+        parts[3].clone(),
+        parts[4].clone(),
+        parts[5].clone(),
+        parts[6].clone(),
+    )
+}
+
+priv fn assert_pool_return_discards_tx(
+    pool: claret.SessionPool,
+    mut healthy_unrelated: claret.Session,
+    row_key: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+  fails { claret.DbError, claret.QueryError } {
+    let w_st = claret.create(claret.record("pinned_abandoned", row_key)?)
+        .set([claret.set_field("v", 99i64)?])
+        .build()?
+    let before_inv = claret.SessionPool.stats(pool).invalidated
+    let (s, tok) = claret.SessionPool.acquire_pinned(pool, claret.RequestOptions {})?
+    let tx_res = try s.begin()
+    match move tx_res {
+        .Ok(tx) => {
+            let w_res = try s.tx_execute(tx, w_st)
+            // Return session while interactive transaction is still open (mandatory discard).
+            claret.SessionPool.return_session(move tok, move s)
+            // Consume the linear Transaction handle against an unrelated session (fails InvalidInput, no RPC).
+            let tx_err = try healthy_unrelated.cancel(move tx)
+            assert w_res.is_ok()
+            assert tx_err == .Err(claret.DbError { kind: .InvalidInput, phase: .Cancel, write_state: .None })
+            assert !healthy_unrelated.is_broken()
+            assert claret.SessionPool.stats(pool).invalidated == before_inv + 1
+            assert claret.SessionPool.stats(pool).in_use == 0
+        },
+        .Err(e) => {
+            claret.SessionPool.discard_session(move tok, move s)
+            fail e
+        },
+    }
+}
+
+priv fn wait_record_absent(
+    mut obs: claret.Session,
+    table: str,
+    key: str,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+  fails { claret.DbError, claret.QueryError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let rows = obs.execute(claret.select_from(claret.record(table, key)?).build()?)?
+        assert rows.len() == 1
+        match rows[0] {
+            .Array(items) => {
+                if items.is_empty() {
+                    return
+                }
+            },
+            _ => assert false,
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail claret.DbError { kind: .Timeout, phase: .Query, write_state: .None }
+        }
+        std.tasks.sleep(std.time.millis(20)) catch {
+            std.tasks.Cancelled { .. } => fail claret.DbError { kind: .Cancelled, phase: .Query, write_state: .None },
+        }
+    }
+}
+
+priv fn run_reset_pool_worker(
+    pool: claret.SessionPool,
+    ns: str,
+    db: str,
+    email: str,
+    password: str,
+    my_tag: str,
+    own_note: str,
+    own_secret: str,
+    other_note: str,
+    iterations: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+  fails { claret.DbError, claret.QueryError } {
+    let scope_sel = claret.ScopeSelection { ns: .Some(ns.clone()), db: .Some(db.clone()) }
+    let own_st = claret.select_from(claret.record("note", own_note)?).only().build()?
+    let other_st = claret.select_from(claret.record("note", other_note)?).only().build()?
+    for iter in 0..iterations {
+        let tag = "${my_tag}_$iter"
+        let auth_opt: Option<claret.AuthSpec> = .Some(claret.AuthSpec.record(ns, db, "account", record_vars_email_pw(email, password)))
+        let ok = claret.SessionPool.with_session(
+            pool,
+            auth_opt,
+            scope_sel,
+            claret.RequestOptions {},
+        ) { mut s =>
+            try {
+                // Prior lease's $secret_tag must never bleed across ResetSession.
+                let leaked = s.execute(claret.Statement { sql: "RETURN $$secret_tag;", writes: false })?
+                assert leaked == [claret.Value.None]
+                s.set_var("secret_tag", .Str(tag.clone()))?
+                let seen_tag = s.fetch_value<str>(claret.Statement { sql: "RETURN $$secret_tag;", writes: false })?
+                assert seen_tag == tag
+                let own_rows = s.execute(own_st.clone())?
+                assert value_obj_field(own_rows[0], "secret") == .Some(claret.Value.Str(own_secret.clone()))
+                let other_rows = s.execute(other_st.clone())?
+                assert value_obj_field(other_rows[0], "secret").is_none()
+                true
+            }
+        }?
+        assert ok
+    }
+}
+
+priv fn assert_type_is(mut s: claret.Session, predicate: str, value: claret.Value)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError } {
+    let st = claret.Statement { sql: "RETURN $predicate($$v);", writes: false }
+        .bind_value("v", value)
+    assert s.fetch_value<bool>(st)?
+}
+
+priv fn assert_roundtrip_value(mut s: claret.Session, value: claret.Value)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError } {
+    let st = claret.Statement { sql: "RETURN $$v;", writes: false }
+        .bind_value("v", value)
+    let out = s.execute(st)?
+    assert out == [value.clone()]
+}
+
+test "C02 Q28 Q50 scoped identities, token lifecycle, two-principal permissions, and session introspection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("c02")? else { return }
+        defer live_fixture_close(move f)
+
+        // Capabilities and health
+        let caps = f.actor.capabilities()?
+        assert caps.server_version == "surrealdb-4.1.5"
+        assert vec_str_contains(caps.capabilities, "SESSIONS")
+        assert vec_str_contains(caps.capabilities, "TRANSACTIONS")
+        f.actor.health()?
+
+        let ns_user = "ns_u_${live_fixture_random_hex(4)?}"
+        let ns_pw = live_fixture_random_hex(16)?
+        let db_pw = live_fixture_random_hex(16)?
+        let alice_pw = live_fixture_random_hex(16)?
+        let bob_pw = live_fixture_random_hex(16)?
+        let admin_pw = live_fixture_random_hex(16)?
+        let charlie_pw = live_fixture_random_hex(16)?
+        let wrong_pw = "wrong_pw_sentinel_c02_9f3a"
+
+        // Namespace user, Database user, and Bearer access grant
+        let _ = f.actor.execute(claret.Statement {
+            sql: "DEFINE USER $ns_user ON NAMESPACE PASSWORD '$ns_pw' ROLES VIEWER;",
+            writes: true,
+        })?
+        let _ = f.actor.execute(claret.Statement {
+            sql: "DEFINE USER db_u ON DATABASE PASSWORD '$db_pw' ROLES VIEWER;",
+            writes: true,
+        })?
+        let _ = f.actor.execute(claret.Statement {
+            sql: "DEFINE ACCESS api_key ON DATABASE TYPE BEARER FOR USER;",
+            writes: true,
+        })?
+        let grant_out = f.actor.execute(claret.Statement {
+            sql: "ACCESS api_key GRANT FOR USER db_u;",
+            writes: true,
+        })?
+        assert grant_out.len() == 1
+        let .Some(.Object(grant_obj)) = value_obj_field(grant_out[0], "grant") else {
+            assert false
+            return
+        }
+        let bearer_key = claret.ObjectReader.from_value(.Object(grant_obj))?.require<str>("key") catch {
+            claret.DecodeError { .. } => fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed },
+        }
+        assert !bearer_key.is_empty()
+
+        seed_q28_schema(mut f.actor, alice_pw, bob_pw, admin_pw)?
+
+        // Namespace user session (can read DB, denied write under VIEWER)
+        let ns_auth = claret.AuthSpec.namespace_user(f.ns, ns_user, ns_pw)
+        let ns_s_res = try claret.connect_with(live_fixture_endpoint(f), .Some(ns_auth), live_fixture_scope(f))
+        let ns_s = ns_s_res?
+        defer claret.Session.close(move ns_s)
+        assert ns_s.fetch_value<i64>(claret.evaluate(claret.param<i64>(7)))? == 7
+        let ns_write_err = try ns_s.execute(claret.create(claret.record("note", "ns_denied")?).set([claret.set_field("title", "nope")?]).build()?)
+        assert ns_write_err is .Err(e) && e.kind == .Denied && e.write_state == .None
+        assert_err_hides_secrets(ns_write_err.err() ?? claret.DbError { kind: .Failed, phase: .Query }, [ns_pw])
+
+        // Database user session (can read DB, denied write under VIEWER)
+        let db_auth = claret.AuthSpec.database_user(f.ns, f.db, "db_u", db_pw)
+        let db_s = claret.connect_with(live_fixture_endpoint(f), .Some(db_auth), live_fixture_scope(f))?
+        defer claret.Session.close(move db_s)
+        assert db_s.fetch_value<i64>(claret.evaluate(claret.param<i64>(8)))? == 8
+        let db_write_err = try db_s.execute(claret.create(claret.record("note", "db_denied")?).set([claret.set_field("title", "nope")?]).build()?)
+        assert db_write_err is .Err(e) && e.kind == .Denied && e.write_state == .None
+
+        // Bearer access session for db_u
+        let bearer_auth = claret.AuthSpec.bearer(f.ns, f.db, "api_key", bearer_key)
+        let bearer_s = claret.connect_with(live_fixture_endpoint(f), .Some(bearer_auth), live_fixture_scope(f))?
+        defer claret.Session.close(move bearer_s)
+        assert bearer_s.fetch_value<i64>(claret.evaluate(claret.param<i64>(9)))? == 9
+        let bearer_write_err = try bearer_s.execute(claret.create(claret.record("note", "bearer_denied")?).set([claret.set_field("title", "nope")?]).build()?)
+        assert bearer_write_err is .Err(e) && e.kind == .Denied && e.write_state == .None
+
+        // Wrong bearer key fails on SurrealDB 4.1.5 with gRPC Internal -> InvalidResponse + quarantine, zero leakage.
+        let bad_bearer_key = "wrong_bearer_sentinel_c02_7e1b"
+        let bad_bearer_auth = claret.AuthSpec.bearer(f.ns, f.db, "api_key", bad_bearer_key)
+        defer bad_bearer_auth.wipe()
+        let bad_b_s = claret.Session.connect(live_fixture_endpoint(f))?
+        defer claret.Session.close(move bad_b_s)
+        let bad_b_res = try bad_b_s.signin(bad_bearer_auth)
+        let bad_b_err = bad_b_res.err()
+        assert bad_b_err == .Some(claret.DbError { kind: .InvalidResponse, phase: .Auth, write_state: .None })
+        assert bad_b_s.is_broken()
+        assert_err_hides_secrets(bad_b_err ?? claret.DbError { kind: .Failed, phase: .Auth }, [bad_bearer_key])
+
+        // Token lifecycle: signup -> authenticate -> refresh_tokens -> revoke_tokens -> invalidate
+        let tok_s = claret.Session.connect(live_fixture_endpoint(f))?
+        defer claret.Session.close(move tok_s)
+        let signup_res = tok_s.signup(f.ns, f.db, "account", record_vars_email_pw("charlie@example.test", charlie_pw))?
+        let .Some(pair1) = signup_res.tokens else {
+            assert false
+            return
+        }
+        defer pair1.wipe()
+        let acc1 = pair1.access_token()
+        let .Some(ref1) = pair1.refresh_token() else {
+            assert false
+            return
+        }
+        assert !acc1.is_empty()
+        assert !ref1.is_empty()
+        // SurrealDB 4.1.5 currently omits Tokens.expires_at and Tokens.refresh_expires_at on SignupResponse.
+        assert pair1.expires_at().is_none()
+        assert pair1.refresh_expires_at().is_none()
+        assert tok_s.fetch_value<i64>(claret.evaluate(claret.param<i64>(11)))? == 11
+
+        // Authenticate on a fresh session using issued access token (SurrealDB 4.1.5 emits empty Tokens {} when non-rotated).
+        let auth_s = claret.Session.connect(live_fixture_endpoint(f))?
+        defer claret.Session.close(move auth_s)
+        let auth_res = auth_s.authenticate(acc1)?
+        assert !auth_res.rotated
+        assert auth_res.tokens.is_none()
+        assert auth_res.expires_at.is_none()
+        assert auth_s.fetch_value<str>(claret.Statement { sql: "RETURN session::ac();", writes: false })? == "account"
+
+        // Wrong password (TYPE RECORD SIGNIN returning 0 rows -> NotFound in 4.1.5) and invalid JWT (Denied), zero leakage.
+        let bad_pw_auth = claret.AuthSpec.record(f.ns, f.db, "account", record_vars_email_pw("charlie@example.test", wrong_pw))
+        defer bad_pw_auth.wipe()
+        let neg_s = claret.Session.connect(live_fixture_endpoint(f))?
+        defer claret.Session.close(move neg_s)
+        let bad_pw_res = try neg_s.signin(bad_pw_auth)
+        let bad_pw_err = bad_pw_res.err()
+        assert bad_pw_err == .Some(claret.DbError { kind: .NotFound, phase: .Auth, write_state: .None })
+        assert !neg_s.is_broken()
+        assert_err_hides_secrets(bad_pw_err ?? claret.DbError { kind: .Failed, phase: .Auth }, [wrong_pw, charlie_pw])
+        let bad_tok_sentinel = "invalid_jwt_token_sentinel_c02_5c2d"
+        let bad_tok_res = try neg_s.authenticate(bad_tok_sentinel)
+        let bad_tok_err = bad_tok_res.err()
+        assert bad_tok_err == .Some(claret.DbError { kind: .Denied, phase: .Auth, write_state: .None })
+        assert !neg_s.is_broken()
+        assert_err_hides_secrets(bad_tok_err ?? claret.DbError { kind: .Failed, phase: .Auth }, [bad_tok_sentinel])
+
+        // Refresh tokens -> receive fresh pair2, then revoke pair2 and verify refresh fails Denied.
+        let pair2 = tok_s.refresh_tokens(pair1)?
+        defer pair2.wipe()
+        let acc2 = pair2.access_token()
+        let .Some(ref2) = pair2.refresh_token() else {
+            assert false
+            return
+        }
+        assert !acc2.is_empty()
+        assert !ref2.is_empty()
+        let check_p2_s = claret.Session.connect(live_fixture_endpoint(f))?
+        defer claret.Session.close(move check_p2_s)
+        let p2_auth = check_p2_s.authenticate(acc2)?
+        assert !p2_auth.rotated
+        assert check_p2_s.fetch_value<str>(claret.Statement { sql: "RETURN session::ac();", writes: false })? == "account"
+
+        // Revoke pair2 access + refresh tokens on tok_s: in SurrealDB 4.1.5 JWT access tokens are stateless
+        // (authenticate still returns Ok), whereas the stateful refresh token is revoked (Denied).
+        tok_s.revoke_tokens(.Some(acc2.clone()), .Some(ref2.clone()))?
+        let rev_s = claret.Session.connect(live_fixture_endpoint(f))?
+        defer claret.Session.close(move rev_s)
+        let rev_auth_res = try rev_s.authenticate(acc2)
+        assert rev_auth_res.is_ok()
+        let rev_refresh_res = try rev_s.refresh_tokens(pair2)
+        let rev_refresh_err = rev_refresh_res.err()
+        assert rev_refresh_err == .Some(claret.DbError { kind: .Denied, phase: .Auth, write_state: .None })
+        assert_err_hides_secrets(rev_refresh_err ?? claret.DbError { kind: .Failed, phase: .Auth }, [acc2, ref2])
+
+        // Invalidate authenticated session -> post-invalidate query fails Denied
+        auth_s.invalidate()?
+        let after_inv_res = try auth_s.execute(claret.select_from(claret.record("note", "a")?).build()?)
+        assert after_inv_res == .Err(claret.DbError { kind: .Denied, phase: .Query, write_state: .None })
+
+        // Q28: Real two-user + admin row- and field-level PERMISSIONS
+        let alice_auth = claret.AuthSpec.record(f.ns, f.db, "account", record_vars_email_pw("alice@example.test", alice_pw))
+        let bob_auth = claret.AuthSpec.record(f.ns, f.db, "account", record_vars_email_pw("bob@example.test", bob_pw))
+        let admin_auth = claret.AuthSpec.record(f.ns, f.db, "account", record_vars_email_pw("admin@example.test", admin_pw))
+
+        let alice_s = claret.connect_with(live_fixture_endpoint(f), .Some(alice_auth), live_fixture_scope(f))?
+        defer claret.Session.close(move alice_s)
+        let bob_s = claret.connect_with(live_fixture_endpoint(f), .Some(bob_auth), live_fixture_scope(f))?
+        defer claret.Session.close(move bob_s)
+        let admin_s = claret.connect_with(live_fixture_endpoint(f), .Some(admin_auth), live_fixture_scope(f))?
+        defer claret.Session.close(move admin_s)
+
+        // Bob cannot read note:a.secret or update note:a
+        let bob_read_a = bob_s.execute(claret.select_from(claret.record("note", "a")?).only().build()?)?
+        assert value_obj_field(bob_read_a[0], "title") == .Some(.Str("Alice note"))
+        assert value_obj_field(bob_read_a[0], "secret").is_none()
+        let bob_upd_a = try bob_s.execute(
+            claret.update(claret.record("note", "a")?)
+                .set([claret.set_field("title", "Bob hack")?, claret.set_field("secret", "stolen")?])
+                .build()?,
+        )
+        match move bob_upd_a {
+            .Ok(rows) => assert rows == [claret.Value.Array([])],
+            .Err(e) => assert e.kind == .Denied && e.write_state == .None,
+        }
+        let obs_after_bob = f.observer.execute(claret.select_from(claret.record("note", "a")?).only().build()?)?
+        assert value_obj_field(obs_after_bob[0], "title") == .Some(.Str("Alice note"))
+        assert value_obj_field(obs_after_bob[0], "secret") == .Some(.Str("alice-secret"))
+
+        // Alice can read note:a.secret and update note:a
+        let alice_read_a = alice_s.execute(claret.select_from(claret.record("note", "a")?).only().build()?)?
+        assert value_obj_field(alice_read_a[0], "secret") == .Some(.Str("alice-secret"))
+        let _ = alice_s.execute(
+            claret.update(claret.record("note", "a")?)
+                .set([claret.set_field("title", "Alice updated")?, claret.set_field("secret", "alice-secret-v2")?])
+                .build()?,
+        )?
+        let obs_after_alice = f.observer.execute(claret.select_from(claret.record("note", "a")?).only().build()?)?
+        assert value_obj_field(obs_after_alice[0], "title") == .Some(.Str("Alice updated"))
+        assert value_obj_field(obs_after_alice[0], "secret") == .Some(.Str("alice-secret-v2"))
+
+        // Admin can read note:a.secret and update note:a
+        let admin_read_a = admin_s.execute(claret.select_from(claret.record("note", "a")?).only().build()?)?
+        assert value_obj_field(admin_read_a[0], "secret") == .Some(.Str("alice-secret-v2"))
+        let _ = admin_s.execute(
+            claret.update(claret.record("note", "a")?)
+                .set([claret.set_field("title", "Admin updated")?, claret.set_field("secret", "admin-secret-v3")?])
+                .build()?,
+        )?
+        let obs_after_admin = f.observer.execute(claret.select_from(claret.record("note", "a")?).only().build()?)?
+        assert value_obj_field(obs_after_admin[0], "title") == .Some(.Str("Admin updated"))
+        assert value_obj_field(obs_after_admin[0], "secret") == .Some(.Str("admin-secret-v3"))
+
+        // Neither Alice, Bob, nor Admin can delete note:a (FOR delete NONE)
+        let alice_del_a = try alice_s.execute(claret.delete(claret.record("note", "a")?).build()?)
+        match move alice_del_a {
+            .Ok(rows) => assert rows == [claret.Value.Array([])],
+            .Err(e) => assert e.kind == .Denied && e.write_state == .None,
+        }
+        let bob_del_a = try bob_s.execute(claret.delete(claret.record("note", "a")?).build()?)
+        match move bob_del_a {
+            .Ok(rows) => assert rows == [claret.Value.Array([])],
+            .Err(e) => assert e.kind == .Denied && e.write_state == .None,
+        }
+        let admin_del_a = try admin_s.execute(claret.delete(claret.record("note", "a")?).build()?)
+        match move admin_del_a {
+            .Ok(rows) => assert rows == [claret.Value.Array([])],
+            .Err(e) => assert e.kind == .Denied && e.write_state == .None,
+        }
+        let obs_surv = f.observer.execute(claret.select_from(claret.record("note", "a")?).only().build()?)?
+        assert value_obj_field(obs_surv[0], "title") == .Some(.Str("Admin updated"))
+        assert value_obj_field(obs_surv[0], "secret") == .Some(.Str("admin-secret-v3"))
+
+        // Q50: $session & session::{ac, db, id, ns, rd, token}() across 3 session types
+        // (1) Root system user in DB
+        let (r_sess, r_ac, r_db, r_id, r_ns, r_rd, _) = query_session_info(mut f.actor)?
+        assert r_ac == .None
+        assert r_db == .Str(f.db.clone())
+        assert_session_is_uuid(r_id)
+        assert r_ns == .Str(f.ns.clone())
+        assert r_rd == .None
+        assert value_obj_field(r_sess, "ns") == .Some(.Str(f.ns.clone()))
+        assert value_obj_field(r_sess, "db") == .Some(.Str(f.db.clone()))
+
+        // (2) Record user alice
+        let alice_rid = claret.RecordId.new("user", .Str("alice"))?
+        let (a_sess, a_ac, a_db, a_id, a_ns, a_rd, a_tok) = query_session_info(mut alice_s)?
+        assert a_tok is .Object(_)
+        assert a_ac == .Str("account")
+        assert a_db == .Str(f.db.clone())
+        assert_session_is_uuid(a_id)
+        assert a_ns == .Str(f.ns.clone())
+        assert a_rd == .RecordId(alice_rid.clone())
+        assert value_obj_field(a_sess, "ac") == .Some(.Str("account"))
+        assert value_obj_field(a_sess, "rd") == .Some(.RecordId(alice_rid))
+
+        // (3) Bare root user with no Use
+        let bare_s = claret.Session.connect(live_fixture_endpoint(f))?
+        defer claret.Session.close(move bare_s)
+        let bare_res = bare_s.signin(live_fixture_root_auth(f))?
+        if bare_res.tokens is .Some(bt) {
+            let bp = bt
+            bp.wipe()
+        }
+        let (b_sess, b_ac, b_db, b_id, b_ns, b_rd, _) = query_session_info(mut bare_s)?
+        assert b_ac == .None
+        assert b_db == .None
+        assert_session_is_uuid(b_id)
+        assert b_ns == .None
+        assert b_rd == .None
+        assert value_obj_field(b_sess, "ns").is_none() || value_obj_field(b_sess, "ns") == .Some(.None)
+        assert value_obj_field(b_sess, "db").is_none() || value_obj_field(b_sess, "db") == .Some(.None)
+    }
+}
+
+test "C03 session isolation, forking, and concurrent reset-verified SessionPool" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("c03")? else { return }
+        defer live_fixture_close(move f)
+        let db2 = live_fixture_case_db("c03b", live_fixture_random_hex(4)?)?
+
+        let alice_pw = live_fixture_random_hex(16)?
+        let bob_pw = live_fixture_random_hex(16)?
+        let admin_pw = live_fixture_random_hex(16)?
+        seed_q28_schema(mut f.actor, alice_pw, bob_pw, admin_pw)?
+
+        // 1. Session.fork isolation across conflicting $tenant vars and databases
+        f.actor.set_var("tenant", .Str("alpha"))?
+        let forked_clean = f.actor.fork(.Clean)?
+        claret.Session.close(move forked_clean)
+
+        {
+            let forked = f.actor.fork(.WithAuthAndScope {
+                auth: live_fixture_root_auth(f),
+                scope: claret.ScopeSelection { ns: .Some(f.ns.clone()), db: .Some(db2.clone()) },
+            })?
+            defer claret.Session.close(move forked)
+
+            forked.set_var("tenant", .Str("beta"))?
+            assert f.actor.fetch_value<str>(claret.Statement { sql: "RETURN $$tenant;", writes: false })? == "alpha"
+            assert forked.fetch_value<str>(claret.Statement { sql: "RETURN $$tenant;", writes: false })? == "beta"
+            assert f.actor.fetch_value<str>(claret.Statement { sql: "RETURN session::db();", writes: false })? == f.db
+            assert forked.fetch_value<str>(claret.Statement { sql: "RETURN session::db();", writes: false })? == db2
+
+            // Switch scope and unset variable on forked, then close forked; parent stays untouched
+            let _ = forked.use_ns_db(f.ns, f.db)?
+            forked.unset_var("tenant")?
+        }
+        assert f.actor.fetch_value<str>(claret.Statement { sql: "RETURN $$tenant;", writes: false })? == "alpha"
+        assert f.actor.fetch_value<str>(claret.Statement { sql: "RETURN session::db();", writes: false })? == f.db
+
+        // Also verify ForkMode.WithAuth copies parent scope cleanly
+        let forked_same = f.actor.fork(.WithAuth(live_fixture_root_auth(f)))?
+        defer claret.Session.close(move forked_same)
+        assert forked_same.fetch_value<str>(claret.Statement { sql: "RETURN session::db();", writes: false })? == f.db
+        assert forked_same.execute(claret.Statement { sql: "RETURN $$tenant;", writes: false })? == [claret.Value.None]
+
+        // 2. Concurrent SessionPool (ResetOnRelease, max_size: 2) alternating alice and bob
+        let reset_pool = claret.SessionPool.new(
+            live_fixture_endpoint(f),
+            .ResetOnRelease,
+            claret.SessionPoolConfig { max_size: 2, acquire_timeout_ms: 5_000, reset_timeout_ms: 3_000 },
+        )?
+        let ch1: std.sync.Channel<claret.SessionPool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ch1) { move p => claret.SessionPool.release(move p) }
+        let ch2: std.sync.Channel<claret.SessionPool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ch2) { move p => claret.SessionPool.release(move p) }
+        match ch1.try_send(claret.SessionPool.share(reset_pool)) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                claret.SessionPool.release(move item)
+                claret.SessionPool.close(move reset_pool)
+                assert false
+                return
+            },
+        }
+        match ch2.try_send(claret.SessionPool.share(reset_pool)) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                claret.SessionPool.release(move item)
+                claret.SessionPool.close(move reset_pool)
+                assert false
+                return
+            },
+        }
+
+        let ns_copy = f.ns.clone()
+        let db_copy = f.db.clone()
+        let worker_res: Result<(), claret.DbError> = scope {
+            let w1 = fork {
+                let recv = try ch1.recv()
+                let out: Result<(), claret.DbError> = match move recv {
+                    .Ok(p) => {
+                        defer claret.SessionPool.release(move p)
+                        try {
+                            run_reset_pool_worker(p, ns_copy, db_copy, "alice@example.test", alice_pw, "alice_tag", "a", "alice-secret", "b", 4) catch {
+                                claret.QueryError.InvalidIdentifier
+                                | claret.QueryError.InvalidRecordKey
+                                | claret.QueryError.MissingWriteData
+                                | claret.QueryError.InvalidClause
+                                | claret.QueryError.UnguardedBulkWrite => fail claret.DbError { kind: .Failed, phase: .Build, write_state: .None },
+                                err => fail err,
+                            }
+                        }
+                    },
+                    .Err(std.sync.ChannelClosed {}) => .Err(claret.DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                }
+                out
+            }
+            let w2 = fork {
+                let recv = try ch2.recv()
+                let out: Result<(), claret.DbError> = match move recv {
+                    .Ok(p) => {
+                        defer claret.SessionPool.release(move p)
+                        try {
+                            run_reset_pool_worker(p, ns_copy, db_copy, "bob@example.test", bob_pw, "bob_tag", "b", "bob-secret", "a", 4) catch {
+                                claret.QueryError.InvalidIdentifier
+                                | claret.QueryError.InvalidRecordKey
+                                | claret.QueryError.MissingWriteData
+                                | claret.QueryError.InvalidClause
+                                | claret.QueryError.UnguardedBulkWrite => fail claret.DbError { kind: .Failed, phase: .Build, write_state: .None },
+                                err => fail err,
+                            }
+                        }
+                    },
+                    .Err(std.sync.ChannelClosed {}) => .Err(claret.DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                }
+                out
+            }
+            let r1 = w1.join_ok()
+            let r2 = w2.join_ok()
+            if r1 is .Err(e) { .Err(e) } else { r2 }
+        }
+        let reset_stats = claret.SessionPool.stats(reset_pool)
+        claret.SessionPool.close(move reset_pool)
+        worker_res?
+        assert reset_stats.resets_ok > 0
+        assert reset_stats.hits > 0
+        assert reset_stats.in_use == 0
+        assert reset_stats.resets_failed == 0
+
+        // 3. SessionPool (PinnedPrincipal, max_size: 2): clean skip, dirty set_var, dirty SQL USE, cancel, abandoned tx, close
+        let _ = f.actor.execute(claret.Statement { sql: "DEFINE TABLE pinned_abandoned SCHEMALESS;", writes: true })?
+        let pinned_pool = claret.SessionPool.new(
+            live_fixture_endpoint(f),
+            .PinnedPrincipal {
+                auth: live_fixture_root_auth(f),
+                scope: live_fixture_scope(f),
+            },
+            claret.SessionPoolConfig { max_size: 2, acquire_timeout_ms: 5_000, reset_timeout_ms: 3_000 },
+        )?
+        defer claret.SessionPool.close(move pinned_pool)
+
+        // Two sequential clean leases skip ResetSession
+        let c1 = claret.SessionPool.with_pinned(pinned_pool, claret.RequestOptions {}) { mut s =>
+            try s.fetch_value<str>(claret.Statement { sql: "RETURN session::db();", writes: false })
+        }?
+        let c2 = claret.SessionPool.with_pinned(pinned_pool, claret.RequestOptions {}) { mut s =>
+            try s.fetch_value<str>(claret.Statement { sql: "RETURN session::db();", writes: false })
+        }?
+        assert c1 == f.db
+        assert c2 == f.db
+        let pstats_clean = claret.SessionPool.stats(pinned_pool)
+        assert pstats_clean.hits >= 1
+        assert pstats_clean.resets_ok == 0
+
+        // Dirty lease via set_var triggers ResetSession + re-auth
+        let _ = claret.SessionPool.with_pinned(pinned_pool, claret.RequestOptions {}) { mut s =>
+            try s.set_var("pinned_dirty", .Str("leaked"))
+        }?
+        assert claret.SessionPool.stats(pinned_pool).resets_ok == 1
+        let after_var_reset = claret.SessionPool.with_pinned(pinned_pool, claret.RequestOptions {}) { mut s =>
+            try s.execute(claret.Statement { sql: "RETURN [$$pinned_dirty, session::db()];", writes: false })
+        }?
+        assert after_var_reset == [.Array([.None, .Str(f.db.clone())])]
+
+        // Dirty lease via raw SQL USE triggers ResetSession + re-auth
+        let _ = claret.SessionPool.with_pinned(pinned_pool, claret.RequestOptions {}) { mut s =>
+            try s.execute(claret.Statement { sql: "USE NS ${f.ns} DB $db2;", writes: false })
+        }?
+        assert claret.SessionPool.stats(pinned_pool).resets_ok == 2
+        let after_use_reset = claret.SessionPool.with_pinned(pinned_pool, claret.RequestOptions {}) { mut s =>
+            try s.fetch_value<str>(claret.Statement { sql: "RETURN session::db();", writes: false })
+        }?
+        assert after_use_reset == f.db
+
+        // Pre-send cancel reuses clean slot (0 invalidations)
+        let pre_src = std.tasks.CancelSource.new()
+        defer pre_src.close()
+        pre_src.cancel()
+        let pre_res = try claret.SessionPool.with_pinned(pinned_pool, claret.RequestOptions {}) { mut s =>
+            try s.execute(
+                claret.Statement { sql: "SLEEP 2s; RETURN 1;", writes: false },
+                claret.RequestOptions { cancel: .Some(pre_src.token()) },
+            )
+        }
+        assert pre_res == .Err(claret.DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+        assert claret.SessionPool.stats(pinned_pool).invalidated == 0
+        assert claret.SessionPool.stats(pinned_pool).idle == 1
+
+        // Mid-flight CancelToken during SLEEP 2s discards broken session; next lease succeeds on fresh replacement
+        let mid_src = std.tasks.CancelSource.new()
+        defer mid_src.close()
+        let mid_tok = mid_src.token()
+        let stop_flag = std.sync.WaitFlag.new()
+        defer stop_flag.close()
+        let t0 = std.sys.Clock.now()
+        let mid_res: Result<Vec<claret.Value>, claret.DbError> = scope {
+            let canceller = fork {
+                let h = mid_src.share()
+                defer h.close()
+                if !stop_flag.wait_timeout(150_000_000u64) {
+                    h.cancel()
+                }
+            }
+            defer {
+                stop_flag.notify_all()
+                std.tasks.Task.join_ok(move canceller)
+            }
+            try claret.SessionPool.with_pinned(pinned_pool, claret.RequestOptions {}) { mut s =>
+                try s.execute(
+                    claret.Statement { sql: "SLEEP 2s; RETURN 1;", writes: false },
+                    claret.RequestOptions { cancel: .Some(mid_tok) },
+                )
+            }
+        }
+        assert mid_res == .Err(claret.DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+        assert std.sys.Clock.now() - t0 < 1_500_000_000u64
+        assert claret.SessionPool.stats(pinned_pool).invalidated == 1
+        let replaced_ok = claret.SessionPool.with_pinned(pinned_pool, claret.RequestOptions {}) { mut s =>
+            try s.fetch_value<i64>(claret.evaluate(claret.param<i64>(77)))
+        }?
+        assert replaced_ok == 77
+
+        // Abandoned Session.begin() transaction is discarded and invisible to observer
+        assert_pool_return_discards_tx(pinned_pool, mut f.observer, "one")?
+        wait_record_absent(mut f.observer, "pinned_abandoned", "one", 3_000)?
+        let post_tx_ok = claret.SessionPool.with_pinned(pinned_pool, claret.RequestOptions {}) { mut s =>
+            try s.fetch_value<i64>(claret.evaluate(claret.param<i64>(88)))
+        }?
+        assert post_tx_ok == 88
+    }
+}
+
+test "C10 C11 full lossless value fidelity, precision limits, and ObjectReader presence" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("c10")? else { return }
+        defer live_fixture_close(move f)
+
+        // 1. FieldPresence: Absent vs None vs Null vs Present inside objects
+        let fp_write = claret.Statement {
+            sql: "CREATE fp_box:one SET none_f = NONE, null_f = NULL, present_f = 'ok';",
+            writes: true,
+        }
+        let _ = f.actor.execute(fp_write)?
+        let fp_val = f.observer.fetch_value<claret.Value>(
+            claret.select_from(claret.record("fp_box", "one")?).only().build()?,
+        )?
+        let fp_reader = claret.ObjectReader.from_value(fp_val) catch {
+            claret.DecodeError { .. } => fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+        }
+        let fp_expr_val = f.observer.fetch_value<claret.Value>(
+            claret.Statement { sql: "RETURN { absent_check: 1, none_f: NONE, null_f: NULL, present_f: 'ok' };", writes: false },
+        )?
+        let fp_expr_r = claret.ObjectReader.from_value(fp_expr_val) catch {
+            claret.DecodeError { .. } => fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+        }
+        // Stored records omit NONE fields in SurrealDB 4.1.5, while returned object expressions preserve NONE.
+        assert fp_reader.presence<str>("absent_f")? == .Absent
+        assert fp_reader.presence<str>("none_f")? == .Absent
+        assert fp_reader.presence<str>("null_f")? == .Null
+        assert fp_reader.presence<str>("present_f")? == .Present("ok")
+        assert fp_expr_r.presence<str>("absent_f")? == .Absent
+        assert fp_expr_r.presence<str>("none_f")? == .None
+        assert fp_expr_r.presence<str>("null_f")? == .Null
+        assert fp_expr_r.presence<str>("present_f")? == .Present("ok")
+        assert fp_expr_r.optional<str>("absent_f")? == .None
+        assert fp_expr_r.optional<str>("none_f")? == .None
+        assert (try fp_expr_r.optional<str>("null_f")) == .Err(claret.DecodeError { kind: .UnexpectedNull, path: "null_f" })
+        assert (try fp_expr_r.require<str>("absent_f")) == .Err(claret.DecodeError { kind: .MissingField, path: "absent_f" })
+        assert (try fp_expr_r.require<str>("none_f")) == .Err(claret.DecodeError { kind: .UnexpectedNone, path: "none_f" })
+        assert (try fp_expr_r.require<str>("null_f")) == .Err(claret.DecodeError { kind: .UnexpectedNull, path: "null_f" })
+        assert fp_expr_r.require<str>("present_f")? == "ok"
+
+        // 2. Compound RecordId keys + RecordId vs plain string "table:id"
+        let uuid_val = claret.Uuid.parse("01234567-89ab-cdef-fedc-ba9876543210")?
+        let person_tbl = claret.Table.named("person")?
+        let rid_str = claret.RecordId.new("person", .Str("ada"))?
+        let rid_int = claret.RecordId.new("person", .Int(42))?
+        let rid_uuid = claret.RecordId.uuid(person_tbl, uuid_val)
+        let rid_arr = claret.RecordId.array(person_tbl, [.Str("us"), .Int(2026)])?
+        let rid_obj = claret.RecordId.object(person_tbl, [("b", .Int(2)), ("a", .Str("x"))])?
+        let rid_range = claret.RecordId.range(person_tbl, claret.RecordKeyRange {
+            start: .Inclusive(Box.new(.Int(1))),
+            end: .Exclusive(Box.new(.Int(10))),
+        })?
+
+        assert_roundtrip_value(mut f.actor, .RecordId(rid_str.clone()))?
+        assert_roundtrip_value(mut f.actor, .RecordId(rid_int.clone()))?
+        assert_roundtrip_value(mut f.actor, .RecordId(rid_uuid.clone()))?
+        assert_roundtrip_value(mut f.actor, .RecordId(rid_arr.clone()))?
+        assert_roundtrip_value(mut f.actor, .RecordId(rid_obj.clone()))?
+        assert_roundtrip_value(mut f.actor, .RecordId(rid_range.clone()))?
+        assert_type_is(mut f.actor, "type::is_record", .RecordId(rid_str.clone()))?
+        assert !f.actor.fetch_value<bool>(
+            claret.Statement { sql: "RETURN type::is_record($$v);", writes: false }
+                .bind_typed("v", "person:ada"),
+        )?
+
+        // 3. ByteBuf (empty and embedded 0x00) vs Str
+        let empty_buf = claret.ByteBuf { bytes: [] }
+        let bin_buf = claret.ByteBuf { bytes: [0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, 0x00] }
+        let b_empty_rt = f.actor.fetch_value<claret.ByteBuf>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", empty_buf.clone()),
+        )?
+        let b_bin_rt = f.actor.fetch_value<claret.ByteBuf>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", bin_buf.clone()),
+        )?
+        assert b_empty_rt == empty_buf
+        assert b_bin_rt == bin_buf
+        assert_type_is(mut f.actor, "type::is_bytes", .Bytes(bin_buf.bytes.clone()))?
+
+        // 4. ValueSet<str> / ValueSet<i64> (empty and populated) vs Vec<T>
+        let empty_set: claret.ValueSet<str> = claret.ValueSet { items: [] }
+        let str_set: claret.ValueSet<str> = claret.ValueSet { items: ["alpha", "beta"] }
+        let int_set: claret.ValueSet<i64> = claret.ValueSet { items: [1i64, 2i64, 3i64] }
+        assert f.actor.fetch_value<claret.ValueSet<str>>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", empty_set.clone()),
+        )? == empty_set
+        assert f.actor.fetch_value<claret.ValueSet<str>>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", str_set.clone()),
+        )? == str_set
+        assert f.actor.fetch_value<claret.ValueSet<i64>>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", int_set.clone()),
+        )? == int_set
+        assert_type_is(mut f.actor, "type::is_array", .Array([.Str("alpha")]))?
+        assert !f.actor.fetch_value<bool>(
+            claret.Statement { sql: "RETURN type::is_array($$v);", writes: false }.bind_typed("v", str_set.clone()),
+        )?
+
+        // 5. Decimal scale (12.50 vs 12.5), high-scale 28 digits, fetch_value / tx_fetch_value / scope_fetch_value
+        let dec_1250 = claret.BigDecimal.parse("12.50")?.to_decimal()?
+        let dec_125 = claret.BigDecimal.parse("12.5")?.to_decimal()?
+        let dec_tiny = claret.BigDecimal.parse("0.0000000000000000000000000001")?.to_decimal()?
+        assert claret.Value.Decimal(dec_1250) != claret.Value.Decimal(dec_125)
+        let rt_1250 = f.actor.fetch_value<claret.Value>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dec_1250),
+        )?
+        let rt_125 = f.actor.fetch_value<claret.Value>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dec_125),
+        )?
+        assert rt_1250 == claret.Value.Decimal(dec_1250)
+        assert rt_125 == claret.Value.Decimal(dec_125)
+        assert_type_is(mut f.actor, "type::is_decimal", .Decimal(dec_1250))?
+
+        let rt_tiny = f.actor.fetch_value<claret.Value>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dec_tiny),
+        )?
+        assert rt_tiny == claret.Value.Decimal(dec_tiny)
+
+        // Verify tx_fetch_value and scope_fetch_value live with high-scale Decimal
+        let tx = f.actor.begin()?
+        let tx_dec = try f.actor.tx_fetch_value<claret.Value>(
+            tx,
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dec_tiny),
+        )
+        let cancel_ok = try f.actor.cancel(move tx)
+        assert tx_dec == .Ok(claret.Value.Decimal(dec_tiny))
+        assert cancel_ok.is_ok()
+
+        let scoped_dec = f.actor.transaction(claret.RequestOptions {}) { mut s, sc =>
+            try s.scope_fetch_value<claret.Value>(
+                sc,
+                claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dec_1250),
+            )
+        }?
+        assert scoped_dec == claret.Value.Decimal(dec_1250)
+
+        // 6. Integer & float limits + sized numerics
+        assert_roundtrip_value(mut f.actor, .Int(std.i64.MIN))?
+        assert_roundtrip_value(mut f.actor, .Int(std.i64.MAX))?
+        let big_u64 = std.i64.MAX.to_u64() + 1u64
+        // SurrealDB 4.1.5 widens u64 > i64.MAX to Decimal, sized ints to Int64, and f32/f16 to Float64.
+        let big_u64_dec = claret.BigDecimal.parse("9223372036854775808")?.to_decimal()?
+        let big_u64_res = f.actor.execute(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_value("v", .Uint(big_u64)),
+        )?
+        assert big_u64_res == [.Decimal(big_u64_dec)]
+        assert f.actor.execute(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", -12i8))? == [.Int(-12)]
+        assert f.actor.execute(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", 200u8))? == [.Int(200)]
+        assert f.actor.execute(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", 1.5f32))? == [.Float(1.5)]
+        assert f.actor.fetch_value<i8>(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", -12i8))? == -12i8
+        assert f.actor.fetch_value<u8>(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", 200u8))? == 200u8
+        assert f.actor.fetch_value<i16>(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", -1234i16))? == -1234i16
+        assert f.actor.fetch_value<u16>(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", 60000u16))? == 60000u16
+        assert f.actor.fetch_value<i32>(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", -100_000i32))? == -100_000i32
+        assert f.actor.fetch_value<u32>(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", 3_000_000_000u32))? == 3_000_000_000u32
+        assert f.actor.fetch_value<f32>(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", 1.5f32))? == 1.5f32
+        assert f.actor.fetch_value<f64>(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", 3.25f64))? == 3.25f64
+
+        // 7. Temporal suite: Datetime (frac nanos, pre-1970, year 3000 > std.time.Timestamp), Duration, Uuid
+        let dt_frac = claret.Datetime.new(1_700_000_000, 123_456_789)?
+        let dt_pre1970 = claret.Datetime.new(-86_400, 500_000_000)?
+        let dt_y3000 = claret.Datetime.new(32_503_680_000, 999_000_000)?
+        assert (try dt_y3000.to_std_timestamp()) is .Err(claret.DecodeError { kind: .OutOfRange, .. })
+        assert f.actor.fetch_value<claret.Datetime>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dt_frac),
+        )? == dt_frac
+        assert f.actor.fetch_value<claret.Datetime>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dt_pre1970),
+        )? == dt_pre1970
+        assert f.actor.fetch_value<claret.Datetime>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dt_y3000),
+        )? == dt_y3000
+        assert_type_is(mut f.actor, "type::is_datetime", .Datetime { seconds: dt_frac.seconds, nanos: dt_frac.nanos })?
+
+        let dur_pos = claret.Duration.new(12, 345_000_000)?
+        let dur_neg = claret.Duration.new(-5, 250_000_000)?
+        let dur_sub = claret.Duration.new(0, 1)?
+        assert f.actor.fetch_value<claret.Duration>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dur_pos),
+        )? == dur_pos
+        assert f.actor.fetch_value<claret.Duration>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dur_sub),
+        )? == dur_sub
+        // SurrealDB 4.1.5 rejects negative Duration over gRPC with InvalidInput.
+        let dur_neg_rt = try f.actor.fetch_value<claret.Duration>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", dur_neg),
+        )
+        assert dur_neg_rt == .Err(claret.DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+        assert f.actor.fetch_value<claret.Uuid>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", uuid_val.clone()),
+        )? == uuid_val
+        assert_type_is(mut f.actor, "type::is_uuid", .Uuid(uuid_val.as_bytes().to_vec()))?
+
+        // 8. Geometry (Point, Line, Polygon, MultiPoint, Collection), Range, Regex
+        let p0 = claret.Point.new(0.0, 0.0)?
+        let p1 = claret.Point.new(1.0, 2.0)?
+        let p2 = claret.Point.new(2.0, 0.0)?
+        let g_point = claret.Geometry.Point(p1)
+        let g_line = claret.Geometry.Line([p0, p1, p2])
+        let g_poly = claret.Geometry.Polygon(claret.GeoPolygon {
+            exterior: [p0, p1, p2, p0],
+            interiors: [],
+        })
+        let g_multi = claret.Geometry.MultiPoint([p0, p1])
+        let g_coll = claret.Geometry.Collection([g_point.clone(), g_line.clone()])
+        assert f.actor.fetch_value<claret.Geometry>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", g_point.clone()),
+        )? == g_point
+        assert f.actor.fetch_value<claret.Geometry>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", g_line.clone()),
+        )? == g_line
+        assert f.actor.fetch_value<claret.Geometry>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", g_poly.clone()),
+        )? == g_poly
+        assert f.actor.fetch_value<claret.Geometry>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", g_multi.clone()),
+        )? == g_multi
+        assert f.actor.fetch_value<claret.Geometry>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", g_coll.clone()),
+        )? == g_coll
+        assert_type_is(mut f.actor, "type::is_geometry", .Geometry(g_point.clone()))?
+
+        let v_range = claret.ValueRange {
+            start: Box.new(.Inclusive(.Int(1))),
+            end: Box.new(.Exclusive(.Int(10))),
+        }
+        assert f.actor.fetch_value<claret.ValueRange>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", v_range.clone()),
+        )? == v_range
+        assert_type_is(mut f.actor, "type::is_range", .Range(v_range.clone()))?
+
+        let rx = claret.RegexPattern { pattern: "^[a-z]+$" }
+        assert f.actor.fetch_value<claret.RegexPattern>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", rx.clone()),
+        )? == rx
+
+        // 9. Persist values in a stored record and read back via independent observer
+        let persist_st = claret.create(claret.record("codec_box", "one")?)
+            .set([
+                claret.assign("rid", .Set, claret.param_value<claret.RecordId>(.RecordId(rid_obj.clone())))?,
+                claret.assign("bin", .Set, claret.param_value<claret.ByteBuf>(.Bytes(bin_buf.bytes.clone())))?,
+                claret.assign("tags", .Set, claret.param_value<claret.ValueSet<str>>(.Set([.Str("alpha"), .Str("beta")])))?,
+                claret.assign("price", .Set, claret.param_value<claret.Value>(.Decimal(dec_1250)))?,
+                claret.assign("tiny", .Set, claret.param_value<claret.Value>(.Decimal(dec_tiny)))?,
+                claret.assign("dt", .Set, claret.param_value<claret.Datetime>(.Datetime { seconds: dt_y3000.seconds, nanos: dt_y3000.nanos }))?,
+                claret.assign("geom", .Set, claret.param_value<claret.Geometry>(.Geometry(g_poly.clone())))?,
+                claret.assign("rng", .Set, claret.param_value<claret.ValueRange>(.Range(v_range.clone())))?,
+                claret.assign("rx", .Set, claret.param_value<claret.RegexPattern>(.Regex(rx.pattern.clone())))?,
+                claret.assign("tag_like", .Set, claret.param_value<claret.Value>(.Object([
+                    ("$$type", .Str("RecordId")),
+                    ("id", .Str("ada")),
+                    ("tb", .Str("person")),
+                ])))?,
+            ])
+            .build()?
+        let _ = f.actor.execute(persist_st)?
+        let obs_val = f.observer.fetch_value<claret.Value>(
+            claret.select_from(claret.record("codec_box", "one")?).only().build()?,
+        )?
+        let obs_r = claret.ObjectReader.from_value(obs_val) catch {
+            claret.DecodeError { .. } => fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+        }
+        assert obs_r.require<claret.RecordId>("rid")? == rid_obj
+        assert obs_r.require<claret.ByteBuf>("bin")? == bin_buf
+        assert obs_r.require<claret.ValueSet<str>>("tags")? == str_set
+        assert obs_r.require<claret.Value>("price")? == claret.Value.Decimal(dec_1250)
+        assert obs_r.require<claret.Value>("tiny")? == claret.Value.Decimal(dec_tiny)
+        assert obs_r.require<claret.Datetime>("dt")? == dt_y3000
+        assert obs_r.require<claret.Geometry>("geom")? == g_poly
+        assert obs_r.require<claret.ValueRange>("rng")? == v_range
+        assert obs_r.require<claret.RegexPattern>("rx")? == rx
+
+        // Ordinary object {"$type":"RecordId","tb":"person","id":"ada"} stays a plain 3-key Object
+        let tag_like_val = obs_r.require<claret.Value>("tag_like")?
+        let tag_like_r = claret.ObjectReader.from_value(tag_like_val) catch {
+            claret.DecodeError { .. } => fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+        }
+        assert tag_like_r.require<str>("$$type")? == "RecordId"
+        assert tag_like_r.require<str>("tb")? == "person"
+        assert tag_like_r.require<str>("id")? == "ada"
+
+        // 10. SurrealDB 4.1.5 wire support: PlainDate, PlainTime, NaiveTimestamp, Interval, BigDecimal rejected
+        // cleanly with InvalidInput (session stays healthy); Float16 widens to Float64.
+        let pdate = claret.PlainDate.new(20_000)?
+        let ptime = claret.PlainTime.new(43_200_123_456_789u64)?
+        let nts = claret.NaiveTimestamp.new(1_700_000_000, 123_000_000)?
+        let iv = claret.Interval { months: 14, days: -2, micros: 500_000 }
+        let bigd = claret.BigDecimal.parse("1234567890123456789012345678901234567890.0050")?
+        let f16 = claret.Float16.from_f32_exact(1.5f32)?
+        let invalid_query = claret.DbError { kind: .InvalidInput, phase: .Query, write_state: .None }
+        assert (try f.actor.execute(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", pdate))) == .Err(invalid_query)
+        assert (try f.actor.execute(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", ptime))) == .Err(invalid_query)
+        assert (try f.actor.execute(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", nts))) == .Err(invalid_query)
+        assert (try f.actor.execute(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", iv))) == .Err(invalid_query)
+        assert (try f.actor.execute(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", bigd))) == .Err(invalid_query)
+        assert f.actor.execute(claret.Statement { sql: "RETURN $$v;", writes: false }.bind_value("v", .F16(f16)))? == [.Float(1.5)]
+        assert !f.actor.is_broken()
+
+        // 11. Negative checks: Unsupported write at Phase.Build (0 RPCs) and strict FromValue / Json rejections
+        let _ = f.observer.execute(claret.Statement { sql: "DEFINE TABLE unsup_box SCHEMALESS;", writes: true })?
+        let unsup_st = claret.Statement.bind_value(
+            claret.Statement { sql: "CREATE unsup_box:one SET x = $$v;", writes: true },
+            "v",
+            .Unsupported { kind_tag: "synthetic_future" },
+        )
+        assert (try f.actor.execute(unsup_st)) == .Err(claret.DbError {
+            kind: .InvalidInput,
+            phase: .Build,
+            write_state: .None,
+        })
+        assert count_table_rows(mut f.observer, "unsup_box")? == 0
+
+        assert (try f.actor.fetch_value<claret.RecordId>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", "person:ada"),
+        )) == .Err(claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+        assert (try f.actor.fetch_value<claret.ByteBuf>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", "abc"),
+        )) == .Err(claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+        let arr_ab: Vec<str> = ["a", "b"]
+        assert (try f.actor.fetch_value<claret.ValueSet<str>>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", arr_ab),
+        )) == .Err(claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+        assert (try f.actor.fetch<Option<str>>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", g_point),
+        )) == .Err(claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+        assert (try f.actor.fetch<Option<str>>(
+            claret.Statement { sql: "RETURN $$v;", writes: false }.bind_typed("v", v_range),
+        )) == .Err(claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
     }
 }

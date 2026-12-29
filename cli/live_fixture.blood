@@ -1,0 +1,202 @@
+namespace claret_cli
+
+priv struct LiveEnvRaw {
+    port: str,
+    ns: str,
+    db: str,
+    user: str,
+    password: str,
+}
+
+@derive(Eq)
+priv struct LiveEnv {
+    port: u16,
+    ns: str,
+    base_db: str,
+    user: str,
+    password: str,
+}
+
+priv struct LiveFixture {
+    port: u16,
+    ns: str,
+    db: str,
+    user: str,
+    password: str,
+    actor: claret.Session,
+    observer: claret.Session,
+}
+
+priv fn live_fixture_is_enabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("CLARET_INTEGRATION") == .Some("1")
+}
+
+priv fn live_slug_valid(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn live_env_parse(raw: LiveEnvRaw) -> LiveEnv fails { claret.DbError } {
+    let invalid = claret.DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+    let port_u64 = std.num.parse_u64(raw.port) catch {
+        _ => fail invalid,
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        fail invalid
+    }
+    if raw.ns.is_empty()
+        || raw.user.is_empty()
+        || raw.password.is_empty()
+        || !raw.db.starts_with("dev_claret_smoke_") {
+        fail invalid
+    }
+    LiveEnv {
+        port: port_u64.to_u16(),
+        ns: raw.ns.clone(),
+        base_db: raw.db.clone(),
+        user: raw.user.clone(),
+        password: raw.password.clone(),
+    }
+}
+
+priv fn live_fixture_case_db(case_slug: str, hex_suffix: str) -> str fails { claret.DbError } {
+    if !live_slug_valid(case_slug) || !live_slug_valid(hex_suffix) {
+        fail claret.DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+    }
+    "dev_claret_smoke_${case_slug}_${hex_suffix}"
+}
+
+priv fn live_fixture_random_hex(byte_count: u64) -> str
+    needs { std.sys.Random }
+    fails { claret.DbError } {
+    let bytes = std.sys.Random.bytes(byte_count) catch {
+        std.os.Errno { .. } => fail claret.DbError { kind: .Unavailable, phase: .Open, write_state: .None },
+    }
+    std.enc.hex_str(bytes)
+}
+
+priv fn live_fixture_open_with_env(
+    cfg: LiveEnv,
+    case_slug: str,
+) -> LiveFixture
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { claret.DbError } {
+    let suffix = live_fixture_random_hex(4)?
+    let db = live_fixture_case_db(case_slug, suffix)?
+    let actor = claret.connect_local(.{
+        port: cfg.port,
+        ns: cfg.ns.clone(),
+        db: db.clone(),
+        user: cfg.user.clone(),
+        password: cfg.password.clone(),
+    })?
+    errdefer claret.Session.close(move actor)
+    let observer = claret.connect_local(.{
+        port: cfg.port,
+        ns: cfg.ns.clone(),
+        db: db.clone(),
+        user: cfg.user.clone(),
+        password: cfg.password.clone(),
+    })?
+    LiveFixture {
+        port: cfg.port,
+        ns: cfg.ns.clone(),
+        db: move db,
+        user: cfg.user.clone(),
+        password: cfg.password.clone(),
+        actor: move actor,
+        observer: move observer,
+    }
+}
+
+priv fn live_fixture_open(case_slug: str) -> Option<LiveFixture>
+    needs { std.r#test.Asserts, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { claret.DbError } {
+    if !live_fixture_is_enabled() {
+        std.r#test.skip("requires an explicit disposable SurrealDB fixture")
+        return .None
+    }
+    let cfg = live_env_parse(LiveEnvRaw {
+        port: env("SURREALDB_PORT")?,
+        ns: env("SURREALDB_NAMESPACE")?,
+        db: env("SURREALDB_NAME")?,
+        user: env("SURREALDB_USER")?,
+        password: env("SURREALDB_PASSWORD")?,
+    })?
+    .Some(live_fixture_open_with_env(cfg, case_slug)?)
+}
+
+priv fn live_fixture_close(move f: LiveFixture)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveFixture { actor, observer, .. } = move f
+    claret.Session.close(move observer)
+    claret.Session.close(move actor)
+}
+
+priv fn live_fixture_open_tenant(
+    f: LiveFixture,
+    tag: str,
+) -> claret.Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { claret.DbError } {
+    let suffix = live_fixture_random_hex(4)?
+    let tenant_db = live_fixture_case_db(tag, suffix)?
+    claret.connect_local(.{
+        port: f.port,
+        ns: f.ns.clone(),
+        db: move tenant_db,
+        user: f.user.clone(),
+        password: f.password.clone(),
+    })?
+}
+
+priv fn live_fixture_fresh_observer(f: LiveFixture) -> claret.Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { claret.DbError } {
+    claret.connect_local(.{
+        port: f.port,
+        ns: f.ns.clone(),
+        db: f.db.clone(),
+        user: f.user.clone(),
+        password: f.password.clone(),
+    })?
+}
+
+priv fn live_fixture_connect_port(
+    f: LiveFixture,
+    proxy_port: u16,
+) -> claret.Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { claret.DbError } {
+    claret.connect_local(.{
+        port: proxy_port,
+        ns: f.ns.clone(),
+        db: f.db.clone(),
+        user: f.user.clone(),
+        password: f.password.clone(),
+    })?
+}
+
+priv fn live_fixture_endpoint(f: LiveFixture) -> claret.EndpointConfig {
+    claret.EndpointConfig.local(f.port)
+}
+
+priv fn live_fixture_root_auth(f: LiveFixture) -> claret.AuthSpec {
+    claret.AuthSpec.root(f.user, f.password)
+}
+
+priv fn live_fixture_scope(f: LiveFixture) -> claret.ScopeSelection {
+    claret.ScopeSelection { ns: .Some(f.ns.clone()), db: .Some(f.db.clone()) }
+}

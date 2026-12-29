@@ -1,0 +1,98 @@
+namespace claret_cli
+
+priv fn assert_build_invalid(args: Vec<str>) {
+    let res = try build_query_statement(args)
+    assert res.err() == .Some(claret.DbError {
+        kind: .InvalidInput,
+        phase: .Build,
+        write_state: .None,
+        statement_index: .None,
+    })
+}
+
+test "build_query_statement validates JSON object bindings and variable names before connect" {
+    let plain = build_query_statement(["query", "RETURN 1;"])?
+    assert plain.sql == "RETURN 1;"
+    assert plain.vars.is_empty()
+
+    let bound = build_query_statement(["query", "RETURN $$name;", "{\"name\":\"ada\",\"count\":3}"])?
+    assert bound.vars.len() == 2
+    assert bound.vars.lookup("name") == .Some(claret.Value.Str("ada"))
+    assert bound.vars.lookup("count") == .Some(claret.Value.Int(3))
+
+    assert_build_invalid(["query"])
+    assert_build_invalid(["query", "RETURN 1;", "{}", "extra"])
+    assert_build_invalid(["query", "RETURN $$x;", "{bad"])
+    assert_build_invalid(["query", "RETURN $$x;", "[1, 2]"])
+    assert_build_invalid(["query", "RETURN $$x;", "\"str\""])
+    assert_build_invalid(["query", "RETURN $$x;", "{\"bad-name\":1}"])
+    assert_build_invalid(["query", "RETURN $$x;", "{\"\":1}"])
+    assert_build_invalid(["query", "RETURN $$x;", "{\"a\":1,\"a\":2}"])
+}
+
+test "format_db_error distinguishes decode write states, unknown commit, phases and statement indexes" {
+    assert format_db_error(.{ kind: .InvalidInput, phase: .Build, write_state: .None }) == "invalid command, query, or bindings"
+    assert format_db_error(.{ kind: .InvalidInput, phase: .Open, write_state: .None }) == "invalid connection configuration"
+    assert format_db_error(.{ kind: .InvalidInput, phase: .Begin, write_state: .None }) == "invalid transaction operation (during begin)"
+
+    assert format_db_error(.{ kind: .InvalidResponse, phase: .Decode, write_state: .None }) == "result decode failed"
+    assert format_db_error(.{ kind: .InvalidResponse, phase: .Decode, write_state: .InOpenTransaction }) == "statement succeeded in open transaction, but result decode failed"
+    assert format_db_error(.{ kind: .InvalidResponse, phase: .Decode, write_state: .Committed }) == "write committed on server, but result decode failed; do not blindly retry"
+    assert format_db_error(.{ kind: .InvalidResponse, phase: .Decode, write_state: .Unknown }) == "result decode failed; write outcome unknown, reconcile before retrying"
+
+    assert format_db_error(.{ kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }) == "write outcome unknown during commit; reconcile before retrying"
+    assert format_db_error(.{ kind: .UnknownCommit, phase: .Query, write_state: .Unknown, statement_index: .Some(1) }) == "statement 2 write outcome unknown during query; reconcile before retrying"
+
+    assert format_db_error(.{ kind: .Conflict, phase: .Commit, write_state: .None }) == "transaction conflict (during commit)"
+    assert format_db_error(.{ kind: .Denied, phase: .Open, write_state: .None }) == "authentication or access denied"
+    assert format_db_error(.{ kind: .Denied, phase: .Query, write_state: .None }) == "request denied"
+    assert format_db_error(.{ kind: .Timeout, phase: .Query, write_state: .InOpenTransaction }) == "request timed out; open transaction uncommitted"
+    assert format_db_error(.{ kind: .Cancelled, phase: .Query, write_state: .None }) == "request cancelled"
+    assert format_db_error(.{ kind: .Unavailable, phase: .Open, write_state: .None }) == "connection unavailable"
+    assert format_db_error(.{ kind: .NotFound, phase: .Query, write_state: .None }) == "resource not found"
+    assert format_db_error(.{ kind: .AlreadyExists, phase: .Query, write_state: .None }) == "resource already exists"
+    assert format_db_error(.{ kind: .StatementFailed, phase: .Query, write_state: .Committed, statement_index: .Some(1) }) == "statement 2 failed; prior write committed on server, do not blindly retry"
+    assert format_db_error(.{ kind: .Failed, phase: .Query, write_state: .None }) == "request failed"
+
+    assert format_db_error(.{ kind: .InvalidInput, phase: .Auth, write_state: .None }) == "invalid authentication request (during auth)"
+    assert format_db_error(.{ kind: .InvalidInput, phase: .Use, write_state: .None }) == "invalid namespace or database selection (during use)"
+    assert format_db_error(.{ kind: .InvalidInput, phase: .SessionVar, write_state: .None }) == "invalid session variable (during session variable)"
+    assert format_db_error(.{ kind: .InvalidInput, phase: .Reset, write_state: .None }) == "invalid session reset operation (during reset)"
+    assert format_db_error(.{ kind: .Denied, phase: .Auth, write_state: .None }) == "authentication or access denied (during auth)"
+    assert format_db_error(.{ kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }) == "write outcome unknown during auth; reconcile before retrying"
+    assert format_db_error(.{ kind: .Unavailable, phase: .Reset, write_state: .None }) == "server connection unavailable (during reset)"
+}
+
+test "encode_query_values projects heterogeneous claret.Value results and rejects Unsupported and non-finite values with accurate WriteState" {
+    assert encode_query_values([], false)? == "[]"
+    let values: Vec<claret.Value> = [
+        .None,
+        .Null,
+        .Bool(true),
+        .Int(-7),
+        .Str("native blood"),
+        .Decimal(claret.BigDecimal.parse("12.50")?.to_decimal()?),
+        .RecordId(claret.RecordId.new("person", .Str("ada"))?),
+        .Object([("z", .Int(1)), ("a", .Int(2)), ("z", .Int(3))]),
+    ]
+    assert encode_query_values(values, false)? == "[null,null,true,-7,\"native blood\",\"12.50\",\"person:ada\",{\"a\":2,\"z\":3}]"
+
+    let geom = claret.Value.Unsupported { kind_tag: "geometry" }
+    assert (try encode_query_values([geom.clone()], false)) == .Err(claret.DbError {
+        kind: .InvalidResponse,
+        phase: .Decode,
+        write_state: .None,
+    })
+    assert (try encode_query_values([.Object([("loc", geom)])], true)) == .Err(claret.DbError {
+        kind: .InvalidResponse,
+        phase: .Decode,
+        write_state: .Committed,
+    })
+    assert (try encode_query_values([.Float(std.f64.NAN)], true)) == .Err(claret.DbError {
+        kind: .InvalidResponse,
+        phase: .Decode,
+        write_state: .Committed,
+    })
+    let pt = claret.Point.new(1.0, 2.0)?
+    assert encode_query_values([.Geometry(.Point(pt))], false)? == "[{\"type\":\"Point\",\"coordinates\":[1.0,2.0]}]"
+}

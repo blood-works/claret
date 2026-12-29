@@ -1,0 +1,503 @@
+namespace claret
+
+/// Linear transaction capability sealed to `claret`.
+/// Compile-time guarantee: cannot be copied, cloned, or dropped without calling
+/// `Session.commit(move tx)` or `Session.cancel(move tx)`.
+pub linear struct Transaction {
+    priv id: Vec<u8>,
+    priv seq: u64,
+}
+
+/// Non-finalizable transaction handle passed to `Session.transaction` callbacks.
+/// Intentionally exposes NO commit or cancel methods.
+@derive(Copy, Eq)
+pub struct TxScope {
+    priv seq: u64,
+    priv id_hi: u64,
+    priv id_lo: u64,
+    priv options: RequestOptions,
+}
+
+priv fn tx_id_words(id: Vec<u8>) -> (u64, u64) {
+    if id.len() != 16 {
+        return (0, 0)
+    }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8 {
+        hi = (hi << 8) | id[i].to_u64()
+        lo = (lo << 8) | id[i + 8].to_u64()
+    }
+    (hi, lo)
+}
+
+/// Internal helper used by `@inline` `Session.transaction` to mint a non-finalizable `TxScope` for `tx`.
+pub fn Transaction.scope(tx: Transaction, options: RequestOptions) -> TxScope {
+    let (id_hi, id_lo) = tx_id_words(tx.id)
+    TxScope {
+        seq: tx.seq,
+        id_hi,
+        id_lo,
+        options,
+    }
+}
+
+priv fn tx_preflight_sql(sql: str) fails { DbError } {
+    let parts = schema_split(sql) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    for part in parts {
+        let tokens = schema_lex(part) catch {
+            _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+        }
+        if tokens.is_empty() {
+            continue
+        }
+        if tokens[0].kind == .Word {
+            let head = schema_upper(tokens[0].text)
+            if head == "BEGIN" || head == "COMMIT" || head == "CANCEL" {
+                fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+            }
+        }
+    }
+}
+
+priv fn validate_active_tx_handle(
+    active_tx: Option<ActiveTx>,
+    tx_id: Vec<u8>,
+    tx_seq: u64,
+    phase: Phase,
+) fails { DbError } {
+    let .Some(active) = active_tx else {
+        fail DbError { kind: .InvalidInput, phase, write_state: .None }
+    }
+    if active.seq != tx_seq || active.id != tx_id {
+        fail DbError { kind: .InvalidInput, phase, write_state: .None }
+    }
+}
+
+priv fn validate_active_tx_scope(
+    active_tx: Option<ActiveTx>,
+    scope: TxScope,
+    phase: Phase,
+) -> Vec<u8> fails { DbError } {
+    let .Some(active) = active_tx else {
+        fail DbError { kind: .InvalidInput, phase, write_state: .None }
+    }
+    if active.id.len() != 16 {
+        fail DbError { kind: .InvalidInput, phase, write_state: .None }
+    }
+    let (hi, lo) = tx_id_words(active.id)
+    if active.seq != scope.seq || hi != scope.id_hi || lo != scope.id_lo {
+        fail DbError { kind: .InvalidInput, phase, write_state: .None }
+    }
+    active.id.clone()
+}
+
+priv fn tx_rollback_error(primary: DbError, cancel_ok: bool) -> DbError {
+    let ws: WriteState = if cancel_ok && primary.write_state == .InOpenTransaction {
+        .None
+    } else {
+        primary.write_state
+    }
+    DbError {
+        kind: primary.kind,
+        phase: primary.phase,
+        write_state: ws,
+        statement_index: primary.statement_index,
+    }
+}
+
+priv fn decode_tx_fetch_result<T: std.Json>(rows: Vec<Value>, writes: bool) -> T fails { DbError } {
+    let ws: WriteState = if writes { .InOpenTransaction } else { .None }
+    if rows.len() != 1 {
+        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: ws }
+    }
+    Value.decode<T>(rows[0]) catch {
+        std.json.Bad { .. } => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: ws },
+    }
+}
+
+priv fn merge_scope_options(base: RequestOptions, override_opts: RequestOptions) -> RequestOptions {
+    RequestOptions {
+        timeout_ms: if override_opts.timeout_ms.is_some() { override_opts.timeout_ms } else { base.timeout_ms },
+        cancel: if override_opts.cancel.is_some() { override_opts.cancel } else { base.cancel },
+    }
+}
+
+priv fn unmasked_commit_rpc(
+    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    session_id: Vec<u8>,
+    tx_id: Vec<u8>,
+    timeout_ms: u64,
+) -> Result<(), grpc.Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Result<(), grpc.Status> = .Err(grpc.Status.internal("uninitialized"))
+    {
+        defer {
+            let req = surrealdb.protocol.rpc.v1.CommitTransactionRequest {
+                context: .Some(session_context(session_id, .Some(tx_id.clone()))),
+            }
+            let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+            out = try {
+                let _ = client.commit_transaction_with(req, move opts)?
+                .Ok(())
+            } catch {
+                st => .Err(st),
+            }
+        }
+    }
+    out
+}
+
+priv fn unmasked_cancel_rpc(
+    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    session_id: Vec<u8>,
+    tx_id: Vec<u8>,
+    timeout_ms: u64,
+) -> Result<(), grpc.Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Result<(), grpc.Status> = .Err(grpc.Status.internal("uninitialized"))
+    {
+        defer {
+            let req = surrealdb.protocol.rpc.v1.CancelTransactionRequest {
+                context: .Some(session_context(session_id, .Some(tx_id.clone()))),
+            }
+            let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+            out = try {
+                let _ = client.cancel_transaction_with(req, move opts)?
+                .Ok(())
+            } catch {
+                st => .Err(st),
+            }
+        }
+    }
+    out
+}
+
+priv fn session_begin_rpc(
+    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    req: surrealdb.protocol.rpc.v1.BeginTransactionRequest,
+    move call_opts: grpc.CallOptions,
+    options: RequestOptions,
+) -> surrealdb.protocol.rpc.v1.BeginTransactionResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { grpc.Status } {
+    match options.cancel {
+        .Some(tok) if !std.tasks.scope_watches(tok) => {
+            let done = std.sync.Atomic.new(false)
+            let resp_out: Option<surrealdb.protocol.rpc.v1.BeginTransactionResponse> = .None
+            let err_out: Option<grpc.Status> = scope {
+                let inner_tok = std.tasks.scope_token()
+                let watcher = fork {
+                    loop {
+                        if done.load(.Acquire) { break }
+                        if tok.wait_timeout(1_000_000u64) {
+                            inner_tok.cancel()
+                            break
+                        }
+                    }
+                }
+                let e: Option<grpc.Status> = try {
+                    let r = client.begin_transaction_with(req, move call_opts)?
+                    resp_out = .Some(move r)
+                    .None
+                } catch { status => .Some(status) }
+                done.store(true, .Release)
+                watcher.join_ok()
+                e
+            }
+            if err_out is .Some(st) {
+                fail st
+            }
+            match move resp_out {
+                .Some(r) => r,
+                .None => fail grpc.Status.internal("missing begin transaction response"),
+            }
+        },
+        _ => client.begin_transaction_with(req, move call_opts)?,
+    }
+}
+
+priv fn finish_begin_checked(
+    mut s: Session,
+    move tx: Transaction,
+    options: RequestOptions,
+) -> Transaction
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    if is_cancelled(options) {
+        let primary = DbError { kind: .Cancelled, phase: .Begin, write_state: .None }
+        fail s.finish_transaction_err(move tx, primary)
+    }
+    tx
+}
+
+pub fn Session.begin(
+    mut s: Session,
+    options: RequestOptions = RequestOptions {},
+) -> Transaction
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Begin)?
+    check_no_active_tx(s.active_tx, .Begin)?
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Begin, write_state: .None }
+    }
+    let req = surrealdb.protocol.rpc.v1.BeginTransactionRequest {
+        context: .Some(session_context(s.session_id, .None)),
+    }
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let call_opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+    let resp = session_begin_rpc(mut s.client, req, move call_opts, options) catch {
+        status => {
+            let (err, quarantine) = classify_grpc_status(status, .Begin, false, false)
+            if quarantine || s.client.channel.failure().is_some() {
+                s.broken = true
+            }
+            fail err
+        },
+    }
+    let .Some(tx_uuid) = resp.transaction else {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Begin, write_state: .None }
+    }
+    if tx_uuid.bytes.len() != 16 {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Begin, write_state: .None }
+    }
+    let tx_id = tx_uuid.bytes.clone()
+    s.tx_seq += 1
+    let seq = s.tx_seq
+    s.active_tx = .Some(ActiveTx { id: tx_id.clone(), seq })
+    let tx = Transaction { id: move tx_id, seq }
+    finish_begin_checked(mut s, move tx, options)?
+}
+
+pub fn Session.tx_run(
+    mut s: Session,
+    tx: Transaction,
+    st: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> ExecutionReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    validate_active_tx_handle(s.active_tx, tx.id, tx.seq, .Query)?
+    check_pre_cancel(options, .Query)?
+    tx_preflight_sql(st.sql)?
+    session_query_stream(mut s, st, .Some(tx.id.clone()), options, .None, false)?
+}
+
+pub fn Session.tx_execute(
+    mut s: Session,
+    tx: Transaction,
+    st: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let report = s.tx_run(tx, st, options)?
+    report.into_values()?
+}
+
+pub fn Session.tx_fetch<T: std.Json>(
+    mut s: Session,
+    tx: Transaction,
+    st: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let writes = st.writes
+    let rows = s.tx_execute(tx, st, options)?
+    decode_tx_fetch_result<T>(rows, writes)?
+}
+
+pub fn Session.tx_fetch_value<T: FromValue>(
+    mut s: Session,
+    tx: Transaction,
+    st: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let writes = st.writes
+    let rows = s.tx_execute(tx, st, options)?
+    let ws: WriteState = if writes { .InOpenTransaction } else { .None }
+    decode_fetch_value_result<T>(rows, ws)?
+}
+
+pub fn Session.commit(mut s: Session, move tx: Transaction)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { DbError } {
+    let Transaction { id, seq } = move tx
+    validate_active_tx_handle(s.active_tx, id, seq, .Commit)?
+    s.active_tx = .None
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Commit, write_state: .None }
+    }
+    match unmasked_commit_rpc(mut s.client, s.session_id, id, s.timeout_ms) {
+        .Ok(()) => (),
+        .Err(status) => {
+            let (err, quarantine) = classify_grpc_status(status, .Commit, true, true)
+            if quarantine || s.client.channel.failure().is_some() {
+                s.broken = true
+            }
+            fail err
+        },
+    }
+}
+
+pub fn Session.cancel(mut s: Session, move tx: Transaction)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { DbError } {
+    let Transaction { id, seq } = move tx
+    validate_active_tx_handle(s.active_tx, id, seq, .Cancel)?
+    s.active_tx = .None
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Cancel, write_state: .None }
+    }
+    match unmasked_cancel_rpc(mut s.client, s.session_id, id, s.timeout_ms) {
+        .Ok(()) => (),
+        .Err(status) => {
+            let (err, quarantine) = classify_grpc_status(status, .Cancel, false, true)
+            if quarantine || s.client.channel.failure().is_some() {
+                s.broken = true
+            }
+            fail err
+        },
+    }
+}
+
+/// Internal helper used by `@inline` `Session.transaction` to cancel `tx` after a body error and adjust `WriteState`.
+pub fn Session.finish_transaction_err(
+    mut s: Session,
+    move tx: Transaction,
+    primary: DbError,
+) -> DbError
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cancel_ok = (try s.cancel(move tx)).is_ok()
+    tx_rollback_error(primary, cancel_ok)
+}
+
+@inline
+pub fn Session.transaction<T>(
+    mut s: Session,
+    options: RequestOptions,
+    body: (mut Session, TxScope) -> Result<T, DbError>,
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let tx = s.begin(options)?
+    let scope = tx.scope(options)
+    let res: Result<T, DbError> = body(mut s, scope)
+    match move res {
+        .Ok(val) => {
+            s.commit(move tx)?
+            val
+        },
+        .Err(primary) => {
+            fail s.finish_transaction_err(move tx, primary)
+        },
+    }
+}
+
+pub fn Session.scope_run_with(
+    mut s: Session,
+    scope: TxScope,
+    st: Statement,
+    options: RequestOptions,
+) -> ExecutionReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let tx_id = validate_active_tx_scope(s.active_tx, scope, .Query)?
+    check_pre_cancel(scope.options, .Query)?
+    let effective = merge_scope_options(scope.options, options)
+    check_pre_cancel(effective, .Query)?
+    tx_preflight_sql(st.sql)?
+    let extra_cancel: Option<std.tasks.CancelToken> = if options.cancel.is_some() {
+        scope.options.cancel
+    } else {
+        .None
+    }
+    session_query_stream(mut s, st, .Some(move tx_id), effective, .None, false, extra_cancel)?
+}
+
+pub fn Session.scope_run(
+    mut s: Session,
+    scope: TxScope,
+    st: Statement,
+) -> ExecutionReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    s.scope_run_with(scope, st, RequestOptions {})?
+}
+
+pub fn Session.scope_execute_with(
+    mut s: Session,
+    scope: TxScope,
+    st: Statement,
+    options: RequestOptions,
+) -> Vec<Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let report = s.scope_run_with(scope, st, options)?
+    report.into_values()?
+}
+
+pub fn Session.scope_execute(
+    mut s: Session,
+    scope: TxScope,
+    st: Statement,
+) -> Vec<Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    s.scope_execute_with(scope, st, RequestOptions {})?
+}
+
+pub fn Session.scope_fetch_with<T: std.Json>(
+    mut s: Session,
+    scope: TxScope,
+    st: Statement,
+    options: RequestOptions,
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let writes = st.writes
+    let rows = s.scope_execute_with(scope, st, options)?
+    decode_tx_fetch_result<T>(rows, writes)?
+}
+
+pub fn Session.scope_fetch<T: std.Json>(
+    mut s: Session,
+    scope: TxScope,
+    st: Statement,
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    s.scope_fetch_with<T>(scope, st, RequestOptions {})?
+}
+
+pub fn Session.scope_fetch_value_with<T: FromValue>(
+    mut s: Session,
+    scope: TxScope,
+    st: Statement,
+    options: RequestOptions,
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let writes = st.writes
+    let rows = s.scope_execute_with(scope, st, options)?
+    let ws: WriteState = if writes { .InOpenTransaction } else { .None }
+    decode_fetch_value_result<T>(rows, ws)?
+}
+
+pub fn Session.scope_fetch_value<T: FromValue>(
+    mut s: Session,
+    scope: TxScope,
+    st: Statement,
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    s.scope_fetch_value_with<T>(scope, st, RequestOptions {})?
+}

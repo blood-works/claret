@@ -1,0 +1,126 @@
+namespace claret_proto_gen
+
+priv struct GenError {
+    message: str,
+}
+
+priv fn parse_args() -> (str, str, bool) needs { std.sys.Env } fails { GenError } {
+    let args = std.os.args()
+    let proto_root = "../../../proto"
+    let out_dir = "../../../lib/proto"
+    let check_only = false
+    let after_dd = false
+    let pos: Vec<str> = []
+    for arg in args {
+        if !after_dd && arg == "--" {
+            after_dd = true
+        } else if !after_dd && arg == "--check" {
+            check_only = true
+        } else if !after_dd && arg.starts_with("-") {
+            fail GenError { message: "unknown flag: $arg" }
+        } else {
+            if arg.is_empty() {
+                fail GenError { message: "path argument must not be empty" }
+            }
+            pos.push(arg.clone())
+        }
+    }
+    if pos.len() > 2 {
+        fail GenError { message: "usage: claret_proto_gen [--check] [proto_root] [out_dir]" }
+    }
+    if pos.len() >= 1 {
+        proto_root = pos[0].clone()
+    }
+    if pos.len() == 2 {
+        out_dir = pos[1].clone()
+    }
+    (proto_root, out_dir, check_only)
+}
+
+priv fn generate_protocol(proto_root: str, out_dir: str, check_only: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { GenError, std.sys.IoError } {
+    // Sorted proto-root-relative paths required by proto.gen.build_schema_grpc.
+    let rel_paths: Vec<str> = [
+        "surrealdb/protocol/rpc/v1/common.proto",
+        "surrealdb/protocol/rpc/v1/rpc.proto",
+        "surrealdb/protocol/v1/error.proto",
+        "surrealdb/protocol/v1/value.proto",
+    ]
+
+    let sources: Vec<proto.gen.SourceFile> = Vec.with_capacity<proto.gen.SourceFile>(rel_paths.len())
+    for rel in rel_paths {
+        let full_path = std.path.join(proto_root, rel)
+        let text = std.sys.Fs.read_text(full_path) catch {
+            std.Malformed { at } => fail GenError { message: "invalid UTF-8 in proto input $full_path (byte $at)" },
+            err => fail err,
+        }
+        sources.push(proto.gen.SourceFile {
+            path: rel.clone(),
+            source: move text,
+        })
+    }
+
+    let result = proto.gen.build_schema_grpc(move sources)
+    if !result.diagnostics.is_empty() {
+        let rendered = proto.gen.render_diagnostics(result.diagnostics)
+        std.sys.Stdio.eprintln(rendered)
+        fail GenError { message: "proto.gen reported schema diagnostics" }
+    }
+    let .Some(schema) = result.schema else {
+        fail GenError { message: "proto.gen returned no schema despite zero diagnostics" }
+    }
+
+    let generated = proto.gen.generate_all_grpc(schema)
+    if generated.is_empty() {
+        fail GenError { message: "proto.gen produced no output files" }
+    }
+
+    for file in generated {
+        let out_path = std.path.join(out_dir, file.output_path)
+        if check_only {
+            if !std.sys.Fs.exists(out_path)? {
+                fail GenError { message: "missing generated file: $out_path" }
+            }
+            let existing = std.sys.Fs.read_text(out_path) catch {
+                std.Malformed { at } => fail GenError { message: "invalid UTF-8 in existing generated file $out_path (byte $at)" },
+                err => fail err,
+            }
+            if existing != file.content {
+                fail GenError { message: "generated file out of date: $out_path" }
+            }
+            std.sys.Stdio.write_out("ok: ${file.output_path}\n")?
+        } else {
+            if (try std.path.parent(out_path)) is .Ok(dir) {
+                if !dir.is_empty() {
+                    std.sys.Fs.make_dir_all(dir)?
+                }
+            }
+            std.sys.write_text(out_path, file.content)?
+            std.sys.Stdio.write_out("wrote ${file.output_path}\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let (proto_root, out_dir, check_only) = parse_args()?
+            generate_protocol(proto_root, out_dir, check_only)?
+            0
+        } catch {
+            GenError { message } => {
+                std.sys.Stdio.eprintln("gen_protocol: $message")
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                if path.is_empty() {
+                    std.sys.Stdio.eprintln("gen_protocol: filesystem I/O error")
+                } else {
+                    std.sys.Stdio.eprintln("gen_protocol: filesystem I/O error ($path)")
+                }
+                1
+            },
+        }
+    }
+}

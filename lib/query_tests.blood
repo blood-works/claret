@@ -6,6 +6,18 @@ priv struct QueryFixturePerson {
     score: i64,
 }
 
+@derive(std.Json)
+priv struct QueryFixturePatch {
+    op: str,
+    path: str,
+    value: str,
+}
+
+@derive(std.Json)
+priv struct QueryFixtureMeta {
+    tag: str,
+}
+
 test "select builds an immutable scope with all predicates bound" {
     let name = field<str>("name")?
     let score = field<i64>("score")?
@@ -21,9 +33,9 @@ test "select builds an immutable scope with all predicates bound" {
     assert !stmt.writes
     assert stmt.sql == "SELECT `name`, `score` FROM `people` WHERE ((`name` = $$q0) AND ((`score` >= $$q1) OR (`score` < $$q2))) ORDER BY `score` DESC LIMIT 2 START 4"
     assert stmt.vars.len() == 3
-    assert stmt.vars.get("q0")? == std.json.encode(suspect)
-    assert stmt.vars.get("q1")? == "9"
-    assert stmt.vars.get("q2")? == "0"
+    assert stmt.vars.get("q0")? == .Str(suspect)
+    assert stmt.vars.get("q1")? == .Int(9)
+    assert stmt.vars.get("q2")? == .Int(0)
     assert base.build()?.sql == "SELECT * FROM `people`"
 }
 
@@ -46,7 +58,7 @@ test "model writes and decodes using the same Blood row type" {
     assert stmt.writes
     assert stmt.sql == "CREATE `people` CONTENT $$insert_one_q0"
     let payload = stmt.vars.get("insert_one_q0")?
-    let decoded = model.decode(payload)?
+    let decoded = model.decode(Value.to_json(payload).encode())?
     assert decoded.name == "Ada"
     assert decoded.score == 7
     let invalid = try model.decode("{\"name\":false,\"score\":7}")
@@ -58,8 +70,8 @@ test "record lookup keeps compound IDs, SQL and values separate" {
     let id = RecordId.compound(people, std.json.Value.parse("[\"firm\",12]")?)?
     let stmt = select_from(id.target()).only().build()?
     assert stmt.sql == "SELECT * FROM ONLY type::record($$q0, $$q1)"
-    assert stmt.vars.get("q0")? == "\"people\""
-    assert stmt.vars.get("q1")? == "[\"firm\",12]"
+    assert stmt.vars.get("q0")? == .Str("people")
+    assert stmt.vars.get("q1")? == .Array([.Str("firm"), .Int(12)])
     let bad_key = try RecordId.compound(people, std.json.Value.parse("false")?)
     assert bad_key is .Err(.InvalidRecordKey)
 }
@@ -73,9 +85,9 @@ test "guarded update preserves scope and explicit return mode" {
         .returning(.After)
     let stmt = command.build()?
     assert stmt.sql == "UPDATE type::record($$q0, $$q1) SET `score` += $$q2 WHERE ((`tenant` = $$q3) AND (`score` = $$q4)) RETURN AFTER"
-    assert stmt.vars.get("q1")? == "7"
-    assert stmt.vars.get("q2")? == "1"
-    assert stmt.vars.get("q3")? == "\"tenant_a\""
+    assert stmt.vars.get("q1")? == .Int(7)
+    assert stmt.vars.get("q2")? == .Int(1)
+    assert stmt.vars.get("q3")? == .Str("tenant_a")
     assert stmt.writes
     let bad_update = try update(target).build()
     let bad_delete = try delete(target).set([set_field("name", "wrong")?]).build()
@@ -96,9 +108,9 @@ test "typed subquery and graph bind operands without collisions" {
         .project([neighbor_select.subquery<Vec<str>>().as_field("neighbors")?])
         .build()?
     assert graph.sql == "SELECT (SELECT VALUE `name` FROM ->`knows`->(`people` WHERE (`score` >= $$q0)) WHERE (`tenant` = $$q1)) AS `neighbors` FROM type::record($$q2, $$q3)"
-    assert graph.vars.get("q0")? == "3"
-    assert graph.vars.get("q1")? == "\"a\""
-    assert graph.vars.get("q3")? == "\"root\""
+    assert graph.vars.get("q0")? == .Int(3)
+    assert graph.vars.get("q1")? == .Str("a")
+    assert graph.vars.get("q3")? == .Str("root")
 }
 
 test "bind search and vector operands independently of operators" {
@@ -107,7 +119,7 @@ test "bind search and vector operands independently of operators" {
     let lexical = select("article")?.where(title.matches(1, "battery"))
         .project([title.erase(), search_score(1).as_field("score")?]).build()?
     assert lexical.sql == "SELECT `title`, search::score(1) AS `score` FROM `article` WHERE (`title` @1@ $$q0)"
-    assert lexical.vars.get("q0")? == "\"battery\""
+    assert lexical.vars.get("q0")? == .Str("battery")
     let vector: Vec<f64> = [0.5, 0.25]
     let semantic = select("article")?.where(embedding.knn(5, .Some(50), vector)?).build()?
     assert semantic.sql == "SELECT * FROM `article` WHERE (`embedding` <|5,50|> $$q0)"
@@ -135,7 +147,7 @@ test "bound SQL function parameters and special SurrealQL values" {
         .where(and(label.starts_with("x"), distance_expr.lt(5_000.0)))
         .build()?
     assert stmt.sql == "SELECT * FROM `places` WHERE (string::starts_with(`label`, $$q0) AND (geo::distance(`where`, type::point($$q1)) < $$q2))"
-    assert stmt.vars.get("q0")? == "\"x\""
+    assert stmt.vars.get("q0")? == .Str("x")
     assert stmt.vars.len() == 3
     let missing = select("places")?.where(label.is_none()).build()?
     assert missing.sql == "SELECT * FROM `places` WHERE (`label` = NONE)"
@@ -148,4 +160,616 @@ test "expression builder rejects invalid recursive bounds" {
     assert invalid is .Err(.InvalidClause)
     let valid = evaluate(collect(step, 3)?)
     assert valid.sql == "RETURN `id`.{1..3+collect}(->`knows`->`people`)"
+}
+
+test "write-effect propagation through expressions, calls, subqueries, and evaluate" {
+    let pure_select = select("people")?.where(field<str>("name")?.eq("Ada")).build()?
+    assert !pure_select.writes
+
+    let custom_proj = select("people")?
+        .project([custom<i64>("bump", [])?.as_field("n")?])
+        .build()?
+    assert custom_proj.writes
+
+    let trusted_where = select("people")?
+        .where(trusted_expression<bool>("fn::side_effect()"))
+        .build()?
+    assert trusted_where.writes
+
+    let trusted_read_where = select("people")?
+        .where(trusted_read_expression<bool>("true"))
+        .build()?
+    assert !trusted_read_where.writes
+
+    let http_proj = select("people")?
+        .project([call<str>("http::get", [param("https://example.com").erase()])?.as_field("r")?])
+        .build()?
+    assert http_proj.writes
+
+    let upper_fn = select("people")?
+        .project([call<i64>("FN::bump", [])?.as_field("n")?])
+        .build()?
+    assert upper_fn.writes
+
+    let upper_http = select("people")?
+        .project([call<str>("HTTP::Get", [param("https://example.com").erase()])?.as_field("r")?])
+        .build()?
+    assert upper_http.writes
+
+    let pure_call = select("people")?
+        .project([call<u64>("string::len", [field<str>("name")?.erase()])?.as_field("len")?])
+        .build()?
+    assert !pure_call.writes
+
+    let wrapped_writing_arg = select("people")?
+        .project([call<u64>("string::len", [custom<str>("bump", [])?.erase()])?.as_field("len")?])
+        .build()?
+    assert wrapped_writing_arg.writes
+
+    let inner_writing = select("inner")?
+        .project([custom<i64>("bump", [])?.as_field("n")?])
+    let nested_writing = select("outer")?
+        .project([inner_writing.subquery<i64>().as_field("x")?])
+        .build()?
+    assert nested_writing.writes
+
+    let inner_pure = select("inner")?.value(field<i64>("n")?)
+    let nested_pure = select("outer")?
+        .project([inner_pure.subquery<i64>().as_field("x")?])
+        .build()?
+    assert !nested_pure.writes
+
+    let from_writing = select_from_expression(custom<Vec<i64>>("gen", [])?).build()?
+    assert from_writing.writes
+
+    let sort_writing = select("people")?
+        .order_by(custom<i64>("rank", [])?, .Desc)
+        .build_named("ord")?
+    assert sort_writing.writes
+
+    let sort_pure = select("people")?
+        .order_by(trusted_read_expression<i64>("1"), .Asc)
+        .build_named("ord")?
+    assert !sort_pure.writes
+
+    let trav_writing = select_from(
+        Traversal.begin()
+            .then_where(.Outgoing, "knows", "people", custom<bool>("touch", [])?)?
+            .target()?,
+    ).build()?
+    assert trav_writing.writes
+
+    assert !evaluate(param<i64>(1)).writes
+    assert evaluate(custom<i64>("bump", [])?).writes
+    assert evaluate(trusted_expression<i64>("1")).writes
+    assert !evaluate(trusted_read_expression<i64>("1")).writes
+    assert evaluate(call<str>("http::post", [param("https://example.com").erase()])?).writes
+}
+
+test "write set accumulation, conflict rejection, and unset folding" {
+    let target = record("person", "ada")?
+    let row = QueryFixturePerson { name: "Ada", score: 9 }
+    let patches: Vec<QueryFixturePatch> = [QueryFixturePatch { op: "replace", path: "/name", value: "Ada" }]
+    let people = Table.named("person")?
+    let via = Table.named("knows")?
+    let from_id = RecordId.text(people, "ada")
+    let to_id = RecordId.text(people, "grace")
+
+    let accum = update(target)
+        .set([set_field("name", "Ada")?])
+        .set([set_field<i64>("score", 9)?])
+        .build()?
+    assert accum.writes
+    assert accum.sql == "UPDATE type::record($$q0, $$q1) SET `name` = $$q2, `score` = $$q3"
+    assert accum.vars.get("q2")? == .Str("Ada")
+    assert accum.vars.get("q3")? == .Int(9)
+
+    let empty_only = try update(target).set([]).build()
+    let empty_after = try update(target).set([set_field("name", "Ada")?]).set([]).build()
+    let empty_before = try update(target).set([]).set([set_field("name", "Ada")?]).build()
+    assert empty_only is .Err(.InvalidClause)
+    assert empty_after is .Err(.InvalidClause)
+    assert empty_before is .Err(.InvalidClause)
+
+    let dup_across = try update(target)
+        .set([set_field<i64>("score", 1)?])
+        .set([set_field<i64>("score", 2)?])
+        .build()
+    let dup_same = try update(target)
+        .set([set_field<i64>("score", 1)?, set_field<i64>("score", 2)?])
+        .build()
+    assert dup_across is .Err(.InvalidClause)
+    assert dup_same is .Err(.InvalidClause)
+
+    let set_then_content = try update(target).set([set_field("name", "Ada")?]).content(row).build()
+    let content_then_set = try update(target).content(row).set([set_field("name", "Ada")?]).build()
+    let merge_then_patch = try update(target).merge(row).patch(patches).build()
+    let replace_then_merge = try create(target).replace(row).merge(row).build()
+    let unset_then_content = try update(target).unset(["legacy"])?.content(row).build()
+    let sticky_conflict = try update(target).set([set_field("name", "Ada")?]).content(row).content(row).build()
+    assert set_then_content is .Err(.InvalidClause)
+    assert content_then_set is .Err(.InvalidClause)
+    assert merge_then_patch is .Err(.InvalidClause)
+    assert replace_then_merge is .Err(.InvalidClause)
+    assert unset_then_content is .Err(.InvalidClause)
+    assert sticky_conflict is .Err(.InvalidClause)
+
+    let folded = update(target)
+        .set([set_field("name", "Ada")?])
+        .unset(["legacy"])?
+        .build()?
+    assert folded.sql == "UPDATE type::record($$q0, $$q1) SET `name` = $$q2, `legacy` = NONE"
+
+    let unset_before_set = update(target)
+        .unset(["legacy"])?
+        .set([set_field("name", "Ada")?])
+        .build()?
+    assert unset_before_set.sql == "UPDATE type::record($$q0, $$q1) SET `name` = $$q2, `legacy` = NONE"
+
+    let unset_only = update(target).unset(["legacy"])?.build()?
+    assert unset_only.sql == "UPDATE type::record($$q0, $$q1) UNSET `legacy`"
+
+    let unset_multi = update(target).unset(["legacy"])?.unset(["meta.old"])?.build()?
+    assert unset_multi.sql == "UPDATE type::record($$q0, $$q1) UNSET `legacy`, `meta`.`old`"
+
+    let set_unset_overlap = try update(target)
+        .set([set_field("name", "Ada")?])
+        .unset(["name"])?
+        .build()
+    let dup_unset = try update(target).unset(["legacy", "legacy"])?.build()
+    let empty_unset = try update(target).unset([])
+    let create_unset = try create(target).unset(["legacy"])?.build()
+    let relate_unset = try relate(from_id, via, to_id).unset(["legacy"])?.build()
+    assert set_unset_overlap is .Err(.InvalidClause)
+    assert dup_unset is .Err(.InvalidClause)
+    assert empty_unset is .Err(.InvalidClause)
+    assert create_unset is .Err(.InvalidClause)
+    assert relate_unset is .Err(.InvalidClause)
+}
+
+test "dotted set paths enforce create/relate roots and reject update/upsert parent-child overlap" {
+    let target = record("person", "ada")?
+    let people = Table.named("person")?
+    let via = Table.named("knows")?
+    let from_id = RecordId.text(people, "ada")
+    let to_id = RecordId.text(people, "grace")
+    let meta = QueryFixtureMeta { tag: "initial" }
+
+    let create_orphan = try create(target).set([set_field("meta.tag", "x")?]).build()
+    assert create_orphan is .Err(.InvalidClause)
+
+    let create_with_root = create(target)
+        .set([set_field("meta", meta)?, set_field("meta.tag", "x")?])
+        .build()?
+    assert create_with_root.sql == "CREATE type::record($$q0, $$q1) SET `meta` = $$q2, `meta`.`tag` = $$q3"
+
+    let create_reversed_root = try create(target)
+        .set([set_field("meta.tag", "x")?, set_field("meta", meta)?])
+        .build()
+    assert create_reversed_root is .Err(.InvalidClause)
+
+    let relate_orphan = try relate(from_id, via, to_id)
+        .set([set_field("meta.tag", "x")?])
+        .build()
+    assert relate_orphan is .Err(.InvalidClause)
+
+    let relate_reversed_root = try relate(from_id, via, to_id)
+        .set([set_field("meta.tag", "x")?])
+        .set([set_field("meta", meta)?])
+        .build()
+    assert relate_reversed_root is .Err(.InvalidClause)
+
+    let relate_with_root = relate(from_id, via, to_id)
+        .set([set_field("meta", meta)?])
+        .set([set_field("meta.tag", "x")?])
+        .build()?
+    assert relate_with_root.writes
+
+    let update_dotted = update(target).set([set_field("meta.tag", "x")?]).build()?
+    assert update_dotted.sql == "UPDATE type::record($$q0, $$q1) SET `meta`.`tag` = $$q2"
+
+    let update_siblings = update(target)
+        .set([set_field("meta.tag", "x")?, set_field("meta.note", "y")?])
+        .build()?
+    assert update_siblings.sql == "UPDATE type::record($$q0, $$q1) SET `meta`.`tag` = $$q2, `meta`.`note` = $$q3"
+
+    let update_prefix_not_parent = update(target)
+        .set([set_field("meta", meta)?, set_field("metadata", "z")?])
+        .build()?
+    assert update_prefix_not_parent.writes
+
+    let update_overlap_parent_first = try update(target)
+        .set([set_field("meta", meta)?, set_field("meta.tag", "x")?])
+        .build()
+    let update_overlap_child_first = try update(target)
+        .set([set_field("meta.tag", "x")?])
+        .set([set_field("meta", meta)?])
+        .build()
+    let update_set_parent_unset_child = try update(target)
+        .set([set_field("meta", meta)?])
+        .unset(["meta.tag"])?
+        .build()
+    let update_set_child_unset_parent = try update(target)
+        .set([set_field("meta.tag", "x")?])
+        .unset(["meta"])?
+        .build()
+    let upsert_overlap = try upsert(target)
+        .set([set_field("meta", meta)?])
+        .set([set_field("meta.tag", "x")?])
+        .build()
+    assert update_overlap_parent_first is .Err(.InvalidClause)
+    assert update_overlap_child_first is .Err(.InvalidClause)
+    assert update_set_parent_unset_child is .Err(.InvalidClause)
+    assert update_set_child_unset_parent is .Err(.InvalidClause)
+    assert upsert_overlap is .Err(.InvalidClause)
+
+    let upsert_dotted = upsert(target).set([set_field("meta.tag", "x")?]).build()?
+    assert upsert_dotted.sql == "UPSERT type::record($$q0, $$q1) SET `meta`.`tag` = $$q2"
+}
+
+test "create/relate merge patch replace and table-wide bulk-write guard" {
+    let target = record("person", "ada")?
+    let table_t = table_target("person")?
+    let people = Table.named("person")?
+    let via = Table.named("knows")?
+    let from_id = RecordId.text(people, "ada")
+    let to_id = RecordId.text(people, "grace")
+    let row = QueryFixturePerson { name: "Ada", score: 9 }
+    let patches: Vec<QueryFixturePatch> = [QueryFixturePatch { op: "add", path: "/name", value: "Ada" }]
+
+    let create_merge = create(target).merge(row).build()?
+    assert create_merge.writes
+    assert create_merge.sql == "CREATE type::record($$q0, $$q1) MERGE $$q2"
+
+    let create_patch = create(target).patch(patches).build()?
+    assert create_patch.writes
+    assert create_patch.sql == "CREATE type::record($$q0, $$q1) PATCH $$q2"
+
+    let create_replace = create(target).replace(row).build()?
+    assert create_replace.writes
+    assert create_replace.sql == "CREATE type::record($$q0, $$q1) REPLACE $$q2"
+
+    let update_replace = update(target).replace(row).build()?
+    assert update_replace.writes
+    assert update_replace.sql == "UPDATE type::record($$q0, $$q1) REPLACE $$q2"
+
+    let upsert_replace = upsert(target).replace(row).build()?
+    assert upsert_replace.writes
+    assert upsert_replace.sql == "UPSERT type::record($$q0, $$q1) REPLACE $$q2"
+
+    let relate_merge = relate(from_id, via, to_id).merge(row).build()?
+    let relate_patch = relate(from_id, via, to_id).patch(patches).build()?
+    let relate_replace = relate(from_id, via, to_id).replace(row).build()?
+    assert relate_merge.writes && relate_merge.sql.contains(" MERGE ")
+    assert relate_patch.writes && relate_patch.sql.contains(" PATCH ")
+    assert relate_replace.writes && relate_replace.sql.contains(" REPLACE ")
+
+    let unguarded_update = try update(table_t).set([set_field<i64>("score", 1)?]).build()
+    let unguarded_upsert = try upsert(table_t).set([set_field<i64>("score", 1)?]).build()
+    let unguarded_delete = try delete(table_t).build()
+    let unguarded_model_update = try update(Model.named<QueryFixturePerson>("person")?.target())
+        .set([set_field<i64>("score", 1)?])
+        .build()
+    assert unguarded_update is .Err(.UnguardedBulkWrite)
+    assert unguarded_upsert is .Err(.UnguardedBulkWrite)
+    assert unguarded_delete is .Err(.UnguardedBulkWrite)
+    assert unguarded_model_update is .Err(.UnguardedBulkWrite)
+
+    let guard = field<str>("tenant")?.eq("a")
+    let guarded_update = update(table_t).set([set_field<i64>("score", 1)?]).where(guard).build()?
+    let guarded_upsert = upsert(table_t).set([set_field<i64>("score", 1)?]).where(guard).build()?
+    let guarded_delete = delete(table_t).where(guard).build()?
+    assert guarded_update.writes && guarded_upsert.writes && guarded_delete.writes
+
+    let bulk_update = update(table_t).set([set_field<i64>("score", 1)?]).allow_bulk().build()?
+    let bulk_upsert = upsert(table_t).set([set_field<i64>("score", 1)?]).allow_bulk().build()?
+    let bulk_delete = delete(table_t).allow_bulk().build()?
+    assert bulk_update.sql == "UPDATE `person` SET `score` = $$q0"
+    assert bulk_upsert.sql == "UPSERT `person` SET `score` = $$q0"
+    assert bulk_delete.sql == "DELETE `person`"
+
+    let rec_list = Target.records([from_id, to_id])?
+    let rec_update = update(rec_list).set([set_field<i64>("score", 1)?]).build()?
+    let rec_upsert = upsert(target).set([set_field<i64>("score", 1)?]).build()?
+    let rec_delete = delete(rec_list).build()?
+    let tbl_create = create(table_t).content(row).build()?
+    assert rec_update.writes && rec_upsert.writes && rec_delete.writes && tbl_create.writes
+}
+
+test "full public builder inventory covers positive and negative construction" {
+    let people = Table.named("people")?
+    let via = Table.named("knows")?
+    let id_text = RecordId.text(people, "ada")
+    let id_int = RecordId.integer(people, 42)
+    let id_arr = RecordId.compound(people, std.json.Value.parse("[\"t\",1]")?)?
+    let id_obj = RecordId.compound(people, std.json.Value.parse("{\"tenant\":\"t\",\"seq\":1}")?)?
+    let id_uuid = RecordId.uuid(people, Uuid.parse("01234567-89ab-cdef-fedc-ba9876543210")?)
+    let id_dec = RecordId.decimal(people, BigDecimal.parse("12.50")?.to_decimal()?)
+    let id_range = RecordId.range(people, RecordKeyRange {
+        start: .Inclusive(Box.new(.Int(1))),
+        end: .Exclusive(Box.new(.Int(5))),
+    })?
+    let id_obj_unsorted = RecordId.object(people, [("z", .Int(1)), ("a", .Int(2))])?
+    assert id_obj_unsorted == RecordId.new("people", .Object([("a", .Int(2)), ("z", .Int(1))]))?
+    assert (try RecordId.object(people, [("a", .Int(1)), ("a", .Int(2))])) is .Err(.InvalidRecordKey)
+    assert (try RecordId.object(people, [("u", .Unsupported { kind_tag: "x" })])) is .Err(.InvalidRecordKey)
+    assert (try RecordId.array(people, [.Float(std.f64.NAN)])) is .Err(.InvalidRecordKey)
+    assert (try RecordId.array(people, [.Unsupported { kind_tag: "x" }])) is .Err(.InvalidRecordKey)
+    assert (try RecordId.range(people, RecordKeyRange {
+        start: .Inclusive(Box.new(.Float(std.f64.INFINITY))),
+        end: .Unbounded,
+    })) is .Err(.InvalidRecordKey)
+    let range_stmt = select_from(id_range.target()).build()?
+    assert range_stmt.sql == "SELECT * FROM $$q0"
+    assert range_stmt.vars.get("q0")? == .RecordId(id_range)
+    assert select_from(id_uuid.target()).build()?.sql == "SELECT * FROM type::record($$q0, $$q1)"
+    assert select_from(id_dec.target()).build()?.sql == "SELECT * FROM type::record($$q0, $$q1)"
+    let bad_compound = try RecordId.compound(people, std.json.Value.parse("42")?)
+    assert bad_compound is .Err(.InvalidRecordKey)
+
+    let multi_target = Target.records([id_text.clone(), id_int.clone(), id_arr, id_obj])?
+    let empty_records = try Target.records([])
+    assert empty_records is .Err(.InvalidClause)
+    let multi_select = select_from(multi_target).build()?
+    assert !multi_select.writes
+    assert multi_select.vars.len() == 8
+
+    let inner = select("people")?.project([field<str>("name")?.erase()])
+    let from_expr = select_from_expression(inner.subquery<Vec<str>>())
+        .project([all_fields(), count_rows().as_field("n")?, count(field<str>("name")?.erase()).as_field("c")?])
+        .omit(["secret"])?
+        .with_index(["idx_name"])?
+        .split(["tags"])?
+        .group_by(["name"])?
+        .fetch(["friend"])?
+        .timeout_ms(500)
+        .explain(true)
+        .build()?
+    assert !from_expr.writes
+    assert from_expr.sql.contains(" OMIT `secret` FROM (SELECT ")
+    assert from_expr.sql.contains(" WITH INDEX `idx_name`")
+    assert from_expr.sql.contains(" SPLIT `tags` GROUP BY `name`")
+    assert from_expr.sql.contains(" FETCH `friend` TIMEOUT 500ms EXPLAIN FULL")
+
+    let select_extras = select("people")?
+        .with_no_index()
+        .group_all()
+        .random_order()
+        .explain()
+        .build()?
+    assert select_extras.sql.contains(" WITH NOINDEX GROUP ALL ORDER BY RAND() EXPLAIN")
+
+    let edge_id = RecordId.text(via, "edge_1")
+    let rel = relate(id_text, via, id_int)
+        .only()
+        .or_update()
+        .set([set_field<i64>("weight", 5)?])
+        .returning(.After)
+        .timeout_ms(200)
+        .build()?
+    assert rel.writes
+    assert rel.sql == "RELATE ONLY OR UPDATE (type::record($$q0, $$q1))->`knows`->(type::record($$q2, $$q3)) SET `weight` = $$q4 RETURN AFTER TIMEOUT 200ms"
+
+    let rel_at = relate_at(id_text, edge_id, id_int)
+        .content_expr(param(QueryFixturePerson { name: "Edge", score: 1 }))
+        .return_fields([field<str>("name")?.erase()])?
+        .build()?
+    assert rel_at.writes
+    assert rel_at.sql == "RELATE (type::record($$q0, $$q1))->(type::record($$q2, $$q3))->(type::record($$q4, $$q5)) CONTENT $$q6 RETURN `name`"
+
+    let bad_or_update_create = try create(id_text.target()).or_update().build()
+    let bad_or_update_update = try update(id_text.target()).set([set_field<i64>("score", 1)?]).or_update().build()
+    let bad_or_update_upsert = try upsert(id_text.target()).set([set_field<i64>("score", 1)?]).or_update().build()
+    let bad_or_update_delete = try delete(id_text.target()).or_update().build()
+    assert bad_or_update_create is .Err(.InvalidClause)
+    assert bad_or_update_update is .Err(.InvalidClause)
+    assert bad_or_update_upsert is .Err(.InvalidClause)
+    assert bad_or_update_delete is .Err(.InvalidClause)
+
+    let bad_create_where = try create(id_text.target()).where(field<i64>("score")?.gt(0)).build()
+    let bad_relate_where = try relate(id_text, via, id_int).where(field<i64>("score")?.gt(0)).build()
+    let bad_write_ret = try update(id_text.target()).set([set_field<i64>("score", 1)?]).return_fields([])
+    assert bad_create_where is .Err(.InvalidClause)
+    assert bad_relate_where is .Err(.InvalidClause)
+    assert bad_write_ret is .Err(.InvalidClause)
+
+    let row = QueryFixturePerson { name: "Ada", score: 1 }
+    let ins_ignore = insert(people, row).relation().ignore().returning(.Diff).timeout_ms(150).build()?
+    assert ins_ignore.writes
+    assert ins_ignore.sql == "INSERT RELATION IGNORE INTO `people` $$q0 RETURN DIFF TIMEOUT 150ms"
+
+    let ins_expr = insert_expr(people, param_value<str>(.Array([])))
+        .return_fields([field<str>("name")?.erase()])?
+        .build()?
+    assert ins_expr.writes
+    assert ins_expr.sql == "INSERT INTO `people` $$q0 RETURN `name`"
+    assert ins_expr.vars.get("q0")? == .Array([])
+
+    let bad_ins_conflict = try insert(people, row)
+        .ignore()
+        .on_duplicate([set_field<i64>("score", 2)?])
+        .build()
+    let bad_ins_empty_dup = try insert(people, row).on_duplicate([]).build()
+    let bad_ins_ret = try insert(people, row).return_fields([])
+    assert bad_ins_conflict is .Err(.InvalidClause)
+    assert bad_ins_empty_dup is .Err(.InvalidClause)
+    assert bad_ins_ret is .Err(.InvalidClause)
+
+    let empty_trav_expr = try Traversal.begin().expression()
+    let empty_trav_proj = try Traversal.begin().project("name")
+    let empty_trav_target = try Traversal.begin().target()
+    let empty_trav_links = try Traversal.begin().links()
+    assert empty_trav_expr is .Err(.InvalidClause)
+    assert empty_trav_proj is .Err(.InvalidClause)
+    assert empty_trav_target is .Err(.InvalidClause)
+    assert empty_trav_links is .Err(.InvalidClause)
+
+    let trav = Traversal.from_field("owner")?
+        .edge(.Incoming, "knows")?
+        .edge_where(.Both, "likes", field<i64>("weight")?.gt(0))?
+    let trav_proj_stmt = select("people")?.project([trav.project("name")?]).build()?
+    assert !trav_proj_stmt.writes
+    assert trav_proj_stmt.sql == "SELECT `owner`<-`knows`<->(`likes` WHERE (`weight` > $$q0)).`name` FROM `people`"
+    let trav_links_stmt = evaluate(trav.links()?)
+    assert !trav_links_stmt.writes
+    assert trav_links_stmt.sql == "RETURN `owner`<-`knows`<->(`likes` WHERE (`weight` > $$q0))"
+
+    let step = Traversal.begin().then(.Outgoing, "knows", "people")?
+    assert evaluate(recurse(step, 2, 2)?).sql == "RETURN `id`.{2}(->`knows`->`people`)"
+    assert evaluate(collect(step, 3, true)?).sql == "RETURN `id`.{1..3+collect+inclusive}(->`knows`->`people`)"
+    assert evaluate(shortest(step, id_text, true)?).sql == "RETURN `id`.{..+shortest=(type::record($$q0, $$q1))+inclusive}(->`knows`->`people`)"
+    assert (try recurse(step, 0, 2)) is .Err(.InvalidClause)
+    assert (try recurse(step, 3, 2)) is .Err(.InvalidClause)
+    assert (try recurse(step, 1, 257)) is .Err(.InvalidClause)
+    assert (try collect(step, 0)) is .Err(.InvalidClause)
+    assert (try collect(step, 257)) is .Err(.InvalidClause)
+    assert (try shortest(Traversal.begin(), id_text)) is .Err(.InvalidClause)
+
+    let dec_val = decimal.Decimal.parse_exact("1.50")?
+    let dec_stmt = evaluate(param_value<str>(.Decimal(dec_val)))
+    assert !dec_stmt.writes
+    assert dec_stmt.sql == "RETURN $$q0"
+    assert dec_stmt.vars.get("q0")? == .Decimal(dec_val)
+
+    let p_min = evaluate(point(-180.0, -90.0)?)
+    assert !p_min.writes
+    assert p_min.sql == "RETURN type::point($$q0)"
+    let p_max = evaluate(point(180.0, 90.0)?)
+    assert !p_max.writes
+    assert p_max.sql == "RETURN type::point($$q0)"
+    assert (try point(181.0, 0.0)) is .Err(.InvalidClause)
+    assert (try point(-181.0, 0.0)) is .Err(.InvalidClause)
+    assert (try point(0.0, 91.0)) is .Err(.InvalidClause)
+    assert (try point(0.0, -91.0)) is .Err(.InvalidClause)
+
+    let embedding = field<Vec<f64>>("embedding")?
+    let vec: Vec<f64> = [0.5, 0.5]
+    assert (try embedding.knn(0, .None, vec)) is .Err(.InvalidClause)
+    assert (try embedding.knn(4, .Some(0), vec)) is .Err(.InvalidClause)
+
+    let model = Model.named<QueryFixturePerson>("people")?
+    let model_sel = model.select().where(field<RecordId>("id")?.eq_expr(id_text.value())).build()?
+    assert !model_sel.writes
+    assert model_sel.sql == "SELECT * FROM `people` WHERE (`id` = type::record($$q0, $$q1))"
+    let model_rec_sel = select_from(model.record("ada")).build()?
+    assert !model_rec_sel.writes
+    assert model_rec_sel.sql == "SELECT * FROM type::record($$q0, $$q1)"
+    let model_ins = model.insert([row]).build()?
+    assert model_ins.writes
+    assert model_ins.sql == "INSERT INTO `people` $$q0"
+    let decoded_rows = model.decode_rows("[{\"name\":\"Ada\",\"score\":1}]")?
+    assert decoded_rows.len() == 1 && decoded_rows[0].name == "Ada"
+
+    let score = field<i64>("score")?
+    let label = field<str>("label")?
+    let tags = field<Vec<str>>("tags")?
+    let opt = field<Option<str>>("nick")?
+    let inv_stmt = select("people")?
+        .where(and(
+            negate(label.ne("x")),
+            and(
+                score.between(1, 10),
+                and(
+                    label.one_of(["a", "b"]),
+                    and(
+                        tags.contains_item("a"),
+                        and(
+                            tags.contains_all(["a"]),
+                            and(
+                                tags.contains_any(["a"]),
+                                and(
+                                    opt.is_null(),
+                                    and(
+                                        label.fuzzy("ada"),
+                                        and(
+                                            label.search("ada"),
+                                            and(label.ends_with("a"), label.contains_text("d")),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ))
+        .project([
+            label.lowercase().erase(),
+            label.uppercase().erase(),
+            label.text_length().erase(),
+            tags.array_length().erase(),
+            tags.distinct().erase(),
+            tags.first().erase(),
+            tags.last().erase(),
+            tags.at(0).erase(),
+            opt.coalesce("anon").erase(),
+            opt.unwrap().erase(),
+            score.add(1).subtract(2).multiply(3).erase(),
+            none<str>().erase(),
+            year(datetime("2026-01-01T00:00:00Z")).erase(),
+            year(datetime_now()).erase(),
+        ])
+        .build()?
+    assert !inv_stmt.writes
+    assert inv_stmt.sql.contains("SELECT string::lowercase(`label`), string::uppercase(`label`), string::len(`label`)")
+    assert inv_stmt.sql.contains("array::len(`tags`), array::distinct(`tags`), array::first(`tags`), array::last(`tags`), array::at(`tags`, ")
+    assert inv_stmt.sql.contains("(`nick` ?? ")
+    assert inv_stmt.sql.contains("NONE, time::year(type::datetime(")
+    assert inv_stmt.sql.contains("time::year(time::now()) FROM `people` WHERE ")
+    assert inv_stmt.sql.contains("!((`label` != ")
+    assert inv_stmt.sql.contains("CONTAINSALL")
+    assert inv_stmt.sql.contains("CONTAINSANY")
+    assert inv_stmt.sql.contains("(`nick` = NULL)")
+    assert inv_stmt.sql.contains("string::ends_with(`label`, ")
+    assert inv_stmt.sql.contains("string::contains(`label`, ")
+
+    let ops = update(id_text.target())
+        .set([
+            assign("score", .Subtract, param<i64>(1))?,
+            assign("tags", .Extend, param<Vec<str>>(["x"]))?,
+        ])
+        .returning(.Before)
+        .build()?
+    assert ops.sql == "UPDATE type::record($$q0, $$q1) SET `score` -= $$q2, `tags` +?= $$q3 RETURN BEFORE"
+    let ret_none = delete(id_text.target()).returning(.None).build()?
+    assert ret_none.sql == "DELETE type::record($$q0, $$q1) RETURN NONE"
+}
+
+test "write builders enforce UNSET overlap, CREATE/RELATE SET+UNSET refusal, edge_where write propagation, and immutable branching" {
+    let people = Table.named("people")?
+    let knows = Table.named("knows")?
+    let ada = RecordId.text(people, "ada")
+    let grace = RecordId.text(people, "grace")
+
+    // Parent/child overlap within UNSET alone is refused (both orders and chained calls)
+    assert (try update(ada.target()).unset(["meta", "meta.tag"])?.build()) is .Err(.InvalidClause)
+    assert (try update(ada.target()).unset(["meta.tag", "meta"])?.build()) is .Err(.InvalidClause)
+    assert (try update(ada.target()).unset(["meta"])?.unset(["meta.tag"])?.build()) is .Err(.InvalidClause)
+
+    // Combined SET + UNSET is refused on CREATE and RELATE
+    assert (try create(ada.target()).set([set_field<i64>("score", 1)?]).unset(["legacy"])?.build()) is .Err(.InvalidClause)
+    assert (try relate(ada, knows, grace).set([set_field<i64>("weight", 1)?]).unset(["legacy"])?.build()) is .Err(.InvalidClause)
+
+    // Traversal.edge_where propagates writes == true from a writing predicate
+    let write_trav = Traversal.from_field("owner")?
+        .edge_where(.Outgoing, "knows", custom<bool>("check_and_log", [])?)?
+    let write_trav_sel = select("people")?.project([write_trav.project("name")?]).build()?
+    assert write_trav_sel.writes
+    assert write_trav_sel.sql == "SELECT `owner`->(`knows` WHERE fn::check_and_log()).`name` FROM `people`"
+    let write_trav_links = evaluate(write_trav.links()?)
+    assert write_trav_links.writes
+    assert write_trav_links.sql == "RETURN `owner`->(`knows` WHERE fn::check_and_log())"
+
+    // Immutable branching reuse of a .set(...) Write base leaves base and sibling branches independent
+    let base = update(ada.target()).set([set_field<str>("name", "Ada")?])
+    let branch_a = base.set([set_field<i64>("score", 10)?]).build()?
+    let branch_b = base.unset(["legacy"])?.build()?
+    let base_built = base.build()?
+    assert branch_a.writes && branch_b.writes && base_built.writes
+    assert branch_a.sql == "UPDATE type::record($$q0, $$q1) SET `name` = $$q2, `score` = $$q3"
+    assert branch_b.sql == "UPDATE type::record($$q0, $$q1) SET `name` = $$q2, `legacy` = NONE"
+    assert base_built.sql == "UPDATE type::record($$q0, $$q1) SET `name` = $$q2"
+    assert branch_a.vars.len() == 4
+    assert branch_b.vars.len() == 3
+    assert base_built.vars.len() == 3
 }

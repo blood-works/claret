@@ -1,27 +1,379 @@
 namespace claret
 
-/// Deliberately carries no SQL, bound values, credentials or untrusted server text.
-@derive(Copy)
-pub enum DbError {
-    Configuration,
-    Transport,
-    Protocol,
-    Rejected,
-    StatementFailed { index: u64 },
-    Decode,
-    UnknownCommit,
+/// Execution phase reported on a redacted DbError.
+@derive(Copy, Eq)
+pub enum Phase {
+    Build
+    Open
+    Auth
+    Use
+    SessionVar
+    Reset
+    Query
+    Decode
+    Begin
+    Commit
+    Cancel
+    Close
+}
+
+/// Typed, protocol-derived error category. Never derived from raw server message text.
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    InvalidInput
+    InvalidResponse
+    Denied
+    Cancelled
+    Timeout
+    Unavailable
+    Conflict
+    UnknownCommit
+    NotFound
+    AlreadyExists
+    StatementFailed
+    Failed
+}
+
+/// Precise write-effect state attached to every DbError.
+@derive(Copy, Eq)
+pub enum WriteState {
+    /// Nothing was sent, or the server confirmed rejection or full rollback.
+    None
+    /// Statement succeeded inside an open, uncommitted interactive transaction.
+    InOpenTransaction
+    /// At least one non-transactional write (or COMMIT) was acknowledged by the server.
+    Committed
+    /// A write or COMMIT may have reached the server and the final receipt is absent or invalid.
+    Unknown
+}
+
+/// Deliberately carries no SQL, bound values, credentials, or raw server text.
+@derive(Copy, Eq)
+pub struct DbError {
+    kind: ErrorKind,
+    phase: Phase,
+    write_state: WriteState = .None,
+    statement_index: Option<u64> = .None,
+}
+
+/// Per-request deadline and cancellation options.
+@derive(Copy, Eq)
+pub struct RequestOptions {
+    timeout_ms: Option<u64> = .None,
+    cancel: Option<std.tasks.CancelToken> = .None,
+}
+
+/// Explicit bounded retry policy for proven Conflict errors only.
+@derive(Copy, Eq)
+pub struct RetryPolicy {
+    max_attempts: u64 = 1,
+    base_delay_ms: u64 = 10,
+    max_delay_ms: u64 = 250,
+}
+
+/// Outcome of a single SurrealQL statement slot in a streamed Query execution.
+@derive(Eq)
+pub enum StatementOutcome {
+    Ok { value: Value }
+    Failed { kind: ErrorKind, not_executed: bool }
+    Missing
+}
+
+/// Full per-statement outcome report from a streamed Query or atomic batch.
+@derive(Eq)
+pub struct ExecutionReport {
+    outcomes: Vec<StatementOutcome>,
+    in_transaction: bool,
+    writes: bool,
+    priv closed_batch: bool = false,
+}
+
+pub fn ExecutionReport.all_ok(r: ExecutionReport) -> bool {
+    for outcome in r.outcomes {
+        if !(outcome is .Ok { .. }) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ExecutionReport.has_any_ok(r: ExecutionReport) -> bool {
+    for outcome in r.outcomes {
+        if outcome is .Ok { .. } {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ExecutionReport.first_causal_failure(r: ExecutionReport) -> Option<(u64, ErrorKind)> {
+    let fallback: Option<(u64, ErrorKind)> = .None
+    for i in 0..r.outcomes.len() {
+        if r.outcomes[i] is .Failed { kind, not_executed } {
+            if !not_executed {
+                return .Some((i, kind))
+            }
+            if fallback.is_none() {
+                fallback = .Some((i, kind))
+            }
+        }
+    }
+    fallback
+}
+
+pub fn ExecutionReport.into_values(move r: ExecutionReport) -> Vec<Value> fails { DbError } {
+    let ExecutionReport { outcomes, in_transaction, writes, closed_batch } = move r
+    let any_ok = false
+    let first_causal: Option<(u64, ErrorKind)> = .None
+    let first_not_exec: Option<(u64, ErrorKind)> = .None
+    let first_missing: Option<u64> = .None
+    for i in 0..outcomes.len() {
+        match outcomes[i] {
+            .Ok { .. } => any_ok = true,
+            .Failed { kind, not_executed } => {
+                if !not_executed {
+                    if first_causal.is_none() {
+                        first_causal = .Some((i, kind))
+                    }
+                } else if first_not_exec.is_none() {
+                    first_not_exec = .Some((i, kind))
+                }
+            },
+            .Missing => {
+                if first_missing.is_none() {
+                    first_missing = .Some(i)
+                }
+            },
+        }
+    }
+    let failure = if first_causal.is_some() { first_causal } else { first_not_exec }
+    if failure is .Some((idx, kind)) {
+        let ws: WriteState = if !writes || closed_batch {
+            .None
+        } else if first_missing.is_some() && !in_transaction {
+            .Unknown
+        } else if any_ok {
+            if in_transaction { .InOpenTransaction } else { .Committed }
+        } else if first_missing.is_some() {
+            .InOpenTransaction
+        } else {
+            .None
+        }
+        fail DbError { kind, phase: .Query, write_state: ws, statement_index: .Some(idx) }
+    }
+    if first_missing is .Some(idx) {
+        if writes && (!in_transaction || closed_batch) {
+            fail DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown, statement_index: .Some(idx) }
+        }
+        let ws: WriteState = if writes { .InOpenTransaction } else { .None }
+        fail DbError { kind: .InvalidResponse, phase: .Query, write_state: ws, statement_index: .Some(idx) }
+    }
+    let values: Vec<Value> = Vec.with_capacity(outcomes.len())
+    outcomes.reverse()
+    while (try outcomes.pop()).ok() is .Some(item) {
+        match move item {
+            .Ok { value } => values.push(move value),
+            _ => (),
+        }
+    }
+    values
+}
+
+pub fn Statement.bind_json(move st: Statement, name: str, raw_json: str) -> Statement fails { DbError } {
+    if !statement_valid_var_name(name) {
+        fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+    }
+    let value = Value.from_json_str(raw_json) catch {
+        std.json.Bad { .. } => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    st.vars.insert(name.clone(), move value)
+    st
+}
+
+/// Loopback-safe local TCP endpoint configuration for SurrealDB gRPC connections.
+@derive(Eq)
+pub struct EndpointConfig {
+    host: str = "127.0.0.1",
+    port: u16,
+    connect_timeout_ms: u64 = 5_000,
+    default_timeout_ms: u64 = 15_000,
+    max_message_bytes: Option<u64> = .None,
+}
+
+pub fn EndpointConfig.local(port: u16) -> EndpointConfig {
+    EndpointConfig {
+        host: "127.0.0.1",
+        port,
+    }
+}
+
+/// Redacted server capabilities returned by `GetCapabilities`.
+@derive(Eq)
+pub struct ServerCaps {
+    server_version: str,
+    capabilities: Vec<str>,
+    denied_methods: Vec<str>,
+    max_message_bytes: u64,
+    max_chunk_bytes: u64,
+    max_batch_records: u32,
+}
+
+/// Three-state namespace/database mutation for `Session.use_scope`.
+@derive(Eq)
+pub enum ScopeChange {
+    Keep
+    Set(str)
+    Clear
+}
+
+/// Active or requested namespace/database selection.
+@derive(Eq)
+pub struct ScopeSelection {
+    ns: Option<str> = .None,
+    db: Option<str> = .None,
+}
+
+/// Mode controlling authentication and scope setup on `Session.fork`.
+pub enum ForkMode {
+    Clean
+    WithAuth(AuthSpec)
+    WithAuthAndScope { auth: AuthSpec, scope: ScopeSelection }
+}
+
+priv struct ActiveTx {
+    id: Vec<u8>,
+    seq: u64,
 }
 
 pub struct Session {
-    priv socket: http.WsConn,
-    priv serial: u64 = 0,
-    priv pending: Vec<std.json.Value> = [],
+    priv endpoint: EndpointConfig,
+    priv client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    priv session_id: Vec<u8>,
     priv broken: bool = false,
+    priv active_tx: Option<ActiveTx> = .None,
+    priv tx_seq: u64 = 0,
+    priv dirty_state: bool = false,
+    priv current_ns: Option<str> = .None,
+    priv current_db: Option<str> = .None,
+    priv rotated_tokens: Option<TokenPair> = .None,
     timeout_ms: u64 = 15000,
 }
 
-pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    s.socket.close(.normal(), 500)
+pub fn Session.is_broken(s: Session) -> bool {
+    s.broken
+}
+
+pub fn Session.current_scope(s: Session) -> ScopeSelection {
+    ScopeSelection {
+        ns: s.current_ns.clone(),
+        db: s.current_db.clone(),
+    }
+}
+
+pub fn Session.is_dirty(s: Session) -> bool {
+    s.dirty_state
+}
+
+pub fn Session.mark_dirty(mut s: Session) {
+    s.dirty_state = true
+}
+
+priv fn wipe_rotated_tokens(mut s: Session) {
+    let prev = std.mem.replace(mut s.rotated_tokens, .None)
+    match move prev {
+        .Some(pair) => {
+            let p = pair
+            p.wipe()
+        },
+        .None => (),
+    }
+}
+
+pub fn Session.take_rotated_tokens(mut s: Session) -> Option<TokenPair> {
+    std.mem.replace(mut s.rotated_tokens, .None)
+}
+
+priv fn session_has_active_tx(s: Session) -> bool {
+    s.active_tx.is_some()
+}
+
+priv fn session_channel_failed(s: Session) -> bool {
+    s.client.channel.failure().is_some()
+}
+
+priv fn session_clear_dirty(mut s: Session) {
+    s.dirty_state = false
+}
+
+priv fn session_mark_broken(mut s: Session) {
+    s.broken = true
+}
+
+priv fn validate_endpoint(cfg: EndpointConfig) fails { DbError } {
+    if cfg.port == 0 {
+        fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+    }
+    if cfg.host != "127.0.0.1" && cfg.host != "localhost" {
+        fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+    }
+    if cfg.connect_timeout_ms == 0 || cfg.default_timeout_ms == 0 {
+        fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+    }
+    if cfg.max_message_bytes is .Some(n) {
+        if n < 1024 {
+            fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+        }
+    }
+}
+
+priv fn validate_scope_selection(scope: ScopeSelection, phase: Phase) fails { DbError } {
+    if scope.ns is .Some(ns) {
+        if ns.is_empty() {
+            fail DbError { kind: .InvalidInput, phase, write_state: .None }
+        }
+    }
+    if scope.db is .Some(db) {
+        if db.is_empty() {
+            fail DbError { kind: .InvalidInput, phase, write_state: .None }
+        }
+    }
+}
+
+priv fn scope_change_to_proto(
+    sc: ScopeChange,
+    phase: Phase,
+) -> Option<surrealdb.protocol.rpc.v1.NullableString> fails { DbError } {
+    match sc {
+        .Keep => .None,
+        .Clear => .Some(surrealdb.protocol.rpc.v1.NullableString {
+            value: .Some(.Null(surrealdb.protocol.v1.NullValue {})),
+        }),
+        .Set(x) => {
+            if x.is_empty() {
+                fail DbError { kind: .InvalidInput, phase, write_state: .None }
+            }
+            .Some(surrealdb.protocol.rpc.v1.NullableString {
+                value: .Some(.Some(x.clone())),
+            })
+        },
+    }
+}
+
+priv fn sql_mutates_session_scope(sql: str) -> bool {
+    let parts = schema_split(sql) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return true,
+    }
+    for part in parts {
+        let tokens = schema_lex(part) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return true,
+        }
+        if !tokens.is_empty() && tokens[0].kind == .Word {
+            if schema_upper(tokens[0].text) == "USE" {
+                return true
+            }
+        }
+    }
+    false
 }
 
 pub struct LocalConfig {
@@ -32,117 +384,2006 @@ pub struct LocalConfig {
     password: str,
 }
 
-pub fn connect_local(move config: LocalConfig) -> Session
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
-    fails { DbError } {
-    let LocalConfig { port, ns, db, user, password } = move config
-    if port == 0 || ns.is_empty() || db.is_empty() || user.is_empty() || password.is_empty() { fail .Configuration }
-    let socket = provide { http.DnsLookup } {
-        http.WsConn.connect("ws://127.0.0.1:$port/rpc", [], .Some("json"),
-            .{ allow_private_ips: true, allow_insecure: true }) catch { _ => fail DbError.Transport }
+priv fn session_context(
+    session_id: Vec<u8>,
+    tx_id: Option<Vec<u8>>,
+) -> surrealdb.protocol.rpc.v1.RequestContext {
+    let session: Option<surrealdb.protocol.v1.Uuid> = if session_id.len() == 16 {
+        .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() })
+    } else {
+        .None
     }
-    let s = Session { socket: move socket }
+    let transaction: Option<surrealdb.protocol.v1.Uuid> = match tx_id {
+        .Some(id) if id.len() == 16 => .Some(surrealdb.protocol.v1.Uuid { bytes: id.clone() }),
+        _ => .None,
+    }
+    surrealdb.protocol.rpc.v1.RequestContext {
+        session: move session,
+        transaction: move transaction,
+    }
+}
+
+priv fn classify_surreal_error_depth(err: surrealdb.protocol.v1.SurrealError, depth: u64) -> (ErrorKind, bool) {
+    if err.retry.is_some() {
+        return (.Conflict, false)
+    }
+    let detail_kind = if err.details is .Some(d) { d.kind.clone() } else { "" }
+    match err.kind {
+        .Validation | .Configuration | .Serialization => (.InvalidInput, false),
+        .NotAllowed => (.Denied, false),
+        .NotFound => (.NotFound, false),
+        .AlreadyExists => (.AlreadyExists, false),
+        .Query => {
+            if detail_kind == "TransactionConflict" {
+                (.Conflict, false)
+            } else if detail_kind == "TimedOut" {
+                (.Timeout, false)
+            } else if detail_kind == "Cancelled" {
+                (.Cancelled, false)
+            } else if detail_kind == "NotExecuted" {
+                (.StatementFailed, true)
+            } else {
+                (.Failed, false)
+            }
+        },
+        .Context => {
+            if depth < 8 {
+                if err.cause is .Some(inner) {
+                    return classify_surreal_error_depth(inner.view(), depth + 1)
+                }
+            }
+            (.Failed, false)
+        },
+        .Thrown | .Internal | .Unspecified | .Connection | .Unknown(_) => (.Failed, false),
+    }
+}
+
+priv fn classify_surreal_error(err: surrealdb.protocol.v1.SurrealError) -> (ErrorKind, bool) {
+    classify_surreal_error_depth(err, 0)
+}
+
+priv fn classify_grpc_status(
+    st: grpc.Status,
+    phase: Phase,
+    writes: bool,
+    in_transaction: bool,
+) -> (DbError, bool) {
+    match st.code {
+        .Aborted => (DbError { kind: .Conflict, phase, write_state: .None }, false),
+        .Unauthenticated | .PermissionDenied => (DbError { kind: .Denied, phase, write_state: .None }, false),
+        .NotFound => (DbError { kind: .NotFound, phase, write_state: .None }, false),
+        .AlreadyExists => (DbError { kind: .AlreadyExists, phase, write_state: .None }, false),
+        .InvalidArgument | .FailedPrecondition | .OutOfRange | .Unimplemented =>
+            (DbError { kind: .InvalidInput, phase, write_state: .None }, false),
+        .DeadlineExceeded => {
+            if phase == .Commit || (writes && !in_transaction) {
+                (DbError { kind: .UnknownCommit, phase, write_state: .Unknown }, true)
+            } else if in_transaction && writes && phase == .Query {
+                (DbError { kind: .Timeout, phase, write_state: .InOpenTransaction }, false)
+            } else {
+                (DbError { kind: .Timeout, phase, write_state: .None }, false)
+            }
+        },
+        .Cancelled | .Unavailable | .Unknown | .Internal | .DataLoss | .ResourceExhausted | .Ok => {
+            if phase == .Commit || (writes && !in_transaction) {
+                return (DbError { kind: .UnknownCommit, phase, write_state: .Unknown }, true)
+            }
+            let base: ErrorKind = match st.code {
+                .Cancelled => .Cancelled,
+                .Unavailable => .Unavailable,
+                .DataLoss | .Internal => .InvalidResponse,
+                _ => .Failed,
+            }
+            let ws: WriteState = if in_transaction && writes && phase == .Query {
+                .InOpenTransaction
+            } else {
+                .None
+            }
+            (DbError { kind: base, phase, write_state: ws }, true)
+        },
+    }
+}
+
+@derive(Copy, Eq)
+priv struct StreamFailure {
+    error: DbError,
+    quarantine: bool,
+}
+
+priv fn stream_protocol_failure(writes: bool, in_transaction: bool) -> StreamFailure {
+    if writes && !in_transaction {
+        StreamFailure {
+            error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+            quarantine: true,
+        }
+    } else if writes && in_transaction {
+        StreamFailure {
+            error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .InOpenTransaction },
+            quarantine: true,
+        }
+    } else {
+        StreamFailure {
+            error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+            quarantine: true,
+        }
+    }
+}
+
+priv struct SlotState {
+    finished: bool = false,
+    failed: Option<(ErrorKind, bool)> = .None,
+    single_value: Option<Value> = .None,
+    batched_rows: Vec<Value> = [],
+    is_batched: bool = false,
+    next_batch_index: u64 = 0,
+}
+
+priv const MAX_QUERY_STATEMENTS: u64 = 65_536
+
+priv fn assemble_query_report(
+    frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse>,
+    writes: bool,
+    in_transaction: bool,
+    expected_slots: Option<u64>,
+    closed_batch: bool = false,
+) -> ExecutionReport fails { StreamFailure } {
+    let seen_begin = false
+    let seen_end = false
+    let statement_count: u64 = 0
+    let end_result_count: u64 = 0
+    let slots: Map<u64, SlotState> = Map.new()
+
+    for fi in 0..frames.len() {
+        match frames[fi].frame {
+            .None => fail stream_protocol_failure(writes, in_transaction),
+            .Some(.Begin(begin)) => {
+                if seen_begin || seen_end {
+                    fail stream_protocol_failure(writes, in_transaction)
+                }
+                let count = begin.statement_count.to_u64()
+                if count > MAX_QUERY_STATEMENTS {
+                    fail stream_protocol_failure(writes, in_transaction)
+                }
+                if expected_slots is .Some(exp) {
+                    if count > exp {
+                        fail stream_protocol_failure(writes, in_transaction)
+                    }
+                }
+                seen_begin = true
+                statement_count = count
+            },
+            .Some(.Batch(batch)) => {
+                if !seen_begin || seen_end {
+                    fail stream_protocol_failure(writes, in_transaction)
+                }
+                let idx = batch.query_index.to_u64()
+                if idx >= statement_count {
+                    fail stream_protocol_failure(writes, in_transaction)
+                }
+                let slot = slots.remove(idx) ?? SlotState {}
+                if slot.finished || batch.batch_index != slot.next_batch_index {
+                    fail stream_protocol_failure(writes, in_transaction)
+                }
+                slot.next_batch_index += 1
+
+                if batch.error is .Some(se) {
+                    slot.batched_rows.clear()
+                    slot.single_value = .None
+                    slot.is_batched = false
+                    slot.failed = .Some(classify_surreal_error(se))
+                    slot.finished = true
+                    slots.insert(idx, move slot)
+                    continue
+                }
+
+                let decoded: Vec<Value> = []
+                match batch.payload {
+                    .None => (),
+                    .Some(.Arrow(_)) => fail stream_protocol_failure(writes, in_transaction),
+                    .Some(.Values(vb)) => {
+                        for pv in vb.values {
+                            let v = value_from_proto(pv) catch {
+                                _ => fail stream_protocol_failure(writes, in_transaction),
+                            }
+                            decoded.push(move v)
+                        }
+                    },
+                }
+
+                match batch.kind {
+                    .Single => {
+                        if slot.is_batched || decoded.len() != 1 {
+                            fail stream_protocol_failure(writes, in_transaction)
+                        }
+                        let single = decoded.pop() catch {
+                            NotFound { .. } => fail stream_protocol_failure(writes, in_transaction),
+                        }
+                        slot.single_value = .Some(move single)
+                        slot.finished = true
+                    },
+                    .Batched => {
+                        slot.is_batched = true
+                        slot.batched_rows.append_move(move decoded)
+                    },
+                    .BatchedFinal => {
+                        slot.is_batched = true
+                        slot.batched_rows.append_move(move decoded)
+                        slot.finished = true
+                    },
+                    .Unspecified | .Unknown(_) => fail stream_protocol_failure(writes, in_transaction),
+                }
+                slots.insert(idx, move slot)
+            },
+            .Some(.End(end)) => {
+                if !seen_begin || seen_end {
+                    fail stream_protocol_failure(writes, in_transaction)
+                }
+                if end.result_count.to_u64() > statement_count {
+                    fail stream_protocol_failure(writes, in_transaction)
+                }
+                seen_end = true
+                end_result_count = end.result_count.to_u64()
+            },
+            .Some(.Error(se)) => {
+                if seen_end || fi + 1 < frames.len() {
+                    fail stream_protocol_failure(writes, in_transaction)
+                }
+                let (kind, _) = classify_surreal_error(se)
+                if closed_batch {
+                    let .Some(exp) = expected_slots else {
+                        fail stream_protocol_failure(writes, false)
+                    }
+                    if exp == 0 {
+                        fail stream_protocol_failure(writes, false)
+                    }
+                    let begin_ok = match slots.get_view(0) {
+                        .Some(sv) => sv.finished && sv.failed.is_none(),
+                        .None => false,
+                    }
+                    let commit_ok = match slots.get_view(exp - 1) {
+                        .Some(sv) => sv.finished && sv.failed.is_none(),
+                        .None => false,
+                    }
+                    let any_inner_ok = false
+                    if exp > 2 {
+                        for idx in 1..(exp - 1) {
+                            if slots.get_view(idx) is .Some(sv) {
+                                if sv.finished && sv.failed.is_none() {
+                                    any_inner_ok = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if commit_ok || (!begin_ok && any_inner_ok) {
+                        fail stream_protocol_failure(writes, false)
+                    }
+                    fail StreamFailure {
+                        error: DbError { kind, phase: .Query, write_state: .None },
+                        quarantine: false,
+                    }
+                }
+                let any_terminal_ok = for sv in slots.values_view() {
+                    if sv.finished && sv.failed.is_none() {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                let ws: WriteState = if any_terminal_ok && writes {
+                    if in_transaction { .InOpenTransaction } else { .Committed }
+                } else {
+                    .None
+                }
+                fail StreamFailure {
+                    error: DbError { kind, phase: .Query, write_state: ws },
+                    quarantine: false,
+                }
+            },
+        }
+    }
+
+    if !seen_begin || !seen_end {
+        fail stream_protocol_failure(writes, in_transaction)
+    }
+    if slots.len() != end_result_count {
+        fail stream_protocol_failure(writes, in_transaction)
+    }
+    for sv in slots.values_view() {
+        if !sv.finished {
+            fail stream_protocol_failure(writes, in_transaction)
+        }
+    }
+
+    let total_slots = statement_count
+    if expected_slots is .Some(exp) {
+        if exp > total_slots {
+            total_slots = exp
+        }
+    }
+    let outcomes: Vec<StatementOutcome> = Vec.with_capacity(total_slots)
+    for i in 0..total_slots {
+        match slots.remove(i) {
+            .None => outcomes.push(.Missing),
+            .Some(slot) => {
+                if slot.failed is .Some((kind, not_executed)) {
+                    outcomes.push(.Failed { kind, not_executed })
+                } else if slot.is_batched {
+                    outcomes.push(.Ok { value: .Array(move slot.batched_rows) })
+                } else if slot.single_value is .Some(val) {
+                    outcomes.push(.Ok { value: move val })
+                } else {
+                    fail stream_protocol_failure(writes, in_transaction)
+                }
+            },
+        }
+    }
+
+    ExecutionReport {
+        outcomes: move outcomes,
+        in_transaction,
+        writes,
+    }
+}
+
+priv fn batch_protocol_failure(phase: Phase, writes: bool, statement_index: Option<u64>) -> StreamFailure {
+    if writes {
+        StreamFailure {
+            error: DbError { kind: .UnknownCommit, phase, write_state: .Unknown, statement_index },
+            quarantine: true,
+        }
+    } else {
+        StreamFailure {
+            error: DbError { kind: .InvalidResponse, phase, write_state: .None, statement_index },
+            quarantine: true,
+        }
+    }
+}
+
+priv fn extract_batch_report(move raw: ExecutionReport, user_count: u64) -> ExecutionReport fails { StreamFailure } {
+    let expected = user_count + 2
+    let ExecutionReport { outcomes, writes, .. } = move raw
+    if outcomes.len() != expected {
+        fail batch_protocol_failure(.Commit, writes, .None)
+    }
+
+    let begin_slot: StatementOutcome = .Missing
+    let commit_slot: StatementOutcome = .Missing
+    let inner: Vec<StatementOutcome> = Vec.with_capacity(user_count)
+    outcomes.reverse()
+    let idx: u64 = 0
+    while (try outcomes.pop()).ok() is .Some(item) {
+        if idx == 0 {
+            begin_slot = move item
+        } else if idx == user_count + 1 {
+            commit_slot = move item
+        } else {
+            inner.push(move item)
+        }
+        idx += 1
+    }
+
+    if begin_slot is .Missing {
+        fail batch_protocol_failure(.Begin, writes, .None)
+    }
+    if commit_slot is .Missing {
+        fail batch_protocol_failure(.Commit, writes, .None)
+    }
+    for i in 0..inner.len() {
+        if inner[i] is .Missing {
+            fail batch_protocol_failure(.Query, writes, .Some(i))
+        }
+    }
+
+    let has_inner_ok = false
+    let has_inner_causal = false
+    let has_inner_failed = false
+    for outcome in inner {
+        match outcome {
+            .Ok { .. } => has_inner_ok = true,
+            .Failed { not_executed, .. } => {
+                has_inner_failed = true
+                if !not_executed {
+                    has_inner_causal = true
+                }
+            },
+            .Missing => (),
+        }
+    }
+
+    match commit_slot {
+        .Ok { .. } => {
+            if begin_slot is .Failed { .. } {
+                fail batch_protocol_failure(.Begin, writes, .None)
+            }
+            if has_inner_failed {
+                fail batch_protocol_failure(.Commit, writes, .None)
+            }
+        },
+        .Failed { kind: commit_kind, .. } => {
+            match begin_slot {
+                .Failed { kind: begin_kind, not_executed: false } => {
+                    if has_inner_ok || has_inner_causal {
+                        fail batch_protocol_failure(.Begin, writes, .None)
+                    }
+                    fail StreamFailure {
+                        error: DbError { kind: begin_kind, phase: .Begin, write_state: .None },
+                        quarantine: false,
+                    }
+                },
+                .Failed { not_executed: true, .. } => {
+                    if has_inner_ok {
+                        fail batch_protocol_failure(.Begin, writes, .None)
+                    }
+                    if !has_inner_causal {
+                        fail StreamFailure {
+                            error: DbError { kind: commit_kind, phase: .Commit, write_state: .None },
+                            quarantine: false,
+                        }
+                    }
+                },
+                .Ok { .. } => {
+                    if !has_inner_causal {
+                        fail StreamFailure {
+                            error: DbError { kind: commit_kind, phase: .Commit, write_state: .None },
+                            quarantine: false,
+                        }
+                    }
+                },
+                .Missing => fail batch_protocol_failure(.Begin, writes, .None),
+            }
+        },
+        .Missing => fail batch_protocol_failure(.Commit, writes, .None),
+    }
+
+    ExecutionReport {
+        outcomes: move inner,
+        in_transaction: true,
+        writes,
+        closed_batch: true,
+    }
+}
+
+priv fn prepare_batch_statement(statements: Vec<Statement>) -> Statement fails { DbError } {
+    if statements.is_empty() {
+        fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+    }
+    let parsed_parts: Vec<(str, Vec<SchemaToken>)> = Vec.with_capacity(statements.len())
+    let used_vars: Set<str> = Set.new()
+    let any_writes = false
+
+    for i in 0..statements.len() {
+        let st = statements[i]
+        let _ = statement_to_variables(st) catch {
+            _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+        }
+        let parts = schema_split(st.sql) catch {
+            _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+        }
+        if parts.len() != 1 {
+            fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+        }
+        let part_sql = parts[0].clone()
+        let tokens = schema_lex(part_sql) catch {
+            _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+        }
+        if tokens.is_empty() {
+            fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+        }
+        let first_upper = if tokens[0].kind == .Word { schema_upper(tokens[0].text) } else { "" }
+        if first_upper == "BEGIN" || first_upper == "COMMIT" || first_upper == "CANCEL" {
+            fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+        }
+        if first_upper == "RETURN" && i + 1 < statements.len() {
+            fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+        }
+        let t: u64 = 0
+        while t < tokens.len() {
+            if tokens[t].kind == .Symbol && tokens[t].text == "$" && t + 1 < tokens.len() {
+                let next_tok = tokens[t + 1]
+                if next_tok.kind == .Word && tokens[t].end == next_tok.start {
+                    let _ = used_vars.insert(next_tok.text.clone())
+                    t += 2
+                    continue
+                }
+            }
+            t += 1
+        }
+        for k in st.vars.keys_view() {
+            let _ = used_vars.insert(k.clone())
+        }
+        parsed_parts.push((move part_sql, move tokens))
+        if st.writes {
+            any_writes = true
+        }
+    }
+
+    let prefix = "b"
+    let attempt: u64 = 0
+    loop {
+        let collides = false
+        for i in 0..statements.len() {
+            for k in statements[i].vars.keys_view() {
+                if used_vars.contains("${prefix}${i}_$k") {
+                    collides = true
+                    break
+                }
+            }
+            if collides { break }
+        }
+        if !collides { break }
+        prefix = "b${attempt}_"
+        attempt += 1
+    }
+
+    let rewritten_parts: Vec<str> = Vec.with_capacity(statements.len())
+    let combined_vars: Map<str, Value> = Map.new()
+
+    for i in 0..statements.len() {
+        let st = statements[i]
+        let part_sql = parsed_parts[i].0
+        let tokens = parsed_parts[i].1
+        let rewritten = ""
+        let cursor: u64 = 0
+        let t: u64 = 0
+        while t < tokens.len() {
+            if tokens[t].kind == .Symbol && tokens[t].text == "$" && t + 1 < tokens.len() {
+                let next_tok = tokens[t + 1]
+                if next_tok.kind == .Word && tokens[t].end == next_tok.start && st.vars.contains(next_tok.text) {
+                    let slice_prefix: view str = part_sql[cursor..next_tok.start]
+                    rewritten.push(slice_prefix)
+                    rewritten.push("${prefix}${i}_${next_tok.text}")
+                    cursor = next_tok.end
+                    t += 2
+                    continue
+                }
+            }
+            t += 1
+        }
+        let tail: view str = part_sql[cursor..part_sql.len()]
+        rewritten.push(tail)
+        rewritten_parts.push(move rewritten)
+
+        for k in st.vars.keys_view() {
+            if st.vars.get_view(k) is .Some(v) {
+                combined_vars.insert("${prefix}${i}_$k", v.to_owned())
+            }
+        }
+    }
+
+    let sql = "BEGIN TRANSACTION; ${std.text.join(rewritten_parts, "; ")}; COMMIT TRANSACTION;"
+    Statement {
+        sql: move sql,
+        vars: move combined_vars,
+        writes: any_writes,
+    }
+}
+
+priv fn is_cancelled(options: RequestOptions) -> bool needs { std.tasks.Tasks } {
+    if options.cancel is .Some(tok) {
+        if tok.is_cancelled() {
+            return true
+        }
+    }
+    if (try std.tasks.sleep(std.time.Duration { ns: 0 })).is_err() {
+        return true
+    }
+    std.tasks.scope_cancelled()
+}
+
+priv fn check_no_active_tx(active_tx: Option<ActiveTx>, phase: Phase) fails { DbError } {
+    if active_tx.is_some() {
+        fail DbError { kind: .InvalidInput, phase, write_state: .None }
+    }
+}
+
+priv fn check_pre_cancel(options: RequestOptions, phase: Phase) needs { std.tasks.Tasks } fails { DbError } {
+    if is_cancelled(options) {
+        fail DbError { kind: .Cancelled, phase, write_state: .None }
+    }
+}
+
+priv enum UnaryRpc {
+    AttachSession(surrealdb.protocol.rpc.v1.AttachSessionRequest)
+    GetCapabilities(surrealdb.protocol.rpc.v1.GetCapabilitiesRequest)
+    Health(surrealdb.protocol.rpc.v1.HealthRequest)
+    Use(surrealdb.protocol.rpc.v1.UseRequest)
+    SetVariable(surrealdb.protocol.rpc.v1.SetVariableRequest)
+    UnsetVariable(surrealdb.protocol.rpc.v1.UnsetVariableRequest)
+    ResetSession(surrealdb.protocol.rpc.v1.ResetSessionRequest)
+    Signin(surrealdb.protocol.rpc.v1.SigninRequest)
+    Signup(surrealdb.protocol.rpc.v1.SignupRequest)
+    Authenticate(surrealdb.protocol.rpc.v1.AuthenticateRequest)
+    RefreshTokens(surrealdb.protocol.rpc.v1.RefreshTokensRequest)
+    RevokeTokens(surrealdb.protocol.rpc.v1.RevokeTokensRequest)
+    Invalidate(surrealdb.protocol.rpc.v1.InvalidateRequest)
+}
+
+priv enum UnaryResp {
+    AttachSession(surrealdb.protocol.rpc.v1.AttachSessionResponse)
+    GetCapabilities(surrealdb.protocol.rpc.v1.GetCapabilitiesResponse)
+    Health(surrealdb.protocol.rpc.v1.HealthResponse)
+    Use(surrealdb.protocol.rpc.v1.UseResponse)
+    SetVariable(surrealdb.protocol.rpc.v1.SetVariableResponse)
+    UnsetVariable(surrealdb.protocol.rpc.v1.UnsetVariableResponse)
+    ResetSession(surrealdb.protocol.rpc.v1.ResetSessionResponse)
+    Signin(surrealdb.protocol.rpc.v1.SigninResponse)
+    Signup(surrealdb.protocol.rpc.v1.SignupResponse)
+    Authenticate(surrealdb.protocol.rpc.v1.AuthenticateResponse)
+    RefreshTokens(surrealdb.protocol.rpc.v1.RefreshTokensResponse)
+    RevokeTokens(surrealdb.protocol.rpc.v1.RevokeTokensResponse)
+    Invalidate(surrealdb.protocol.rpc.v1.InvalidateResponse)
+}
+
+priv fn session_unary_send(
+    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    req: UnaryRpc,
+    move call_opts: grpc.CallOptions,
+) -> UnaryResp
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { grpc.Status } {
+    match req {
+        .AttachSession(r) => .AttachSession(client.attach_session_with(r, move call_opts)?),
+        .GetCapabilities(r) => .GetCapabilities(client.get_capabilities_with(r, move call_opts)?),
+        .Health(r) => .Health(client.health_with(r, move call_opts)?),
+        .Use(r) => .Use(client.use_with(r, move call_opts)?),
+        .SetVariable(r) => .SetVariable(client.set_variable_with(r, move call_opts)?),
+        .UnsetVariable(r) => .UnsetVariable(client.unset_variable_with(r, move call_opts)?),
+        .ResetSession(r) => .ResetSession(client.reset_session_with(r, move call_opts)?),
+        .Signin(r) => .Signin(client.signin_with(r, move call_opts)?),
+        .Signup(r) => .Signup(client.signup_with(r, move call_opts)?),
+        .Authenticate(r) => .Authenticate(client.authenticate_with(r, move call_opts)?),
+        .RefreshTokens(r) => .RefreshTokens(client.refresh_tokens_with(r, move call_opts)?),
+        .RevokeTokens(r) => .RevokeTokens(client.revoke_tokens_with(r, move call_opts)?),
+        .Invalidate(r) => .Invalidate(client.invalidate_with(r, move call_opts)?),
+    }
+}
+
+priv fn session_unary_cancel_watch(
+    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    req: UnaryRpc,
+    timeout_ms: u64,
+    options: RequestOptions,
+) -> UnaryResp
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { grpc.Status } {
+    let call_opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+    match options.cancel {
+        .Some(tok) if !std.tasks.scope_watches(tok) => {
+            let done = std.sync.Atomic.new(false)
+            let resp_out: Option<UnaryResp> = .None
+            let err_out: Option<grpc.Status> = scope {
+                let inner_tok = std.tasks.scope_token()
+                let watcher = fork {
+                    loop {
+                        if done.load(.Acquire) { break }
+                        if tok.is_cancelled() {
+                            inner_tok.cancel()
+                            break
+                        }
+                        if tok.wait_timeout(1_000_000u64) {
+                            inner_tok.cancel()
+                            break
+                        }
+                    }
+                }
+                let e: Option<grpc.Status> = try {
+                    let r = session_unary_send(mut client, req, move call_opts)?
+                    resp_out = .Some(move r)
+                    .None
+                } catch { status => .Some(status) }
+                done.store(true, .Release)
+                watcher.join_ok()
+                e
+            }
+            if err_out is .Some(st) {
+                fail st
+            }
+            match move resp_out {
+                .Some(r) => r,
+                .None => fail grpc.Status.internal("missing unary response"),
+            }
+        },
+        _ => session_unary_send(mut client, req, move call_opts)?,
+    }
+}
+
+priv fn step_deadline_options(
+    deadline_opt: Option<u64>,
+    options: RequestOptions,
+    phase: Phase,
+) -> RequestOptions needs { std.sys.Clock } fails { DbError } {
+    match deadline_opt {
+        .Some(deadline_ns) => {
+            let rem = remaining_ms(deadline_ns, std.sys.Clock.now())
+            if rem == 0 {
+                fail DbError { kind: .Timeout, phase, write_state: .None }
+            }
+            RequestOptions { timeout_ms: .Some(rem), cancel: options.cancel }
+        },
+        .None => options,
+    }
+}
+
+priv fn open_client_for_endpoint(
+    endpoint: EndpointConfig,
+    connect_timeout_override_ms: Option<u64> = .None,
+) -> surrealdb.protocol.rpc.v1.SurrealDBServiceClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { DbError } {
+    validate_endpoint(endpoint)?
+    let connect_timeout_ms = match connect_timeout_override_ms {
+        .Some(ms) if ms < endpoint.connect_timeout_ms => ms,
+        _ => endpoint.connect_timeout_ms,
+    }
+    let chan_cfg = grpc.ChannelConfig.cleartext(endpoint.host, endpoint.port) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None },
+    }
+    let chan_cfg = chan_cfg
+        .with_private_ips()
+        .with_connect_timeout_ms(connect_timeout_ms)
+        .with_default_timeout_ms(endpoint.default_timeout_ms)
+    let chan_cfg = match endpoint.max_message_bytes {
+        .Some(n) => chan_cfg.with_envelope_limits(grpc.EnvelopeLimits {
+            max_recv_message_bytes: n,
+            max_send_message_bytes: n,
+        }),
+        .None => chan_cfg,
+    }
+    let channel = provide { http.DnsLookup } {
+        grpc.Channel.open(move chan_cfg) catch {
+            st => {
+                let (err, _) = classify_grpc_status(st, .Open, false, false)
+                fail err
+            },
+        }
+    }
+    surrealdb.protocol.rpc.v1.SurrealDBServiceClient.new(move channel)
+}
+
+pub fn Session.connect(
+    endpoint: EndpointConfig,
+    options: RequestOptions = RequestOptions {},
+) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Open)?
+    let deadline_opt: Option<u64> = match options.timeout_ms {
+        .Some(ms) => .Some(add_ms_deadline(std.sys.Clock.now(), ms)),
+        .None => .None,
+    }
+    let open_opts = step_deadline_options(deadline_opt, options, .Open)?
+    let client = open_client_for_endpoint(endpoint, open_opts.timeout_ms)?
+    let s = Session {
+        endpoint: endpoint.clone(),
+        client: move client,
+        session_id: [],
+        broken: false,
+        active_tx: .None,
+        tx_seq: 0,
+        dirty_state: false,
+        current_ns: .None,
+        current_db: .None,
+        rotated_tokens: .None,
+        timeout_ms: endpoint.default_timeout_ms,
+    }
     errdefer s.close()
-    let login = "[{\"user\":${std.json.encode(user)},\"pass\":${std.json.encode(password)}}]"
-    let _ = s.call("signin", login, false)?
-    let _ = s.call("use", std.json.encode<Vec<str>>([ns.clone(), db.clone()]), false)?
+
+    let attach_opts = step_deadline_options(deadline_opt, options, .Open)?
+    let timeout_ms = attach_opts.timeout_ms ?? endpoint.connect_timeout_ms
+    let raw_resp = session_unary_cancel_watch(
+        mut s.client,
+        .AttachSession(surrealdb.protocol.rpc.v1.AttachSessionRequest {}),
+        timeout_ms,
+        attach_opts,
+    ) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+    let UnaryResp.AttachSession(attach_resp) = move raw_resp else {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+    }
+    let .Some(sid) = attach_resp.session else {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+    }
+    if sid.bytes.len() != 16 {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+    }
+    s.session_id = sid.bytes.clone()
     s
 }
 
-priv fn Session.receive(mut s: Session, deadline: u64) -> std.json.Value
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
-    loop {
-        let event = s.socket.next_event(deadline) catch { _ => fail DbError.Transport }
-        match event {
-            .Some(.Message(.Text(text))) => return std.json.Value.parse(text) catch { _ => fail DbError.Protocol },
-            .Some(.Ping(_)) | .Some(.Pong(_)) | .Some(.Opened { .. }) => continue,
-            _ => fail .Transport,
-        }
+priv fn wipe_auth_result_tokens(move res: AuthResult) {
+    let AuthResult { tokens, .. } = move res
+    match move tokens {
+        .Some(pair) => {
+            let p = pair
+            p.wipe()
+        },
+        .None => (),
     }
 }
 
-priv fn Session.exchange(mut s: Session, request: str) -> std.json.Value
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
-    let deadline = http.read_deadline(std.sys.Clock.now(), s.timeout_ms)
-    s.socket.send_text(request, deadline) catch { _ => fail DbError.Transport }
-    loop {
-        let frame = s.receive(deadline)?
-        if frame.get_view("id") is .Some(id) {
-            if id.as_u64() != .Some(s.serial) { fail .Protocol }
-            if frame.get_view("error").is_some() { fail .Rejected }
-            return frame.get("result") catch { _ => fail DbError.Protocol }
+priv fn session_apply_scope_and_clean(
+    mut s: Session,
+    scope: ScopeSelection,
+    options: RequestOptions,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    if scope.ns.is_some() || scope.db.is_some() {
+        let ns_change: ScopeChange = match scope.ns {
+            .Some(x) => .Set(x.clone()),
+            .None => .Keep,
         }
-        if s.pending.len() >= 1024 { fail .Protocol }
-        s.pending.push(frame.get("result") catch { _ => fail DbError.Protocol })
+        let db_change: ScopeChange = match scope.db {
+            .Some(x) => .Set(x.clone()),
+            .None => .Keep,
+        }
+        let _ = s.use_scope(ns_change, db_change, options)?
+    }
+    // Preserve any rotated_tokens produced by AuthSpec.Token during initial connect.
+    s.dirty_state = false
+}
+
+priv fn session_step_deadline_options(
+    mut s: Session,
+    deadline_opt: Option<u64>,
+    options: RequestOptions,
+    phase: Phase,
+) -> RequestOptions needs { std.sys.Clock } fails { DbError } {
+    let res = try step_deadline_options(deadline_opt, options, phase)
+    match move res {
+        .Ok(o) => o,
+        .Err(e) => {
+            if e.kind == .Timeout {
+                s.broken = true
+            }
+            fail e
+        },
     }
 }
 
-priv fn Session.call(mut s: Session, method: str, params: str, writes: bool) -> std.json.Value
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
-    if s.broken { fail .Transport }
-    s.serial += 1
-    let request = "{\"id\":${s.serial},\"method\":${std.json.encode(method)},\"params\":$params}"
-    s.exchange(request) catch {
-        DbError.Rejected => fail DbError.Rejected,
-        err => {
-            s.broken = true
-            if writes { fail DbError.UnknownCommit }
+priv fn connect_with_deadline(
+    endpoint: EndpointConfig,
+    move auth: Option<AuthSpec>,
+    scope: ScopeSelection,
+    options: RequestOptions,
+    deadline_opt: Option<u64>,
+) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    match move auth {
+        .Some(a) => {
+            defer a.wipe()
+            validate_endpoint(endpoint)?
+            validate_auth_spec(a, .Auth)?
+            validate_scope_selection(scope, .Use)?
+            check_pre_cancel(options, .Open)?
+            let conn_opts = step_deadline_options(deadline_opt, options, .Open)?
+            let s = Session.connect(endpoint, conn_opts)?
+            errdefer Session.close(move s)
+            let auth_opts = session_step_deadline_options(mut s, deadline_opt, options, .Auth)?
+            let signin_res = try s.signin(a, auth_opts)
+            match move signin_res {
+                .Ok(res) => wipe_auth_result_tokens(move res),
+                .Err(e) => {
+                    if e.kind == .Timeout { s.broken = true }
+                    fail e
+                },
+            }
+            let use_opts = if scope.ns.is_some() || scope.db.is_some() {
+                session_step_deadline_options(mut s, deadline_opt, options, .Use)?
+            } else {
+                options
+            }
+            let scope_res = try session_apply_scope_and_clean(mut s, scope, use_opts)
+            if scope_res is .Err(e) {
+                if e.kind == .Timeout { s.broken = true }
+                fail e
+            }
+            s
+        },
+        .None => {
+            validate_endpoint(endpoint)?
+            validate_scope_selection(scope, .Use)?
+            check_pre_cancel(options, .Open)?
+            let conn_opts = step_deadline_options(deadline_opt, options, .Open)?
+            let s = Session.connect(endpoint, conn_opts)?
+            errdefer Session.close(move s)
+            let use_opts = if scope.ns.is_some() || scope.db.is_some() {
+                session_step_deadline_options(mut s, deadline_opt, options, .Use)?
+            } else {
+                options
+            }
+            let scope_res = try session_apply_scope_and_clean(mut s, scope, use_opts)
+            if scope_res is .Err(e) {
+                if e.kind == .Timeout { s.broken = true }
+                fail e
+            }
+            s
+        },
+    }
+}
+
+pub fn connect_with(
+    endpoint: EndpointConfig,
+    auth: Option<AuthSpec>,
+    scope: ScopeSelection,
+    options: RequestOptions = RequestOptions {},
+) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    let deadline_opt: Option<u64> = match options.timeout_ms {
+        .Some(ms) => .Some(add_ms_deadline(std.sys.Clock.now(), ms)),
+        .None => .None,
+    }
+    connect_with_deadline(endpoint, clone_auth_opt(auth), scope, options, deadline_opt)?
+}
+
+pub fn connect_local(move config: LocalConfig) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { DbError } {
+    let LocalConfig { port, ns, db, user, password } = move config
+    if port == 0 || ns.is_empty() || db.is_empty() || user.is_empty() || password.is_empty() {
+        fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+    }
+    let endpoint = EndpointConfig.local(port)
+    let client = open_client_for_endpoint(endpoint)?
+    let s = Session {
+        endpoint: move endpoint,
+        client: move client,
+        session_id: [],
+        broken: false,
+        active_tx: .None,
+        tx_seq: 0,
+        dirty_state: false,
+        current_ns: .None,
+        current_db: .None,
+        rotated_tokens: .None,
+        timeout_ms: 15000,
+    }
+    errdefer s.close()
+
+    let attach_resp = s.client.attach_session(surrealdb.protocol.rpc.v1.AttachSessionRequest {}) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
+            if quarantine { s.broken = true }
+            fail err
+        },
+    }
+    let .Some(sid) = attach_resp.session else {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+    }
+    if sid.bytes.len() != 16 {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+    }
+    s.session_id = sid.bytes.clone()
+
+    let signin_req = surrealdb.protocol.rpc.v1.SigninRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        access_method: .Some(surrealdb.protocol.rpc.v1.AccessMethod {
+            method: .Some(.User(surrealdb.protocol.rpc.v1.UserCredentials {
+                username: user.clone(),
+                password: password.clone(),
+            })),
+        }),
+    }
+    let _ = s.client.signin(signin_req) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
+            if quarantine { s.broken = true }
+            fail err
+        },
+    }
+
+    let use_req = surrealdb.protocol.rpc.v1.UseRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        r#namespace: .Some(surrealdb.protocol.rpc.v1.NullableString {
+            value: .Some(.Some(ns.clone())),
+        }),
+        database: .Some(surrealdb.protocol.rpc.v1.NullableString {
+            value: .Some(.Some(db.clone())),
+        }),
+    }
+    let use_resp = s.client.use(use_req) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
+            if quarantine { s.broken = true }
+            fail err
+        },
+    }
+    s.current_ns = if use_resp.r#namespace.is_empty() { .Some(ns.clone()) } else { .Some(use_resp.r#namespace.clone()) }
+    s.current_db = if use_resp.database.is_empty() { .Some(db.clone()) } else { .Some(use_resp.database.clone()) }
+    s.dirty_state = false
+    s
+}
+
+pub fn Session.capabilities(
+    mut s: Session,
+    options: RequestOptions = RequestOptions {},
+) -> ServerCaps
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Open)?
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Open, write_state: .None }
+    }
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.GetCapabilitiesRequest {
+        context: .Some(surrealdb.protocol.rpc.v1.RequestContext {
+            session: .None,
+            transaction: .None,
+        }),
+        client: .Some(surrealdb.protocol.rpc.v1.ClientInfo {
+            name: "claret",
+            version: "0.1.0",
+            platform: "blood/0.0.25",
+        }),
+    }
+    let raw_resp = session_unary_cancel_watch(mut s.client, .GetCapabilities(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+    let UnaryResp.GetCapabilities(resp) = move raw_resp else {
+        fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+    }
+    let .Some(caps) = resp.capabilities else {
+        fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+    }
+    let (max_message_bytes, max_chunk_bytes, max_batch_records) = match caps.limits {
+        .Some(lim) => (lim.max_message_bytes, lim.max_chunk_bytes, lim.max_batch_records),
+        .None => (0u64, 0u64, 0u32),
+    }
+    ServerCaps {
+        server_version: caps.server_version.clone(),
+        capabilities: caps.capabilities.clone(),
+        denied_methods: caps.denied_methods.clone(),
+        max_message_bytes,
+        max_chunk_bytes,
+        max_batch_records,
+    }
+}
+
+pub fn Session.health(
+    mut s: Session,
+    options: RequestOptions = RequestOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Open)?
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Open, write_state: .None }
+    }
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.HealthRequest {
+        context: .Some(surrealdb.protocol.rpc.v1.RequestContext {
+            session: .None,
+            transaction: .None,
+        }),
+    }
+    let _ = session_unary_cancel_watch(mut s.client, .Health(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
             fail err
         },
     }
 }
 
-pub fn Statement.bind<T: std.Json>(move st: Statement, name: str, value: T) -> Statement {
-    st.vars.insert(name.clone(), std.json.encode(value))
-    st
-}
-
-pub fn Statement.parameters(st: Statement) -> str fails { DbError } {
-    let pairs: Vec<str> = []
-    for k in st.vars.keys_view() {
-        let value = st.vars.get(k) catch { _ => fail DbError.Configuration }
-        let json = std.json.Value.parse(value) catch { _ => fail DbError.Configuration }
-        pairs.push("${std.json.encode(k)}:${json.encode()}")
+pub fn Session.use_scope(
+    mut s: Session,
+    ns: ScopeChange,
+    db: ScopeChange,
+    options: RequestOptions = RequestOptions {},
+) -> ScopeSelection
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Use)?
+    check_no_active_tx(s.active_tx, .Use)?
+    let ns_proto = scope_change_to_proto(ns, .Use)?
+    let db_proto = scope_change_to_proto(db, .Use)?
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Use, write_state: .None }
     }
-    "[${std.json.encode(st.sql)},{${std.text.join(pairs, ",")}}]"
-}
-
-pub fn results(reply: std.json.Value, writes: bool) -> Vec<std.json.Value> fails { DbError } {
-    let invalid = if writes { DbError.UnknownCommit } else { DbError.Protocol }
-    if !reply.is_array() || reply.len() == 0 { fail invalid }
-    let rows: Vec<std.json.Value> = []
-    for i in 0..reply.len() {
-        let row = reply.at(i) catch { _ => fail invalid }
-        let status = row.get("status") catch { _ => fail invalid }
-        if status.as_str() == .Some("ERR") { fail .StatementFailed { index: i } }
-        if status.as_str() != .Some("OK") { fail invalid }
-        rows.push(row.get("result") catch { _ => fail invalid })
+    s.dirty_state = true
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.UseRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        r#namespace: move ns_proto,
+        database: move db_proto,
     }
-    rows
+    let raw_resp = session_unary_cancel_watch(mut s.client, .Use(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Use, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+    let UnaryResp.Use(resp) = move raw_resp else {
+        fail DbError { kind: .InvalidResponse, phase: .Use, write_state: .None }
+    }
+    s.current_ns = if resp.r#namespace.is_empty() { .None } else { .Some(resp.r#namespace.clone()) }
+    s.current_db = if resp.database.is_empty() { .None } else { .Some(resp.database.clone()) }
+    s.current_scope()
 }
 
-pub fn Session.execute(mut s: Session, st: Statement) -> Vec<std.json.Value>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
-    let reply = s.call("query", st.parameters()?, st.writes)?
-    results(reply, st.writes)?
+pub fn Session.use_ns_db(
+    mut s: Session,
+    ns: str,
+    db: str,
+    options: RequestOptions = RequestOptions {},
+) -> ScopeSelection
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    s.use_scope(.Set(ns.clone()), .Set(db.clone()), options)?
 }
 
-pub fn Session.fetch<T: std.Json>(mut s: Session, st: Statement) -> T
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
-    let rows = s.execute(st)?
-    if rows.len() != 1 { fail .Decode }
-    std.json.decode<T>(rows[0].encode()) catch { _ => fail DbError.Decode }
+pub fn Session.set_var(
+    mut s: Session,
+    name: str,
+    value: Value,
+    options: RequestOptions = RequestOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .SessionVar)?
+    check_no_active_tx(s.active_tx, .SessionVar)?
+    if !statement_valid_var_name(name) {
+        fail DbError { kind: .InvalidInput, phase: .SessionVar, write_state: .None }
+    }
+    let proto_val = value_to_proto(value) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .SessionVar, write_state: .None },
+    }
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .SessionVar, write_state: .None }
+    }
+    s.dirty_state = true
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.SetVariableRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        name: name.clone(),
+        value: .Some(move proto_val),
+    }
+    let _ = session_unary_cancel_watch(mut s.client, .SetVariable(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .SessionVar, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
 }
 
-pub fn Session.next_change(mut s: Session) -> std.json.Value
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
-    if s.broken { fail .Transport }
-    if !s.pending.is_empty() { return s.pending.remove(0) catch { _ => fail DbError.Protocol } }
-    let frame = s.receive(http.read_deadline(std.sys.Clock.now(), s.timeout_ms))?
-    frame.get("result") catch { _ => fail DbError.Protocol }
+pub fn Session.set_var_typed<T: ToValue>(
+    mut s: Session,
+    name: str,
+    value: T,
+    options: RequestOptions = RequestOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    s.set_var(name, T.to_value(value), options)?
 }
 
-pub fn Session.kill(mut s: Session, subscription: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DbError } {
-    let _ = s.call("kill", std.json.encode<Vec<str>>([subscription.clone()]), false)?
+pub fn Session.unset_var(
+    mut s: Session,
+    name: str,
+    options: RequestOptions = RequestOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .SessionVar)?
+    check_no_active_tx(s.active_tx, .SessionVar)?
+    if !statement_valid_var_name(name) {
+        fail DbError { kind: .InvalidInput, phase: .SessionVar, write_state: .None }
+    }
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .SessionVar, write_state: .None }
+    }
+    s.dirty_state = true
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.UnsetVariableRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        name: name.clone(),
+    }
+    let _ = session_unary_cancel_watch(mut s.client, .UnsetVariable(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .SessionVar, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+}
+
+pub fn Session.reset(
+    mut s: Session,
+    options: RequestOptions = RequestOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Reset)?
+    check_no_active_tx(s.active_tx, .Reset)?
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Reset, write_state: .None }
+    }
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.ResetSessionRequest {
+        context: .Some(session_context(s.session_id, .None)),
+    }
+    let _ = session_unary_cancel_watch(mut s.client, .ResetSession(req), timeout_ms, options) catch {
+        st => {
+            let (err, _) = classify_grpc_status(st, .Reset, false, false)
+            // Reset could not be proved; always quarantine this session.
+            s.broken = true
+            fail err
+        },
+    }
+    s.current_ns = .None
+    s.current_db = .None
+    wipe_rotated_tokens(mut s)
+    s.dirty_state = false
+}
+
+priv fn session_reset_unmasked(mut s: Session, timeout_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.broken || s.active_tx.is_some() || s.client.channel.failure().is_some() {
+        s.broken = true
+        return false
+    }
+    let out: Result<(), grpc.Status> = .Err(grpc.Status.internal("uninitialized"))
+    {
+        defer {
+            let req = surrealdb.protocol.rpc.v1.ResetSessionRequest {
+                context: .Some(session_context(s.session_id, .None)),
+            }
+            let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+            out = try {
+                let _ = s.client.reset_session_with(req, move opts)?
+                .Ok(())
+            } catch {
+                st => .Err(st),
+            }
+        }
+    }
+    if out.is_err() || s.client.channel.failure().is_some() {
+        s.broken = true
+        return false
+    }
+    s.current_ns = .None
+    s.current_db = .None
+    wipe_rotated_tokens(mut s)
+    s.dirty_state = false
+    true
+}
+
+pub fn Session.signin(
+    mut s: Session,
+    auth: AuthSpec,
+    options: RequestOptions = RequestOptions {},
+) -> AuthResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Auth)?
+    check_no_active_tx(s.active_tx, .Auth)?
+    validate_auth_spec(auth, .Auth)?
+    if auth_token_string(auth, .Auth)? is .Some(tok) {
+        return s.authenticate(tok, options)?
+    }
+    let access_method = auth_spec_to_access_method(auth, .Auth)?
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Auth, write_state: .None }
+    }
+    s.dirty_state = true
+    wipe_rotated_tokens(mut s)
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.SigninRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        access_method: .Some(move access_method),
+    }
+    let raw_resp = session_unary_cancel_watch(mut s.client, .Signin(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Auth, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+    let UnaryResp.Signin(resp) = move raw_resp else {
+        fail DbError { kind: .InvalidResponse, phase: .Auth, write_state: .None }
+    }
+    match move resp.tokens {
+        .None => AuthResult { tokens: .None, expires_at: .None, rotated: false },
+        .Some(proto_tokens) => {
+            let pair = token_pair_from_proto(proto_tokens) catch {
+                _ => fail DbError { kind: .InvalidResponse, phase: .Auth, write_state: .None },
+            }
+            let expires_at = pair.expires_at
+            AuthResult { tokens: .Some(move pair), expires_at, rotated: false }
+        },
+    }
+}
+
+pub fn Session.signup(
+    mut s: Session,
+    ns: str,
+    db: str,
+    access: str,
+    vars: Map<str, Value>,
+    options: RequestOptions = RequestOptions {},
+) -> AuthResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Auth)?
+    check_no_active_tx(s.active_tx, .Auth)?
+    let creds = record_creds_to_proto(ns, db, access, vars, .Auth)?
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Auth, write_state: .None }
+    }
+    s.dirty_state = true
+    wipe_rotated_tokens(mut s)
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.SignupRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        credentials: .Some(move creds),
+    }
+    let raw_resp = session_unary_cancel_watch(mut s.client, .Signup(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Auth, true, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+    let UnaryResp.Signup(resp) = move raw_resp else {
+        s.broken = true
+        fail DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }
+    }
+    let .Some(proto_tokens) = resp.tokens else {
+        s.broken = true
+        fail DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }
+    }
+    let pair = token_pair_from_proto(proto_tokens) catch {
+        _ => {
+            s.broken = true
+            fail DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }
+        },
+    }
+    let expires_at = pair.expires_at
+    AuthResult { tokens: .Some(move pair), expires_at, rotated: false }
+}
+
+pub fn Session.authenticate(
+    mut s: Session,
+    token: str,
+    options: RequestOptions = RequestOptions {},
+) -> AuthResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Auth)?
+    check_no_active_tx(s.active_tx, .Auth)?
+    if token.is_empty() {
+        fail DbError { kind: .InvalidInput, phase: .Auth, write_state: .None }
+    }
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Auth, write_state: .None }
+    }
+    s.dirty_state = true
+    wipe_rotated_tokens(mut s)
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.AuthenticateRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        token: token.clone(),
+    }
+    let raw_resp = session_unary_cancel_watch(mut s.client, .Authenticate(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Auth, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+    let UnaryResp.Authenticate(resp) = move raw_resp else {
+        fail DbError { kind: .InvalidResponse, phase: .Auth, write_state: .None }
+    }
+    let top_exp = proto_datetime_opt(resp.expires_at) catch {
+        _ => fail DbError { kind: .InvalidResponse, phase: .Auth, write_state: .None },
+    }
+    match move resp.tokens {
+        .None => AuthResult { tokens: .None, expires_at: top_exp, rotated: false },
+        .Some(proto_tokens) => {
+            // SurrealDB 4.1.5 emits an all-empty `Tokens {}` submessage on non-rotated Authenticate responses.
+            if proto_tokens.access.is_empty()
+                && proto_tokens.refresh.is_empty()
+                && proto_tokens.expires_at.is_none()
+                && proto_tokens.refresh_expires_at.is_none() {
+                return AuthResult { tokens: .None, expires_at: top_exp, rotated: false }
+            }
+            let pair = token_pair_from_proto(proto_tokens) catch {
+                _ => fail DbError { kind: .InvalidResponse, phase: .Auth, write_state: .None },
+            }
+            let expires_at = if pair.expires_at.is_some() { pair.expires_at } else { top_exp }
+            s.rotated_tokens = .Some(pair.clone())
+            AuthResult { tokens: .Some(move pair), expires_at, rotated: true }
+        },
+    }
+}
+
+pub fn Session.refresh_tokens(
+    mut s: Session,
+    pair: TokenPair,
+    options: RequestOptions = RequestOptions {},
+) -> TokenPair
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Auth)?
+    check_no_active_tx(s.active_tx, .Auth)?
+    let (access, refresh) = token_pair_access_and_refresh(pair, .Auth)?
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Auth, write_state: .None }
+    }
+    s.dirty_state = true
+    wipe_rotated_tokens(mut s)
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.RefreshTokensRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        refresh: move refresh,
+        access: move access,
+    }
+    let raw_resp = session_unary_cancel_watch(mut s.client, .RefreshTokens(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Auth, true, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+    let UnaryResp.RefreshTokens(resp) = move raw_resp else {
+        s.broken = true
+        fail DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }
+    }
+    let .Some(proto_tokens) = resp.tokens else {
+        s.broken = true
+        fail DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }
+    }
+    token_pair_from_proto(proto_tokens) catch {
+        _ => {
+            s.broken = true
+            fail DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }
+        },
+    }
+}
+
+pub fn Session.revoke_tokens(
+    mut s: Session,
+    access: Option<str>,
+    refresh: Option<str>,
+    options: RequestOptions = RequestOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Auth)?
+    check_no_active_tx(s.active_tx, .Auth)?
+    let access_str = match access {
+        .Some(x) => {
+            if x.is_empty() {
+                fail DbError { kind: .InvalidInput, phase: .Auth, write_state: .None }
+            }
+            x.clone()
+        },
+        .None => "",
+    }
+    let refresh_str = match refresh {
+        .Some(x) => {
+            if x.is_empty() {
+                fail DbError { kind: .InvalidInput, phase: .Auth, write_state: .None }
+            }
+            x.clone()
+        },
+        .None => "",
+    }
+    if access_str.is_empty() && refresh_str.is_empty() {
+        fail DbError { kind: .InvalidInput, phase: .Auth, write_state: .None }
+    }
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Auth, write_state: .None }
+    }
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.RevokeTokensRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        access: move access_str,
+        refresh: move refresh_str,
+    }
+    let _ = session_unary_cancel_watch(mut s.client, .RevokeTokens(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Auth, true, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+}
+
+pub fn Session.invalidate(
+    mut s: Session,
+    options: RequestOptions = RequestOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Auth)?
+    check_no_active_tx(s.active_tx, .Auth)?
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Auth, write_state: .None }
+    }
+    s.dirty_state = true
+    wipe_rotated_tokens(mut s)
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.InvalidateRequest {
+        context: .Some(session_context(s.session_id, .None)),
+    }
+    let _ = session_unary_cancel_watch(mut s.client, .Invalidate(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Auth, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+}
+
+pub fn Session.fork(
+    s: Session,
+    mode: ForkMode,
+    options: RequestOptions = RequestOptions {},
+) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    let deadline_opt: Option<u64> = match options.timeout_ms {
+        .Some(ms) => .Some(add_ms_deadline(std.sys.Clock.now(), ms)),
+        .None => .None,
+    }
+    match mode {
+        .Clean => Session.connect(s.endpoint, options)?,
+        .WithAuth(auth) => {
+            let target_scope = ScopeSelection {
+                ns: s.current_ns.clone(),
+                db: s.current_db.clone(),
+            }
+            connect_with_deadline(s.endpoint, .Some(auth.clone()), target_scope, options, deadline_opt)?
+        },
+        .WithAuthAndScope { auth, scope } => {
+            connect_with_deadline(s.endpoint, .Some(auth.clone()), scope, options, deadline_opt)?
+        },
+    }
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Session { client, session_id, broken, rotated_tokens, .. } = move s
+    match move rotated_tokens {
+        .Some(pair) => {
+            let p = pair
+            p.wipe()
+        },
+        .None => (),
+    }
+    defer {
+        if !broken && session_id.len() == 16 {
+            let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
+                context: .Some(session_context(session_id, .None)),
+            }
+            let opts = grpc.CallOptions.default().with_timeout_ms(2000)
+            let _ = try client.detach_session_with(req, move opts)
+        }
+        client.close()
+    }
+}
+
+/// Closes `s` and guarantees a bounded, `defer`-masked `DetachSession` attempt even when `s`
+/// was quarantined/poisoned (for example after mid-flight `CancelToken` cancellation), using a
+/// short-lived control channel to `s.endpoint` so SurrealDB 4 durable sessions and any open
+/// interactive transactions owned by `s` are released promptly.
+///
+/// Do NOT call this in place of `Session.close` after an `UnknownCommit` error if an in-flight
+/// `CommitTransaction` could still be executing on the server; reconcile first.
+pub fn Session.close_and_detach(
+    move s: Session,
+    timeout_ms: u64 = 2_000,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    let Session { endpoint, client, session_id, broken, rotated_tokens, .. } = move s
+    match move rotated_tokens {
+        .Some(pair) => {
+            let p = pair
+            p.wipe()
+        },
+        .None => (),
+    }
+    let detached = false
+    {
+        defer {
+            if timeout_ms == 0 || session_id.len() != 16 {
+                client.close()
+            } else if !broken {
+                let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
+                    context: .Some(session_context(session_id, .None)),
+                }
+                let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+                let res: Result<surrealdb.protocol.rpc.v1.DetachSessionResponse, grpc.Status> =
+                    try client.detach_session_with(req, move opts)
+                detached = res.is_ok()
+                client.close()
+            } else {
+                client.close()
+                let deadline = add_ms_deadline(std.sys.Clock.now(), timeout_ms)
+                let ctrl_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceClient, DbError> =
+                    try open_client_for_endpoint(endpoint, .Some(timeout_ms))
+                match move ctrl_res {
+                    .Ok(ctrl) => {
+                        let rem = remaining_ms(deadline, std.sys.Clock.now())
+                        if rem > 0 {
+                            let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
+                                context: .Some(session_context(session_id, .None)),
+                            }
+                            let opts = grpc.CallOptions.default().with_timeout_ms(rem)
+                            let res: Result<surrealdb.protocol.rpc.v1.DetachSessionResponse, grpc.Status> =
+                                try ctrl.detach_session_with(req, move opts)
+                            detached = res.is_ok()
+                        }
+                        ctrl.close()
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    detached
+}
+
+priv fn session_query_collect_frames(
+    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    req: surrealdb.protocol.rpc.v1.QueryRequest,
+    move call_opts: grpc.CallOptions,
+) -> Vec<surrealdb.protocol.rpc.v1.QueryResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { grpc.Status } {
+    let stream = client.query_with(req, move call_opts)?
+    defer stream.close(mut client)
+    let frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = []
+    loop {
+        match stream.recv(mut client)? {
+            .Some(frame) => frames.push(move frame),
+            .None => break,
+        }
+    }
+    frames
+}
+
+priv fn session_query_stream(
+    mut s: Session,
+    st: Statement,
+    tx_id: Option<Vec<u8>>,
+    options: RequestOptions,
+    expected_slots: Option<u64>,
+    closed_batch: bool = false,
+    extra_cancel: Option<std.tasks.CancelToken> = .None,
+) -> ExecutionReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let in_transaction = tx_id.is_some()
+    check_pre_cancel(options, .Query)?
+    if extra_cancel is .Some(tok) {
+        if tok.is_cancelled() {
+            fail DbError { kind: .Cancelled, phase: .Query, write_state: .None }
+        }
+    }
+    let vars = statement_to_variables(st) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    if s.broken {
+        fail DbError { kind: .Unavailable, phase: .Query, write_state: .None }
+    }
+    if sql_mutates_session_scope(st.sql) {
+        s.dirty_state = true
+    }
+    let req = surrealdb.protocol.rpc.v1.QueryRequest {
+        context: .Some(session_context(s.session_id, tx_id)),
+        query: st.sql.clone(),
+        variables: .Some(move vars),
+        accepted_encodings: [.Values],
+    }
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let call_opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+
+    let watch_a: Option<std.tasks.CancelToken> = match options.cancel {
+        .Some(tok) if !std.tasks.scope_watches(tok) => .Some(tok),
+        _ => .None,
+    }
+    let watch_b: Option<std.tasks.CancelToken> = match extra_cancel {
+        .Some(tok) if !std.tasks.scope_watches(tok) => .Some(tok),
+        _ => .None,
+    }
+
+    let frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = []
+    let rpc_err: Option<grpc.Status> = if watch_a.is_some() || watch_b.is_some() {
+        let done = std.sync.Atomic.new(false)
+        scope {
+            let inner_tok = std.tasks.scope_token()
+            let watcher = fork {
+                loop {
+                    if done.load(.Acquire) { break }
+                    if watch_a is .Some(ta) {
+                        if ta.is_cancelled() {
+                            inner_tok.cancel()
+                            break
+                        }
+                    }
+                    if watch_b is .Some(tb) {
+                        if tb.is_cancelled() {
+                            inner_tok.cancel()
+                            break
+                        }
+                    }
+                    if watch_a is .Some(ta) {
+                        if ta.wait_timeout(1_000_000u64) {
+                            inner_tok.cancel()
+                            break
+                        }
+                    } else if watch_b is .Some(tb) {
+                        if tb.wait_timeout(1_000_000u64) {
+                            inner_tok.cancel()
+                            break
+                        }
+                    }
+                }
+            }
+            let err_out: Option<grpc.Status> = try {
+                frames = session_query_collect_frames(mut s.client, req, move call_opts)?
+                .None
+            } catch { status => .Some(status) }
+            done.store(true, .Release)
+            watcher.join_ok()
+            err_out
+        }
+    } else {
+        try {
+            frames = session_query_collect_frames(mut s.client, req, move call_opts)?
+            .None
+        } catch { status => .Some(status) }
+    }
+
+    if rpc_err is .Some(status) {
+        let (err, quarantine) = classify_grpc_status(status, .Query, st.writes, in_transaction)
+        if quarantine || s.client.channel.failure().is_some() {
+            s.broken = true
+        }
+        fail err
+    }
+
+    assemble_query_report(frames, st.writes, in_transaction, expected_slots, closed_batch) catch {
+        StreamFailure { error, quarantine } => {
+            if quarantine {
+                s.broken = true
+            }
+            fail error
+        },
+    }
+}
+
+pub fn Session.run(
+    mut s: Session,
+    st: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> ExecutionReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_no_active_tx(s.active_tx, .Query)?
+    session_query_stream(mut s, st, .None, options, .None, false)?
+}
+
+pub fn Session.execute(
+    mut s: Session,
+    st: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let report = s.run(st, options)?
+    report.into_values()?
+}
+
+pub fn Session.fetch<T: std.Json>(
+    mut s: Session,
+    st: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let writes = st.writes
+    let rows = s.execute(st, options)?
+    let ws: WriteState = if writes { .Committed } else { .None }
+    if rows.len() != 1 {
+        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: ws }
+    }
+    Value.decode<T>(rows[0]) catch {
+        std.json.Bad { .. } => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: ws },
+    }
+}
+
+pub fn Session.fetch_value<T: FromValue>(
+    mut s: Session,
+    st: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let writes = st.writes
+    let rows = s.execute(st, options)?
+    let ws: WriteState = if writes { .Committed } else { .None }
+    decode_fetch_value_result<T>(rows, ws)?
+}
+
+pub fn Session.batch_run(
+    mut s: Session,
+    statements: Vec<Statement>,
+    options: RequestOptions = RequestOptions {},
+) -> ExecutionReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_no_active_tx(s.active_tx, .Begin)?
+    check_pre_cancel(options, .Query)?
+    if statements.is_empty() {
+        return ExecutionReport { outcomes: [], in_transaction: true, writes: false, closed_batch: true }
+    }
+    let count = statements.len()
+    let batch_st = prepare_batch_statement(statements)?
+    let raw = session_query_stream(mut s, batch_st, .None, options, .Some(count + 2), true)?
+    extract_batch_report(move raw, count) catch {
+        StreamFailure { error, quarantine } => {
+            if quarantine {
+                s.broken = true
+            }
+            fail error
+        },
+    }
+}
+
+pub fn Session.batch(
+    mut s: Session,
+    statements: Vec<Statement>,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let report = s.batch_run(statements, options)?
+    report.into_values()?
+}
+
+priv fn compute_backoff_ms(policy: RetryPolicy, attempt: u64) -> u64 {
+    if policy.base_delay_ms == 0 || policy.max_delay_ms == 0 {
+        return 0
+    }
+    let delay = policy.base_delay_ms
+    if delay >= policy.max_delay_ms {
+        return policy.max_delay_ms
+    }
+    let shifts = if attempt > 1 { attempt - 1 } else { 0 }
+    let cap_shifts = if shifts > 30 { 30 } else { shifts }
+    for _ in 0..cap_shifts {
+        if delay > policy.max_delay_ms / 2 {
+            return policy.max_delay_ms
+        }
+        delay = delay * 2
+    }
+    if delay > policy.max_delay_ms { policy.max_delay_ms } else { delay }
+}
+
+priv fn sleep_cancellable(
+    delay_ms: u64,
+    options: RequestOptions,
+    deadline_ns: Option<u64>,
+) needs { std.sys.Clock, std.tasks.Tasks } fails { DbError } {
+    check_pre_cancel(options, .Query)?
+    let want_ns: u64 = if delay_ms > std.u64.MAX / 1_000_000u64 {
+        std.u64.MAX
+    } else {
+        delay_ms * 1_000_000u64
+    }
+    let wait_ns = want_ns
+    let truncated_by_deadline = false
+    if deadline_ns is .Some(dl) {
+        let now = std.sys.Clock.now()
+        if now >= dl {
+            fail DbError { kind: .Timeout, phase: .Query, write_state: .None }
+        }
+        let budget = dl - now
+        if budget <= wait_ns {
+            wait_ns = budget
+            truncated_by_deadline = true
+        }
+    }
+    if wait_ns == 0 {
+        if truncated_by_deadline {
+            fail DbError { kind: .Timeout, phase: .Query, write_state: .None }
+        }
+        return
+    }
+    match options.cancel {
+        .Some(tok) if !std.tasks.scope_watches(tok) => {
+            let rem = wait_ns
+            while rem > 0 {
+                if is_cancelled(options) {
+                    fail DbError { kind: .Cancelled, phase: .Query, write_state: .None }
+                }
+                if deadline_ns is .Some(dl) {
+                    if std.sys.Clock.now() >= dl {
+                        fail DbError { kind: .Timeout, phase: .Query, write_state: .None }
+                    }
+                }
+                let slice = if rem > 2_000_000u64 { 2_000_000u64 } else { rem }
+                if tok.wait_timeout(slice) {
+                    fail DbError { kind: .Cancelled, phase: .Query, write_state: .None }
+                }
+                rem -= slice
+            }
+        },
+        _ => {
+            let max_i64_u64 = std.i64.MAX.to_u64()
+            let dur_ns: i64 = if wait_ns > max_i64_u64 { std.i64.MAX } else { wait_ns.to_i64() }
+            std.tasks.sleep(std.time.Duration { ns: dur_ns }) catch {
+                std.tasks.Cancelled { .. } => fail DbError { kind: .Cancelled, phase: .Query, write_state: .None },
+            }
+        },
+    }
+    check_pre_cancel(options, .Query)?
+    if deadline_ns is .Some(dl) {
+        if truncated_by_deadline || std.sys.Clock.now() >= dl {
+            fail DbError { kind: .Timeout, phase: .Query, write_state: .None }
+        }
+    }
+}
+
+@inline
+pub fn retry_on_conflict<T>(
+    policy: RetryPolicy,
+    options: RequestOptions,
+    op: () -> Result<T, DbError>,
+) -> T needs { std.sys.Clock, std.tasks.Tasks } fails { DbError } {
+    if policy.max_attempts == 0 {
+        fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+    }
+    let deadline_ns: Option<u64> = match options.timeout_ms {
+        .Some(ms) => {
+            let now = std.sys.Clock.now()
+            let add_ns = if ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { ms * 1_000_000u64 }
+            let end_ns = if now > std.u64.MAX - add_ns { std.u64.MAX } else { now + add_ns }
+            .Some(end_ns)
+        },
+        .None => .None,
+    }
+    let attempt: u64 = 1
+    loop {
+        check_pre_cancel(options, .Query)?
+        if deadline_ns is .Some(dl) {
+            if std.sys.Clock.now() >= dl {
+                fail DbError { kind: .Timeout, phase: .Query, write_state: .None }
+            }
+        }
+        let res: Result<T, DbError> = op()
+        match move res {
+            .Ok(val) => return val,
+            .Err(err) => {
+                let retryable = err.kind == .Conflict && err.write_state == .None
+                if !retryable || attempt >= policy.max_attempts {
+                    fail err
+                }
+                let delay_ms = compute_backoff_ms(policy, attempt)
+                sleep_cancellable(delay_ms, options, deadline_ns)?
+                attempt += 1
+            },
+        }
+    }
 }

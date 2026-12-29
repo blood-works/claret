@@ -1,0 +1,512 @@
+namespace claret_cli
+
+priv const RELAY_PATH_ATTACH: str = "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession"
+priv const RELAY_PATH_DETACH: str = "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession"
+priv const RELAY_PATH_COMMIT: str = "/surrealdb.protocol.rpc.v1.SurrealDBService/CommitTransaction"
+priv const RELAY_PATH_CANCEL: str = "/surrealdb.protocol.rpc.v1.SurrealDBService/CancelTransaction"
+priv const RELAY_PATH_QUERY: str = "/surrealdb.protocol.rpc.v1.SurrealDBService/Query"
+
+@derive(Copy, Eq)
+priv enum FaultMode {
+    Passthrough
+    DropBeforeCommitForward
+    DropAfterCommitForward
+    DropAfterWritingQueryForward
+}
+
+@derive(Copy, Eq)
+priv struct RelayStats {
+    commit_attempts: u64,
+    cancel_attempts: u64,
+    upstream_commit_ok: bool,
+}
+
+priv struct RelayCounters {
+    commit_attempts: std.sync.Atomic<u64>,
+    cancel_attempts: std.sync.Atomic<u64>,
+    upstream_commit_ok: std.sync.Atomic<u64>,
+}
+
+priv fn relay_counters_new() -> RelayCounters {
+    RelayCounters {
+        commit_attempts: std.sync.Atomic.new(0u64),
+        cancel_attempts: std.sync.Atomic.new(0u64),
+        upstream_commit_ok: std.sync.Atomic.new(0u64),
+    }
+}
+
+priv fn relay_h2_config() -> http.H2Config {
+    http.H2Config {
+        mode: .Buffered,
+        max_body: 4_194_368,
+        max_send_body: 4_194_368,
+        max_buffered: 8_388_608,
+        max_send_buffered: 8_388_608,
+    }
+}
+
+priv fn relay_open_upstream(upstream_port: u16) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { grpc.Status } {
+    let cfg = grpc.ChannelConfig.cleartext("127.0.0.1", upstream_port)?
+    let cfg = cfg.with_private_ips().with_default_timeout_ms(15_000)
+    provide { http.DnsLookup } {
+        grpc.Channel.open(move cfg)?
+    }
+}
+
+priv fn relay_call_options(move metadata: grpc.Metadata, timeout_ns: Option<u64>) -> grpc.CallOptions {
+    let opts = grpc.CallOptions.default().with_metadata(move metadata)
+    match timeout_ns {
+        .Some(ns) => opts.with_timeout_ns(ns),
+        .None => opts.with_timeout_ms(15_000),
+    }
+}
+
+priv fn relay_decode_request(
+    body: [u8],
+    encoding: grpc.Compression,
+    limits: grpc.EnvelopeLimits,
+) -> Vec<u8> fails { grpc.Status } {
+    let deframer = grpc.Deframer.new(encoding, limits)
+    let msgs: Vec<Vec<u8>> = []
+    deframer.feed(body, mut msgs)?
+    deframer.finish()?
+    if msgs.len() != 1 {
+        fail grpc.Status.internal("relay expected a single gRPC request message")
+    }
+    msgs.pop() catch {
+        NotFound { .. } => fail grpc.Status.internal("relay missing request message"),
+    }
+}
+
+priv fn relay_write_message(
+    mut socket: http.H2Socket,
+    stream: u32,
+    move msg: http.H2Message,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        socket.respond(stream, move msg)?
+        socket.flush(std.sys.Clock.now() + 1_000_000_000u64)?
+        true
+    } catch {
+        http.H2Error { .. } => false,
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => false,
+    }
+}
+
+priv fn relay_send_status_with_trailers(
+    mut socket: http.H2Socket,
+    stream: u32,
+    status: grpc.Status,
+    move trailers: grpc.Metadata,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let msg = http.H2Message {
+        headers: grpc.trailers_only_headers(status, move trailers),
+        body: [],
+        trailers: [],
+    }
+    relay_write_message(mut socket, stream, move msg)
+}
+
+priv fn relay_send_status(
+    mut socket: http.H2Socket,
+    stream: u32,
+    status: grpc.Status,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    relay_send_status_with_trailers(mut socket, stream, status, grpc.Metadata.new())
+}
+
+priv fn relay_send_unary_reply(
+    mut socket: http.H2Socket,
+    stream: u32,
+    move reply: grpc.UnaryReply,
+    limits: grpc.EnvelopeLimits,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let grpc.UnaryReply { payload, headers, trailers } = move reply
+    let framed = grpc.frame_message(payload.view_of(), .Identity, limits) catch {
+        st => return relay_send_status(mut socket, stream, st),
+    }
+    let msg = http.H2Message {
+        headers: grpc.response_headers(.Identity, move headers),
+        body: move framed,
+        trailers: grpc.response_trailers(grpc.Status.ok(), move trailers),
+    }
+    relay_write_message(mut socket, stream, move msg)
+}
+
+priv fn relay_forward_unary(
+    mut socket: http.H2Socket,
+    stream: u32,
+    mut upstream: grpc.Channel,
+    path: str,
+    payload: [u8],
+    move call_opts: grpc.CallOptions,
+    limits: grpc.EnvelopeLimits,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let res: Result<grpc.UnaryReply, grpc.Status> = try upstream.unary(path, payload, move call_opts)
+    match move res {
+        .Ok(reply) => relay_send_unary_reply(mut socket, stream, move reply, limits),
+        .Err(st) => relay_send_status(mut socket, stream, st),
+    }
+}
+
+// Returns true when the caller should abruptly drop the client connection without sending a reply.
+priv fn relay_handle_query(
+    mut socket: http.H2Socket,
+    stream: u32,
+    mut upstream: grpc.Channel,
+    path: str,
+    payload: [u8],
+    move call_opts: grpc.CallOptions,
+    mode: FaultMode,
+    limits: grpc.EnvelopeLimits,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let open_res: Result<grpc.CallReceiver, grpc.Status> = try upstream.server_stream(path, payload, move call_opts)
+    let rx = match move open_res {
+        .Ok(r) => r,
+        .Err(st) => {
+            if mode == .DropAfterWritingQueryForward {
+                return true
+            }
+            return !relay_send_status(mut socket, stream, st)
+        },
+    }
+
+    let frames_body: Vec<u8> = []
+    let stream_err: Option<grpc.Status> = .None
+    loop {
+        let next_res: Result<Option<Vec<u8>>, grpc.Status> = try upstream.recv(rx)
+        match move next_res {
+            .Ok(.Some(frame)) => {
+                if mode != .DropAfterWritingQueryForward {
+                    let framed = grpc.frame_message(frame.view_of(), .Identity, limits) catch {
+                        st => {
+                            stream_err = .Some(st)
+                            break
+                        },
+                    }
+                    frames_body.append_move(move framed)
+                }
+            },
+            .Ok(.None) => break,
+            .Err(st) => {
+                stream_err = .Some(st)
+                break
+            },
+        }
+    }
+    let resp_headers = upstream.headers(rx) ?? grpc.Metadata.new()
+    let resp_trailers = upstream.trailers(rx)
+    upstream.release(rx)
+
+    if mode == .DropAfterWritingQueryForward {
+        return true
+    }
+
+    let wrote = match move stream_err {
+        .Some(st) => {
+            if frames_body.is_empty() {
+                relay_send_status_with_trailers(mut socket, stream, st, move resp_trailers)
+            } else {
+                let msg = http.H2Message {
+                    headers: grpc.response_headers(.Identity, move resp_headers),
+                    body: move frames_body,
+                    trailers: grpc.response_trailers(st, move resp_trailers),
+                }
+                relay_write_message(mut socket, stream, move msg)
+            }
+        },
+        .None => {
+            let msg = http.H2Message {
+                headers: grpc.response_headers(.Identity, move resp_headers),
+                body: move frames_body,
+                trailers: grpc.response_trailers(grpc.Status.ok(), move resp_trailers),
+            }
+            relay_write_message(mut socket, stream, move msg)
+        },
+    }
+    !wrote
+}
+
+priv fn relay_read_varint(buf: [u8], mut pos: u64) -> Option<u64> {
+    let val: u64 = 0
+    let shift: u64 = 0
+    while pos < buf.len() && shift < 64 {
+        let b = buf[pos]
+        pos += 1
+        val = val | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0 {
+            return .Some(val)
+        }
+        shift += 7
+    }
+    .None
+}
+
+priv fn relay_extract_bytes_field1(buf: [u8]) -> Option<Vec<u8>> {
+    let pos: u64 = 0
+    while pos < buf.len() {
+        let .Some(tag) = relay_read_varint(buf, mut pos) else { return .None }
+        let field_num = tag >> 3
+        let wire_type = tag & 7
+        match wire_type {
+            0 => {
+                if relay_read_varint(buf, mut pos).is_none() { return .None }
+            },
+            1 => {
+                if pos + 8 > buf.len() { return .None }
+                pos += 8
+            },
+            2 => {
+                let .Some(n) = relay_read_varint(buf, mut pos) else { return .None }
+                if n > buf.len() || pos > buf.len() - n { return .None }
+                let end = pos + n
+                if field_num == 1 {
+                    let out: Vec<u8> = Vec.with_capacity(n)
+                    for i in pos..end {
+                        out.push(buf[i])
+                    }
+                    return .Some(move out)
+                }
+                pos = end
+            },
+            5 => {
+                if pos + 4 > buf.len() { return .None }
+                pos += 4
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+priv fn relay_extract_attach_session_id(resp_payload: [u8]) -> Option<Vec<u8>> {
+    let uuid_msg = relay_extract_bytes_field1(resp_payload)?
+    let sid = relay_extract_bytes_field1(uuid_msg.view_of())?
+    if sid.len() == 16 { .Some(move sid) } else { .None }
+}
+
+priv fn relay_encode_detach_session(sid: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0x0a, 20, 0x0a, 18, 0x0a, 16]
+    for b in sid {
+        out.push(b)
+    }
+    out
+}
+
+priv fn relay_serve_connection(
+    move client_fd: std.os.Fd,
+    upstream_port: u16,
+    mode: FaultMode,
+    counters: RelayCounters,
+    done: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    let socket = http.H2Socket.accept(move client_fd, relay_h2_config()) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return,
+    }
+
+    let upstream = relay_open_upstream(upstream_port) catch {
+        grpc.Status { .. } => {
+            http.H2Socket.close(move socket)
+            return
+        },
+    }
+    defer grpc.Channel.close(move upstream)
+
+    let attached_session: Vec<u8> = []
+    let client_detached = false
+
+    {
+        defer http.H2Socket.close(move socket)
+
+        let limits = grpc.EnvelopeLimits.default()
+        while !done.load(.Acquire) {
+            let ev_opt: Option<http.H2Event> = try {
+                socket.next(std.sys.Clock.now() + 5_000_000u64)?
+            } catch {
+                http.FetchError.Timeout {} => continue,
+                http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+                | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+                | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {}
+                | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+                | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => break,
+                http.H2Error { .. } => break,
+            }
+            let .Some(ev) = move ev_opt else { break }
+            let http.H2Event.Message { stream, message } = move ev else { continue }
+
+            let head = grpc.parse_request_headers(message.headers) catch {
+                st => {
+                    if !relay_send_status(mut socket, stream, st) { break }
+                    continue
+                },
+            }
+            let grpc.RequestHead { path, encoding, timeout_ns, metadata, .. } = move head
+            let payload = relay_decode_request(message.body.view_of(), encoding, limits) catch {
+                st => {
+                    if !relay_send_status(mut socket, stream, st) { break }
+                    continue
+                },
+            }
+            let call_opts = relay_call_options(move metadata, timeout_ns)
+
+            if path == RELAY_PATH_ATTACH {
+                let up_res: Result<grpc.UnaryReply, grpc.Status> = try upstream.unary(path, payload.view_of(), move call_opts)
+                let ok = match move up_res {
+                    .Ok(reply) => {
+                        if relay_extract_attach_session_id(reply.payload.view_of()) is .Some(sid) {
+                            attached_session = move sid
+                        }
+                        relay_send_unary_reply(mut socket, stream, move reply, limits)
+                    },
+                    .Err(st) => relay_send_status(mut socket, stream, st),
+                }
+                if !ok { break }
+                continue
+            }
+
+            if path == RELAY_PATH_DETACH {
+                client_detached = true
+                if !relay_forward_unary(mut socket, stream, mut upstream, path, payload.view_of(), move call_opts, limits) {
+                    break
+                }
+                continue
+            }
+
+            if path == RELAY_PATH_CANCEL {
+                let _ = counters.cancel_attempts.fetch_add(1, .SeqCst)
+                if !relay_forward_unary(mut socket, stream, mut upstream, path, payload.view_of(), move call_opts, limits) {
+                    break
+                }
+                continue
+            }
+
+            if path == RELAY_PATH_COMMIT {
+                let _ = counters.commit_attempts.fetch_add(1, .SeqCst)
+                match mode {
+                    .DropBeforeCommitForward => break,
+                    .DropAfterCommitForward => {
+                        let up_res: Result<grpc.UnaryReply, grpc.Status> = try upstream.unary(path, payload.view_of(), move call_opts)
+                        if up_res.is_ok() {
+                            counters.upstream_commit_ok.store(1u64, .SeqCst)
+                        }
+                        break
+                    },
+                    .Passthrough | .DropAfterWritingQueryForward => {
+                        let up_res: Result<grpc.UnaryReply, grpc.Status> = try upstream.unary(path, payload.view_of(), move call_opts)
+                        let ok = match move up_res {
+                            .Ok(reply) => {
+                                counters.upstream_commit_ok.store(1u64, .SeqCst)
+                                relay_send_unary_reply(mut socket, stream, move reply, limits)
+                            },
+                            .Err(st) => relay_send_status(mut socket, stream, st),
+                        }
+                        if !ok { break }
+                    },
+                }
+                continue
+            }
+
+            if path == RELAY_PATH_QUERY {
+                let drop_now = relay_handle_query(mut socket, stream, mut upstream, path, payload.view_of(), move call_opts, mode, limits)
+                if drop_now {
+                    break
+                }
+                continue
+            }
+
+            if !relay_forward_unary(mut socket, stream, mut upstream, path, payload.view_of(), move call_opts, limits) {
+                break
+            }
+        }
+    }
+
+    // After closing the client socket, detach any orphaned upstream durable session so fault-drop
+    // tests never leak a 24h SurrealDB session or open uncommitted transaction into sibling tests.
+    if attached_session.len() == 16 && !client_detached {
+        let detach_payload = relay_encode_detach_session(attached_session)
+        defer {
+            let _ = try upstream.unary(
+                RELAY_PATH_DETACH,
+                detach_payload.view_of(),
+                grpc.CallOptions.default().with_timeout_ms(2_000),
+            )
+        }
+    }
+}
+
+priv fn relay_accept_loop(
+    listener: std.os.Fd,
+    upstream_port: u16,
+    mode: FaultMode,
+    counters: RelayCounters,
+    done: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = move poller_res else { return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() {
+        return
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while !done.load(.Acquire) {
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64)) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0 {
+            continue
+        }
+        let fd_res = try std.sys.Net.accept(listener)
+        let .Ok(client_fd) = move fd_res else { continue }
+        relay_serve_connection(move client_fd, upstream_port, mode, counters, done)
+    }
+}
+
+/// Runs `body(proxy_port)` against a native Blood loopback HTTP/2 gRPC fault proxy
+/// forwarding to `127.0.0.1:upstream_port` under `mode`, returning `(body_result, RelayStats)`.
+@inline
+priv fn run_with_grpc_relay<T>(
+    upstream_port: u16,
+    mode: FaultMode,
+    body: (u16) -> T fails E,
+) -> (T, RelayStats)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { std.sys.IoError, E } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+        std.sys.ListenOptions {},
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let proxy_port = std.sys.Net.local_port(listener)?
+
+    let counters = relay_counters_new()
+    let done = std.sync.Atomic.new(false)
+
+    let result: T = scope {
+        let worker = fork {
+            relay_accept_loop(listener, upstream_port, mode, counters, done)
+        }
+        defer {
+            done.store(true, .Release)
+            std.tasks.Task.join_ok(move worker)
+        }
+        body(proxy_port)?
+    }
+
+    let stats = RelayStats {
+        commit_attempts: counters.commit_attempts.load(.SeqCst),
+        cancel_attempts: counters.cancel_attempts.load(.SeqCst),
+        upstream_commit_ok: counters.upstream_commit_ok.load(.SeqCst) != 0,
+    }
+    (move result, stats)
+}

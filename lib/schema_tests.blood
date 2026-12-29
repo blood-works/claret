@@ -80,3 +80,489 @@ test "type generation distinguishes options, arrays, literals and links" {
     assert blood.contains("r#suppliers: Vec<str>")
     assert !blood.contains("details.code")
 }
+
+test "legacy schema_snapshot accepts database access, user and nested NBSP credential markers" {
+    let nbsp = std.text.from_utf8_slice(b"\xc2\xa0")?
+    let access_sql = "DEFINE ACCESS synthetic_jwt ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'synthetic-access-key-001';"
+    let access_entities = schema_snapshot(access_sql)?
+    assert access_entities.len() == 1
+    assert access_entities[0].define.contains("synthetic-access-key-001")
+
+    let user_sql = "DEFINE USER synthetic_admin ON DATABASE PASSWORD 'synthetic-user-pass-001' ROLES OWNER;"
+    let user_entities = schema_snapshot(user_sql)?
+    assert user_entities.len() == 1
+    assert user_entities[0].define.contains("synthetic-user-pass-001")
+
+    let nested_nbsp_sql = "DEFINE TABLE audit SCHEMAFULL; DEFINE EVENT leak ON audit WHEN $$event = 'CREATE' THEN { DEFINE${nbsp}USER nested_admin ON DATABASE PASSWORD 'synthetic-nbsp-pass-001'; };"
+    let nested_entities = schema_snapshot(nested_nbsp_sql)?
+    assert nested_entities.len() == 2
+    assert nested_entities[1].define.contains("synthetic-nbsp-pass-001")
+}
+
+priv fn assert_review_refused(sql: str, forbidden: Vec<str>) {
+    match try schema_review_snapshot(sql) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err is .Unsupported
+            let rendered = schema_error(err)
+            assert !rendered.is_empty()
+            for marker in forbidden {
+                assert !rendered.contains(marker)
+            }
+        },
+    }
+}
+
+priv fn assert_guard_refused(sql: str, forbidden: Vec<str>) {
+    match try schema_guard_review_sql(sql) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err is .Unsupported
+            let rendered = schema_error(err)
+            assert !rendered.is_empty()
+            for marker in forbidden {
+                assert !rendered.contains(marker)
+            }
+        },
+    }
+}
+
+priv fn assert_review_matches_snapshot(review: ReviewSnapshot, expected: Vec<SchemaEntity>) {
+    assert review.entities.len() == expected.len()
+    for i in 0..expected.len() {
+        assert review.entities[i].key == expected[i].key
+        assert review.entities[i].define == expected[i].define
+        assert review.entities[i].remove == expected[i].remove
+    }
+}
+
+test "schema_review_snapshot rejects sensitive access and user definitions with static errors" {
+    let nbsp = std.text.from_utf8_slice(b"\xc2\xa0")?
+    assert_review_refused(
+        "DEFINE ACCESS synthetic_jwt ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'synthetic-access-key-002';",
+        ["synthetic_jwt", "synthetic-access-key-002"],
+    )
+    assert_review_refused(
+        "DEFINE USER synthetic_admin ON DATABASE PASSWORD 'synthetic-user-pass-002' ROLES OWNER;",
+        ["synthetic_admin", "synthetic-user-pass-002"],
+    )
+    assert_review_refused(
+        "DEFINE ACCESS OVERWRITE mod_access ON DATABASE TYPE BEARER;",
+        ["mod_access"],
+    )
+    assert_review_refused(
+        "DEFINE USER IF NOT EXISTS mod_user ON DATABASE PASSWORD 'synthetic-mod-pass';",
+        ["mod_user", "synthetic-mod-pass"],
+    )
+    assert_review_refused(
+        "DEFINE OVERWRITE USER reordered_user ON DATABASE PASSWORD 'synthetic-reordered-pass';",
+        ["reordered_user", "synthetic-reordered-pass"],
+    )
+    assert_review_refused(
+        "DEFINE IF NOT EXISTS ACCESS reordered_access ON DATABASE TYPE BEARER;",
+        ["reordered_access"],
+    )
+    assert_review_refused(
+        "ALTER ACCESS altered_access ON DATABASE TYPE BEARER;",
+        ["altered_access"],
+    )
+    assert_review_refused(
+        "ALTER IF EXISTS USER altered_user ON DATABASE PASSWORD 'synthetic-alter-pass';",
+        ["altered_user", "synthetic-alter-pass"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE safe SCHEMAFULL; dEfInE uSeR mixed_user ON DATABASE PASSWORD 'synthetic-mixed-pass';",
+        ["mixed_user", "synthetic-mixed-pass"],
+    )
+    assert_review_refused(
+        r#"DEFINE ACCESS `escaped\`key` ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'synthetic-escaped-\'secret\'';"#,
+        ["escaped", "synthetic-escaped"],
+    )
+    assert_review_refused(
+        "DEFINE ACCESS ⟨angle_key⟩ ON DATABASE TYPE BEARER;",
+        ["angle_key"],
+    )
+    assert_review_refused(
+        "DEFINE `USER` quoted_kw ON DATABASE PASSWORD 'synthetic-quoted-kw';",
+        ["quoted_kw", "synthetic-quoted-kw"],
+    )
+    assert_review_refused(
+        "DEFINE /* gap */ USER -- line\n comment_user ON DATABASE PASSWORD 'synthetic-comment-pass';",
+        ["comment_user", "synthetic-comment-pass"],
+    )
+    assert_review_refused(
+        "DEFINE // line\n ACCESS # hash\n comment_access ON DATABASE TYPE BEARER;",
+        ["comment_access"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE audit SCHEMAFULL; DEFINE EVENT leak ON audit WHEN $$event = 'CREATE' THEN { DEFINE USER nested_user ON DATABASE PASSWORD 'synthetic-nested-pass'; };",
+        ["nested_user", "synthetic-nested-pass"],
+    )
+    assert_review_refused(
+        "DEFINE FUNCTION fn::setup() { aLtEr /* c */ AcCeSs nested_access ON DATABASE TYPE BEARER; };",
+        ["nested_access"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE audit SCHEMAFULL; DEFINE EVENT leak ON audit WHEN $$event = 'CREATE' THEN { DEFINE${nbsp}USER nested_nbsp ON DATABASE PASSWORD 'synthetic-nbsp-pass-002'; };",
+        ["nested_nbsp", "synthetic-nbsp-pass-002"],
+    )
+}
+
+test "schema_review_snapshot rejects malformed, duplicate and ambiguous syntax conservatively" {
+    let nbsp = std.text.from_utf8_slice(b"\xc2\xa0")?
+    let ideographic = std.text.from_utf8_slice(b"\xe3\x80\x80")?
+    let zwsp = std.text.from_utf8_slice(b"\xe2\x80\x8b")?
+    let bom = std.text.from_utf8_slice(b"\xef\xbb\xbf")?
+    let nel = std.text.from_utf8_slice(b"\xc2\x85")?
+    let line_sep = std.text.from_utf8_slice(b"\xe2\x80\xa8")?
+    let para_sep = std.text.from_utf8_slice(b"\xe2\x80\xa9")?
+
+    assert_review_refused("DEFINE${nbsp}TABLE sep_nbsp;", ["sep_nbsp"])
+    assert_review_refused("DEFINE${ideographic}TABLE sep_ideo;", ["sep_ideo"])
+    assert_review_refused("DEFINE${zwsp}TABLE sep_zwsp;", ["sep_zwsp"])
+    assert_review_refused("${bom}DEFINE TABLE sep_bom;", ["sep_bom"])
+    assert_review_refused("DEFINE${line_sep}TABLE sep_ls;", ["sep_ls"])
+
+    assert_review_refused("DEFINE EVENT e ON t WHEN true THEN { LET $$v = r\"raw\"; };", ["raw"])
+    assert_review_refused("DEFINE EVENT e ON t WHEN true THEN { LET $$v = s'prefixed'; };", ["prefixed"])
+    assert_review_refused("DEFINE EVENT e ON t WHEN true THEN { LET $$v = d'2026-01-01T00:00:00Z'; };", ["2026"])
+    assert_review_refused("DEFINE EVENT e ON t WHEN true THEN { LET $$v = u'0193'; };", ["0193"])
+    assert_review_refused("DEFINE EVENT e ON t WHEN true THEN { LET $$v = b\"deadbeef\"; };", ["deadbeef"])
+    assert_review_refused("DEFINE EVENT e ON t WHEN true THEN { LET $$v = f\"bucket:/path\"; };", ["bucket"])
+    assert_review_refused("DEFINE EVENT e ON t WHEN true THEN { LET $$v = r#\"raw_hash\"#; };", ["raw_hash"])
+    assert_review_refused("DEFINE EVENT e ON t WHEN true THEN { LET $$v = #\"bare_hash\"#; };", ["bare_hash"])
+    assert_review_refused("DEFINE EVENT e ON t WHEN true THEN { LET $$v = ##\"double_hash\"##; };", ["double_hash"])
+    assert_review_refused("DEFINE TABLE t COMMENT \"\"\"triple_quote\"\"\";", ["triple_quote"])
+    assert_review_refused("DEFINE TABLE ⟨angle\\⟩; DEFINE USER u ON DATABASE PASSWORD 'synthetic-angle'; -- ⟩", ["synthetic-angle"])
+
+    assert_review_refused("DEFINE EVENT e ON t WHEN $$event = 'CREATE' THEN { LET $$m = string::matches('a', /[a-z]/); };", ["string::matches"])
+    assert_review_refused("DEFINE EVENT e ON t WHEN true THEN { LET $$x = true AND /'/; DEFINE USER u ON DATABASE PASSWORD 'synthetic-regex'; LET $$y = /'/; };", ["synthetic-regex"])
+    assert_review_refused("DEFINE TABLE t; /* outer /* inner */ still */", ["outer", "inner"])
+    assert_review_refused("DEFINE TABLE t; /* ok */ */", ["ok"])
+
+    assert_review_refused("DEFINE TABLE t; -- cr\rDEFINE USER u ON DATABASE PASSWORD 'synthetic-cr';", ["synthetic-cr"])
+    assert_review_refused("DEFINE TABLE t; // nel${nel}DEFINE USER u ON DATABASE PASSWORD 'synthetic-nel';", ["synthetic-nel"])
+    assert_review_refused("DEFINE TABLE t; -- ls${line_sep}DEFINE USER u ON DATABASE PASSWORD 'synthetic-ls';", ["synthetic-ls"])
+    assert_review_refused("DEFINE TABLE t; # ps${para_sep}DEFINE USER u ON DATABASE PASSWORD 'synthetic-ps';", ["synthetic-ps"])
+
+    assert_review_refused("DELETE secret_table_001;", ["secret_table_001"])
+    assert_review_refused("DEFINE SECRET_KIND_001 secret_item_001;", ["SECRET_KIND_001", "secret_item_001"])
+    assert_review_refused("DEFINE TABLE secret_dup_001; DEFINE TABLE OVERWRITE `secret_dup_001`;", ["secret_dup_001"])
+    assert_review_refused("DEFINE TABLE broken_001 COMMENT 'unterminated", ["broken_001"])
+    assert_review_refused("DEFINE EVENT broken_002 ON t WHEN true THEN { LET $$x = [1, 2; };", ["broken_002"])
+}
+
+test "schema_review_snapshot preserves ordinary definitions, quoted Unicode prose and empty snapshots" {
+    let nbsp = std.text.from_utf8_slice(b"\xc2\xa0")?
+    assert schema_review_snapshot("")?.entities.is_empty()
+    assert schema_review_snapshot("   -- header\r\n/* block */\n# hash note\n")?.entities.is_empty()
+
+    let prose_sql = "DEFINE TABLE note SCHEMAFULL COMMENT 'DEFINE USER'; DEFINE TABLE prose SCHEMAFULL COMMENT \"ALTER ACCESS — café naïve${nbsp}ok\"; DEFINE TABLE link SCHEMAFULL COMMENT 'it\\'s safe: https://example.com/a/b';"
+    let prose_review = schema_review_snapshot(prose_sql)?
+    assert_review_matches_snapshot(prose_review, schema_snapshot(prose_sql)?)
+    assert prose_review.entities.len() == 3
+
+    let ordinary_sql = r#"
+        -- Ordinary tables and fields named user/access are allowed.
+        DEFINE TABLE user SCHEMAFULL;
+        DEFINE FIELD access ON user TYPE string;
+        DEFINE TABLE `account` SCHEMAFULL;
+        DEFINE TABLE ⟨audit-log⟩ SCHEMAFULL;
+        DEFINE FIELD created ON `account` TYPE option<datetime>;
+        DEFINE INDEX by_access ON user FIELDS access UNIQUE;
+        DEFINE EVENT track ON user WHEN $event = 'CREATE' THEN {
+            CREATE ⟨audit-log⟩ CONTENT { note: 'DEFINE USER prose' };
+        };
+    "#
+    let ordinary_review = schema_review_snapshot(ordinary_sql)?
+    assert_review_matches_snapshot(ordinary_review, schema_snapshot(ordinary_sql)?)
+    assert ordinary_review.entities.len() == 7
+}
+
+test "schema_guard_review_sql protects rollout and seed DML" {
+    let nbsp = std.text.from_utf8_slice(b"\xc2\xa0")?
+    schema_guard_review_sql("CREATE toy:one CONTENT { note: 'DEFINE USER — café' }; UPDATE toy:one SET access = 'ok';")?
+    assert_guard_refused(
+        "CREATE toy:one; DEFINE USER seed_admin ON DATABASE PASSWORD 'synthetic-seed-pass';",
+        ["seed_admin", "synthetic-seed-pass"],
+    )
+    assert_guard_refused(
+        "CREATE toy:one; ALTER ACCESS seed_access ON DATABASE TYPE BEARER;",
+        ["seed_access"],
+    )
+    assert_guard_refused(
+        "CREATE toy:one; DEFINE${nbsp}USER seed_nbsp ON DATABASE PASSWORD 'synthetic-seed-nbsp';",
+        ["seed_nbsp", "synthetic-seed-nbsp"],
+    )
+    assert_guard_refused(
+        "CREATE toy:one CONTENT { raw: r#\"bad\"# };",
+        ["bad"],
+    )
+    assert_guard_refused(
+        "CREATE toy:one CONTENT { open: [1, 2 };",
+        ["open"],
+    )
+}
+
+test "schema_review_snapshot refuses inline comments inside statements, before semicolon, at EOF and inside nested delimiters" {
+    // Inline comments between statement tokens
+    assert_review_refused(
+        "DEFINE TABLE note /* synthetic-inline-block-001 */ SCHEMAFULL;",
+        ["synthetic-inline-block-001", "note"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE note -- synthetic-inline-dash-001\n SCHEMAFULL;",
+        ["synthetic-inline-dash-001", "note"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE note // synthetic-inline-slash-001\n SCHEMAFULL;",
+        ["synthetic-inline-slash-001", "note"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE note # synthetic-inline-hash-001\n SCHEMAFULL;",
+        ["synthetic-inline-hash-001", "note"],
+    )
+
+    // Inline comments immediately before top-level terminator
+    assert_review_refused(
+        "DEFINE TABLE note SCHEMAFULL /* synthetic-presemi-block-001 */;",
+        ["synthetic-presemi-block-001", "note"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE note SCHEMAFULL -- synthetic-presemi-dash-001\n;",
+        ["synthetic-presemi-dash-001", "note"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE note SCHEMAFULL // synthetic-presemi-slash-001\n;",
+        ["synthetic-presemi-slash-001", "note"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE note SCHEMAFULL # synthetic-presemi-hash-001\n;",
+        ["synthetic-presemi-hash-001", "note"],
+    )
+
+    // Inline comments at EOF without top-level terminator
+    assert_review_refused(
+        "DEFINE TABLE note SCHEMAFULL /* synthetic-eof-block-001 */",
+        ["synthetic-eof-block-001", "note"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE note SCHEMAFULL -- synthetic-eof-dash-001",
+        ["synthetic-eof-dash-001", "note"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE note SCHEMAFULL // synthetic-eof-slash-001",
+        ["synthetic-eof-slash-001", "note"],
+    )
+    assert_review_refused(
+        "DEFINE TABLE note SCHEMAFULL # synthetic-eof-hash-001",
+        ["synthetic-eof-hash-001", "note"],
+    )
+
+    // Nested {}, (), [] including after inner ;
+    assert_review_refused(
+        "DEFINE EVENT audit_ev ON note WHEN true THEN { /* synthetic-brace-block-001 */ LET $$x = 1; };",
+        ["synthetic-brace-block-001", "audit_ev"],
+    )
+    assert_review_refused(
+        "DEFINE EVENT audit_ev ON note WHEN true THEN { LET $$x = 1; /* synthetic-brace-after-semi-001 */ };",
+        ["synthetic-brace-after-semi-001", "audit_ev"],
+    )
+    assert_review_refused(
+        "DEFINE EVENT audit_ev ON note WHEN true THEN { LET $$x = 1; -- synthetic-brace-dash-001\n UPDATE note SET a = 1; };",
+        ["synthetic-brace-dash-001", "audit_ev"],
+    )
+    assert_review_refused(
+        "DEFINE EVENT audit_ev ON note WHEN true THEN { LET $$x = 1; // synthetic-brace-slash-001\n };",
+        ["synthetic-brace-slash-001", "audit_ev"],
+    )
+    assert_review_refused(
+        "DEFINE EVENT audit_ev ON note WHEN true THEN { LET $$x = 1; # synthetic-brace-hash-001\n };",
+        ["synthetic-brace-hash-001", "audit_ev"],
+    )
+    assert_review_refused(
+        "DEFINE FUNCTION fn::calc($$a: int /* synthetic-paren-block-001 */) { RETURN $$a; };",
+        ["synthetic-paren-block-001", "calc"],
+    )
+    assert_review_refused(
+        "DEFINE FUNCTION fn::calc() { RETURN (1; /* synthetic-paren-after-semi-001 */ 2); };",
+        ["synthetic-paren-after-semi-001", "calc"],
+    )
+    assert_review_refused(
+        "DEFINE FUNCTION fn::calc() { RETURN (1; -- synthetic-paren-dash-001\n 2); };",
+        ["synthetic-paren-dash-001", "calc"],
+    )
+    assert_review_refused(
+        "DEFINE FIELD tags ON note TYPE array<string> DEFAULT [/* synthetic-bracket-block-001 */ 'a'];",
+        ["synthetic-bracket-block-001", "tags"],
+    )
+    assert_review_refused(
+        "DEFINE FUNCTION fn::list_vals() { RETURN [1; /* synthetic-bracket-after-semi-001 */ 2]; };",
+        ["synthetic-bracket-after-semi-001", "list_vals"],
+    )
+    assert_review_refused(
+        "DEFINE FUNCTION fn::list_vals() { RETURN [1; // synthetic-bracket-slash-001\n 2]; };",
+        ["synthetic-bracket-slash-001", "list_vals"],
+    )
+    assert_review_refused(
+        "DEFINE FUNCTION fn::list_vals() { RETURN [1; # synthetic-bracket-hash-001\n 2]; };",
+        ["synthetic-bracket-hash-001", "list_vals"],
+    )
+
+    // Guard also refuses inline comments in DML
+    assert_guard_refused(
+        "CREATE toy:one /* synthetic-dml-block-001 */ CONTENT { a: 1 };",
+        ["synthetic-dml-block-001"],
+    )
+    assert_guard_refused(
+        "CREATE toy:one CONTENT { a: 1 } -- synthetic-dml-eof-001",
+        ["synthetic-dml-eof-001"],
+    )
+}
+
+test "schema_review_snapshot enforces allowed statement gap bytes and refuses bare CR, VT and FF" {
+    let vt = std.text.from_utf8_slice(b"\x0b")?
+    let ff = std.text.from_utf8_slice(b"\x0c")?
+
+    // Allowed: space, tab, LF, CRLF inside statement and at EOF without ;
+    let spaced_sql = "DEFINE\tTABLE\nnote\r\nSCHEMAFULL ;"
+    let spaced_review = schema_review_snapshot(spaced_sql)?
+    assert_review_matches_snapshot(spaced_review, schema_snapshot(spaced_sql)?)
+    assert spaced_review.entities.len() == 1
+
+    let eof_sql = "DEFINE\tTABLE note\r\nSCHEMAFULL\t \r\n"
+    let eof_review = schema_review_snapshot(eof_sql)?
+    assert_review_matches_snapshot(eof_review, schema_snapshot(eof_sql)?)
+    assert eof_review.entities.len() == 1
+
+    // Refused: bare CR, VT, FF inside statement, before ;, at EOF, and outside statement
+    assert_review_refused("DEFINE TABLE note\rSCHEMAFULL;", ["note"])
+    assert_review_refused("DEFINE TABLE note${vt}SCHEMAFULL;", ["note"])
+    assert_review_refused("DEFINE TABLE note${ff}SCHEMAFULL;", ["note"])
+
+    assert_review_refused("DEFINE TABLE note SCHEMAFULL\r;", ["note"])
+    assert_review_refused("DEFINE TABLE note SCHEMAFULL${vt};", ["note"])
+    assert_review_refused("DEFINE TABLE note SCHEMAFULL${ff};", ["note"])
+
+    assert_review_refused("DEFINE TABLE note SCHEMAFULL\r", ["note"])
+    assert_review_refused("DEFINE TABLE note SCHEMAFULL${vt}", ["note"])
+    assert_review_refused("DEFINE TABLE note SCHEMAFULL${ff}", ["note"])
+
+    assert_review_refused("\rDEFINE TABLE note SCHEMAFULL;", ["note"])
+    assert_review_refused("${vt}DEFINE TABLE note SCHEMAFULL;", ["note"])
+    assert_review_refused("${ff}DEFINE TABLE note SCHEMAFULL;", ["note"])
+    assert_review_refused("DEFINE TABLE note SCHEMAFULL;\r", ["note"])
+}
+
+test "schema_review_snapshot preserves harmless quoted comment markers and standalone external comments" {
+    let quoted_sql = "DEFINE TABLE q_single SCHEMAFULL COMMENT '/* block */ -- dash // slash # hash ;'; DEFINE TABLE q_double SCHEMAFULL COMMENT \"/* block */ -- dash // slash # hash ;\"; DEFINE TABLE `tbl--name` SCHEMAFULL; DEFINE TABLE ⟨tbl/*name*/#1⟩ SCHEMAFULL;"
+    let quoted_review = schema_review_snapshot(quoted_sql)?
+    assert_review_matches_snapshot(quoted_review, schema_snapshot(quoted_sql)?)
+    assert quoted_review.entities.len() == 4
+
+    let external_sql = "-- leading dash\r\n// leading slash\n# leading hash\n/* leading block */\nDEFINE TABLE alpha SCHEMAFULL;\n-- between dash\n// between slash\r\n# between hash\n/* between block */\nDEFINE TABLE beta SCHEMAFULL;\n/* trailing block */\n// trailing slash\n# trailing hash\n-- trailing eof"
+    let external_review = schema_review_snapshot(external_sql)?
+    assert_review_matches_snapshot(external_review, schema_snapshot(external_sql)?)
+    assert external_review.entities.len() == 2
+    for entity in external_review.entities {
+        assert !entity.define.contains("leading")
+        assert !entity.define.contains("between")
+        assert !entity.define.contains("trailing")
+    }
+
+    schema_guard_review_sql("/* seed */\nCREATE toy:one CONTENT { note: '/* safe */ -- // #' };\n-- done")?
+}
+
+test "schema_review_snapshot rejects backtick and angle escape bypasses with static errors" {
+    assert_review_refused(
+        r#"DEFINE `US\u0045R` synthetic_esc ON DATABASE PASSWORD 'secret-esc-01';"#,
+        ["synthetic_esc", "secret-esc-01", "US"],
+    )
+    assert_guard_refused(
+        r#"DEFINE `US\u0045R` synthetic_esc ON DATABASE PASSWORD 'secret-esc-01';"#,
+        ["synthetic_esc", "secret-esc-01", "US"],
+    )
+    assert_review_refused(
+        r#"DEFINE `AC\x43ESS` synthetic_acc ON DATABASE TYPE JWT KEY 'secret-esc-02';"#,
+        ["synthetic_acc", "secret-esc-02", "AC"],
+    )
+    assert_guard_refused(
+        r#"DEFINE `AC\x43ESS` synthetic_acc ON DATABASE TYPE JWT KEY 'secret-esc-02';"#,
+        ["synthetic_acc", "secret-esc-02", "AC"],
+    )
+    assert_review_refused(
+        r#"DEFINE TABLE `a\nb` SCHEMAFULL;"#,
+        ["a\\nb"],
+    )
+    assert_guard_refused(
+        r#"DEFINE TABLE `a\nb` SCHEMAFULL;"#,
+        ["a\\nb"],
+    )
+    assert_review_refused(
+        r#"DEFINE ⟨US\u0045R⟩ synthetic_angle_esc ON DATABASE PASSWORD 'secret-esc-03';"#,
+        ["synthetic_angle_esc", "secret-esc-03"],
+    )
+    assert_review_refused(
+        r#"DEFINE TABLE ⟨a\nb⟩ SCHEMAFULL;"#,
+        ["a\\nb"],
+    )
+}
+
+test "schema_review_snapshot validates string escapes strictly while allowing valid escapes and Unicode prose" {
+    assert_review_refused(r#"DEFINE TABLE t COMMENT 'bad\u0041';"#, ["bad", "0041"])
+    assert_guard_refused(r#"DEFINE TABLE t COMMENT 'bad\u0041';"#, ["bad", "0041"])
+    assert_review_refused(r#"DEFINE TABLE t COMMENT 'bad\x41';"#, ["bad", "x41"])
+    assert_review_refused(r#"DEFINE TABLE t COMMENT 'bad\q';"#, ["bad", "\\q"])
+    assert_review_refused(r#"DEFINE TABLE t COMMENT "bad\u0041";"#, ["bad", "0041"])
+    assert_review_refused(r#"DEFINE TABLE t COMMENT "bad\x41";"#, ["bad", "x41"])
+    assert_review_refused(r#"DEFINE TABLE t COMMENT "bad\q";"#, ["bad", "\\q"])
+    assert_review_refused(r#"DEFINE TABLE t COMMENT 'bad\é';"#, ["bad", "é"])
+    assert_review_refused(r#"DEFINE TABLE t COMMENT 'trailing\';"#, ["trailing"])
+    assert_review_refused(r#"DEFINE TABLE t COMMENT 'trailing\\\';"#, ["trailing"])
+    assert_review_refused(r#"DEFINE TABLE t COMMENT 'eof\"#, ["eof"])
+    assert_review_refused(r#"DEFINE TABLE t COMMENT "eof\"#, ["eof"])
+
+    let valid_sql = r#"DEFINE TABLE esc_ok SCHEMAFULL COMMENT 'it\'s\nline\\ok'; DEFINE TABLE esc_all SCHEMAFULL COMMENT "tab\tcr\rnul\0quote\"single\'slash\\"; DEFINE TABLE prose_ok SCHEMAFULL COMMENT 'café — DEFINE USER — KEY secret';"#
+    let valid_review = schema_review_snapshot(valid_sql)?
+    assert_review_matches_snapshot(valid_review, schema_snapshot(valid_sql)?)
+    assert valid_review.entities.len() == 3
+}
+
+test "schema_review_snapshot and schema_guard_review_sql reject redacted markers" {
+    assert_review_refused("DEFINE TABLE t COMMENT '[REDACTED]';", ["REDACTED"])
+    assert_guard_refused("DEFINE TABLE t COMMENT '[REDACTED]';", ["REDACTED"])
+    assert (try schema_snapshot("DEFINE TABLE t COMMENT '[REDACTED]';")) is .Err
+
+    assert_review_refused("DEFINE TABLE t COMMENT \"[REDACTED]\";", ["REDACTED"])
+    assert_guard_refused("DEFINE TABLE t COMMENT \"[REDACTED]\";", ["REDACTED"])
+    assert (try schema_snapshot("DEFINE TABLE t COMMENT \"[REDACTED]\";")) is .Err
+
+    assert_review_refused("DEFINE ACCESS a ON DATABASE TYPE JWT KEY <redacted>;", ["<redacted>"])
+    assert_guard_refused("DEFINE ACCESS a ON DATABASE TYPE JWT KEY <redacted>;", ["<redacted>"])
+    assert (try schema_snapshot("DEFINE ACCESS a ON DATABASE TYPE JWT KEY <redacted>;")) is .Err
+
+    assert_review_refused("DEFINE FIELD k ON t VALUE <redacted>;", ["<redacted>"])
+    assert_guard_refused("DEFINE FIELD k ON t VALUE <redacted>;", ["<redacted>"])
+    assert (try schema_snapshot("DEFINE FIELD k ON t VALUE <redacted>;")) is .Err
+
+    assert_review_refused("DEFINE FIELD k ON t VALUE <REDACTED>;", ["<REDACTED>"])
+    assert_guard_refused("DEFINE FIELD k ON t VALUE <REDACTED>;", ["<REDACTED>"])
+
+    assert_guard_refused("CREATE t:1 SET k = <redacted>;", ["<redacted>"])
+    assert_guard_refused("CREATE t:1 SET k = '[REDACTED]';", ["REDACTED"])
+
+    let cr_comment = r#"DEFINE TABLE t COMMENT '[\rEDACTED]';"#
+    assert schema_review_snapshot(cr_comment)?.entities.len() == 1
+    assert schema_snapshot(cr_comment)?.len() == 1
+}
+
+test "schema_review_snapshot returns ReviewSnapshot with ReviewEntity values and JSON round-trip" {
+    let snapshot: ReviewSnapshot = schema_review_snapshot("DEFINE TABLE item SCHEMAFULL; DEFINE FIELD title ON item TYPE string;")?
+    assert snapshot.entities.len() == 2
+    let first: ReviewEntity = snapshot.entities[0]
+    assert first.key == "TABLE:0::item"
+    assert first.define == "DEFINE TABLE OVERWRITE item SCHEMAFULL"
+    assert first.remove == "REMOVE TABLE item"
+    let decoded = std.json.decode<ReviewSnapshot>(std.json.encode(snapshot))?
+    assert decoded == snapshot
+}

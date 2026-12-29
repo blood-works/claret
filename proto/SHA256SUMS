@@ -1,0 +1,4 @@
+f235e9c33a38af23c196fcb1ab92c78d15d053e63e372c7c0a0aed651268cc39  proto/surrealdb/protocol/v1/value.proto
+b16bceed17981979ce493cc1d861a1023e3b7c3915874472975d6bce8a54028b  proto/surrealdb/protocol/v1/error.proto
+b16190eb1c923dc2479780327b370a02ac9a4eaace0a3b3165bfbacc16c5edfb  proto/surrealdb/protocol/rpc/v1/common.proto
+4d5a0221692d711f641dc8e62f6a865b058c46a6aeb13fafaa99d5aecd397169  proto/surrealdb/protocol/rpc/v1/rpc.proto

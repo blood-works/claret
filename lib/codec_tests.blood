@@ -1,0 +1,613 @@
+namespace claret
+
+priv fn codec_sample_uuid_bytes() -> Vec<u8> {
+    [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10]
+}
+
+priv fn codec_dec(s: str) -> decimal.Decimal fails { DecodeError } {
+    BigDecimal.parse(s)?.to_decimal()?
+}
+
+priv fn assert_codec_round_trip<T: ToValue + FromValue + std.Eq>(x: T) fails { DecodeError } {
+    let v = ToValue.to_value<T>(x)
+    let back = Value.decode_value<T>(v)?
+    assert back == x
+}
+
+priv fn gen_codec_finite_f64(mut t: std.Tape) -> f64 {
+    match t.pick(6) {
+        0 => 0.0,
+        1 => 1.5,
+        2 => -2.25,
+        3 => 12345.625,
+        4 => -99999.0,
+        _ => (t.int_span(-100_000, 100_000)).to_f64() / 8.0,
+    }
+}
+
+priv fn gen_codec_point(mut t: std.Tape) -> Point {
+    Point {
+        x: gen_codec_finite_f64(mut t),
+        y: gen_codec_finite_f64(mut t),
+    }
+}
+
+priv fn gen_codec_str(mut t: std.Tape) -> str {
+    match t.pick(8) {
+        0 => "",
+        1 => "a",
+        2 => "ada",
+        3 => "person:ada",
+        4 => "$$type",
+        5 => "hello world",
+        6 => "café",
+        _ => "k_${t.uint_span(0, 9999)}",
+    }
+}
+
+test "codec round-trip covers every built-in ToValue and FromValue impl" {
+    // Primitives
+    assert_codec_round_trip(true)?
+    assert_codec_round_trip(false)?
+
+    assert_codec_round_trip((-128i8))?
+    assert_codec_round_trip((0i8))?
+    assert_codec_round_trip((127i8))?
+    assert ToValue.to_value((-128i8)) == .I8((-128i8))
+
+    assert_codec_round_trip((-32768i16))?
+    assert_codec_round_trip((0i16))?
+    assert_codec_round_trip((32767i16))?
+    assert ToValue.to_value((32767i16)) == .I16((32767i16))
+
+    assert_codec_round_trip((-2147483648i32))?
+    assert_codec_round_trip((0i32))?
+    assert_codec_round_trip((2147483647i32))?
+    assert ToValue.to_value((42i32)) == .I32((42i32))
+
+    assert_codec_round_trip(std.i64.MIN)?
+    assert_codec_round_trip((0i64))?
+    assert_codec_round_trip(std.i64.MAX)?
+    assert ToValue.to_value((-7i64)) == .Int((-7i64))
+
+    assert_codec_round_trip((0u8))?
+    assert_codec_round_trip((255u8))?
+    assert ToValue.to_value((255u8)) == .U8((255u8))
+
+    assert_codec_round_trip((0u16))?
+    assert_codec_round_trip((65535u16))?
+    assert ToValue.to_value((65535u16)) == .U16((65535u16))
+
+    assert_codec_round_trip((0u32))?
+    assert_codec_round_trip(std.u32.MAX)?
+    assert ToValue.to_value((7u32)) == .U32((7u32))
+
+    assert_codec_round_trip((0u64))?
+    assert_codec_round_trip(std.u64.MAX)?
+    assert ToValue.to_value(std.u64.MAX) == .Uint(std.u64.MAX)
+
+    assert_codec_round_trip((0.0f32))?
+    assert_codec_round_trip((-1.5f32))?
+    assert_codec_round_trip((3.25f32))?
+    assert ToValue.to_value((3.25f32)) == .F32((3.25f32))
+
+    assert_codec_round_trip((0.0f64))?
+    assert_codec_round_trip((-1.5f64))?
+    assert_codec_round_trip((123456.75f64))?
+    assert ToValue.to_value((123456.75f64)) == .Float((123456.75f64))
+
+    assert_codec_round_trip("")?
+    assert_codec_round_trip("hello")?
+    assert_codec_round_trip("héllo 🚀")?
+
+    // Value (rejects top-level & nested Unsupported)
+    let rich_val = Value.Object([
+        ("a", .Int(1)),
+        ("b", .None),
+        ("c", .Null),
+    ])
+    assert_codec_round_trip(rich_val)?
+    assert_codec_round_trip(Value.None)?
+    assert_codec_round_trip(Value.Null)?
+    assert (try Value.decode_value<Value>(.Unsupported { kind_tag: "future_wire" })) ==
+        .Err(DecodeError { kind: .UnsupportedValue, path: "" })
+    assert (try Value.decode_value<Value>(.Array([.Int(1), .Unsupported { kind_tag: "x" }]))) ==
+        .Err(DecodeError { kind: .UnsupportedValue, path: "[1]" })
+
+    // Decimal & BigDecimal (scale-exact and cross-arm exact conversion)
+    let d1 = codec_dec("12.50")?
+    let d_back = Value.decode_value<decimal.Decimal>(ToValue.to_value(d1))?
+    assert decimal.Decimal.exact_eq(d_back, d1)
+    let d_from_bd = Value.decode_value<decimal.Decimal>(.BigDecimal(BigDecimal.parse("12.50")?))?
+    assert decimal.Decimal.exact_eq(d_from_bd, d1)
+    let huge_bd = BigDecimal.parse("1234567890123456789012345678901234567890.50")?
+    assert_codec_round_trip(huge_bd.clone())?
+    assert (try Value.decode_value<decimal.Decimal>(.BigDecimal(huge_bd))) ==
+        .Err(DecodeError { kind: .OutOfRange, path: "" })
+    let bd_from_d = Value.decode_value<BigDecimal>(.Decimal(d1))?
+    assert bd_from_d == BigDecimal.parse("12.50")?
+
+    // ByteBuf & Uuid
+    assert_codec_round_trip(ByteBuf { bytes: [] })?
+    assert_codec_round_trip(ByteBuf { bytes: [0x00, 0x01, 0x7f, 0xff] })?
+    let u = Uuid.from_bytes(codec_sample_uuid_bytes())?
+    assert_codec_round_trip(u)?
+    assert (try Value.decode_value<Uuid>(.Uuid([1, 2, 3]))) ==
+        .Err(DecodeError { kind: .InvalidFormat, path: "" })
+
+    // Temporal types
+    assert_codec_round_trip(Datetime.new(1_700_000_000, 500_000_000)?)?
+    assert_codec_round_trip(Datetime.new(-1, 250_000_000)?)?
+    assert (try Value.decode_value<Datetime>(.Datetime { seconds: 0, nanos: 1_000_000_000 })) ==
+        .Err(DecodeError { kind: .OutOfRange, path: "" })
+
+    assert_codec_round_trip(Duration.new(60, 123_456_789)?)?
+    assert_codec_round_trip(Duration.new(-2, 500_000_000)?)?
+    assert (try Value.decode_value<Duration>(.Duration { seconds: 0, nanos: 1_000_000_000 })) ==
+        .Err(DecodeError { kind: .OutOfRange, path: "" })
+
+    assert_codec_round_trip(PlainDate.new(-96_465_292)?)?
+    assert_codec_round_trip(PlainDate.new(0)?)?
+    assert_codec_round_trip(PlainDate.new(95_026_236)?)?
+    assert (try Value.decode_value<PlainDate>(.PlainDate { days: 95_026_237 })) ==
+        .Err(DecodeError { kind: .OutOfRange, path: "" })
+
+    assert_codec_round_trip(PlainTime.new(0)?)?
+    assert_codec_round_trip(PlainTime.new(3_661_500_000_000)?)?
+    assert_codec_round_trip(PlainTime.new(86_400_000_000_000)?)?
+    assert (try Value.decode_value<PlainTime>(.PlainTime { nanos: 86_400_000_000_001 })) ==
+        .Err(DecodeError { kind: .OutOfRange, path: "" })
+
+    assert_codec_round_trip(NaiveTimestamp.new(-100, 42)?)?
+    assert (try Value.decode_value<NaiveTimestamp>(.NaiveTimestamp { seconds: 0, nanos: 1_000_000_000 })) ==
+        .Err(DecodeError { kind: .OutOfRange, path: "" })
+
+    assert_codec_round_trip(Interval { months: -3, days: 14, micros: 987_654 })?
+
+    // Geometry & Point
+    let p1 = Point.new(1.0, 2.0)?
+    let p2 = Point.new(3.0, 4.0)?
+    let p3 = Point.new(1.0, 4.0)?
+    assert_codec_round_trip(p1)?
+    assert_codec_round_trip(Geometry.Point(p1))?
+    assert_codec_round_trip(Geometry.Line([p1, p2]))?
+    let poly = GeoPolygon {
+        exterior: [p1, p2, p3, p1],
+        interiors: [[p1, p2, p3, p1]],
+    }
+    assert_codec_round_trip(Geometry.Polygon(poly.clone()))?
+    assert_codec_round_trip(Geometry.MultiPoint([p1, p2]))?
+    assert_codec_round_trip(Geometry.MultiLine([[p1, p2], [p2, p3]]))?
+    assert_codec_round_trip(Geometry.MultiPolygon([poly]))?
+    assert_codec_round_trip(Geometry.Collection([.Point(p1), .Line([p2, p3])]))?
+    assert (try Value.decode_value<Point>(.Geometry(.Point(Point { x: std.f64.NAN, y: 0.0 })))) ==
+        .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<Geometry>(.Geometry(.Line([Point { x: std.f64.INFINITY, y: 0.0 }])))) ==
+        .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<Point>(.Geometry(.Line([p1, p2])))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+
+    // FileRef, RegexPattern, ValueRange
+    assert_codec_round_trip(FileRef { bucket: "uploads", key: "a/b.bin" })?
+    assert_codec_round_trip(RegexPattern { pattern: "^[a-z]+$" })?
+    let rng = ValueRange {
+        start: Box.new(.Inclusive(.Int(1))),
+        end: Box.new(.Exclusive(.Int(10))),
+    }
+    assert_codec_round_trip(rng)?
+    let bad_rng = Value.Range(ValueRange {
+        start: Box.new(.Inclusive(.Unsupported { kind_tag: "x" })),
+        end: Box.new(.Unbounded),
+    })
+    assert (try Value.decode_value<ValueRange>(bad_rng)) ==
+        .Err(DecodeError { kind: .UnsupportedValue, path: "" })
+
+    // RecordId (multiple key kinds including hyphenated & Unicode table names)
+    let rid_str = RecordId.new("user-profile", .Str("ada"))?
+    let rid_int = RecordId.new("event", .Int(42))?
+    let rid_uuid = RecordId.new("session", .Uuid(Uuid.from_bytes(codec_sample_uuid_bytes())?))?
+    let rid_dec = RecordId.new("ledger", .Decimal(d1))?
+    let rid_arr = RecordId.new("café", .Array([.Str("a"), .Int(1)]))?
+    let rid_obj = RecordId.new("meta.v1", .Object([("z", .Int(1)), ("a", .Str("ok"))]))?
+    let rid_rng = RecordId.new("span", .Range(Box.new(RecordKeyRange {
+        start: .Inclusive(Box.new(.Int(1))),
+        end: .Unbounded,
+    })))?
+    assert_codec_round_trip(rid_str.clone())?
+    assert_codec_round_trip(rid_int)?
+    assert_codec_round_trip(rid_uuid)?
+    assert_codec_round_trip(rid_dec)?
+    assert_codec_round_trip(rid_arr)?
+    assert_codec_round_trip(rid_obj)?
+    assert_codec_round_trip(rid_rng)?
+
+    // Option<T>, Vec<T>, ValueSet<T>
+    let opt_some: Option<str> = .Some("ok")
+    let opt_none: Option<str> = .None
+    assert_codec_round_trip(opt_some)?
+    assert_codec_round_trip(opt_none)?
+    assert Value.decode_value<Option<str>>(.Null)? == .None
+    assert Value.decode_value<Option<str>>(.None)? == .None
+
+    let xs: Vec<i32> = [1, -2, 3]
+    assert_codec_round_trip(xs)?
+    let empty_xs: Vec<str> = []
+    assert_codec_round_trip(empty_xs)?
+
+    let vs: ValueSet<str> = ValueSet { items: ["alpha", "beta"] }
+    assert_codec_round_trip(vs)?
+    let empty_vs: ValueSet<i64> = ValueSet { items: [] }
+    assert_codec_round_trip(empty_vs)?
+
+    // Statement.bind_typed stores exact Value without JSON round-trip
+    let tag_set: ValueSet<str> = ValueSet { items: ["x"] }
+    let st = (Statement { sql: "RETURN $$id" })
+        .bind_typed("id", rid_str.clone())
+        .bind_typed("buf", ByteBuf { bytes: [0, 255] })
+        .bind_typed("tags", tag_set)
+        .bind_typed("pt", p1)
+    let .Some(v_id) = st.vars.get_view("id") else { fail DecodeError { kind: .MissingField } }
+    let .Some(v_buf) = st.vars.get_view("buf") else { fail DecodeError { kind: .MissingField } }
+    let .Some(v_tags) = st.vars.get_view("tags") else { fail DecodeError { kind: .MissingField } }
+    let .Some(v_pt) = st.vars.get_view("pt") else { fail DecodeError { kind: .MissingField } }
+    assert v_id == Value.RecordId(rid_str)
+    assert v_buf == Value.Bytes([0, 255])
+    assert v_tags == Value.Set([.Str("x")])
+    assert v_pt == Value.Geometry(.Point(p1))
+}
+
+test "codec checked integer narrowing, widening, and finite float checks" {
+    // Valid widening/narrowing
+    assert Value.decode_value<i8>(.Int(127))? == 127i8
+    assert Value.decode_value<i8>(.Int(-128))? == -128i8
+    assert Value.decode_value<i8>(.Uint(127))? == 127i8
+    assert Value.decode_value<i64>(.I8(-5))? == -5i64
+    assert Value.decode_value<i64>(.U32(std.u32.MAX))? == std.u32.MAX.to_i64()
+    assert Value.decode_value<u8>(.Int(255))? == 255u8
+    assert Value.decode_value<u64>(.I8(7))? == 7u64
+    assert Value.decode_value<u64>(.Uint(std.u64.MAX))? == std.u64.MAX
+
+    // Out of range integer rejections
+    assert (try Value.decode_value<i8>(.Int(128))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<i8>(.Int(-129))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<i8>(.Uint(128))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<i16>(.Int(32768))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<i32>(.Int(2147483648))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<i64>(.Uint(std.u64.MAX))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<u8>(.Int(-1))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<u8>(.I8(-1))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<u8>(.I16(256))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<u16>(.I32(65536))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<u32>(.Int(4294967296))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<u64>(.Int(-1))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+
+    // Non-integer types fail TypeMismatch
+    assert (try Value.decode_value<i64>(.Float(1.0))) == .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<i32>(.F32(1.0f32))) == .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<i64>(.Decimal(codec_dec("1")?))) == .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<i64>(.Str("1"))) == .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<i64>(.Bool(true))) == .Err(DecodeError { kind: .TypeMismatch, path: "" })
+
+    // Finite float widening & overflow/NaN/Inf rejections
+    let h = Float16.from_f32_exact(1.5f32)?
+    assert Value.decode_value<f32>(.F16(h))? == 1.5f32
+    assert Value.decode_value<f64>(.F16(h))? == 1.5f64
+    assert Value.decode_value<f64>(.F32(2.25f32))? == 2.25f64
+    assert Value.decode_value<f32>(.Float(2.25f64))? == 2.25f32
+
+    assert (try Value.decode_value<f64>(.Float(std.f64.NAN))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f64>(.Float(std.f64.INFINITY))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f64>(.Float(-std.f64.INFINITY))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f32>(.F32(std.f32.NAN))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f32>(.F32(std.f32.INFINITY))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f64>(.F32(std.f32.NAN))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f64>(.F16(Float16.from_bits(0x7e00u16)))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f64>(.F16(Float16.from_bits(0x7c00u16)))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f32>(.F16(Float16.from_bits(0x7e00u16)))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f32>(.Float(1.0e39))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f32>(.Float(-1.0e39))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    assert (try Value.decode_value<f64>(.Int(1))) == .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<f32>(.Int(1))) == .Err(DecodeError { kind: .TypeMismatch, path: "" })
+}
+
+test "codec refuses all silent lossy coercions" {
+    assert (try Value.decode_value<RecordId>(.Str("person:ada"))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<RecordId>(.Table("person"))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<ByteBuf>(.Str("abc"))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<ByteBuf>(.Array([.Int(1)]))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<ValueSet<str>>(.Array([.Str("a")]))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<Vec<str>>(.Set([.Str("a")]))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<Option<str>>(.Unsupported { kind_tag: "future" })) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<Option<str>>(.Geometry(.Point(Point.new(1.0, 2.0)?)))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+
+    // str never accepts non-string rich arms
+    let non_str: Vec<Value> = [
+        .RecordId(RecordId.new("person", .Str("ada"))?),
+        .Uuid(codec_sample_uuid_bytes()),
+        .Datetime { seconds: 0, nanos: 0 },
+        .Decimal(codec_dec("1.50")?),
+        .BigDecimal(BigDecimal.parse("1.50")?),
+        .Bytes([1, 2, 3]),
+        .Table("person"),
+        .Regex("^a$"),
+        .File(FileRef { bucket: "b", key: "k" }),
+    ]
+    for v in non_str {
+        assert (try Value.decode_value<str>(v)) == .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    }
+    assert (try Value.decode_value<Uuid>(.Str("01234567-89ab-cdef-fedc-ba9876543210"))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<decimal.Decimal>(.Float(1.5))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<decimal.Decimal>(.Str("1.50"))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    assert (try Value.decode_value<BigDecimal>(.Str("1.50"))) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+}
+
+test "ObjectReader and FieldPresence preserve Absent vs None vs Null vs Present and reject spoofing" {
+    let r_absent = ObjectReader.from_value(.Object([]))?
+    let r_none = ObjectReader.from_value(.Object([("a", .None)]))?
+    let r_null = ObjectReader.from_value(.Object([("a", .Null)]))?
+    let r_present = ObjectReader.from_value(.Object([("a", .Str("ok"))]))?
+
+    // presence
+    assert r_absent.presence<str>("a")? == .Absent
+    assert r_none.presence<str>("a")? == .None
+    assert r_null.presence<str>("a")? == .Null
+    assert r_present.presence<str>("a")? == .Present("ok")
+
+    // require
+    assert (try r_absent.require<str>("a")) == .Err(DecodeError { kind: .MissingField, path: "a" })
+    assert (try r_none.require<str>("a")) == .Err(DecodeError { kind: .UnexpectedNone, path: "a" })
+    assert (try r_null.require<str>("a")) == .Err(DecodeError { kind: .UnexpectedNull, path: "a" })
+    assert r_present.require<str>("a")? == "ok"
+
+    // optional (Absent/None -> None, Null -> UnexpectedNull)
+    assert r_absent.optional<str>("a")? == .None
+    assert r_none.optional<str>("a")? == .None
+    assert (try r_null.optional<str>("a")) == .Err(DecodeError { kind: .UnexpectedNull, path: "a" })
+    assert r_present.optional<str>("a")? == .Some("ok")
+
+    // nullable (Absent/None/Null -> None)
+    assert r_absent.nullable<str>("a")? == .None
+    assert r_none.nullable<str>("a")? == .None
+    assert r_null.nullable<str>("a")? == .None
+    assert r_present.nullable<str>("a")? == .Some("ok")
+
+    // reject_unknown
+    let r_fields = ObjectReader.from_value(.Object([("id", .Int(1)), ("name", .Str("ada"))]))?
+    r_fields.reject_unknown(["id", "name"])?
+    assert (try r_fields.reject_unknown(["id"])) == .Err(DecodeError { kind: .InvalidFormat, path: "name" })
+
+    // Invalid inputs to ObjectReader.from_value
+    match (try ObjectReader.from_value(.Array([]))) {
+        .Err(e) => assert e == DecodeError { kind: .TypeMismatch, path: "" },
+        .Ok(_) => assert false,
+    }
+    match (try ObjectReader.from_value(.Object([("a", .Int(1)), ("a", .Int(2))]))) {
+        .Err(e) => assert e == DecodeError { kind: .DuplicateKey, path: "" },
+        .Ok(_) => assert false,
+    }
+
+    // Ordinary object with tag-like keys decodes as 3 string fields with zero spoofing
+    let spoof = Value.Object([
+        ("$$type", .Str("RecordId")),
+        ("id", .Str("ada")),
+        ("tb", .Str("person")),
+    ])
+    assert (try Value.decode_value<RecordId>(spoof.clone())) ==
+        .Err(DecodeError { kind: .TypeMismatch, path: "" })
+    let sr = ObjectReader.from_value(spoof)?
+    assert sr.require<str>("$$type")? == "RecordId"
+    assert sr.require<str>("tb")? == "person"
+    assert sr.require<str>("id")? == "ada"
+    sr.reject_unknown(["$$type", "tb", "id"])?
+}
+
+priv struct OwnerMeta {
+    owner: RecordId,
+}
+
+impl FromValue for OwnerMeta {
+    fn from_value(v: Value) -> OwnerMeta fails { DecodeError } {
+        let r = ObjectReader.from_value(v)?
+        OwnerMeta { owner: r.require<RecordId>("owner")? }
+    }
+}
+
+priv struct ItemWithMeta {
+    meta: OwnerMeta,
+}
+
+impl FromValue for ItemWithMeta {
+    fn from_value(v: Value) -> ItemWithMeta fails { DecodeError } {
+        let r = ObjectReader.from_value(v)?
+        ItemWithMeta { meta: r.require<OwnerMeta>("meta")? }
+    }
+}
+
+test "DecodeError reports nested structural path with zero sentinel leakage" {
+    let sentinel = "SECRET_SENTINEL_PAYLOAD_991"
+    let good_item = Value.Object([
+        ("meta", .Object([("owner", .RecordId(RecordId.new("person", .Str("ada"))?))])),
+    ])
+    let bad_item = Value.Object([
+        ("meta", .Object([("owner", .Str(sentinel.clone()))])),
+    ])
+    let doc = Value.Object([
+        ("items", .Array([good_item.clone(), bad_item])),
+    ])
+    let r = ObjectReader.from_value(doc)?
+    let err = match (try r.require<Vec<ItemWithMeta>>("items")) {
+        .Err(e) => e,
+        .Ok(_) => fail DecodeError { kind: .InvalidFormat, path: "expected_err" },
+    }
+    assert err == DecodeError { kind: .TypeMismatch, path: "items[1].meta.owner" }
+    assert !err.path.contains(sentinel)
+
+    // Nested Unsupported also reports redacted path without kind_tag text
+    let unsup_sentinel = "RAW_TAG_SECRET_772"
+    let unsup_doc = Value.Object([
+        ("items", .Array([.Object([("meta", .Object([("owner", .Unsupported { kind_tag: unsup_sentinel.clone() })]))])])),
+    ])
+    let ur = ObjectReader.from_value(unsup_doc)?
+    let uerr = match (try ur.require<Vec<Value>>("items")) {
+        .Err(e) => e,
+        .Ok(_) => fail DecodeError { kind: .InvalidFormat, path: "expected_err" },
+    }
+    assert uerr == DecodeError { kind: .UnsupportedValue, path: "items[0].meta.owner" }
+    assert !uerr.path.contains(unsup_sentinel)
+}
+
+test "decode_fetch_value_result preserves WriteState across decode and cardinality failures" {
+    let sentinel = "PRIVATE_VALUE_883"
+    let ok_val = Value.RecordId(RecordId.new("person", .Str("ada"))?)
+    assert decode_fetch_value_result<RecordId>([ok_val.clone()], .Committed)? == RecordId.new("person", .Str("ada"))?
+    assert decode_fetch_value_result<RecordId>([ok_val.clone()], .InOpenTransaction)? == RecordId.new("person", .Str("ada"))?
+    assert decode_fetch_value_result<RecordId>([ok_val.clone()], .None)? == RecordId.new("person", .Str("ada"))?
+
+    let bad_val = Value.Str(sentinel)
+    // Non-tx write -> Committed
+    assert (try decode_fetch_value_result<RecordId>([bad_val.clone()], .Committed)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed })
+    assert (try decode_fetch_value_result<RecordId>([], .Committed)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed })
+    assert (try decode_fetch_value_result<RecordId>([ok_val.clone(), ok_val.clone()], .Committed)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed })
+
+    // Open tx write -> InOpenTransaction
+    assert (try decode_fetch_value_result<RecordId>([bad_val.clone()], .InOpenTransaction)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .InOpenTransaction })
+    assert (try decode_fetch_value_result<RecordId>([], .InOpenTransaction)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .InOpenTransaction })
+
+    // Read -> None
+    assert (try decode_fetch_value_result<RecordId>([bad_val], .None)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+    assert (try decode_fetch_value_result<RecordId>([], .None)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+}
+
+test "codec round-trip fuzz" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+
+    assert_codec_round_trip(t.pick(2) == 0)?
+    let b_i8 = t.int_span(-128, 127).to_i8()
+    let b_i16 = t.int_span(-32768, 32767).to_i16()
+    let b_i32 = t.int_span(-2_000_000_000, 2_000_000_000).to_i32()
+    let b_i64 = t.int_span(-1_000_000_000_000, 1_000_000_000_000)
+    let b_u8 = t.uint_span(0, 255).to_u8()
+    let b_u16 = t.uint_span(0, 65535).to_u16()
+    let b_u32 = t.uint_span(0, 4_000_000_000).to_u32()
+    let b_u64 = t.uint_span(0, std.u64.MAX)
+    assert_codec_round_trip(b_i8)?
+    assert_codec_round_trip(b_i16)?
+    assert_codec_round_trip(b_i32)?
+    assert_codec_round_trip(b_i64)?
+    assert_codec_round_trip(b_u8)?
+    assert_codec_round_trip(b_u16)?
+    assert_codec_round_trip(b_u32)?
+    assert_codec_round_trip(b_u64)?
+
+    let f = gen_codec_finite_f64(mut t)
+    assert_codec_round_trip(f)?
+    let f32_v = f.to_f32()
+    if std.f32.is_finite(f32_v) {
+        assert_codec_round_trip(f32_v)?
+    }
+
+    let s = gen_codec_str(mut t)
+    assert_codec_round_trip(s.clone())?
+
+    // Scale-exact decimal & BigDecimal
+    let int_part = t.int_span(-999_999, 999_999)
+    let frac_part = t.uint_span(0, 999)
+    let bd_text = if t.pick(2) == 0 {
+        "$int_part.$frac_part"
+    } else {
+        "$int_part.${frac_part}0"
+    }
+    let bd = BigDecimal.parse(bd_text)?
+    assert_codec_round_trip(bd.clone())?
+    let dec = bd.to_decimal()?
+    let dec_back = Value.decode_value<decimal.Decimal>(ToValue.to_value(dec))?
+    assert decimal.Decimal.exact_eq(dec_back, dec)
+
+    // ByteBuf & Uuid
+    let blen = t.uint_span(0, 12)
+    let bs: Vec<u8> = []
+    for _ in 0..blen { bs.push(t.uint_span(0, 255).to_u8()) }
+    assert_codec_round_trip(ByteBuf { bytes: move bs })?
+    let ub: Vec<u8> = []
+    for _ in 0..16 { ub.push(t.uint_span(0, 255).to_u8()) }
+    let u = Uuid.from_bytes(ub)?
+    assert_codec_round_trip(u)?
+
+    // Temporal types
+    assert_codec_round_trip(Datetime.new(t.int_span(-10_000_000, 10_000_000), t.uint_span(0, 999_999_999).to_u32())?)?
+    assert_codec_round_trip(Duration.new(t.int_span(-100_000, 100_000), t.uint_span(0, 999_999_999).to_u32())?)?
+    assert_codec_round_trip(PlainDate.new(t.int_span(-96_465_292, 95_026_236).to_i32())?)?
+    assert_codec_round_trip(PlainTime.new(t.uint_span(0, 86_400_000_000_000))?)?
+    assert_codec_round_trip(NaiveTimestamp.new(t.int_span(-10_000_000, 10_000_000), t.uint_span(0, 999_999_999).to_u32())?)?
+    assert_codec_round_trip(Interval {
+        months: t.int_span(-120, 120).to_i32(),
+        days: t.int_span(-365, 365).to_i32(),
+        micros: t.int_span(-1_000_000, 1_000_000),
+    })?
+
+    // Geometry, Point, FileRef, RegexPattern, ValueRange, RecordId
+    let pt = gen_codec_point(mut t)
+    assert_codec_round_trip(pt)?
+    assert_codec_round_trip(Geometry.Point(pt))?
+    assert_codec_round_trip(FileRef { bucket: gen_codec_str(mut t), key: gen_codec_str(mut t) })?
+    assert_codec_round_trip(RegexPattern { pattern: gen_codec_str(mut t) })?
+    assert_codec_round_trip(ValueRange {
+        start: Box.new(.Inclusive(.Int(b_i64))),
+        end: Box.new(.Unbounded),
+    })?
+    let tbl = if s.is_empty() { "item" } else { s.clone() }
+    let rid = RecordId.new(tbl, .Int(b_i64))?
+    assert_codec_round_trip(rid.clone())?
+
+    // Option, Vec, ValueSet
+    let opt: Option<i64> = if t.pick(2) == 0 { .None } else { .Some(b_i64) }
+    assert_codec_round_trip(opt)?
+    let vec_len = t.uint_span(0, 5)
+    let vs: Vec<str> = []
+    let nums: Vec<i64> = []
+    for _ in 0..vec_len {
+        vs.push(gen_codec_str(mut t))
+        nums.push(t.int_span(-1000, 1000))
+    }
+    assert_codec_round_trip(vs.clone())?
+    assert_codec_round_trip(ValueSet { items: nums.clone() })?
+
+    // Negative coercion checks under fuzz
+    assert (try Value.decode_value<RecordId>(.Str(tbl))).is_err()
+    assert (try Value.decode_value<ByteBuf>(.Str(s))).is_err()
+    let arr_nums: Vec<Value> = []
+    let set_strs: Vec<Value> = []
+    for n in nums { arr_nums.push(.Int(n)) }
+    for item in vs { set_strs.push(.Str(item.clone())) }
+    assert (try Value.decode_value<ValueSet<i64>>(.Array(arr_nums))).is_err()
+    assert (try Value.decode_value<Vec<str>>(.Set(set_strs))).is_err()
+
+    let out_of_i8 = t.int_span(128, 10_000)
+    assert (try Value.decode_value<i8>(.Int(out_of_i8))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+    let neg_u64 = t.int_span(-10_000, -1)
+    assert (try Value.decode_value<u64>(.Int(neg_u64))) == .Err(DecodeError { kind: .OutOfRange, path: "" })
+
+    // Statement.bind_typed preserves exact Value arm
+    let st = (Statement { sql: "RETURN $$r" }).bind_typed("r", rid.clone())
+    let .Some(v_r) = st.vars.get_view("r") else { fail DecodeError { kind: .MissingField } }
+    assert v_r == Value.RecordId(rid)
+}

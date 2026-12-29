@@ -38,6 +38,7 @@ priv fn run_step(label: str, program: str, args: Vec<str>, overrides: Vec<(str, 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
+            run_step("proto checksums", "shasum", ["-a", "256", "-c", "proto/SHA256SUMS"], [])?
             run_step("blood --frozen check", "blood", ["--frozen", "check"], [])?
             run_step("blood --frozen lint", "blood", ["--frozen", "lint"], [])?
             run_step("verify scripts/blood/live_smoke.blood", "blood", ["run", "scripts/blood/live_smoke.blood", "--", "--check"], [])?
@@ -49,6 +50,7 @@ pub fn main() -> u8 {
             )?
             std.sys.Fs.make_dir_all("build")?
             run_step("blood --frozen build claret_cli.main", "blood", ["--frozen", "build", "claret_cli.main", "-o", "build/claret"], [])?
+            run_step("verify claret plan preview safety", "blood", ["run", "scripts/blood/verify_preview.blood"], [])?
             run_step("claret --help", "./build/claret", ["--help"], [])?
             std.sys.Stdio.write_out("ok: offline verification passed\n")?
             0

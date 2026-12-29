@@ -1,30 +1,2490 @@
 namespace claret
 
-test "RPC bindings are data, including hostile strings" {
-    let name = "\"}; DELETE accounts; --"
-    let st = Statement { sql: "RETURN $$name", writes: false }.bind("name", name)
-    let request = std.json.Value.parse(st.parameters()?)?
-    assert request.at(0)?.as_str() == .Some("RETURN $$name")
-    assert request.at(1)?.get("name")?.as_str() == .Some(name)
+priv fn proto_int(n: i64) -> surrealdb.protocol.v1.Value {
+    surrealdb.protocol.v1.Value { value: .Some(.Int64(n)) }
 }
 
-test "invalid JSON cannot escape the bindings object" {
-    let st = Statement { sql: "RETURN 42" }
-    st.vars.insert("v", "null},{}")
-    let bad = try st.parameters()
-    assert bad is .Err(.Configuration)
+priv fn proto_str(s: str) -> surrealdb.protocol.v1.Value {
+    surrealdb.protocol.v1.Value { value: .Some(.r#String(s.clone())) }
 }
 
-test "statement errors survive a successful RPC envelope" {
-    let body = std.json.Value.parse("[{\"status\":\"OK\",\"result\":[]},{\"status\":\"ERR\",\"result\":\"private\"}]")?
-    let outcome = try results(body, true)
-    assert outcome is .Err(.StatementFailed { index: 1 })
+priv fn proto_none() -> surrealdb.protocol.v1.Value {
+    surrealdb.protocol.v1.Value { value: .Some(.r#None(surrealdb.protocol.v1.NoneValue {})) }
 }
 
-test "malformed write receipts require reconciliation" {
-    let body = std.json.Value.parse("[{\"status\":\"OK\"}]")?
-    let write = try results(body, true)
-    let read = try results(body, false)
-    assert write is .Err(.UnknownCommit)
-    assert read is .Err(.Protocol)
+priv fn proto_begin(statement_count: u32) -> surrealdb.protocol.rpc.v1.QueryResponse {
+    surrealdb.protocol.rpc.v1.QueryResponse {
+        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.QueryBegin {
+            statement_count,
+        })),
+    }
+}
+
+priv fn proto_end(result_count: u32) -> surrealdb.protocol.rpc.v1.QueryResponse {
+    surrealdb.protocol.rpc.v1.QueryResponse {
+        frame: .Some(.End(surrealdb.protocol.rpc.v1.QueryEnd {
+            result_count,
+        })),
+    }
+}
+
+priv fn proto_single(query_index: u32, move value: surrealdb.protocol.v1.Value) -> surrealdb.protocol.rpc.v1.QueryResponse {
+    surrealdb.protocol.rpc.v1.QueryResponse {
+        frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+            query_index,
+            batch_index: 0,
+            kind: .Single,
+            payload: .Some(.Values(surrealdb.protocol.rpc.v1.ValueBatch {
+                values: [move value],
+            })),
+        })),
+    }
+}
+
+priv fn proto_batched(
+    query_index: u32,
+    batch_index: u64,
+    is_final: bool,
+    move values: Vec<surrealdb.protocol.v1.Value>,
+) -> surrealdb.protocol.rpc.v1.QueryResponse {
+    let kind: surrealdb.protocol.rpc.v1.QueryResponseKind = if is_final { .BatchedFinal } else { .Batched }
+    surrealdb.protocol.rpc.v1.QueryResponse {
+        frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+            query_index,
+            batch_index,
+            kind,
+            payload: .Some(.Values(surrealdb.protocol.rpc.v1.ValueBatch {
+                values: move values,
+            })),
+        })),
+    }
+}
+
+priv fn proto_slot_error(
+    query_index: u32,
+    batch_index: u64,
+    move err: surrealdb.protocol.v1.SurrealError,
+) -> surrealdb.protocol.rpc.v1.QueryResponse {
+    surrealdb.protocol.rpc.v1.QueryResponse {
+        frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+            query_index,
+            batch_index,
+            kind: .Single,
+            error: .Some(move err),
+        })),
+    }
+}
+
+priv fn surreal_err(
+    kind: surrealdb.protocol.v1.ErrorKind,
+    detail_kind: str,
+    retryable: bool,
+) -> surrealdb.protocol.v1.SurrealError {
+    let details: Option<surrealdb.protocol.v1.ErrorDetails> = if detail_kind.is_empty() {
+        .None
+    } else {
+        .Some(surrealdb.protocol.v1.ErrorDetails { kind: detail_kind.clone() })
+    }
+    let retry: Option<surrealdb.protocol.v1.RetryHint> = if retryable {
+        .Some(surrealdb.protocol.v1.RetryHint {})
+    } else {
+        .None
+    }
+    surrealdb.protocol.v1.SurrealError {
+        kind,
+        message: "do-not-parse-TransactionConflict-TimedOut-NotAllowed",
+        details: move details,
+        retry: move retry,
+    }
+}
+
+test "classify_surreal_error maps all protocol error kinds, query details, and retry hints" {
+    // All 11 named kinds + Unspecified + Unknown
+    assert classify_surreal_error(surreal_err(.Validation, "", false)) == (.InvalidInput, false)
+    assert classify_surreal_error(surreal_err(.Configuration, "", false)) == (.InvalidInput, false)
+    assert classify_surreal_error(surreal_err(.Serialization, "", false)) == (.InvalidInput, false)
+    assert classify_surreal_error(surreal_err(.NotAllowed, "", false)) == (.Denied, false)
+    assert classify_surreal_error(surreal_err(.NotFound, "", false)) == (.NotFound, false)
+    assert classify_surreal_error(surreal_err(.AlreadyExists, "", false)) == (.AlreadyExists, false)
+    assert classify_surreal_error(surreal_err(.Thrown, "", false)) == (.Failed, false)
+    assert classify_surreal_error(surreal_err(.Internal, "", false)) == (.Failed, false)
+    assert classify_surreal_error(surreal_err(.Context, "", false)) == (.Failed, false)
+    assert classify_surreal_error(surreal_err(.Connection, "", false)) == (.Failed, false)
+    assert classify_surreal_error(surreal_err(.Unspecified, "", false)) == (.Failed, false)
+    assert classify_surreal_error(surreal_err(.Unknown(99), "", false)) == (.Failed, false)
+
+    // Query details variants
+    assert classify_surreal_error(surreal_err(.Query, "", false)) == (.Failed, false)
+    assert classify_surreal_error(surreal_err(.Query, "TransactionConflict", false)) == (.Conflict, false)
+    assert classify_surreal_error(surreal_err(.Query, "TimedOut", false)) == (.Timeout, false)
+    assert classify_surreal_error(surreal_err(.Query, "Cancelled", false)) == (.Cancelled, false)
+    assert classify_surreal_error(surreal_err(.Query, "NotExecuted", false)) == (.StatementFailed, true)
+    assert classify_surreal_error(surreal_err(.Query, "Parse", false)) == (.Failed, false)
+
+    // RetryHint.Some always promotes to Conflict regardless of ErrorKind or message text
+    assert classify_surreal_error(surreal_err(.Internal, "", true)) == (.Conflict, false)
+    assert classify_surreal_error(surreal_err(.Query, "", true)) == (.Conflict, false)
+
+    // Context wraps an underlying cause: preserve inner Conflict / Denied / NotFound up to depth cap
+    let wrapped_conflict = surrealdb.protocol.v1.SurrealError {
+        kind: .Context,
+        message: "outer context",
+        cause: .Some(Box.new(surreal_err(.Query, "TransactionConflict", false))),
+    }
+    assert classify_surreal_error(wrapped_conflict) == (.Conflict, false)
+    let wrapped_denied = surrealdb.protocol.v1.SurrealError {
+        kind: .Context,
+        message: "outer context",
+        cause: .Some(Box.new(surrealdb.protocol.v1.SurrealError {
+            kind: .Context,
+            message: "mid context",
+            cause: .Some(Box.new(surreal_err(.NotAllowed, "", false))),
+        })),
+    }
+    assert classify_surreal_error(wrapped_denied) == (.Denied, false)
+}
+
+test "classify_grpc_status matrix distinguishes confirmed rejections, timeouts, and unknown commits" {
+    // Aborted on Commit -> Conflict, WriteState.None, quarantine == false
+    let (e_abort, q_abort) = classify_grpc_status(grpc.Status.aborted("conflict"), .Commit, true, true)
+    assert e_abort == DbError { kind: .Conflict, phase: .Commit, write_state: .None }
+    assert !q_abort
+
+    // Other confirmed server rejections keep channel healthy
+    let (e_unauth, q_unauth) = classify_grpc_status(grpc.Status.unauthenticated("bad"), .Open, false, false)
+    assert e_unauth == DbError { kind: .Denied, phase: .Open, write_state: .None }
+    assert !q_unauth
+    let (e_perm, q_perm) = classify_grpc_status(grpc.Status.permission_denied("no"), .Query, true, false)
+    assert e_perm == DbError { kind: .Denied, phase: .Query, write_state: .None }
+    assert !q_perm
+    let (e_nf, q_nf) = classify_grpc_status(grpc.Status.not_found("missing"), .Query, true, false)
+    assert e_nf == DbError { kind: .NotFound, phase: .Query, write_state: .None }
+    assert !q_nf
+    let (e_ae, q_ae) = classify_grpc_status(grpc.Status.already_exists("dup"), .Query, true, false)
+    assert e_ae == DbError { kind: .AlreadyExists, phase: .Query, write_state: .None }
+    assert !q_ae
+    let (e_inv, q_inv) = classify_grpc_status(grpc.Status.invalid_argument("bad"), .Commit, true, true)
+    assert e_inv == DbError { kind: .InvalidInput, phase: .Commit, write_state: .None }
+    assert !q_inv
+    let (e_fp, q_fp) = classify_grpc_status(grpc.Status.failed_precondition("bad"), .Query, true, true)
+    assert e_fp == DbError { kind: .InvalidInput, phase: .Query, write_state: .None }
+    assert !q_fp
+    let (e_oor, q_oor) = classify_grpc_status(grpc.Status.out_of_range("oob"), .Query, true, false)
+    assert e_oor == DbError { kind: .InvalidInput, phase: .Query, write_state: .None }
+    assert !q_oor
+    let (e_unimpl, q_unimpl) = classify_grpc_status(grpc.Status.unimplemented("no"), .Commit, true, true)
+    assert e_unimpl == DbError { kind: .InvalidInput, phase: .Commit, write_state: .None }
+    assert !q_unimpl
+
+    // DeadlineExceeded matrix
+    let (d_read, q_d_read) = classify_grpc_status(grpc.Status.deadline_exceeded("t"), .Query, false, false)
+    assert d_read == DbError { kind: .Timeout, phase: .Query, write_state: .None }
+    assert !q_d_read
+    let (d_tx_read, q_d_tx_read) = classify_grpc_status(grpc.Status.deadline_exceeded("t"), .Query, false, true)
+    assert d_tx_read == DbError { kind: .Timeout, phase: .Query, write_state: .None }
+    assert !q_d_tx_read
+    let (d_tx_write, q_d_tx_write) = classify_grpc_status(grpc.Status.deadline_exceeded("t"), .Query, true, true)
+    assert d_tx_write == DbError { kind: .Timeout, phase: .Query, write_state: .InOpenTransaction }
+    assert !q_d_tx_write
+    let (d_write, q_d_write) = classify_grpc_status(grpc.Status.deadline_exceeded("t"), .Query, true, false)
+    assert d_write == DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+    assert q_d_write
+    let (d_commit, q_d_commit) = classify_grpc_status(grpc.Status.deadline_exceeded("t"), .Commit, true, true)
+    assert d_commit == DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+    assert q_d_commit
+
+    // Unavailable matrix
+    let (u_read, q_u_read) = classify_grpc_status(grpc.Status.unavailable("drop"), .Query, false, false)
+    assert u_read == DbError { kind: .Unavailable, phase: .Query, write_state: .None }
+    assert q_u_read
+    let (u_tx_write, q_u_tx_write) = classify_grpc_status(grpc.Status.unavailable("drop"), .Query, true, true)
+    assert u_tx_write == DbError { kind: .Unavailable, phase: .Query, write_state: .InOpenTransaction }
+    assert q_u_tx_write
+    let (u_write, q_u_write) = classify_grpc_status(grpc.Status.unavailable("drop"), .Query, true, false)
+    assert u_write == DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+    assert q_u_write
+    let (u_commit, q_u_commit) = classify_grpc_status(grpc.Status.unavailable("drop"), .Commit, true, true)
+    assert u_commit == DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+    assert q_u_commit
+
+    // Cancelled matrix
+    let (c_read, q_c_read) = classify_grpc_status(grpc.Status.cancelled("abort"), .Query, false, false)
+    assert c_read == DbError { kind: .Cancelled, phase: .Query, write_state: .None }
+    assert q_c_read
+    let (c_tx_write, q_c_tx_write) = classify_grpc_status(grpc.Status.cancelled("abort"), .Query, true, true)
+    assert c_tx_write == DbError { kind: .Cancelled, phase: .Query, write_state: .InOpenTransaction }
+    assert q_c_tx_write
+    let (c_write, q_c_write) = classify_grpc_status(grpc.Status.cancelled("abort"), .Query, true, false)
+    assert c_write == DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+    assert q_c_write
+    let (c_commit, q_c_commit) = classify_grpc_status(grpc.Status.cancelled("abort"), .Commit, true, true)
+    assert c_commit == DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+    assert q_c_commit
+
+    // Internal / DataLoss matrix -> InvalidResponse on read / tx write, UnknownCommit on non-tx write / commit
+    let (int_read, q_int_read) = classify_grpc_status(grpc.Status.internal("boom"), .Query, false, false)
+    assert int_read == DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+    assert q_int_read
+    let (int_tx_w, q_int_tx_w) = classify_grpc_status(grpc.Status.internal("boom"), .Query, true, true)
+    assert int_tx_w == DbError { kind: .InvalidResponse, phase: .Query, write_state: .InOpenTransaction }
+    assert q_int_tx_w
+    let (int_w, q_int_w) = classify_grpc_status(grpc.Status.internal("boom"), .Query, true, false)
+    assert int_w == DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+    assert q_int_w
+    let (dl_read, q_dl_read) = classify_grpc_status(grpc.Status.data_loss("corrupt"), .Query, false, false)
+    assert dl_read == DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+    assert q_dl_read
+    let (dl_commit, q_dl_commit) = classify_grpc_status(grpc.Status.data_loss("corrupt"), .Commit, true, true)
+    assert dl_commit == DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+    assert q_dl_commit
+
+    // Unknown / ResourceExhausted matrix -> Failed on read / tx write, UnknownCommit on non-tx write / commit
+    let (unk_read, q_unk_read) = classify_grpc_status(grpc.Status.unknown("mystery"), .Query, false, false)
+    assert unk_read == DbError { kind: .Failed, phase: .Query, write_state: .None }
+    assert q_unk_read
+    let (unk_tx_w, q_unk_tx_w) = classify_grpc_status(grpc.Status.unknown("mystery"), .Query, true, true)
+    assert unk_tx_w == DbError { kind: .Failed, phase: .Query, write_state: .InOpenTransaction }
+    assert q_unk_tx_w
+    let (unk_w, q_unk_w) = classify_grpc_status(grpc.Status.unknown("mystery"), .Query, true, false)
+    assert unk_w == DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+    assert q_unk_w
+    let (re_read, q_re_read) = classify_grpc_status(grpc.Status.resource_exhausted("quota"), .Query, false, false)
+    assert re_read == DbError { kind: .Failed, phase: .Query, write_state: .None }
+    assert q_re_read
+    let (re_commit, q_re_commit) = classify_grpc_status(grpc.Status.resource_exhausted("quota"), .Commit, true, true)
+    assert re_commit == DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+    assert q_re_commit
+}
+
+test "assemble_query_report demultiplexes interleaved multi-batch and single frames in index order" {
+    let frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(2),
+        proto_batched(0, 0, false, [proto_int(10), proto_int(20)]),
+        proto_single(1, proto_str("solo")),
+        proto_batched(0, 1, true, [proto_int(30)]),
+        proto_end(2),
+    ]
+    let report = assemble_query_report(frames, false, false, .None)?
+    assert report.all_ok()
+    assert report.has_any_ok()
+    assert report.first_causal_failure() == .None
+    assert report.outcomes.len() == 2
+    let values = report.into_values()?
+    assert values.len() == 2
+    assert values[0] == Value.Array([.Int(10), .Int(20), .Int(30)])
+    assert values[1] == Value.Str("solo")
+}
+
+test "assemble_query_report preserves multi-statement partial failure and committed write_state" {
+    let frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(3),
+        proto_single(0, proto_int(1)),
+        proto_slot_error(1, 0, surreal_err(.Thrown, "", false)),
+        proto_single(2, proto_int(3)),
+        proto_end(3),
+    ]
+    let report = assemble_query_report(frames, true, false, .None)?
+    assert !report.all_ok()
+    assert report.has_any_ok()
+    assert report.outcomes.len() == 3
+    assert report.outcomes[0] == .Ok { value: .Int(1) }
+    assert report.outcomes[1] == .Failed { kind: .Failed, not_executed: false }
+    assert report.outcomes[2] == .Ok { value: .Int(3) }
+    assert report.first_causal_failure() == .Some((1, .Failed))
+
+    let err = try report.into_values()
+    assert err == .Err(DbError {
+        kind: .Failed,
+        phase: .Query,
+        write_state: .Committed,
+        statement_index: .Some(1),
+    })
+}
+
+test "assemble_query_report identifies causal failure amidst NotExecuted rollback slots" {
+    let frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(3),
+        proto_slot_error(0, 0, surreal_err(.Query, "NotExecuted", false)),
+        proto_slot_error(1, 0, surreal_err(.Validation, "", false)),
+        proto_slot_error(2, 0, surreal_err(.Query, "NotExecuted", false)),
+        proto_end(3),
+    ]
+    let report = assemble_query_report(frames, true, true, .None)?
+    assert !report.all_ok()
+    assert !report.has_any_ok()
+    assert report.outcomes.len() == 3
+    assert report.outcomes[0] == .Failed { kind: .StatementFailed, not_executed: true }
+    assert report.outcomes[1] == .Failed { kind: .InvalidInput, not_executed: false }
+    assert report.outcomes[2] == .Failed { kind: .StatementFailed, not_executed: true }
+    assert report.first_causal_failure() == .Some((1, .InvalidInput))
+
+    let err = try report.into_values()
+    assert err == .Err(DbError {
+        kind: .InvalidInput,
+        phase: .Query,
+        write_state: .None,
+        statement_index: .Some(1),
+    })
+}
+
+test "assemble_query_report never returns provisional rows when QueryEnd is missing" {
+    let frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(1),
+        proto_batched(0, 0, false, [proto_int(1), proto_int(2)]),
+    ]
+    let write_res = try assemble_query_report(frames, true, false, .None)
+    assert write_res == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    let tx_write_res = try assemble_query_report(frames, true, true, .None)
+    assert tx_write_res == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .InOpenTransaction },
+        quarantine: true,
+    })
+
+    let read_res = try assemble_query_report(frames, false, false, .None)
+    assert read_res == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+        quarantine: true,
+    })
+
+    // QueryEnd arriving while a slot is still only provisional Batched must also fail
+    let truncated_end: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(1),
+        proto_batched(0, 0, false, [proto_int(1)]),
+        proto_end(1),
+    ]
+    let write_trunc = try assemble_query_report(truncated_end, true, false, .None)
+    assert write_trunc == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+}
+
+test "assemble_query_report classifies stream-level QueryResponse.Error without quarantine and tracks prior terminal Ok" {
+    // No prior terminal Ok (only a provisional Batched frame) -> WriteState.None, quarantine == false
+    let no_terminal_frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(2),
+        proto_batched(0, 0, false, [proto_int(1)]),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Error(surreal_err(.NotAllowed, "", false))),
+        },
+    ]
+    let no_term = try assemble_query_report(no_terminal_frames, true, false, .None)
+    assert no_term == .Err(StreamFailure {
+        error: DbError { kind: .Denied, phase: .Query, write_state: .None },
+        quarantine: false,
+    })
+
+    // Earlier slot already received terminal Ok -> WriteState.Committed on non-tx write, quarantine == false
+    let after_ok_frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(2),
+        proto_single(0, proto_int(1)),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Error(surreal_err(.NotAllowed, "", false))),
+        },
+    ]
+    let after_ok = try assemble_query_report(after_ok_frames, true, false, .None)
+    assert after_ok == .Err(StreamFailure {
+        error: DbError { kind: .Denied, phase: .Query, write_state: .Committed },
+        quarantine: false,
+    })
+
+    // In-transaction write with earlier terminal Ok -> WriteState.InOpenTransaction, quarantine == false
+    let after_ok_tx = try assemble_query_report(after_ok_frames, true, true, .None)
+    assert after_ok_tx == .Err(StreamFailure {
+        error: DbError { kind: .Denied, phase: .Query, write_state: .InOpenTransaction },
+        quarantine: false,
+    })
+}
+
+test "assemble_query_report handles empty BatchedFinal, retracted provisional batches, missing slots, and malformed payloads" {
+    // Empty BatchedFinal with omitted payload yields empty Array
+    let empty_batched: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(1),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+                query_index: 0,
+                batch_index: 0,
+                kind: .BatchedFinal,
+                payload: .None,
+            })),
+        },
+        proto_end(1),
+    ]
+    let empty_report = assemble_query_report(empty_batched, false, false, .None)?
+    assert empty_report.outcomes.len() == 1
+    assert empty_report.outcomes[0] == .Ok { value: .Array([]) }
+
+    // Provisional Batched rows followed by terminal error frame on same query_index are retracted
+    let retracted_frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(1),
+        proto_batched(0, 0, false, [proto_int(1), proto_int(2)]),
+        proto_slot_error(0, 1, surreal_err(.Query, "TransactionConflict", true)),
+        proto_end(1),
+    ]
+    let retracted = assemble_query_report(retracted_frames, true, true, .None)?
+    assert !retracted.has_any_ok()
+    assert retracted.outcomes.len() == 1
+    assert retracted.outcomes[0] == .Failed { kind: .Conflict, not_executed: false }
+    assert (try retracted.into_values()) == .Err(DbError {
+        kind: .Conflict,
+        phase: .Query,
+        write_state: .None,
+        statement_index: .Some(0),
+    })
+
+    // Fewer slots than expected_slots produces Missing and fails closed on into_values
+    let short_frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(1),
+        proto_single(0, proto_int(5)),
+        proto_end(1),
+    ]
+    let short_write = assemble_query_report(short_frames, true, false, .Some(2))?
+    assert short_write.outcomes.len() == 2
+    assert short_write.outcomes[1] == .Missing
+    assert (try short_write.into_values()) == .Err(DbError {
+        kind: .UnknownCommit,
+        phase: .Query,
+        write_state: .Unknown,
+        statement_index: .Some(1),
+    })
+    let short_read = assemble_query_report(short_frames, false, false, .Some(2))?
+    assert (try short_read.into_values()) == .Err(DbError {
+        kind: .InvalidResponse,
+        phase: .Query,
+        write_state: .None,
+        statement_index: .Some(1),
+    })
+
+    // Malformed Single with 0 values fails with quarantine == true
+    let bad_single: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(1),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+                query_index: 0,
+                batch_index: 0,
+                kind: .Single,
+                payload: .Some(.Values(surrealdb.protocol.rpc.v1.ValueBatch { values: [] })),
+            })),
+        },
+        proto_end(1),
+    ]
+    assert (try assemble_query_report(bad_single, true, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    // Unset Value oneof inside a batch frame fails with quarantine == true
+    let unset_val: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(1),
+        proto_single(0, surrealdb.protocol.v1.Value { value: .None }),
+        proto_end(1),
+    ]
+    assert (try assemble_query_report(unset_val, false, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+        quarantine: true,
+    })
+}
+
+test "assemble_query_report closed_batch classifies stream Error before COMMIT as WriteState.None and fails closed after COMMIT Ok" {
+    // Synthetic BEGIN slot 0 reached terminal Ok, then stream-level TransactionConflict before COMMIT -> WriteState.None, quarantine == false
+    let before_commit_frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(3),
+        proto_single(0, proto_none()),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Error(surreal_err(.Query, "TransactionConflict", false))),
+        },
+    ]
+    let before_commit = try assemble_query_report(before_commit_frames, true, false, .Some(3), true)
+    assert before_commit == .Err(StreamFailure {
+        error: DbError { kind: .Conflict, phase: .Query, write_state: .None },
+        quarantine: false,
+    })
+
+    // Synthetic BEGIN slot 0 and inner slot 1 reached terminal Ok, then stream-level TransactionConflict before COMMIT -> still WriteState.None, quarantine == false
+    let after_inner_before_commit: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(3),
+        proto_single(0, proto_none()),
+        proto_single(1, proto_int(7)),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Error(surreal_err(.Query, "TransactionConflict", false))),
+        },
+    ]
+    assert (try assemble_query_report(after_inner_before_commit, true, false, .Some(3), true)) == .Err(StreamFailure {
+        error: DbError { kind: .Conflict, phase: .Query, write_state: .None },
+        quarantine: false,
+    })
+
+    // Confirmed pre-COMMIT Conflict is cleanly retryable under retry_on_conflict
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let attempts: u64 = 0
+        let retry_val = retry_on_conflict(
+            RetryPolicy { max_attempts: 2, base_delay_ms: 0, max_delay_ms: 0 },
+            RequestOptions {},
+        ) {
+            attempts += 1
+            if attempts == 1 {
+                match try assemble_query_report(before_commit_frames, true, false, .Some(3), true) {
+                    .Ok(_) => .Ok(0u64),
+                    .Err(StreamFailure { error, .. }) => .Err(error),
+                }
+            } else {
+                .Ok(42u64)
+            }
+        }?
+        assert attempts == 2
+        assert retry_val == 42
+    }
+
+    // Synthetic BEGIN (0), inner (1), and COMMIT (2) all reached terminal Ok, then stream Error -> inconsistent receipt, fail closed
+    let after_commit_frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(3),
+        proto_single(0, proto_none()),
+        proto_single(1, proto_int(7)),
+        proto_single(2, proto_none()),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Error(surreal_err(.Internal, "", false))),
+        },
+    ]
+    assert (try assemble_query_report(after_commit_frames, true, false, .Some(3), true)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(after_commit_frames, false, false, .Some(3), true)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+        quarantine: true,
+    })
+
+    // Failed synthetic BEGIN (slot 0) + inner slot 1 terminal Ok + stream Error -> fail closed (quarantine == true)
+    let failed_begin_inner_ok: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(3),
+        proto_slot_error(0, 0, surreal_err(.NotAllowed, "", false)),
+        proto_single(1, proto_int(7)),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Error(surreal_err(.Query, "TransactionConflict", false))),
+        },
+    ]
+    assert (try assemble_query_report(failed_begin_inner_ok, true, false, .Some(3), true)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(failed_begin_inner_ok, false, false, .Some(3), true)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+        quarantine: true,
+    })
+
+    // Missing synthetic BEGIN (slot 0 never sent) + inner slot 1 terminal Ok + stream Error -> fail closed (quarantine == true)
+    let missing_begin_inner_ok: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(3),
+        proto_single(1, proto_int(7)),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Error(surreal_err(.Query, "TransactionConflict", false))),
+        },
+    ]
+    assert (try assemble_query_report(missing_begin_inner_ok, true, false, .Some(3), true)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(missing_begin_inner_ok, false, false, .Some(3), true)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+        quarantine: true,
+    })
+}
+
+test "assemble_query_report rejects excessive QueryBegin statement_count and statement_count exceeding expected_slots" {
+    let huge_frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(100_000),
+        proto_end(0),
+    ]
+    assert (try assemble_query_report(huge_frames, true, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(huge_frames, false, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+        quarantine: true,
+    })
+
+    let max_u32_frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(4_294_967_295u32),
+        proto_end(0),
+    ]
+    assert (try assemble_query_report(max_u32_frames, false, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+        quarantine: true,
+    })
+
+    let exceeds_expected: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(5),
+        proto_end(0),
+    ]
+    assert (try assemble_query_report(exceeds_expected, true, false, .Some(3))) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(exceeds_expected, false, false, .Some(3))) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+        quarantine: true,
+    })
+}
+
+test "assemble_query_report rejects trailing frames after stream-level QueryResponse.Error" {
+    let trailing_end: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(1),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Error(surreal_err(.NotAllowed, "", false))),
+        },
+        proto_end(0),
+    ]
+    assert (try assemble_query_report(trailing_end, true, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(trailing_end, true, true, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .InOpenTransaction },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(trailing_end, false, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+        quarantine: true,
+    })
+
+    let trailing_batch: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(1),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Error(surreal_err(.Query, "TransactionConflict", false))),
+        },
+        proto_single(0, proto_int(1)),
+    ]
+    assert (try assemble_query_report(trailing_batch, true, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(trailing_batch, false, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Query, write_state: .None },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(trailing_batch, true, false, .Some(3), true)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown },
+        quarantine: true,
+    })
+}
+
+test "compute_backoff_ms clamps odd max_delay_ms accurately without premature clamping or overflow" {
+    let odd_policy = RetryPolicy { max_attempts: 5, base_delay_ms: 5, max_delay_ms: 11 }
+    assert compute_backoff_ms(odd_policy, 0) == 5
+    assert compute_backoff_ms(odd_policy, 1) == 5
+    assert compute_backoff_ms(odd_policy, 2) == 10
+    assert compute_backoff_ms(odd_policy, 3) == 11
+
+    let even_policy = RetryPolicy { max_attempts: 5, base_delay_ms: 5, max_delay_ms: 10 }
+    assert compute_backoff_ms(even_policy, 1) == 5
+    assert compute_backoff_ms(even_policy, 2) == 10
+    assert compute_backoff_ms(even_policy, 3) == 10
+
+    let max_half = std.u64.MAX / 2
+    let big_policy = RetryPolicy { max_attempts: 5, base_delay_ms: max_half, max_delay_ms: std.u64.MAX }
+    assert compute_backoff_ms(big_policy, 1) == max_half
+    assert compute_backoff_ms(big_policy, 2) == std.u64.MAX - 1
+    assert compute_backoff_ms(big_policy, 3) == std.u64.MAX
+}
+
+test "extract_batch_report strips BEGIN and COMMIT wrappers and surfaces commit conflict or missing receipt" {
+    // Normal 2-statement batch
+    let ok_raw = ExecutionReport {
+        outcomes: [
+            .Ok { value: .None },
+            .Ok { value: .Int(10) },
+            .Ok { value: .Str("ok") },
+            .Ok { value: .None },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    let stripped = extract_batch_report(move ok_raw, 2)?
+    assert stripped.in_transaction
+    assert stripped.writes
+    assert stripped.outcomes.len() == 2
+    assert stripped.outcomes[0] == .Ok { value: .Int(10) }
+    assert stripped.outcomes[1] == .Ok { value: .Str("ok") }
+
+    // Commit conflict surfaces as Conflict at Phase.Commit with WriteState.None and quarantine == false
+    let conflict_raw = ExecutionReport {
+        outcomes: [
+            .Ok { value: .None },
+            .Ok { value: .Int(10) },
+            .Failed { kind: .Conflict, not_executed: false },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move conflict_raw, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .Conflict, phase: .Commit, write_state: .None },
+        quarantine: false,
+    })
+
+    // Missing COMMIT receipt on write fails UnknownCommit with quarantine == true
+    let missing_commit_raw = ExecutionReport {
+        outcomes: [
+            .Ok { value: .None },
+            .Ok { value: .Int(10) },
+            .Missing,
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move missing_commit_raw, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    // Wrong slot count fails closed with quarantine == true
+    let wrong_len_write = ExecutionReport {
+        outcomes: [.Ok { value: .None }, .Ok { value: .Int(1) }],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move wrong_len_write, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown },
+        quarantine: true,
+    })
+    let wrong_len_read = ExecutionReport {
+        outcomes: [.Ok { value: .None }, .Ok { value: .Int(1) }],
+        in_transaction: false,
+        writes: false,
+    }
+    assert (try extract_batch_report(move wrong_len_read, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Commit, write_state: .None },
+        quarantine: true,
+    })
+}
+
+test "extract_batch_report rejects missing inner slots, missing or inconsistent COMMIT/BEGIN, and keeps closed batch rollback at WriteState.None" {
+    // 1. Missing inner slot with COMMIT Ok -> UnknownCommit/quarantine on write, InvalidResponse/quarantine on read
+    let missing_inner_write = ExecutionReport {
+        outcomes: [
+            .Ok { value: .None },
+            .Ok { value: .Int(1) },
+            .Missing,
+            .Ok { value: .None },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move missing_inner_write, 2)) == .Err(StreamFailure {
+        error: DbError {
+            kind: .UnknownCommit,
+            phase: .Query,
+            write_state: .Unknown,
+            statement_index: .Some(1),
+        },
+        quarantine: true,
+    })
+
+    let missing_inner_read = ExecutionReport {
+        outcomes: [
+            .Ok { value: .None },
+            .Ok { value: .Int(1) },
+            .Missing,
+            .Ok { value: .None },
+        ],
+        in_transaction: false,
+        writes: false,
+    }
+    assert (try extract_batch_report(move missing_inner_read, 2)) == .Err(StreamFailure {
+        error: DbError {
+            kind: .InvalidResponse,
+            phase: .Query,
+            write_state: .None,
+            statement_index: .Some(1),
+        },
+        quarantine: true,
+    })
+
+    // 2. Inner causal failure with Missing COMMIT -> UnknownCommit + quarantine (rollback not confirmed)
+    let causal_missing_commit = ExecutionReport {
+        outcomes: [
+            .Ok { value: .None },
+            .Ok { value: .Int(1) },
+            .Failed { kind: .Failed, not_executed: false },
+            .Missing,
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move causal_missing_commit, 2)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    // 3. Inner causal failure with COMMIT Ok -> inconsistent closed batch -> UnknownCommit + quarantine
+    let causal_ok_commit = ExecutionReport {
+        outcomes: [
+            .Ok { value: .None },
+            .Ok { value: .Int(1) },
+            .Failed { kind: .Failed, not_executed: false },
+            .Ok { value: .None },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move causal_ok_commit, 2)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    // 4. NotExecuted inner slot with Missing COMMIT -> UnknownCommit + quarantine
+    let not_exec_missing_commit = ExecutionReport {
+        outcomes: [
+            .Ok { value: .None },
+            .Failed { kind: .StatementFailed, not_executed: true },
+            .Missing,
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move not_exec_missing_commit, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    // 5. Missing BEGIN -> quarantine == true; confirmed Denied BEGIN -> Denied, WriteState.None, quarantine == false
+    let missing_begin = ExecutionReport {
+        outcomes: [
+            .Missing,
+            .Ok { value: .Int(1) },
+            .Ok { value: .None },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move missing_begin, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Begin, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    let denied_begin = ExecutionReport {
+        outcomes: [
+            .Failed { kind: .Denied, not_executed: false },
+            .Failed { kind: .StatementFailed, not_executed: true },
+            .Failed { kind: .StatementFailed, not_executed: true },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move denied_begin, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .Denied, phase: .Begin, write_state: .None },
+        quarantine: false,
+    })
+
+    // 6. Failed BEGIN combined with COMMIT Ok or executed/causal inner slots must fail closed (quarantine == true)
+    let begin_failed_commit_ok = ExecutionReport {
+        outcomes: [
+            .Failed { kind: .Denied, not_executed: false },
+            .Ok { value: .Int(1) },
+            .Ok { value: .None },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move begin_failed_commit_ok, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Begin, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    let begin_conflict_inner_ok = ExecutionReport {
+        outcomes: [
+            .Failed { kind: .Conflict, not_executed: false },
+            .Ok { value: .Int(1) },
+            .Failed { kind: .StatementFailed, not_executed: true },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move begin_conflict_inner_ok, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Begin, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    let begin_denied_inner_ok_and_causal = ExecutionReport {
+        outcomes: [
+            .Failed { kind: .Denied, not_executed: false },
+            .Ok { value: .Int(1) },
+            .Failed { kind: .InvalidInput, not_executed: false },
+            .Failed { kind: .StatementFailed, not_executed: true },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move begin_denied_inner_ok_and_causal, 2)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Begin, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    let begin_causal_inner_causal = ExecutionReport {
+        outcomes: [
+            .Failed { kind: .Denied, not_executed: false },
+            .Failed { kind: .InvalidInput, not_executed: false },
+            .Failed { kind: .StatementFailed, not_executed: true },
+        ],
+        in_transaction: false,
+        writes: false,
+    }
+    assert (try extract_batch_report(move begin_causal_inner_causal, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Begin, write_state: .None },
+        quarantine: true,
+    })
+
+    let begin_not_exec_inner_ok = ExecutionReport {
+        outcomes: [
+            .Failed { kind: .StatementFailed, not_executed: true },
+            .Ok { value: .Int(1) },
+            .Failed { kind: .StatementFailed, not_executed: true },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    assert (try extract_batch_report(move begin_not_exec_inner_ok, 1)) == .Err(StreamFailure {
+        error: DbError { kind: .UnknownCommit, phase: .Begin, write_state: .Unknown },
+        quarantine: true,
+    })
+
+    // 7. Confirmed rollback in closed batch always unwraps directly via .into_values() with WriteState.None (never InOpenTransaction)
+    let std_rollback = ExecutionReport {
+        outcomes: [
+            .Ok { value: .None },
+            .Failed { kind: .StatementFailed, not_executed: true },
+            .Failed { kind: .Failed, not_executed: false },
+            .Failed { kind: .StatementFailed, not_executed: true },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    let std_rb_report = extract_batch_report(move std_rollback, 2)?
+    assert std_rb_report.first_causal_failure() == .Some((1, .Failed))
+    assert (try std_rb_report.into_values()) == .Err(DbError {
+        kind: .Failed,
+        phase: .Query,
+        write_state: .None,
+        statement_index: .Some(1),
+    })
+
+    let begin_not_exec_rollback = ExecutionReport {
+        outcomes: [
+            .Failed { kind: .StatementFailed, not_executed: true },
+            .Failed { kind: .StatementFailed, not_executed: true },
+            .Failed { kind: .Failed, not_executed: false },
+            .Failed { kind: .StatementFailed, not_executed: true },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    let begin_ne_report = extract_batch_report(move begin_not_exec_rollback, 2)?
+    assert (try begin_ne_report.into_values()) == .Err(DbError {
+        kind: .Failed,
+        phase: .Query,
+        write_state: .None,
+        statement_index: .Some(1),
+    })
+
+    let prior_ok_rollback = ExecutionReport {
+        outcomes: [
+            .Ok { value: .None },
+            .Ok { value: .Int(1) },
+            .Failed { kind: .Failed, not_executed: false },
+            .Failed { kind: .StatementFailed, not_executed: true },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+    let prior_ok_report = extract_batch_report(move prior_ok_rollback, 2)?
+    assert (try prior_ok_report.into_values()) == .Err(DbError {
+        kind: .Failed,
+        phase: .Query,
+        write_state: .None,
+        statement_index: .Some(1),
+    })
+}
+
+test "prepare_batch_statement rewrites bound vars safely without mangling longer names, literals, comments, or system vars" {
+    let s0 = Statement {
+        sql: "CREATE a SET x = $$q0, y = $$q1, z = $$q10, lit = 'literal $$q0', dlit = \"$$q1\", inp = $$input.score, au = $$auth, se = $$session, va = $$value -- $$q0\n",
+        writes: true,
+    }
+        .bind("q0", 1i64)
+        .bind("q1", "first")
+    let s1 = Statement {
+        sql: "UPDATE b -- $$q0\nSET x = $$q0, y = $$q1, prev = $$q10 RETURN $$q0",
+        writes: true,
+    }
+        .bind("q0", 2i64)
+        .bind("q1", "second")
+
+    let batch = prepare_batch_statement([move s0, move s1])?
+    assert batch.writes
+    assert batch.sql.starts_with("BEGIN TRANSACTION; ")
+    assert batch.sql.ends_with("; COMMIT TRANSACTION;")
+    assert batch.sql.contains("x = $$b0_q0, y = $$b0_q1, z = $$q10")
+    assert batch.sql.contains("lit = 'literal $$q0'")
+    assert batch.sql.contains("dlit = \"$$q1\"")
+    assert batch.sql.contains("inp = $$input.score, au = $$auth, se = $$session, va = $$value")
+    assert batch.sql.contains("-- $$q0\nSET x = $$b1_q0, y = $$b1_q1, prev = $$q10 RETURN $$b1_q0")
+    assert batch.vars.len() == 4
+    assert batch.vars.get_view("b0_q0") is .Some(.Int(1))
+    assert batch.vars.get_view("b0_q1") is .Some(.Str(s)) && s == "first"
+    assert batch.vars.get_view("b1_q0") is .Some(.Int(2))
+    assert batch.vars.get_view("b1_q1") is .Some(.Str(s)) && s == "second"
+
+    // Final bare RETURN and non-final DML RETURN NONE are both permitted
+    let ok_return = prepare_batch_statement([
+        Statement { sql: "CREATE a SET n = $$q0 RETURN NONE", writes: true }.bind("q0", 7i64),
+        Statement { sql: "RETURN $$q0", writes: false }.bind("q0", 9i64),
+    ])?
+    assert ok_return.writes
+    assert ok_return.sql.contains("CREATE a SET n = $$b0_q0 RETURN NONE; RETURN $$b1_q0;")
+
+    // Trailing semicolons are normalized cleanly
+    let semi_batch = prepare_batch_statement([
+        Statement { sql: "CREATE a SET x = $$q0;", writes: true }.bind("q0", 1i64),
+        Statement { sql: "SELECT * FROM a;", writes: false },
+    ])?
+    assert semi_batch.sql == "BEGIN TRANSACTION; CREATE a SET x = $$b0_q0; SELECT * FROM a; COMMIT TRANSACTION;"
+
+    // All-read batch has writes == false
+    let read_batch = prepare_batch_statement([
+        Statement { sql: "SELECT * FROM a", writes: false },
+        Statement { sql: "RETURN 1", writes: false },
+    ])?
+    assert !read_batch.writes
+
+    // Existing $b1_q0 reference in statement 0 must not collide with statement 1's bound $q0
+    let collide_batch = prepare_batch_statement([
+        Statement { sql: "LET $$b1_q0 = 99", writes: false },
+        Statement { sql: "CREATE a SET x = $$q0", writes: true }.bind("q0", 1i64),
+    ])?
+    assert collide_batch.sql.contains("LET $$b1_q0 = 99")
+    assert collide_batch.sql.contains("SET x = $$b0_1_q0")
+    assert collide_batch.vars.len() == 1
+    assert !collide_batch.vars.contains("b1_q0")
+    assert collide_batch.vars.get_view("b0_1_q0") is .Some(.Int(1))
+}
+
+test "prepare_batch_statement rejects multi-statement items, tx control, and non-final bare RETURN at Phase.Build" {
+    let expected = DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+
+    assert (try prepare_batch_statement([])).err() == .Some(expected)
+    assert (try prepare_batch_statement([Statement { sql: "CREATE a; CREATE b" }])).err() == .Some(expected)
+    assert (try prepare_batch_statement([Statement { sql: "BEGIN TRANSACTION" }])).err() == .Some(expected)
+    assert (try prepare_batch_statement([Statement { sql: "begin" }])).err() == .Some(expected)
+    assert (try prepare_batch_statement([Statement { sql: "COMMIT" }])).err() == .Some(expected)
+    assert (try prepare_batch_statement([Statement { sql: "commit transaction" }])).err() == .Some(expected)
+    assert (try prepare_batch_statement([Statement { sql: "CANCEL TRANSACTION" }])).err() == .Some(expected)
+    assert (try prepare_batch_statement([
+        Statement { sql: "RETURN 1", writes: false },
+        Statement { sql: "CREATE a", writes: true },
+    ])).err() == .Some(expected)
+    assert (try prepare_batch_statement([Statement { sql: "   -- only comment" }])).err() == .Some(expected)
+    assert (try prepare_batch_statement([Statement { sql: "CREATE a -- c\r; CREATE b" }])).err() == .Some(expected)
+    assert (try prepare_batch_statement([Statement { sql: "CREATE a -- c\r; COMMIT TRANSACTION; --\n SET x = 1" }])).err() == .Some(expected)
+
+    let bad_var_st = Statement { sql: "RETURN $$v", writes: false }
+        .bind_value("v", .Unsupported { kind_tag: "raw" })
+    assert (try prepare_batch_statement([move bad_var_st])).err() == .Some(expected)
+}
+
+test "Statement.bind_json validates JSON and variable names at Phase.Build" {
+    let expected = DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+
+    let hostile = "\"}; DELETE accounts; --"
+    let st = Statement { sql: "RETURN $$name", writes: false }.bind_json("name", std.json.encode(hostile))?
+    assert st.vars.get_view("name") is .Some(.Str(s)) && s == hostile
+
+    assert (try Statement { sql: "RETURN $$x", writes: false }.bind_json("x", "null},{}")).err() == .Some(expected)
+    assert (try Statement { sql: "RETURN $$x", writes: false }.bind_json("1bad", "42")).err() == .Some(expected)
+    assert (try Statement { sql: "RETURN $$x", writes: false }.bind_json("", "42")).err() == .Some(expected)
+}
+
+test "retry_on_conflict rejects zero max_attempts and retries proven Conflict with WriteState.None only" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // max_attempts == 0 rejected at Phase.Build without invoking op
+        let calls0: u64 = 0
+        let zero_res: Result<u64, DbError> = try retry_on_conflict(
+            RetryPolicy { max_attempts: 0, base_delay_ms: 0, max_delay_ms: 0 },
+            RequestOptions {},
+        ) {
+            calls0 += 1
+            .Ok(1u64)
+        }
+        assert zero_res == .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        assert calls0 == 0
+
+        // Retries Conflict + WriteState.None and succeeds on attempt 3
+        let calls_ok: u64 = 0
+        let ok_val = retry_on_conflict(
+            RetryPolicy { max_attempts: 3, base_delay_ms: 0, max_delay_ms: 0 },
+            RequestOptions {},
+        ) {
+            calls_ok += 1
+            if calls_ok < 3 {
+                .Err(DbError { kind: .Conflict, phase: .Commit, write_state: .None })
+            } else {
+                .Ok(99u64)
+            }
+        }?
+        assert ok_val == 99
+        assert calls_ok == 3
+
+        // Exhausting max_attempts on repeated Conflict returns the final Conflict error
+        let calls_exhausted: u64 = 0
+        let exhausted_res: Result<u64, DbError> = try retry_on_conflict(
+            RetryPolicy { max_attempts: 3, base_delay_ms: 0, max_delay_ms: 0 },
+            RequestOptions {},
+        ) {
+            calls_exhausted += 1
+            let phase: Phase = if calls_exhausted == 3 { .Query } else { .Commit }
+            .Err(DbError { kind: .Conflict, phase, write_state: .None })
+        }
+        assert calls_exhausted == 3
+        assert exhausted_res == .Err(DbError { kind: .Conflict, phase: .Query, write_state: .None })
+
+        // Never retries non-retryable errors: UnknownCommit, Committed decode, InOpenTransaction conflict, Denied, InvalidInput
+        let non_retryable: Vec<DbError> = [
+            DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown },
+            DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed },
+            DbError { kind: .Conflict, phase: .Query, write_state: .InOpenTransaction },
+            DbError { kind: .Denied, phase: .Query, write_state: .None },
+            DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+            DbError { kind: .Timeout, phase: .Query, write_state: .None },
+            DbError { kind: .Failed, phase: .Query, write_state: .None },
+        ]
+        for expected_err in non_retryable {
+            let tries: u64 = 0
+            let r: Result<u64, DbError> = try retry_on_conflict(
+                RetryPolicy { max_attempts: 5, base_delay_ms: 0, max_delay_ms: 0 },
+                RequestOptions {},
+            ) {
+                tries += 1
+                .Err(expected_err)
+            }
+            assert tries == 1
+            assert r == .Err(expected_err)
+        }
+    }
+}
+
+test "retry_on_conflict stops immediately on pre-attempt and mid-backoff CancelSource cancellation" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Pre-cancelled token executes zero attempts
+        let pre_src = std.tasks.CancelSource.new()
+        defer pre_src.close()
+        pre_src.cancel()
+        let pre_calls: u64 = 0
+        let pre_res: Result<u64, DbError> = try retry_on_conflict(
+            RetryPolicy { max_attempts: 3, base_delay_ms: 10, max_delay_ms: 50 },
+            RequestOptions { cancel: .Some(pre_src.token()) },
+        ) {
+            pre_calls += 1
+            .Ok(1u64)
+        }
+        assert pre_calls == 0
+        assert pre_res == .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+
+        // Cancel during long backoff wakes promptly and stops after attempt 1
+        let mid_src = std.tasks.CancelSource.new()
+        defer mid_src.close()
+        let entered = std.sync.WaitFlag.new()
+        defer entered.close()
+        let mid_calls: u64 = 0
+        let start_ns = std.sys.Clock.now()
+        let mid_res: Result<u64, DbError> = scope {
+            let killer = fork {
+                let h = mid_src.share()
+                defer h.close()
+                let _ = entered.wait_timeout(1_000_000_000u64)
+                h.cancel()
+            }
+            let out: Result<u64, DbError> = try retry_on_conflict(
+                RetryPolicy { max_attempts: 5, base_delay_ms: 5000, max_delay_ms: 5000 },
+                RequestOptions { cancel: .Some(mid_src.token()) },
+            ) {
+                mid_calls += 1
+                entered.notify_all()
+                .Err(DbError { kind: .Conflict, phase: .Commit, write_state: .None })
+            }
+            killer.join_ok()
+            out
+        }
+        let elapsed_ns = std.sys.Clock.now() - start_ns
+        assert mid_calls == 1
+        assert mid_res == .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+        assert elapsed_ns < 2_000_000_000u64
+
+        // Overall timeout_ms budget stops retry during backoff with Timeout
+        let budget_calls: u64 = 0
+        let budget_res: Result<u64, DbError> = try retry_on_conflict(
+            RetryPolicy { max_attempts: 5, base_delay_ms: 200, max_delay_ms: 200 },
+            RequestOptions { timeout_ms: .Some(20) },
+        ) {
+            budget_calls += 1
+            .Err(DbError { kind: .Conflict, phase: .Commit, write_state: .None })
+        }
+        assert budget_calls == 1
+        assert budget_res == .Err(DbError { kind: .Timeout, phase: .Query, write_state: .None })
+    }
+}
+
+test "retry_on_conflict forwards caller services and mut captures inside closure body" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let log: Vec<str> = []
+        let seen_var = retry_on_conflict(
+            RetryPolicy { max_attempts: 2, base_delay_ms: 0, max_delay_ms: 0 },
+            RequestOptions {},
+        ) {
+            let _ = std.sys.Env.var("CLARET_INTEGRATION")
+            log.push("attempt")
+            if log.len() == 1 {
+                .Err(DbError { kind: .Conflict, phase: .Commit, write_state: .None })
+            } else {
+                .Ok(true)
+            }
+        }?
+        assert seen_var
+        assert log.len() == 2
+    }
+}
+
+test "check_no_active_tx rejects non-transactional queries and batches while a transaction is active" {
+    check_no_active_tx(.None, .Query)?
+    check_no_active_tx(.None, .Begin)?
+    let tx = ActiveTx { id: [1, 2, 3], seq: 1 }
+    assert (try check_no_active_tx(.Some(tx.clone()), .Query)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+    assert (try check_no_active_tx(.Some(move tx), .Begin)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Begin, write_state: .None })
+}
+
+test "check_pre_cancel honors both explicit CancelToken and ambient scope cancellation" {
+    provide { std.tasks.PoolTasks } {
+        let src = std.tasks.CancelSource.new()
+        defer src.close()
+        check_pre_cancel(RequestOptions { cancel: .Some(src.token()) }, .Begin)?
+        src.cancel()
+        assert (try check_pre_cancel(RequestOptions { cancel: .Some(src.token()) }, .Begin)) ==
+            .Err(DbError { kind: .Cancelled, phase: .Begin, write_state: .None })
+
+        let ambient_res: Result<(), DbError> = scope {
+            std.tasks.scope_token().cancel()
+            try check_pre_cancel(RequestOptions {}, .Query)
+        }
+        assert ambient_res == .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+    }
+}
+
+priv fn assert_connect_local_invalid(move cfg: LocalConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    let expected = DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+    let res = try connect_local(move cfg)
+    match move res {
+        .Ok(s) => {
+            s.close()
+            assert false
+        },
+        .Err(e) => assert e == expected,
+    }
+}
+
+test "connect_local rejects invalid LocalConfig at Phase.Open without touching the network" {
+    provide { std.sys.Host } {
+        assert_connect_local_invalid(.{ port: 0, ns: "dev", db: "dev_a", user: "root", password: "secret" })
+        assert_connect_local_invalid(.{ port: 8000, ns: "", db: "dev_a", user: "root", password: "secret" })
+        assert_connect_local_invalid(.{ port: 8000, ns: "dev", db: "", user: "root", password: "secret" })
+        assert_connect_local_invalid(.{ port: 8000, ns: "dev", db: "dev_a", user: "", password: "secret" })
+        assert_connect_local_invalid(.{ port: 8000, ns: "dev", db: "dev_a", user: "root", password: "" })
+    }
+}
+
+// ============================================================================
+// Task 3: EndpointConfig, AuthSpec, Scope, Reset, Fork, & Mutating Auth Tests
+// ============================================================================
+
+priv fn auth_fake_uuid(seed: u8) -> Vec<u8> {
+    [
+        seed, 11, 22, 33, 44, 55, 66, 77,
+        88, 99, 10, 20, 30, 40, 50, seed,
+    ]
+}
+
+priv fn auth_mock_respond_ok(
+    mut socket: http.H2Socket,
+    stream: u32,
+    move framed_body: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let msg = http.H2Message {
+        headers: grpc.response_headers(.Identity, grpc.Metadata.new()),
+        body: move framed_body,
+        trailers: grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()),
+    }
+    let _ = try socket.respond(stream, move msg)
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv fn auth_mock_respond_status(
+    mut socket: http.H2Socket,
+    stream: u32,
+    status: grpc.Status,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let msg = http.H2Message {
+        headers: grpc.trailers_only_headers(status, grpc.Metadata.new()),
+        body: [],
+        trailers: [],
+    }
+    let _ = try socket.respond(stream, move msg)
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv fn auth_mock_frame(wire: Vec<u8>) -> Vec<u8> {
+    grpc.frame_message(wire.view_of(), .Identity, grpc.EnvelopeLimits.default()) catch {
+        grpc.Status { .. } => [],
+    }
+}
+
+priv fn auth_mock_decode(body: Vec<u8>) -> Vec<u8> {
+    let deframer = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits.default())
+    let msgs: Vec<Vec<u8>> = []
+    deframer.feed(body.view_of(), mut msgs) catch {
+        grpc.Status { .. } => return [],
+    }
+    if msgs.len() >= 1 { msgs[0].clone() } else { [] }
+}
+
+/// Shared atomic controls for the loopback mock gRPC auth/session server.
+/// Modes:
+///   0 = normal OK
+///   1 = drop connection (break without responding)
+///   2 = empty / missing Tokens response
+///   3 = PermissionDenied
+///   4 = Unavailable
+///   5 = slow wait until stop
+///   6 = Authenticate rotated Tokens (with rotated.expires_at)
+///   7 = Authenticate rotated Tokens (without rotated.expires_at, uses top-level expires_at)
+///   8 = Tokens with invalid nanos (>= 1_000_000_000)
+priv struct AuthMockState {
+    rpc_count: std.sync.Atomic<u64>,
+    attach_count: std.sync.Atomic<u64>,
+    detach_count: std.sync.Atomic<u64>,
+    last_detach_seed: std.sync.Atomic<u64>,
+    caps_context_empty: std.sync.Atomic<u64>,
+    use_mode: std.sync.Atomic<u64>,
+    last_use_ns_kind: std.sync.Atomic<u64>, // 0=unset/keep, 1=null/clear, 2=set("a")/other
+    last_use_db_kind: std.sync.Atomic<u64>,
+    reset_mode: std.sync.Atomic<u64>,
+    health_mode: std.sync.Atomic<u64>,
+    signin_mode: std.sync.Atomic<u64>,
+    signup_mode: std.sync.Atomic<u64>,
+    auth_mode: std.sync.Atomic<u64>,
+    refresh_mode: std.sync.Atomic<u64>,
+    revoke_mode: std.sync.Atomic<u64>,
+    invalidate_mode: std.sync.Atomic<u64>,
+    entered_health_slow: std.sync.WaitFlag,
+    entered_signup_slow: std.sync.WaitFlag,
+}
+
+priv fn auth_mock_state() -> AuthMockState {
+    AuthMockState {
+        rpc_count: std.sync.Atomic.new(0u64),
+        attach_count: std.sync.Atomic.new(0u64),
+        detach_count: std.sync.Atomic.new(0u64),
+        last_detach_seed: std.sync.Atomic.new(0u64),
+        caps_context_empty: std.sync.Atomic.new(0u64),
+        use_mode: std.sync.Atomic.new(0u64),
+        last_use_ns_kind: std.sync.Atomic.new(99u64),
+        last_use_db_kind: std.sync.Atomic.new(99u64),
+        reset_mode: std.sync.Atomic.new(0u64),
+        health_mode: std.sync.Atomic.new(0u64),
+        signin_mode: std.sync.Atomic.new(0u64),
+        signup_mode: std.sync.Atomic.new(0u64),
+        auth_mode: std.sync.Atomic.new(0u64),
+        refresh_mode: std.sync.Atomic.new(0u64),
+        revoke_mode: std.sync.Atomic.new(0u64),
+        invalidate_mode: std.sync.Atomic.new(0u64),
+        entered_health_slow: std.sync.WaitFlag.new(),
+        entered_signup_slow: std.sync.WaitFlag.new(),
+    }
+}
+
+priv fn auth_mock_close(move st: AuthMockState) {
+    st.entered_health_slow.close()
+    st.entered_signup_slow.close()
+}
+
+priv fn auth_mock_nullable_kind(opt: Option<surrealdb.protocol.rpc.v1.NullableString>) -> u64 {
+    match opt {
+        .None => 0,
+        .Some(ns) => match ns.value {
+            .None => 0,
+            .Some(.Null(_)) => 1,
+            .Some(.Some(_)) => 2,
+        },
+    }
+}
+
+priv fn auth_mock_wait_slow(wf_ready: std.sync.WaitFlag, stop: std.sync.Atomic<bool>) {
+    wf_ready.notify_all()
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+    while !stop.load(.Acquire) {
+        let _ = wf.wait_timeout(10_000_000u64)
+    }
+}
+
+priv fn auth_mock_serve_conn(
+    move fd: std.os.Fd,
+    session_seed: u8,
+    state: AuthMockState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Buffered }) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return,
+    }
+    defer socket.close()
+
+    let session_id = auth_fake_uuid(session_seed)
+    let cur_ns = ""
+    let cur_db = ""
+    let tx_seq: u8 = 0
+    let opts = proto.Options { max_message_bytes: 4_194_304, max_unknown_bytes: 4_194_304 }
+
+    while !stop.load(.Acquire) {
+        let ev_opt: Option<http.H2Event> = try {
+            socket.next(std.sys.Clock.now() + 10_000_000u64)?
+        } catch {
+            http.FetchError.Timeout {} => continue,
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+            | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {}
+            | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => break,
+            http.H2Error { .. } => break,
+        }
+        let .Some(ev) = move ev_opt else { break }
+        let http.H2Event.Message { stream, message } = move ev else { continue }
+        let head = grpc.parse_request_headers(message.headers) catch { grpc.Status { .. } => break }
+        let path = head.path
+        let _ = state.rpc_count.fetch_add(1, .SeqCst)
+
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
+            let _ = state.attach_count.fetch_add(1, .SeqCst)
+            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
+            let _ = state.detach_count.fetch_add(1, .SeqCst)
+            let raw = auth_mock_decode(message.body)
+            let decoded: Option<surrealdb.protocol.rpc.v1.DetachSessionRequest> =
+                try surrealdb.protocol.rpc.v1.DetachSessionRequest.decode(raw.view_of(), opts)
+            if decoded is .Some(req) {
+                if req.context is .Some(ctx) {
+                    if ctx.session is .Some(sid) {
+                        if sid.bytes.len() == 16 {
+                            state.last_detach_seed.store(sid.bytes[0].to_u64(), .SeqCst)
+                        }
+                    }
+                }
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/GetCapabilities" {
+            let raw = auth_mock_decode(message.body)
+            let req = surrealdb.protocol.rpc.v1.GetCapabilitiesRequest.decode(raw.view_of(), opts) catch {
+                proto.Error { .. } => {
+                    auth_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad"))
+                    continue
+                },
+            }
+            let empty_ctx = match req.context {
+                .None => true,
+                .Some(c) => c.session.is_none() && c.transaction.is_none(),
+            }
+            if empty_ctx {
+                let _ = state.caps_context_empty.fetch_add(1, .SeqCst)
+            }
+            let resp = surrealdb.protocol.rpc.v1.GetCapabilitiesResponse {
+                capabilities: .Some(surrealdb.protocol.rpc.v1.ServerCapabilities {
+                    server_version: "4.1.5",
+                    capabilities: ["query", "sessions"],
+                    denied_methods: ["ExportMlModel"],
+                    limits: .Some(surrealdb.protocol.rpc.v1.Limits {
+                        max_message_bytes: 4_194_304,
+                        max_chunk_bytes: 65_536,
+                        max_batch_records: 500,
+                    }),
+                }),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.GetCapabilitiesResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Health" {
+            let mode = state.health_mode.load(.SeqCst)
+            if mode == 5 {
+                auth_mock_wait_slow(state.entered_health_slow, stop)
+                break
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.HealthResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Use" {
+            let mode = state.use_mode.load(.SeqCst)
+            if mode == 3 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("no"))
+                continue
+            }
+            let raw = auth_mock_decode(message.body)
+            let req = surrealdb.protocol.rpc.v1.UseRequest.decode(raw.view_of(), opts) catch {
+                proto.Error { .. } => {
+                    auth_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad"))
+                    continue
+                },
+            }
+            state.last_use_ns_kind.store(auth_mock_nullable_kind(req.r#namespace), .SeqCst)
+            state.last_use_db_kind.store(auth_mock_nullable_kind(req.database), .SeqCst)
+            match req.r#namespace {
+                .Some(ns) => match ns.value {
+                    .Some(.Null(_)) => cur_ns = "",
+                    .Some(.Some(v)) => cur_ns = v,
+                    .None => (),
+                },
+                .None => (),
+            }
+            match req.database {
+                .Some(db) => match db.value {
+                    .Some(.Null(_)) => cur_db = "",
+                    .Some(.Some(v)) => cur_db = v,
+                    .None => (),
+                },
+                .None => (),
+            }
+            let resp = surrealdb.protocol.rpc.v1.UseResponse {
+                r#namespace: cur_ns.clone(),
+                database: cur_db.clone(),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.UseResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/SetVariable" {
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.SetVariableResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/UnsetVariable" {
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.UnsetVariableResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/ResetSession" {
+            let mode = state.reset_mode.load(.SeqCst)
+            if mode == 4 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.unavailable("reset failed"))
+                continue
+            }
+            cur_ns = ""
+            cur_db = ""
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.ResetSessionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/BeginTransaction" {
+            tx_seq += 1
+            let resp = surrealdb.protocol.rpc.v1.BeginTransactionResponse {
+                transaction: .Some(surrealdb.protocol.v1.Uuid { bytes: auth_fake_uuid(200 + tx_seq) }),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.BeginTransactionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CancelTransaction" {
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.CancelTransactionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin" {
+            let mode = state.signin_mode.load(.SeqCst)
+            if mode == 1 { break }
+            if mode == 3 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("bad creds"))
+                continue
+            }
+            if mode == 4 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.unavailable("lost"))
+                continue
+            }
+            let resp = if mode == 8 {
+                surrealdb.protocol.rpc.v1.SigninResponse {
+                    tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                        access: "acc-1",
+                        expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 100, nanos: 1_000_000_000 }),
+                    }),
+                }
+            } else {
+                surrealdb.protocol.rpc.v1.SigninResponse {
+                    tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                        access: "acc-signin",
+                        refresh: "ref-signin",
+                        expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_000, nanos: 5 }),
+                    }),
+                }
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.SigninResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Signup" {
+            let mode = state.signup_mode.load(.SeqCst)
+            if mode == 1 { break }
+            if mode == 2 {
+                auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.SignupResponse.encode(.{})))
+                continue
+            }
+            if mode == 3 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("denied"))
+                continue
+            }
+            if mode == 5 {
+                auth_mock_wait_slow(state.entered_signup_slow, stop)
+                break
+            }
+            let resp = surrealdb.protocol.rpc.v1.SignupResponse {
+                tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                    access: "acc-signup",
+                    refresh: "ref-signup",
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_100, nanos: 0 }),
+                }),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.SignupResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Authenticate" {
+            let mode = state.auth_mode.load(.SeqCst)
+            if mode == 1 { break }
+            if mode == 3 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("expired"))
+                continue
+            }
+            if mode == 4 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.unavailable("lost"))
+                continue
+            }
+            let resp = if mode == 6 {
+                surrealdb.protocol.rpc.v1.AuthenticateResponse {
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_001, nanos: 0 }),
+                    tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                        access: "acc-rotated",
+                        refresh: "ref-rotated",
+                        expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_009_999, nanos: 42 }),
+                    }),
+                }
+            } else if mode == 7 {
+                surrealdb.protocol.rpc.v1.AuthenticateResponse {
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_222, nanos: 7 }),
+                    tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                        access: "acc-rotated-2",
+                        refresh: "ref-rotated-2",
+                    }),
+                }
+            } else if mode == 8 {
+                surrealdb.protocol.rpc.v1.AuthenticateResponse {
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 100, nanos: 1_000_000_000 }),
+                }
+            } else if mode == 9 {
+                surrealdb.protocol.rpc.v1.AuthenticateResponse {
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_333, nanos: 0 }),
+                    tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                        access: "",
+                        refresh: "ref-bad",
+                    }),
+                }
+            } else if mode == 10 {
+                // SurrealDB 4.1.5 emits an all-empty `Tokens {}` submessage on non-rotated responses.
+                surrealdb.protocol.rpc.v1.AuthenticateResponse {
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_444, nanos: 0 }),
+                    tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                        access: "",
+                    }),
+                }
+            } else if mode == 11 {
+                surrealdb.protocol.rpc.v1.AuthenticateResponse {
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_445, nanos: 0 }),
+                    tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                        access: "",
+                        expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_999, nanos: 0 }),
+                    }),
+                }
+            } else {
+                surrealdb.protocol.rpc.v1.AuthenticateResponse {
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_555, nanos: 9 }),
+                }
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.AuthenticateResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/RefreshTokens" {
+            let mode = state.refresh_mode.load(.SeqCst)
+            if mode == 1 { break }
+            if mode == 2 {
+                auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.RefreshTokensResponse.encode(.{
+                    tokens: .Some(surrealdb.protocol.rpc.v1.Tokens { access: "", refresh: "ref-new" }),
+                })))
+                continue
+            }
+            if mode == 3 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("revoked"))
+                continue
+            }
+            let resp = surrealdb.protocol.rpc.v1.RefreshTokensResponse {
+                tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                    access: "acc-refreshed",
+                    refresh: "ref-refreshed",
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_001_000, nanos: 0 }),
+                    refresh_expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_086_400, nanos: 0 }),
+                }),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.RefreshTokensResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/RevokeTokens" {
+            let mode = state.revoke_mode.load(.SeqCst)
+            if mode == 1 { break }
+            if mode == 3 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("forbidden"))
+                continue
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.RevokeTokensResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Invalidate" {
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.InvalidateResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Query" {
+            let begin_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Begin(surrealdb.protocol.rpc.v1.QueryBegin { statement_count: 1 })),
+            }
+            let batch_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+                    query_index: 0,
+                    batch_index: 0,
+                    kind: .Single,
+                    payload: .Some(.Values(surrealdb.protocol.rpc.v1.ValueBatch {
+                        values: [proto_int(1)],
+                    })),
+                })),
+            }
+            let end_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.End(surrealdb.protocol.rpc.v1.QueryEnd { result_count: 1 })),
+            }
+            let body: Vec<u8> = []
+            body.append_move(auth_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(begin_f)))
+            body.append_move(auth_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(batch_f)))
+            body.append_move(auth_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(end_f)))
+            auth_mock_respond_ok(mut socket, stream, move body)
+            continue
+        }
+        auth_mock_respond_status(mut socket, stream, grpc.Status.unimplemented("unknown"))
+    }
+}
+
+priv fn auth_mock_serve_one(
+    listener: std.os.Fd,
+    seed: u8,
+    state: AuthMockState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+    auth_mock_serve_conn(move fd, seed, state, stop)
+}
+
+priv fn auth_mock_serve_loop(
+    listener: std.os.Fd,
+    state: AuthMockState,
+    stop: std.sync.Atomic<bool>,
+    max_conns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for i in 0..max_conns {
+        auth_mock_serve_one(listener, (i + 1).to_u8(), state, stop)
+    }
+}
+
+test "EndpointConfig validates loopback host, port, timeouts, and message limits at Phase.Open without touching network" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok_local = EndpointConfig.local(8000)
+        assert ok_local.host == "127.0.0.1"
+        assert ok_local.port == 8000
+        assert ok_local.connect_timeout_ms == 5_000
+        assert ok_local.default_timeout_ms == 15_000
+        assert ok_local.max_message_bytes == .None
+        validate_endpoint(ok_local)?
+        validate_endpoint(EndpointConfig { host: "localhost", port: 8000, max_message_bytes: .Some(1024) })?
+
+        let expected = DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+        let bad: Vec<EndpointConfig> = [
+            EndpointConfig { port: 0 },
+            EndpointConfig { host: "10.0.0.1", port: 8000 },
+            EndpointConfig { host: "example.com", port: 8000 },
+            EndpointConfig { port: 8000, connect_timeout_ms: 0 },
+            EndpointConfig { port: 8000, default_timeout_ms: 0 },
+            EndpointConfig { port: 8000, max_message_bytes: .Some(512) },
+        ]
+        for cfg in bad {
+            assert (try validate_endpoint(cfg.clone())) == .Err(expected)
+            let res = try Session.connect(cfg, RequestOptions {})
+            match move res {
+                .Ok(s) => { s.close(); assert false },
+                .Err(e) => assert e == expected,
+            }
+        }
+    }
+}
+
+test "AuthSpec validates fields and Record.vars at Phase.Auth and wipe zeroizes internal secret bytes" {
+    let expected = DbError { kind: .InvalidInput, phase: .Auth, write_state: .None }
+
+    validate_auth_spec(AuthSpec.root("root", "secret"), .Auth)?
+    validate_auth_spec(AuthSpec.namespace_user("ns", "u", "p", .None), .Auth)?
+    validate_auth_spec(AuthSpec.database_user("ns", "db", "u", "p", .Some("sys")), .Auth)?
+    let ok_vars: Map<str, Value> = Map.new()
+    ok_vars.insert("email", .Str("a@example.test"))
+    validate_auth_spec(AuthSpec.record("ns", "db", "acct", ok_vars), .Auth)?
+    validate_auth_spec(AuthSpec.bearer("ns", "db", "svc", "k-123"), .Auth)?
+    validate_auth_spec(AuthSpec.token("tok-123"), .Auth)?
+
+    let bad_var_name: Map<str, Value> = Map.new()
+    bad_var_name.insert("1bad", .Str("v"))
+    let bad_var_val: Map<str, Value> = Map.new()
+    bad_var_val.insert("x", .Unsupported { kind_tag: "raw" })
+
+    let bad_specs: Vec<AuthSpec> = [
+        AuthSpec.root("", "p"),
+        AuthSpec.root("u", ""),
+        AuthSpec.namespace_user("", "u", "p", .None),
+        AuthSpec.namespace_user("ns", "", "p", .None),
+        AuthSpec.namespace_user("ns", "u", "", .None),
+        AuthSpec.namespace_user("ns", "u", "p", .Some("")),
+        AuthSpec.database_user("", "db", "u", "p", .None),
+        AuthSpec.database_user("ns", "", "u", "p", .None),
+        AuthSpec.database_user("ns", "db", "", "p", .None),
+        AuthSpec.database_user("ns", "db", "u", "", .None),
+        AuthSpec.database_user("ns", "db", "u", "p", .Some("")),
+        AuthSpec.record("", "db", "acct", Map.new()),
+        AuthSpec.record("ns", "", "acct", Map.new()),
+        AuthSpec.record("ns", "db", "", Map.new()),
+        AuthSpec.record("ns", "db", "acct", bad_var_name),
+        AuthSpec.record("ns", "db", "acct", bad_var_val),
+        AuthSpec.bearer("", "db", "svc", "k"),
+        AuthSpec.bearer("ns", "", "svc", "k"),
+        AuthSpec.bearer("ns", "db", "", "k"),
+        AuthSpec.bearer("ns", "db", "svc", ""),
+        AuthSpec.token(""),
+    ]
+    for spec in bad_specs {
+        assert (try validate_auth_spec(spec, .Auth)) == .Err(expected)
+    }
+
+    // Wiping AuthSpec empties/zeroizes secret bytes so validation subsequently rejects it
+    let root_auth = AuthSpec.root("root", "super-secret")
+    root_auth.wipe()
+    assert (try validate_auth_spec(root_auth, .Auth)) == .Err(expected)
+
+    let bearer_auth = AuthSpec.bearer("ns", "db", "svc", "bearer-secret")
+    bearer_auth.wipe()
+    assert (try validate_auth_spec(bearer_auth, .Auth)) == .Err(expected)
+
+    let tok_auth = AuthSpec.token("jwt-secret")
+    tok_auth.wipe()
+    assert (try validate_auth_spec(tok_auth, .Auth)) == .Err(expected)
+
+    // Wiping TokenPair clears both tokens and expiry metadata
+    let pair = TokenPair {
+        access: std.bytes.of_str("access-secret"),
+        refresh: std.bytes.of_str("refresh-secret"),
+        expires_at: .Some(Datetime { seconds: 100, nanos: 0 }),
+        refresh_expires_at: .Some(Datetime { seconds: 200, nanos: 0 }),
+    }
+    assert pair.access_token() == "access-secret"
+    assert pair.refresh_token() == .Some("refresh-secret")
+    pair.wipe()
+    assert pair.access_token() == ""
+    assert pair.refresh_token() == .None
+    assert pair.expires_at() == .None
+    assert pair.refresh_expires_at() == .None
+}
+
+test "Session.authenticate handles rotated and non-rotated tokens and take_rotated_tokens consumes once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = auth_mock_state()
+        defer auth_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { auth_mock_serve_loop(listener, state, stop, 1) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let s = Session.connect(EndpointConfig.local(port))?
+            defer Session.close(move s)
+
+            // Non-rotated authenticate
+            let r_plain = s.authenticate("tok-a")?
+            assert !r_plain.rotated
+            assert r_plain.tokens.is_none()
+            assert r_plain.expires_at == .Some(Datetime { seconds: 1_700_000_555, nanos: 9 })
+            assert s.take_rotated_tokens().is_none()
+
+            // Rotated authenticate prefers rotated.expires_at over top-level expires_at
+            state.auth_mode.store(6, .SeqCst)
+            let r_rot = s.authenticate("tok-b")?
+            assert r_rot.rotated
+            assert r_rot.expires_at == .Some(Datetime { seconds: 1_700_009_999, nanos: 42 })
+            let .Some(ret_pair) = r_rot.tokens else { assert false; return }
+            assert ret_pair.access_token() == "acc-rotated"
+            assert ret_pair.refresh_token() == .Some("ref-rotated")
+            let .Some(saved) = s.take_rotated_tokens() else { assert false; return }
+            assert saved.access_token() == "acc-rotated"
+            assert s.take_rotated_tokens().is_none()
+
+            // Rotated authenticate falls back to top-level expires_at when rotated.expires_at is None
+            state.auth_mode.store(7, .SeqCst)
+            let r_rot2 = s.authenticate("tok-c")?
+            assert r_rot2.rotated
+            assert r_rot2.expires_at == .Some(Datetime { seconds: 1_700_000_222, nanos: 7 })
+            // Session.reset wipes any untaken rotated tokens
+            s.reset()?
+            assert s.take_rotated_tokens().is_none()
+
+            // Invalid timestamp nanos (>= 1_000_000_000) rejected
+            state.auth_mode.store(8, .SeqCst)
+            assert (try s.authenticate("tok-d")).err() == .Some(DbError {
+                kind: .InvalidResponse, phase: .Auth, write_state: .None,
+            })
+
+            // Malformed Tokens with empty access and other fields populated rejected (never downgraded)
+            state.auth_mode.store(9, .SeqCst)
+            assert (try s.authenticate("tok-e")).err() == .Some(DbError {
+                kind: .InvalidResponse, phase: .Auth, write_state: .None,
+            })
+            assert s.take_rotated_tokens().is_none()
+
+            // SurrealDB 4.1.5 all-empty Tokens {} submessage treated as non-rotated
+            state.auth_mode.store(10, .SeqCst)
+            let r_empty = s.authenticate("tok-f")?
+            assert !r_empty.rotated
+            assert r_empty.tokens.is_none()
+            assert r_empty.expires_at == .Some(Datetime { seconds: 1_700_000_444, nanos: 0 })
+            assert s.take_rotated_tokens().is_none()
+
+            // Malformed Tokens with empty access and expires_at set still rejected
+            state.auth_mode.store(11, .SeqCst)
+            assert (try s.authenticate("tok-g")).err() == .Some(DbError {
+                kind: .InvalidResponse, phase: .Auth, write_state: .None,
+            })
+            assert s.take_rotated_tokens().is_none()
+        }
+    }
+}
+
+test "mutating auth RPCs classify drops and empty Tokens as UnknownCommit and quarantine while Denied stays healthy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = auth_mock_state()
+        defer auth_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+        let unknown_auth = DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }
+        let denied_auth = DbError { kind: .Denied, phase: .Auth, write_state: .None }
+
+        scope {
+            let srv = fork { auth_mock_serve_loop(listener, state, stop, 8) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            // 1. Confirmed PermissionDenied keeps channel healthy across all auth RPCs
+            let pair = TokenPair { access: std.bytes.of_str("a1"), refresh: std.bytes.of_str("r1") }
+            {
+                state.signup_mode.store(3, .SeqCst)
+                state.refresh_mode.store(3, .SeqCst)
+                state.revoke_mode.store(3, .SeqCst)
+                state.signin_mode.store(3, .SeqCst)
+                state.auth_mode.store(3, .SeqCst)
+                let s1 = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s1)
+                assert (try s1.signup("n", "d", "acct", Map.new())).err() == .Some(denied_auth)
+                assert !s1.is_broken()
+                assert (try s1.refresh_tokens(pair)).err() == .Some(denied_auth)
+                assert !s1.is_broken()
+                assert (try s1.revoke_tokens(.Some("a1"), .None)).err() == .Some(denied_auth)
+                assert !s1.is_broken()
+                assert (try s1.signin(AuthSpec.root("r", "p"))).err() == .Some(denied_auth)
+                assert !s1.is_broken()
+                assert (try s1.authenticate("bad")).err() == .Some(denied_auth)
+                assert !s1.is_broken()
+
+                // Pre-send validation on refresh_tokens / revoke_tokens does zero RPCs
+                let before_rpcs = state.rpc_count.load(.SeqCst)
+                assert (try s1.refresh_tokens(TokenPair { access: [], refresh: std.bytes.of_str("r") })).err() == .Some(DbError {
+                    kind: .InvalidInput, phase: .Auth, write_state: .None,
+                })
+                assert (try s1.refresh_tokens(TokenPair { access: std.bytes.of_str("a"), refresh: [] })).err() == .Some(DbError {
+                    kind: .InvalidInput, phase: .Auth, write_state: .None,
+                })
+                assert (try s1.revoke_tokens(.None, .None)).err() == .Some(DbError {
+                    kind: .InvalidInput, phase: .Auth, write_state: .None,
+                })
+                assert (try s1.revoke_tokens(.Some(""), .Some("r"))).err() == .Some(DbError {
+                    kind: .InvalidInput, phase: .Auth, write_state: .None,
+                })
+                assert state.rpc_count.load(.SeqCst) == before_rpcs
+            }
+
+            // 2. Empty Tokens on signup -> UnknownCommit + broken
+            {
+                state.signup_mode.store(2, .SeqCst)
+                let s2 = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s2)
+                assert (try s2.signup("n", "d", "acct", Map.new())).err() == .Some(unknown_auth)
+                assert s2.is_broken()
+            }
+
+            // 3. Dropped connection on signup -> UnknownCommit + broken
+            {
+                state.signup_mode.store(1, .SeqCst)
+                let s3 = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s3)
+                assert (try s3.signup("n", "d", "acct", Map.new())).err() == .Some(unknown_auth)
+                assert s3.is_broken()
+            }
+
+            // 4. Empty Tokens on refresh_tokens -> UnknownCommit + broken
+            {
+                state.refresh_mode.store(2, .SeqCst)
+                let s4 = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s4)
+                assert (try s4.refresh_tokens(pair)).err() == .Some(unknown_auth)
+                assert s4.is_broken()
+            }
+
+            // 5. Dropped connection on refresh_tokens -> UnknownCommit + broken
+            {
+                state.refresh_mode.store(1, .SeqCst)
+                let s5 = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s5)
+                assert (try s5.refresh_tokens(pair)).err() == .Some(unknown_auth)
+                assert s5.is_broken()
+            }
+
+            // 6. Dropped connection on revoke_tokens -> UnknownCommit + broken
+            {
+                state.revoke_mode.store(1, .SeqCst)
+                let s6 = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s6)
+                assert (try s6.revoke_tokens(.Some("a1"), .Some("r1"))).err() == .Some(unknown_auth)
+                assert s6.is_broken()
+            }
+
+            // 7. Transport loss on signin / authenticate -> Unavailable + WriteState.None (NOT UnknownCommit)
+            {
+                state.signin_mode.store(4, .SeqCst)
+                let s7 = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s7)
+                assert (try s7.signin(AuthSpec.root("r", "p"))).err() == .Some(DbError {
+                    kind: .Unavailable, phase: .Auth, write_state: .None,
+                })
+                assert s7.is_broken()
+            }
+
+            {
+                state.auth_mode.store(4, .SeqCst)
+                let s8 = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s8)
+                assert (try s8.authenticate("tok")).err() == .Some(DbError {
+                    kind: .Unavailable, phase: .Auth, write_state: .None,
+                })
+                assert s8.is_broken()
+            }
+        }
+    }
+}
+
+test "ScopeChange encoding, active_tx refusal, reset quarantine, capabilities, health, fork, and SQL USE dirty detection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = auth_mock_state()
+        defer auth_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv1 = fork { auth_mock_serve_one(listener, 1, state, stop) }
+            let srv2 = fork { auth_mock_serve_one(listener, 2, state, stop) }
+            defer { stop.store(true, .Release); srv1.join_ok(); srv2.join_ok() }
+
+            let s = connect_with(
+                EndpointConfig.local(port),
+                .Some(AuthSpec.root("root", "secret")),
+                ScopeSelection { ns: .Some("ns0"), db: .Some("db0") },
+            )?
+            defer Session.close(move s)
+            assert !s.is_dirty()
+            assert s.current_scope() == ScopeSelection { ns: .Some("ns0"), db: .Some("db0") }
+
+            // GetCapabilities sends empty RequestContext (no session/tx)
+            let caps = s.capabilities()?
+            assert caps.server_version == "4.1.5"
+            assert caps.capabilities == ["query", "sessions"]
+            assert caps.denied_methods == ["ExportMlModel"]
+            assert caps.max_message_bytes == 4_194_304
+            assert caps.max_chunk_bytes == 65_536
+            assert caps.max_batch_records == 500
+            assert state.caps_context_empty.load(.SeqCst) == 1
+            s.health()?
+
+            // ScopeChange Keep / Set / Clear wire encoding & Set("") refusal
+            let before_use = state.rpc_count.load(.SeqCst)
+            assert (try s.use_scope(.Set(""), .Keep)).err() == .Some(DbError {
+                kind: .InvalidInput, phase: .Use, write_state: .None,
+            })
+            assert state.rpc_count.load(.SeqCst) == before_use
+
+            let sc1 = s.use_scope(.Keep, .Clear)?
+            assert state.last_use_ns_kind.load(.SeqCst) == 0
+            assert state.last_use_db_kind.load(.SeqCst) == 1
+            assert sc1 == ScopeSelection { ns: .Some("ns0"), db: .None }
+            assert s.is_dirty()
+
+            let sc2 = s.use_scope(.Set("ns2"), .Set("db2"))?
+            assert state.last_use_ns_kind.load(.SeqCst) == 2
+            assert state.last_use_db_kind.load(.SeqCst) == 2
+            assert sc2 == ScopeSelection { ns: .Some("ns2"), db: .Some("db2") }
+
+            // Reset clears scope and dirty flag
+            assert session_reset_unmasked(mut s, 2_000)
+            assert !s.is_dirty()
+            assert s.current_scope() == ScopeSelection { ns: .None, db: .None }
+
+            // String literal containing USE does not mark dirty; SQL USE statement marks dirty
+            let _ = s.execute(Statement { sql: "RETURN 'USE NS a DB b;'", writes: false })?
+            assert !s.is_dirty()
+            let _ = s.execute(Statement { sql: "USE NS a DB b;", writes: false })?
+            assert s.is_dirty()
+            session_clear_dirty(mut s)
+            assert !s.is_dirty()
+
+            // SetVariable / UnsetVariable mark dirty and validate variable names
+            s.set_var("tenant", .Str("acme"))?
+            assert s.is_dirty()
+            session_clear_dirty(mut s)
+            s.set_var_typed("limit", 25i64)?
+            assert s.is_dirty()
+            session_clear_dirty(mut s)
+            s.unset_var("tenant")?
+            assert s.is_dirty()
+            s.reset()?
+            assert !s.is_dirty()
+
+            // Active tx refuses Use / SetVariable / UnsetVariable / ResetSession / auth ops
+            let tx = s.begin()?
+            assert session_has_active_tx(s)
+            assert (try s.use_scope(.Set("x"), .Keep)).err() == .Some(DbError {
+                kind: .InvalidInput, phase: .Use, write_state: .None,
+            })
+            assert (try s.set_var("k", .Int(1))).err() == .Some(DbError {
+                kind: .InvalidInput, phase: .SessionVar, write_state: .None,
+            })
+            assert (try s.unset_var("k")).err() == .Some(DbError {
+                kind: .InvalidInput, phase: .SessionVar, write_state: .None,
+            })
+            assert (try s.reset()).err() == .Some(DbError {
+                kind: .InvalidInput, phase: .Reset, write_state: .None,
+            })
+            assert (try s.invalidate()).err() == .Some(DbError {
+                kind: .InvalidInput, phase: .Auth, write_state: .None,
+            })
+            s.cancel(move tx)?
+            assert !session_has_active_tx(s)
+
+            // Fork creates isolated sibling session without affecting parent
+            let forked = s.fork(.Clean)?
+            assert forked.current_scope() == ScopeSelection { ns: .None, db: .None }
+            Session.close(move forked)
+
+            // Reset failure quarantines session
+            state.reset_mode.store(4, .SeqCst)
+            assert (try s.reset()).err() == .Some(DbError {
+                kind: .Unavailable, phase: .Reset, write_state: .None,
+            })
+            assert s.is_broken()
+        }
+    }
+}
+
+test "unary RPCs honor pre-send and mid-flight CancelToken abort and quarantine on mid-flight cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = auth_mock_state()
+        defer auth_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv1 = fork { auth_mock_serve_one(listener, 1, state, stop) }
+            let srv2 = fork { auth_mock_serve_one(listener, 2, state, stop) }
+            defer { stop.store(true, .Release); srv1.join_ok(); srv2.join_ok() }
+
+            // 1. Pre-cancelled token executes zero RPCs and keeps session healthy
+            let s1 = Session.connect(EndpointConfig.local(port))?
+            defer Session.close(move s1)
+            let pre_src = std.tasks.CancelSource.new()
+            defer pre_src.close()
+            pre_src.cancel()
+            let pre_opts = RequestOptions { cancel: .Some(pre_src.token()) }
+            let before = state.rpc_count.load(.SeqCst)
+            assert (try s1.health(pre_opts)).err() == .Some(DbError { kind: .Cancelled, phase: .Open, write_state: .None })
+            assert (try s1.use_ns_db("a", "b", pre_opts)).err() == .Some(DbError { kind: .Cancelled, phase: .Use, write_state: .None })
+            assert (try s1.set_var("k", .Int(1), pre_opts)).err() == .Some(DbError { kind: .Cancelled, phase: .SessionVar, write_state: .None })
+            assert (try s1.reset(pre_opts)).err() == .Some(DbError { kind: .Cancelled, phase: .Reset, write_state: .None })
+            assert (try s1.signin(AuthSpec.root("r", "p"), pre_opts)).err() == .Some(DbError { kind: .Cancelled, phase: .Auth, write_state: .None })
+            assert (try s1.signup("n", "d", "a", Map.new(), pre_opts)).err() == .Some(DbError { kind: .Cancelled, phase: .Auth, write_state: .None })
+            assert state.rpc_count.load(.SeqCst) == before
+            assert !s1.is_broken()
+
+            // 2. Mid-flight cancel on slow Health cancels promptly and quarantines channel
+            state.health_mode.store(5, .SeqCst)
+            let mid_src = std.tasks.CancelSource.new()
+            defer mid_src.close()
+            let start_ns = std.sys.Clock.now()
+            let mid_res = scope {
+                let killer = fork {
+                    let h = mid_src.share()
+                    defer h.close()
+                    let _ = state.entered_health_slow.wait_timeout(1_000_000_000u64)
+                    h.cancel()
+                }
+                let out = try s1.health(RequestOptions { timeout_ms: .Some(5_000), cancel: .Some(mid_src.token()) })
+                killer.join_ok()
+                out
+            }
+            let elapsed_ns = std.sys.Clock.now() - start_ns
+            assert mid_res == .Err(DbError { kind: .Cancelled, phase: .Open, write_state: .None })
+            assert s1.is_broken()
+            assert elapsed_ns < 2_000_000_000u64
+
+            // 3. Mid-flight cancel on slow mutating Signup yields UnknownCommit + quarantine
+            state.signup_mode.store(5, .SeqCst)
+            let s2 = Session.connect(EndpointConfig.local(port))?
+            defer Session.close(move s2)
+            let mut_src = std.tasks.CancelSource.new()
+            defer mut_src.close()
+            let mut_res = scope {
+                let killer = fork {
+                    let h = mut_src.share()
+                    defer h.close()
+                    let _ = state.entered_signup_slow.wait_timeout(1_000_000_000u64)
+                    h.cancel()
+                }
+                let out = try s2.signup("n", "d", "acct", Map.new(), RequestOptions {
+                    timeout_ms: .Some(5_000),
+                    cancel: .Some(mut_src.token()),
+                })
+                killer.join_ok()
+                out
+            }
+            assert mut_res.err() == .Some(DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown })
+            assert s2.is_broken()
+        }
+    }
+}
+
+test "connect_with preserves rotated tokens while wiping signin tokens and Session.fork supports WithAuth and WithAuthAndScope" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = auth_mock_state()
+        defer auth_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        // 1. connect_with(AuthSpec.token) preserves rotated_tokens while wiping discarded AuthResult.tokens
+        scope {
+            state.auth_mode.store(6, .SeqCst)
+            let srv = fork { auth_mock_serve_one(listener, 1, state, stop) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let s_tok = connect_with(
+                EndpointConfig.local(port),
+                .Some(AuthSpec.token("tok-rot")),
+                ScopeSelection { ns: .Some("ns1"), db: .Some("db1") },
+            )?
+            defer Session.close(move s_tok)
+            assert !s_tok.is_dirty()
+            assert s_tok.current_scope() == ScopeSelection { ns: .Some("ns1"), db: .Some("db1") }
+            let .Some(rotated) = s_tok.take_rotated_tokens() else { assert false; return }
+            assert rotated.access_token() == "acc-rotated"
+            assert rotated.refresh_token() == .Some("ref-rotated")
+            assert s_tok.take_rotated_tokens().is_none()
+        }
+
+        // 2. connect_with(AuthSpec.root) + Session.fork(.WithAuth / .WithAuthAndScope) with borrowed AuthSpec
+        stop.store(false, .Release)
+        scope {
+            let srv1 = fork { auth_mock_serve_one(listener, 2, state, stop) }
+            let srv2 = fork { auth_mock_serve_one(listener, 3, state, stop) }
+            let srv3 = fork { auth_mock_serve_one(listener, 4, state, stop) }
+            defer { stop.store(true, .Release); srv1.join_ok(); srv2.join_ok(); srv3.join_ok() }
+
+            let s_root = connect_with(
+                EndpointConfig.local(port),
+                .Some(AuthSpec.root("root", "secret")),
+                ScopeSelection { ns: .Some("ns1"), db: .Some("db1") },
+            )?
+            defer Session.close(move s_root)
+            assert !s_root.is_dirty()
+            assert s_root.take_rotated_tokens().is_none()
+            assert s_root.current_scope() == ScopeSelection { ns: .Some("ns1"), db: .Some("db1") }
+
+            // Invalid AuthSpec fails pre-connect with zero extra AttachSession RPCs
+            let attaches_before = state.attach_count.load(.SeqCst)
+            let bad_fork = try s_root.fork(.WithAuth(AuthSpec.root("", "secret")))
+            match move bad_fork {
+                .Ok(s_bad) => { Session.close(move s_bad); assert false },
+                .Err(e) => assert e == DbError { kind: .InvalidInput, phase: .Auth, write_state: .None },
+            }
+            assert state.attach_count.load(.SeqCst) == attaches_before
+
+            // Fork WithAuth copies parent scope and stays isolated on scope change
+            {
+                let f1 = s_root.fork(.WithAuth(AuthSpec.root("root", "secret")))?
+                defer Session.close(move f1)
+                assert !f1.is_dirty()
+                assert f1.current_scope() == ScopeSelection { ns: .Some("ns1"), db: .Some("db1") }
+                let changed = f1.use_scope(.Set("ns2"), .Clear)?
+                assert changed == ScopeSelection { ns: .Some("ns2"), db: .None }
+                assert s_root.current_scope() == ScopeSelection { ns: .Some("ns1"), db: .Some("db1") }
+            }
+
+            // Fork WithAuthAndScope applies explicit scope and leaves parent healthy on close
+            {
+                let f2 = s_root.fork(.WithAuthAndScope {
+                    auth: AuthSpec.root("root", "secret"),
+                    scope: ScopeSelection { ns: .Some("ns3"), db: .Some("db3") },
+                })?
+                defer Session.close(move f2)
+                assert !f2.is_dirty()
+                assert f2.current_scope() == ScopeSelection { ns: .Some("ns3"), db: .Some("db3") }
+            }
+
+            s_root.health()?
+            assert s_root.current_scope() == ScopeSelection { ns: .Some("ns1"), db: .Some("db1") }
+        }
+    }
+}
+
+test "Session.close_and_detach detaches healthy sessions in-place and reclaims broken sessions over a fresh channel even when cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = auth_mock_state()
+        defer auth_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        // 1. Healthy session detaches on its existing connection (no second connection needed).
+        scope {
+            let srv = fork { auth_mock_serve_one(listener, 11, state, stop) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let s = Session.connect(EndpointConfig.local(port))?
+            assert Session.close_and_detach(move s, 2_000)
+            assert state.attach_count.load(.SeqCst) == 1
+            assert state.detach_count.load(.SeqCst) == 1
+            assert state.last_detach_seed.load(.SeqCst) == 11
+        }
+
+        // 2. Broken session (poisoned by mid-flight CancelToken) reclaims via a fresh control channel
+        //    with exact original session_id even inside an already-cancelled ambient task scope.
+        stop.store(false, .Release)
+        state.health_mode.store(5, .SeqCst)
+        let mid_src = std.tasks.CancelSource.new()
+        defer mid_src.close()
+        scope {
+            let srv_broken = fork { auth_mock_serve_one(listener, 27, state, stop) }
+            let srv_ctrl = fork { auth_mock_serve_one(listener, 99, state, stop) }
+            defer { stop.store(true, .Release); srv_broken.join_ok(); srv_ctrl.join_ok() }
+
+            let s = Session.connect(EndpointConfig.local(port))?
+            let mid_res: Result<(), DbError> = scope {
+                let killer = fork {
+                    let h = mid_src.share()
+                    defer h.close()
+                    let _ = state.entered_health_slow.wait_timeout(1_000_000_000u64)
+                    h.cancel()
+                }
+                let out = try s.health(RequestOptions { timeout_ms: .Some(5_000), cancel: .Some(mid_src.token()) })
+                killer.join_ok()
+                out
+            }
+            assert mid_res == .Err(DbError { kind: .Cancelled, phase: .Open, write_state: .None })
+            assert s.is_broken()
+
+            let detached_while_cancelled: bool = scope {
+                std.tasks.scope_token().cancel()
+                assert std.tasks.scope_cancelled()
+                Session.close_and_detach(move s, 2_000)
+            }
+            assert detached_while_cancelled
+            assert state.detach_count.load(.SeqCst) == 2
+            assert state.last_detach_seed.load(.SeqCst) == 27
+        }
+
+        // 3. timeout_ms == 0 returns false without sending DetachSession.
+        stop.store(false, .Release)
+        state.health_mode.store(0, .SeqCst)
+        scope {
+            let srv = fork { auth_mock_serve_one(listener, 33, state, stop) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let s = Session.connect(EndpointConfig.local(port))?
+            assert !Session.close_and_detach(move s, 0)
+            assert state.detach_count.load(.SeqCst) == 2
+        }
+    }
 }

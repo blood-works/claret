@@ -163,3 +163,301 @@ test "template variables are case-insensitive, escaped and required" {
     vars.insert("prefix", "different")
     assert (try expand_schema_template(template, vars)) is .Err
 }
+
+priv fn assert_rollout_refused<T>(res: Result<T, RolloutError>, forbidden: Vec<str>) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert !err.message.is_empty()
+            for marker in forbidden {
+                assert !err.message.contains(marker)
+            }
+        },
+    }
+}
+
+test "plan_review produces ReviewPlan steps and refuses tampered JSON ReviewSnapshots" {
+    let before = schema_review_snapshot("DEFINE TABLE legacy SCHEMAFULL; DEFINE FIELD title ON legacy TYPE string;")?
+    let after = schema_review_snapshot("DEFINE TABLE current SCHEMAFULL; DEFINE FIELD title ON current TYPE string;")?
+    let plan: ReviewPlan = plan_review("001_review", before, after, false)?
+    assert plan.id == "001_review"
+    assert plan.before == before
+    assert plan.after == after
+    assert plan.expand.len() == 2
+    let first_expand: ReviewStep = plan.expand[0]
+    assert first_expand.key == "TABLE:0::current"
+    assert first_expand.sql == "DEFINE TABLE current SCHEMAFULL"
+    assert plan.expand[1].key == "FIELD:7:current:title"
+    assert plan.contract.len() == 2
+    assert plan.contract[0].key == "FIELD:6:legacy:title"
+    assert plan.contract[0].sql == "REMOVE FIELD title ON legacy"
+    assert plan.contract[1].key == "TABLE:0::legacy"
+    assert plan.contract[1].sql == "REMOVE TABLE legacy"
+    assert plan.revert.len() == 2
+    assert plan.revert[0].sql == "REMOVE FIELD title ON current"
+    assert plan.revert[1].sql == "REMOVE TABLE current"
+    assert plan.modified.is_empty()
+    let decoded_plan = std.json.decode<ReviewPlan>(std.json.encode(plan))?
+    assert decoded_plan == plan
+
+    // No-op and unapproved modifications are refused; approved modifications produce reverse revert order
+    assert_rollout_refused(try plan_review("001_noop", before, before, false), ["legacy"])
+    let mod_before = schema_review_snapshot("DEFINE TABLE secret_mod_tbl SCHEMALESS;")?
+    let mod_after = schema_review_snapshot("DEFINE TABLE secret_mod_tbl SCHEMAFULL;")?
+    assert_rollout_refused(try plan_review("002_mod", mod_before, mod_after, false), ["secret_mod_tbl"])
+    let approved = plan_review("002_mod", mod_before, mod_after, true)?
+    assert approved.modified == ["TABLE:0::secret_mod_tbl"]
+    assert approved.expand.len() == 1
+    assert approved.expand[0].sql == "DEFINE TABLE OVERWRITE secret_mod_tbl SCHEMAFULL"
+    assert approved.revert.len() == 1
+    assert approved.revert[0].sql == "DEFINE TABLE OVERWRITE secret_mod_tbl SCHEMALESS"
+
+    // Tampered JSON-deserialized ReviewSnapshot carrying DEFINE ACCESS
+    let access_json = r#"{"entities":[{"key":"ACCESS:8:DATABASE:tamper_jwt","define":"DEFINE ACCESS OVERWRITE tamper_jwt ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'synthetic-review-secret-01'","remove":"REMOVE ACCESS tamper_jwt ON DATABASE"}]}"#
+    let tampered_access = std.json.decode<ReviewSnapshot>(access_json)?
+    assert_rollout_refused(
+        try plan_review("003_tamper", before, tampered_access, false),
+        ["tamper_jwt", "synthetic-review-secret-01"],
+    )
+    assert_rollout_refused(
+        try plan_review("003_tamper", tampered_access, after, false),
+        ["tamper_jwt", "synthetic-review-secret-01"],
+    )
+
+    // Tampered JSON-deserialized ReviewSnapshot carrying altered remove SQL
+    let altered_rm_json = r#"{"entities":[{"key":"TABLE:0::legacy","define":"DEFINE TABLE OVERWRITE legacy SCHEMAFULL","remove":"REMOVE TABLE elsewhere"}]}"#
+    let tampered_rm = std.json.decode<ReviewSnapshot>(altered_rm_json)?
+    assert_rollout_refused(try plan_review("004_rm", tampered_rm, after, false), ["elsewhere", "legacy"])
+
+    // Tampered JSON-deserialized ReviewSnapshot carrying [REDACTED] and <redacted>
+    let redacted_str_json = r#"{"entities":[{"key":"TABLE:0::t","define":"DEFINE TABLE OVERWRITE t COMMENT '[REDACTED]'","remove":"REMOVE TABLE t"}]}"#
+    let tampered_redacted_str = std.json.decode<ReviewSnapshot>(redacted_str_json)?
+    assert_rollout_refused(try plan_review("005_red", before, tampered_redacted_str, false), ["REDACTED"])
+
+    let redacted_tok_json = r#"{"entities":[{"key":"FIELD:1:t:k","define":"DEFINE FIELD OVERWRITE k ON t VALUE <redacted>","remove":"REMOVE FIELD k ON t"}]}"#
+    let tampered_redacted_tok = std.json.decode<ReviewSnapshot>(redacted_tok_json)?
+    assert_rollout_refused(try plan_review("006_red", before, tampered_redacted_tok, false), ["<redacted>"])
+
+    // Tampered JSON-deserialized ReviewSnapshot carrying backtick escape bypass and malformed string escape
+    let esc_json = r#"{"entities":[{"key":"TABLE:0::esc","define":"DEFINE `US\\u0045R` esc_u ON DATABASE PASSWORD 'synthetic-esc-secret'","remove":"REMOVE TABLE esc"}]}"#
+    let tampered_esc = std.json.decode<ReviewSnapshot>(esc_json)?
+    assert_rollout_refused(
+        try plan_review("007_esc", before, tampered_esc, false),
+        ["esc_u", "synthetic-esc-secret"],
+    )
+
+    let bad_str_json = r#"{"entities":[{"key":"TABLE:0::t","define":"DEFINE TABLE OVERWRITE t COMMENT 'bad\\u0041'","remove":"REMOVE TABLE t"}]}"#
+    let tampered_bad_str = std.json.decode<ReviewSnapshot>(bad_str_json)?
+    assert_rollout_refused(try plan_review("008_str", before, tampered_bad_str, false), ["bad", "0041"])
+}
+
+test "all rollout entrypoints refuse poisoned definitions even on idempotent early-return paths" {
+    let clean_a = schema_snapshot("DEFINE TABLE clean_a SCHEMAFULL;")?
+    let clean_b = schema_snapshot("DEFINE TABLE clean_b SCHEMAFULL;")?
+    let clean_plan = plan_rollout("001_clean", clean_a, clean_b, false)?
+
+    let access_entities = schema_snapshot("DEFINE ACCESS leak_jwt ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'synthetic-rollout-secret-01';")?
+    let user_entities = schema_snapshot("DEFINE USER leak_admin ON DATABASE PASSWORD 'synthetic-rollout-secret-02' ROLES OWNER;")?
+    let esc_entity = SchemaEntity {
+        key: "TABLE:0::esc_tbl",
+        define: r#"DEFINE TABLE OVERWRITE esc_tbl COMMENT 'bad\u0041'"#,
+        remove: "REMOVE TABLE esc_tbl",
+    }
+    let redacted_entity = SchemaEntity {
+        key: "TABLE:0::red_tbl",
+        define: "DEFINE TABLE OVERWRITE red_tbl COMMENT '[REDACTED]'",
+        remove: "REMOVE TABLE red_tbl",
+    }
+    let angle_redacted_entity = SchemaEntity {
+        key: "FIELD:7:clean_a:secret_f",
+        define: "DEFINE FIELD OVERWRITE secret_f ON clean_a VALUE <redacted>",
+        remove: "REMOVE FIELD secret_f ON clean_a",
+    }
+    let backtick_entity = SchemaEntity {
+        key: "USER:8:DATABASE:esc_user",
+        define: r#"DEFINE `US\u0045R` OVERWRITE esc_user ON DATABASE PASSWORD 'synthetic-rollout-secret-03'"#,
+        remove: "REMOVE USER esc_user ON DATABASE",
+    }
+
+    let secret_markers: Vec<str> = [
+        "leak_jwt",
+        "leak_admin",
+        "esc_user",
+        "synthetic-rollout-secret-01",
+        "synthetic-rollout-secret-02",
+        "synthetic-rollout-secret-03",
+        "synthetic-seed-secret-04",
+        "REDACTED",
+        "<redacted>",
+        "secret_active_id_01",
+        "secret_dup_key_01",
+        "secret_mod_dep_01",
+    ]
+
+    let poisoned_plan = RolloutPlan {
+        id: "009_poison",
+        before: clean_a.clone(),
+        after: access_entities.clone(),
+        allow_modified: false,
+    }
+    let poisoned_user_plan = RolloutPlan {
+        id: "010_poison_user",
+        before: user_entities.clone(),
+        after: clean_b.clone(),
+        allow_modified: false,
+    }
+    let poisoned_esc_plan = RolloutPlan {
+        id: "011_poison_esc",
+        before: clean_a.clone(),
+        after: [esc_entity.clone()],
+        allow_modified: false,
+    }
+
+    // 1. preview_rollout and 2. plan_rollout
+    assert_rollout_refused(try preview_rollout(poisoned_plan), secret_markers)
+    assert_rollout_refused(try preview_rollout(poisoned_esc_plan), secret_markers)
+    assert_rollout_refused(try plan_rollout("p_acc", clean_a, access_entities, false), secret_markers)
+    assert_rollout_refused(try plan_rollout("p_usr", user_entities, clean_b, false), secret_markers)
+    assert_rollout_refused(try plan_rollout("p_esc", clean_a, [esc_entity.clone()], false), secret_markers)
+    assert_rollout_refused(try plan_rollout("p_bt", clean_a, [move backtick_entity], false), secret_markers)
+    assert_rollout_refused(try plan_rollout("p_red", clean_a, [redacted_entity.clone()], false), secret_markers)
+    assert_rollout_refused(try plan_rollout("p_ang", clean_a, [angle_redacted_entity.clone()], false), secret_markers)
+
+    // Static error check for duplicate entity key (must not echo key)
+    let dup_entity = SchemaEntity {
+        key: "TABLE:0::secret_dup_key_01",
+        define: "DEFINE TABLE OVERWRITE secret_dup_key_01 SCHEMAFULL",
+        remove: "REMOVE TABLE secret_dup_key_01",
+    }
+    assert_rollout_refused(try baseline_rollout(RolloutState {}, [dup_entity.clone(), dup_entity.clone()]), secret_markers)
+
+    // 3. baseline_rollout: poisoned catalog and poisoned state (including active ID not leaked)
+    assert_rollout_refused(try baseline_rollout(RolloutState {}, access_entities), secret_markers)
+    assert_rollout_refused(try baseline_rollout(RolloutState {}, [esc_entity.clone()]), secret_markers)
+    assert_rollout_refused(try baseline_rollout(RolloutState {}, [redacted_entity.clone()]), secret_markers)
+    let active_secret_id_state = RolloutState {
+        revision: 1,
+        catalog: clean_a.clone(),
+        active: .Some(RolloutPlan {
+            id: "secret_active_id_01",
+            before: clean_a.clone(),
+            after: clean_b.clone(),
+            allow_modified: false,
+        }),
+    }
+    assert_rollout_refused(try baseline_rollout(active_secret_id_state, clean_a), secret_markers)
+
+    // Decode poisoned states via JSON to mirror persisted metadata loading (Review Focus #4)
+    let state_active_poison = std.json.decode<RolloutState>(std.json.encode(RolloutState {
+        revision: 2,
+        catalog: clean_a.clone(),
+        active: .Some(poisoned_plan.clone()),
+    }))?
+    let state_history_completed_poison = std.json.decode<RolloutState>(std.json.encode(RolloutState {
+        revision: 3,
+        catalog: clean_a.clone(),
+        history: [RolloutRecord { plan: poisoned_plan.clone(), status: .Completed }],
+    }))?
+    let state_history_rolledback_poison = std.json.decode<RolloutState>(std.json.encode(RolloutState {
+        revision: 3,
+        catalog: clean_a.clone(),
+        history: [RolloutRecord { plan: poisoned_plan.clone(), status: .RolledBack }],
+    }))?
+    let state_history_esc_poison = std.json.decode<RolloutState>(std.json.encode(RolloutState {
+        revision: 3,
+        catalog: clean_a.clone(),
+        history: [RolloutRecord { plan: poisoned_esc_plan.clone(), status: .Completed }],
+    }))?
+    let state_catalog_redacted = std.json.decode<RolloutState>(std.json.encode(RolloutState {
+        revision: 1,
+        catalog: [redacted_entity.clone()],
+    }))?
+
+    // 4. check_schema_drift: even when catalog == observed (no drift!), poisoned history/active fails
+    assert_rollout_refused(try check_schema_drift(state_history_completed_poison, clean_a), secret_markers)
+    assert_rollout_refused(try check_schema_drift(state_active_poison, clean_a), secret_markers)
+    assert_rollout_refused(try check_schema_drift(state_catalog_redacted, [redacted_entity.clone()]), secret_markers)
+    assert_rollout_refused(try check_schema_drift(RolloutState { catalog: clean_a.clone() }, access_entities), secret_markers)
+
+    // 5. sync_schema: even on no-op sync (desired == catalog), poisoned history fails
+    assert_rollout_refused(try sync_schema(state_history_completed_poison, clean_a, SyncOptions {}), secret_markers)
+    assert_rollout_refused(try sync_schema(state_history_esc_poison, clean_a, SyncOptions {}), secret_markers)
+    assert_rollout_refused(try sync_schema(RolloutState { catalog: clean_a.clone() }, access_entities, SyncOptions {}), secret_markers)
+    assert_rollout_refused(try sync_schema(RolloutState { catalog: clean_a.clone() }, [angle_redacted_entity.clone()], SyncOptions {}), secret_markers)
+
+    // 6. start_rollout: idempotent early-return paths MUST refuse poisoned active/history
+    assert_rollout_refused(try start_rollout(state_active_poison, poisoned_plan), secret_markers)
+    assert_rollout_refused(try start_rollout(state_history_completed_poison, poisoned_plan), secret_markers)
+    assert_rollout_refused(try start_rollout(state_history_esc_poison, poisoned_esc_plan), secret_markers)
+    assert_rollout_refused(try start_rollout(state_history_completed_poison, clean_plan), secret_markers)
+    assert_rollout_refused(try start_rollout(RolloutState { catalog: clean_a.clone() }, poisoned_plan), secret_markers)
+
+    // 7. complete_rollout: idempotent early-return path MUST refuse poisoned Completed history
+    assert_rollout_refused(try complete_rollout(state_history_completed_poison, poisoned_plan.id), secret_markers)
+    assert_rollout_refused(try complete_rollout(state_history_esc_poison, poisoned_esc_plan.id), secret_markers)
+    assert_rollout_refused(try complete_rollout(state_active_poison, poisoned_plan.id), secret_markers)
+
+    // 8. rollback_rollout: idempotent early-return path MUST refuse poisoned RolledBack history
+    assert_rollout_refused(try rollback_rollout(state_history_rolledback_poison, poisoned_plan.id), secret_markers)
+    assert_rollout_refused(try rollback_rollout(state_active_poison, poisoned_plan.id), secret_markers)
+
+    // 9. repair_rollout: poisoned non-selected side (before) or poisoned history/observed MUST fail
+    let state_repair_poison_before = RolloutState {
+        revision: 2,
+        catalog: clean_b.clone(),
+        active: .Some(poisoned_user_plan.clone()),
+    }
+    assert_rollout_refused(try repair_rollout(state_repair_poison_before, poisoned_user_plan.id, .Completed, clean_b), secret_markers)
+    let state_repair_poison_history = RolloutState {
+        revision: 3,
+        catalog: clean_b.clone(),
+        active: .Some(clean_plan.clone()),
+        history: [RolloutRecord { plan: poisoned_plan.clone(), status: .Completed }],
+    }
+    assert_rollout_refused(try repair_rollout(state_repair_poison_history, clean_plan.id, .Completed, clean_b), secret_markers)
+    assert_rollout_refused(try repair_rollout(RolloutState { catalog: clean_a.clone(), active: .Some(clean_plan.clone()) }, clean_plan.id, .Completed, access_entities), secret_markers)
+
+    // 10. seed_schema: idempotent early-return path (matching name + sha256) MUST refuse poisoned sql OR poisoned state
+    let poisoned_seed_sql = r#"LET $x = { DEFINE USER seed_u ON DATABASE PASSWORD 'synthetic-seed-secret-04'; };"#
+    let poisoned_seed_digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(poisoned_seed_sql)))
+    let state_with_poison_seed = std.json.decode<RolloutState>(std.json.encode(RolloutState {
+        revision: 1,
+        seeds: [SeedRecord { name: "001_seed.surql", sha256: poisoned_seed_digest }],
+    }))?
+    assert_rollout_refused(try seed_schema(state_with_poison_seed, "001_seed.surql", poisoned_seed_sql, false), secret_markers)
+    assert_rollout_refused(try seed_schema(RolloutState {}, "001_seed.surql", poisoned_seed_sql, false), secret_markers)
+    assert_rollout_refused(try seed_schema(RolloutState {}, "002_seed.surql", "CREATE toy:one CONTENT { k: '[REDACTED]' };", false), secret_markers)
+    assert_rollout_refused(try seed_schema(RolloutState {}, "003_seed.surql", "CREATE toy:one CONTENT { k: <redacted> };", false), secret_markers)
+    assert_rollout_refused(try seed_schema(RolloutState {}, "004_seed.surql", r#"CREATE toy:one CONTENT { k: 'bad\u0041' };"#, false), secret_markers)
+
+    let clean_seed_sql = "CREATE toy:one CONTENT { note: 'ok' };"
+    let clean_seed_digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(clean_seed_sql)))
+    let state_seed_poison_catalog = std.json.decode<RolloutState>(std.json.encode(RolloutState {
+        revision: 2,
+        catalog: access_entities.clone(),
+        seeds: [SeedRecord { name: "001_clean.surql", sha256: clean_seed_digest.clone() }],
+    }))?
+    let state_seed_poison_history = std.json.decode<RolloutState>(std.json.encode(RolloutState {
+        revision: 2,
+        catalog: clean_a.clone(),
+        history: [RolloutRecord { plan: poisoned_plan.clone(), status: .Completed }],
+        seeds: [SeedRecord { name: "001_clean.surql", sha256: clean_seed_digest }],
+    }))?
+    assert_rollout_refused(try seed_schema(state_seed_poison_catalog, "001_clean.surql", clean_seed_sql, false), secret_markers)
+    assert_rollout_refused(try seed_schema(state_seed_poison_history, "001_clean.surql", clean_seed_sql, false), secret_markers)
+
+    // 11. resolve_schema_modules: selected or unselected poisoned module refused; error does not leak module name
+    let clean_mod = SchemaModule { name: "clean_mod", entities: clean_a.clone() }
+    let poison_mod = SchemaModule { name: "poison_mod", entities: access_entities.clone() }
+    let esc_mod = SchemaModule { name: "esc_mod", entities: [esc_entity.clone()] }
+    assert_rollout_refused(try resolve_schema_modules([clean_mod.clone(), poison_mod.clone()], []), secret_markers)
+    assert_rollout_refused(try resolve_schema_modules([clean_mod.clone(), poison_mod.clone()], ["clean_mod"]), secret_markers)
+    assert_rollout_refused(try resolve_schema_modules([clean_mod.clone(), esc_mod], ["clean_mod"]), secret_markers)
+    let missing_dep_mod = SchemaModule { name: "secret_mod_dep_01", dependencies: ["missing_dep"], entities: clean_a.clone() }
+    assert_rollout_refused(try resolve_schema_modules([missing_dep_mod], []), secret_markers)
+
+    // 12. lint_rollout_chain: poisoned plan refused (including on duplicate ID)
+    assert_rollout_refused(try lint_rollout_chain([poisoned_plan.clone()]), secret_markers)
+    assert_rollout_refused(try lint_rollout_chain([poisoned_plan.clone(), poisoned_plan.clone()]), secret_markers)
+    assert_rollout_refused(try lint_rollout_chain([clean_plan, poisoned_esc_plan]), secret_markers)
+}

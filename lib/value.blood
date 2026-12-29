@@ -1,0 +1,1910 @@
+namespace claret
+
+const MAX_BIGDECIMAL_DIGITS: u64 = 4_096
+const MAX_VALUE_DEPTH: u64 = 64
+const MIN_PLAIN_DATE_DAYS: i32 = -96_465_292
+const MAX_PLAIN_DATE_DAYS: i32 = 95_026_236
+const MAX_PLAIN_TIME_NANOS: u64 = 86_400_000_000_000
+const MIN_STD_TS_SECONDS: i64 = -9_223_372_037
+const MIN_STD_TS_NANOS: u32 = 145_224_192
+const MAX_STD_TS_SECONDS: i64 = 9_223_372_036
+const MAX_STD_TS_NANOS: u32 = 854_775_807
+
+/// Redacted decode error category. Never carries raw values, SQL, or server text.
+@derive(Copy, Eq)
+pub enum DecodeErrorKind {
+    TypeMismatch
+    MissingField
+    UnexpectedNone
+    UnexpectedNull
+    OutOfRange
+    InvalidFormat
+    DuplicateKey
+    UnsupportedValue
+    WrongCardinality
+}
+
+/// Redacted decode error carrying only category and structural field/index path.
+@derive(Eq)
+pub struct DecodeError {
+    kind: DecodeErrorKind,
+    path: str = "",
+}
+
+pub fn DecodeError.at_field(err: DecodeError, field: str) -> DecodeError {
+    let path = if err.path.is_empty() {
+        field.clone()
+    } else if err.path.starts_with("[") {
+        "$field${err.path}"
+    } else {
+        "$field.${err.path}"
+    }
+    DecodeError { kind: err.kind, path }
+}
+
+pub fn DecodeError.at_index(err: DecodeError, index: u64) -> DecodeError {
+    let path = if err.path.is_empty() {
+        "[$index]"
+    } else if err.path.starts_with("[") {
+        "[$index]${err.path}"
+    } else {
+        "[$index].${err.path}"
+    }
+    DecodeError { kind: err.kind, path }
+}
+
+/// Internal value-conversion error. Carries no bound values, SQL, or raw server text.
+@derive(Copy, Eq)
+priv enum ValueError {
+    UnsetOneof
+    DuplicateKey
+    InvalidUuid
+    InvalidNanos
+    InvalidRecordKey
+    InvalidVariableName
+    InvalidNumberRange
+    InvalidDecimal
+    InvalidGeometry
+    NestingTooDeep
+    UnsupportedValue
+}
+
+/// Explicit binary wrapper so `ToValue`/`FromValue` never confuse `Bytes` with `Array<u8>`.
+@derive(Eq)
+pub struct ByteBuf {
+    bytes: Vec<u8>,
+}
+
+/// Explicit set wrapper so `ToValue`/`FromValue` never confuse `Value.Set` with `Value.Array`.
+@derive(Eq)
+pub struct ValueSet<T> {
+    items: Vec<T>,
+}
+
+/// IEEE 754 binary16 float stored as raw bits for exact-bit `Eq` (Blood 0.0.25 `f16` lacks `Eq`).
+@derive(Copy, Eq)
+pub struct Float16 {
+    priv bits: u16,
+}
+
+pub fn Float16.from_bits(bits: u16) -> Float16 {
+    Float16 { bits }
+}
+
+pub fn Float16.to_bits(x: Float16) -> u16 {
+    x.bits
+}
+
+pub fn Float16.from_f32_exact(x: f32) -> Float16 fails { DecodeError } {
+    if std.f32.is_nan(x) {
+        return Float16 { bits: std.f16.to_bits(x.to_f16()) }
+    }
+    let h = x.to_f16()
+    if std.f32.to_bits(h.to_f32()) != std.f32.to_bits(x) {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    Float16 { bits: std.f16.to_bits(h) }
+}
+
+pub fn Float16.to_f32(x: Float16) -> f32 {
+    std.f16.from_bits(x.bits).to_f32()
+}
+
+pub fn Float16.to_f64(x: Float16) -> f64 {
+    std.f16.from_bits(x.bits).to_f64()
+}
+
+pub fn Float16.is_finite(x: Float16) -> bool {
+    (x.bits & 0x7c00u16) != 0x7c00u16
+}
+
+pub fn Float16.is_nan(x: Float16) -> bool {
+    (x.bits & 0x7c00u16) == 0x7c00u16 && (x.bits & 0x03ffu16) != 0u16
+}
+
+/// 16-byte RFC 9562 UUID (big-endian network byte order).
+@derive(Eq)
+pub struct Uuid {
+    priv bytes: Vec<u8>,
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+pub fn Uuid.from_bytes(bytes: Vec<u8>) -> Uuid fails { DecodeError } {
+    if bytes.len() != 16 {
+        fail DecodeError { kind: .InvalidFormat }
+    }
+    Uuid { bytes: bytes.clone() }
+}
+
+pub fn Uuid.parse(s: str) -> Uuid fails { DecodeError } {
+    if s.len() != 36 {
+        fail DecodeError { kind: .InvalidFormat }
+    }
+    if s.byte(8) != '-' || s.byte(13) != '-' || s.byte(18) != '-' || s.byte(23) != '-' {
+        fail DecodeError { kind: .InvalidFormat }
+    }
+    let out: Vec<u8> = Vec.with_capacity(16)
+    let i: u64 = 0
+    while i < 36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            i += 1
+            continue
+        }
+        let .Some(hi) = hex_val(s.byte(i)) else {
+            fail DecodeError { kind: .InvalidFormat }
+        }
+        let .Some(lo) = hex_val(s.byte(i + 1)) else {
+            fail DecodeError { kind: .InvalidFormat }
+        }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    Uuid { bytes: move out }
+}
+
+pub fn Uuid.as_bytes(u: Uuid) -> [u8] from { u } {
+    u.bytes.view_of()
+}
+
+pub fn Uuid.to_str(u: Uuid) -> str {
+    format_uuid(u.bytes)
+}
+
+priv fn split_floor_nanos(ns: i64) -> (i64, u32) {
+    let q = ns / 1_000_000_000
+    let r = ns % 1_000_000_000
+    if r < 0 {
+        (q - 1, (r + 1_000_000_000).to_u32())
+    } else {
+        (q, r.to_u32())
+    }
+}
+
+priv fn join_checked_nanos(seconds: i64, nanos: u32) -> i64 fails { DecodeError } {
+    if nanos >= 1_000_000_000 {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    if seconds < MIN_STD_TS_SECONDS || seconds > MAX_STD_TS_SECONDS {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    if seconds == MIN_STD_TS_SECONDS {
+        if nanos < MIN_STD_TS_NANOS {
+            fail DecodeError { kind: .OutOfRange }
+        }
+        return std.i64.MIN + (nanos - MIN_STD_TS_NANOS).to_i64()
+    }
+    if seconds == MAX_STD_TS_SECONDS && nanos > MAX_STD_TS_NANOS {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    seconds * 1_000_000_000 + nanos.to_i64()
+}
+
+/// UTC instant spanning SurrealDB's full +/-262,000-year range (`nanos` in 0..999_999_999).
+/// Replaces M1's empty `DateTime {}` query marker (`Expr<Datetime>`).
+@derive(Copy, Eq)
+pub struct Datetime {
+    seconds: i64,
+    nanos: u32,
+}
+
+pub fn Datetime.new(seconds: i64, nanos: u32) -> Datetime fails { DecodeError } {
+    if nanos >= 1_000_000_000 {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    Datetime { seconds, nanos }
+}
+
+pub fn Datetime.from_std_timestamp(t: std.time.Timestamp) -> Datetime {
+    let (seconds, nanos) = split_floor_nanos(t.ns)
+    Datetime { seconds, nanos }
+}
+
+pub fn Datetime.to_std_timestamp(d: Datetime) -> std.time.Timestamp fails { DecodeError } {
+    std.time.Timestamp { ns: join_checked_nanos(d.seconds, d.nanos)? }
+}
+
+pub fn Datetime.parse_rfc3339(s: str) -> Datetime fails { DecodeError } {
+    let ts = std.time.parse_rfc3339(s) catch {
+        std.Malformed { .. } => fail DecodeError { kind: .InvalidFormat },
+    }
+    Datetime.from_std_timestamp(ts)
+}
+
+pub fn Datetime.to_rfc3339(d: Datetime) -> str {
+    format_datetime(d.seconds, d.nanos)
+}
+
+/// Signed duration (`nanos` always added to `seconds`, in 0..999_999_999).
+@derive(Copy, Eq)
+pub struct Duration {
+    seconds: i64,
+    nanos: u32,
+}
+
+pub fn Duration.new(seconds: i64, nanos: u32) -> Duration fails { DecodeError } {
+    if nanos >= 1_000_000_000 {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    Duration { seconds, nanos }
+}
+
+pub fn Duration.from_std(d: std.time.Duration) -> Duration {
+    let (seconds, nanos) = split_floor_nanos(d.ns)
+    Duration { seconds, nanos }
+}
+
+pub fn Duration.to_std(d: Duration) -> std.time.Duration fails { DecodeError } {
+    std.time.Duration { ns: join_checked_nanos(d.seconds, d.nanos)? }
+}
+
+/// Calendar date without timezone (`days` since 1970-01-01 in [-96465292, 95026236]).
+@derive(Copy, Eq)
+pub struct PlainDate {
+    days: i32,
+}
+
+pub fn PlainDate.new(days: i32) -> PlainDate fails { DecodeError } {
+    if days < MIN_PLAIN_DATE_DAYS || days > MAX_PLAIN_DATE_DAYS {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    PlainDate { days }
+}
+
+pub fn PlainDate.from_std_date(d: std.time.Date) -> PlainDate fails { DecodeError } {
+    let days = std.time.days_from_civil(d)
+    if days < MIN_PLAIN_DATE_DAYS.to_i64() || days > MAX_PLAIN_DATE_DAYS.to_i64() {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    PlainDate { days: days.to_i32() }
+}
+
+pub fn PlainDate.to_std_date(d: PlainDate) -> std.time.Date {
+    let clamped = std.num.clamp(d.days.to_i64(), std.time.CIVIL_MIN_DAY, std.time.CIVIL_MAX_DAY)
+    std.time.civil_from_days(clamped)
+}
+
+/// Time of day without date or timezone (`nanos` since midnight in [0, 86_400_000_000_000]).
+@derive(Copy, Eq)
+pub struct PlainTime {
+    nanos: u64,
+}
+
+pub fn PlainTime.new(nanos: u64) -> PlainTime fails { DecodeError } {
+    if nanos > MAX_PLAIN_TIME_NANOS {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    PlainTime { nanos }
+}
+
+pub fn PlainTime.from_std_time(t: std.time.TimeOfDay) -> PlainTime {
+    PlainTime {
+        nanos: t.hour.to_u64() * 3_600_000_000_000
+            + t.minute.to_u64() * 60_000_000_000
+            + t.second.to_u64() * 1_000_000_000
+            + t.nano.to_u64(),
+    }
+}
+
+pub fn PlainTime.to_std_time(t: PlainTime) -> std.time.TimeOfDay fails { DecodeError } {
+    if t.nanos >= MAX_PLAIN_TIME_NANOS {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    let total_sec = t.nanos / 1_000_000_000
+    let nano = (t.nanos % 1_000_000_000).to_u32()
+    let hour = (total_sec / 3600).to_u8()
+    let minute = ((total_sec % 3600) / 60).to_u8()
+    let second = (total_sec % 60).to_u8()
+    if hour >= 24 || minute >= 60 || second >= 60 || nano >= 1_000_000_000 {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    std.time.TimeOfDay { hour, minute, second, nano }
+}
+
+/// Wall-clock timestamp without timezone (`nanos` in 0..999_999_999).
+@derive(Copy, Eq)
+pub struct NaiveTimestamp {
+    seconds: i64,
+    nanos: u32,
+}
+
+pub fn NaiveTimestamp.new(seconds: i64, nanos: u32) -> NaiveTimestamp fails { DecodeError } {
+    if nanos >= 1_000_000_000 {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    NaiveTimestamp { seconds, nanos }
+}
+
+/// Calendar interval (signed months, days, microseconds).
+@derive(Copy, Eq)
+pub struct Interval {
+    months: i32,
+    days: i32,
+    micros: i64,
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Arbitrary-precision decimal text (strict positional syntax `-?[0-9]+(\.[0-9]+)?`, <= 4096 digits).
+@derive(Eq)
+pub struct BigDecimal {
+    priv text: str,
+}
+
+pub fn BigDecimal.parse(text: str) -> BigDecimal fails { DecodeError } {
+    let n = text.len()
+    if n == 0 {
+        fail DecodeError { kind: .InvalidFormat }
+    }
+    let i: u64 = if text.byte(0) == '-' { 1 } else { 0 }
+    let int_start = i
+    while i < n && is_ascii_digit(text.byte(i)) {
+        i += 1
+    }
+    let int_len = i - int_start
+    if int_len == 0 {
+        fail DecodeError { kind: .InvalidFormat }
+    }
+    let frac_len: u64 = 0
+    if i < n {
+        if text.byte(i) != '.' {
+            fail DecodeError { kind: .InvalidFormat }
+        }
+        i += 1
+        let frac_start = i
+        while i < n && is_ascii_digit(text.byte(i)) {
+            i += 1
+        }
+        frac_len = i - frac_start
+        if frac_len == 0 || i != n {
+            fail DecodeError { kind: .InvalidFormat }
+        }
+    }
+    if int_len + frac_len > MAX_BIGDECIMAL_DIGITS {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    BigDecimal { text: text.clone() }
+}
+
+pub fn BigDecimal.as_str(b: BigDecimal) -> str {
+    b.text.clone()
+}
+
+pub fn BigDecimal.to_decimal(b: BigDecimal) -> decimal.Decimal fails { DecodeError } {
+    decimal.Decimal.parse_exact(b.text) catch {
+        std.Malformed { .. } => fail DecodeError { kind: .InvalidFormat },
+        std.Overflow { .. } => fail DecodeError { kind: .OutOfRange },
+        decimal.Inexact { .. } => fail DecodeError { kind: .OutOfRange },
+    }
+}
+
+/// 2D point (finite f64 coordinates). Replaces M1's empty `Point {}` query marker (`Expr<Point>`).
+@derive(Copy, Eq)
+pub struct Point {
+    x: f64,
+    y: f64,
+}
+
+pub fn Point.new(x: f64, y: f64) -> Point fails { DecodeError } {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    Point { x, y }
+}
+
+@derive(Eq)
+pub struct GeoPolygon {
+    exterior: Vec<Point>,
+    interiors: Vec<Vec<Point>>,
+}
+
+@derive(Eq)
+pub enum Geometry {
+    Point(Point)
+    Line(Vec<Point>)
+    Polygon(GeoPolygon)
+    MultiPoint(Vec<Point>)
+    MultiLine(Vec<Vec<Point>>)
+    MultiPolygon(Vec<GeoPolygon>)
+    Collection(Vec<Geometry>)
+}
+
+@derive(Eq)
+pub struct FileRef {
+    bucket: str,
+    key: str,
+}
+
+@derive(Eq)
+pub struct RegexPattern {
+    pattern: str,
+}
+
+@derive(Eq)
+pub enum ValueBound {
+    Inclusive(Value)
+    Exclusive(Value)
+    Unbounded
+}
+
+@derive(Eq)
+pub struct ValueRange {
+    start: Box<ValueBound>,
+    end: Box<ValueBound>,
+}
+
+/// 1-to-1 mirror of `value.proto`'s `RecordIdKeyBound`.
+@derive(Eq)
+pub enum RecordKeyBound {
+    Inclusive(Box<RecordKey>)
+    Exclusive(Box<RecordKey>)
+    Unbounded
+}
+
+/// 1-to-1 mirror of `value.proto`'s `RecordIdKeyRange`.
+@derive(Eq)
+pub struct RecordKeyRange {
+    start: RecordKeyBound,
+    end: RecordKeyBound,
+}
+
+/// 1-to-1 mirror of `value.proto`'s `RecordIdKey` (scale-exact `Decimal` equality).
+pub enum RecordKey {
+    Int(i64)
+    Str(str)
+    Uuid(Uuid)
+    Array(Vec<Value>)
+    Object(Vec<(str, Value)>)
+    Float(f64)
+    Decimal(decimal.Decimal)
+    Range(Box<RecordKeyRange>)
+}
+
+impl std.Eq for RecordKey {
+    fn eq(a: RecordKey, b: RecordKey) -> bool {
+        match (a, b) {
+            (.Int(x), .Int(y)) => x == y,
+            (.Str(x), .Str(y)) => x == y,
+            (.Uuid(x), .Uuid(y)) => x == y,
+            (.Array(x), .Array(y)) => x == y,
+            (.Object(x), .Object(y)) => x == y,
+            (.Float(x), .Float(y)) => x == y,
+            (.Decimal(x), .Decimal(y)) => decimal.Decimal.exact_eq(x, y),
+            (.Range(x), .Range(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+/// Unified lossless record identifier (used by both `Value.RecordId` and query builders).
+/// Accepts any non-empty SurrealDB table name (including hyphens, dots, or Unicode).
+@derive(Eq)
+pub struct RecordId {
+    priv table: str,
+    priv key: RecordKey,
+}
+
+priv fn sort_unique_object_pairs(pairs: Vec<(str, Value)>) -> Vec<(str, Value)> fails { DecodeError } {
+    let sorted = pairs.clone()
+    sorted.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for i in 0..sorted.len() {
+        if i > 0 && sorted[i].0 == sorted[i - 1].0 {
+            fail DecodeError { kind: .DuplicateKey }
+        }
+    }
+    sorted
+}
+
+priv fn canonicalize_value_for_record_key(v: Value, depth: u64) -> Value fails { DecodeError } {
+    if depth > MAX_VALUE_DEPTH {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    match v {
+        .F16(h) if !h.is_finite() => fail DecodeError { kind: .OutOfRange },
+        .F32(x) if !std.f32.is_finite(x) => fail DecodeError { kind: .OutOfRange },
+        .Float(x) if !std.f64.is_finite(x) => fail DecodeError { kind: .OutOfRange },
+        .Uuid(bs) => {
+            if bs.len() != 16 { fail DecodeError { kind: .InvalidFormat } }
+            .Uuid(bs.clone())
+        },
+        .Datetime { seconds, nanos } => {
+            if nanos >= 1_000_000_000 { fail DecodeError { kind: .OutOfRange } }
+            .Datetime { seconds, nanos }
+        },
+        .Duration { seconds, nanos } => {
+            if nanos >= 1_000_000_000 { fail DecodeError { kind: .OutOfRange } }
+            .Duration { seconds, nanos }
+        },
+        .PlainDate { days } => {
+            if days < MIN_PLAIN_DATE_DAYS || days > MAX_PLAIN_DATE_DAYS { fail DecodeError { kind: .OutOfRange } }
+            .PlainDate { days }
+        },
+        .PlainTime { nanos } => {
+            if nanos > MAX_PLAIN_TIME_NANOS { fail DecodeError { kind: .OutOfRange } }
+            .PlainTime { nanos }
+        },
+        .NaiveTimestamp { seconds, nanos } => {
+            if nanos >= 1_000_000_000 { fail DecodeError { kind: .OutOfRange } }
+            .NaiveTimestamp { seconds, nanos }
+        },
+        .Geometry(g) => {
+            if geometry_has_non_finite(g) { fail DecodeError { kind: .OutOfRange } }
+            .Geometry(g.clone())
+        },
+        .Range(r) => {
+            let start: ValueBound = match r.start.view() {
+                .Inclusive(iv) => .Inclusive(canonicalize_value_for_record_key(iv, depth + 1)?),
+                .Exclusive(ev) => .Exclusive(canonicalize_value_for_record_key(ev, depth + 1)?),
+                .Unbounded => .Unbounded,
+            }
+            let end: ValueBound = match r.end.view() {
+                .Inclusive(iv) => .Inclusive(canonicalize_value_for_record_key(iv, depth + 1)?),
+                .Exclusive(ev) => .Exclusive(canonicalize_value_for_record_key(ev, depth + 1)?),
+                .Unbounded => .Unbounded,
+            }
+            .Range(ValueRange { start: Box.new(move start), end: Box.new(move end) })
+        },
+        .RecordId(rid) => {
+            if rid.table.is_empty() { fail DecodeError { kind: .InvalidFormat } }
+            let k = canonicalize_record_key(rid.key, depth + 1)?
+            .RecordId(RecordId { table: rid.table.clone(), key: move k })
+        },
+        .Array(xs) => {
+            let out: Vec<Value> = []
+            for item in xs { out.push(canonicalize_value_for_record_key(item, depth + 1)?) }
+            .Array(move out)
+        },
+        .Set(xs) => {
+            let out: Vec<Value> = []
+            for item in xs { out.push(canonicalize_value_for_record_key(item, depth + 1)?) }
+            .Set(move out)
+        },
+        .Object(pairs) => {
+            let sorted = sort_unique_object_pairs(pairs)?
+            let out: Vec<(str, Value)> = []
+            for pair in sorted {
+                let cv = canonicalize_value_for_record_key(pair.1, depth + 1)?
+                out.push((pair.0.clone(), move cv))
+            }
+            .Object(move out)
+        },
+        .Unsupported { .. } => fail DecodeError { kind: .UnsupportedValue },
+        other => other.clone(),
+    }
+}
+
+priv fn canonicalize_record_key(key: RecordKey, depth: u64) -> RecordKey fails { DecodeError } {
+    if depth > MAX_VALUE_DEPTH {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    match key {
+        .Int(n) => .Int(n),
+        .Str(s) => .Str(s.clone()),
+        .Uuid(u) => {
+            if u.bytes.len() != 16 { fail DecodeError { kind: .InvalidFormat } }
+            .Uuid(u.clone())
+        },
+        .Float(x) => {
+            if !std.f64.is_finite(x) { fail DecodeError { kind: .OutOfRange } }
+            .Float(x)
+        },
+        .Decimal(d) => .Decimal(d),
+        .Array(xs) => {
+            let out: Vec<Value> = []
+            for item in xs {
+                out.push(canonicalize_value_for_record_key(item, depth + 1)?)
+            }
+            .Array(move out)
+        },
+        .Object(pairs) => {
+            let sorted = sort_unique_object_pairs(pairs)?
+            let out: Vec<(str, Value)> = []
+            for pair in sorted {
+                let cv = canonicalize_value_for_record_key(pair.1, depth + 1)?
+                out.push((pair.0.clone(), move cv))
+            }
+            .Object(move out)
+        },
+        .Range(r) => {
+            let start: RecordKeyBound = match r.view().start {
+                .Inclusive(rk) => .Inclusive(Box.new(canonicalize_record_key(rk.view(), depth + 1)?)),
+                .Exclusive(rk) => .Exclusive(Box.new(canonicalize_record_key(rk.view(), depth + 1)?)),
+                .Unbounded => .Unbounded,
+            }
+            let end: RecordKeyBound = match r.view().end {
+                .Inclusive(rk) => .Inclusive(Box.new(canonicalize_record_key(rk.view(), depth + 1)?)),
+                .Exclusive(rk) => .Exclusive(Box.new(canonicalize_record_key(rk.view(), depth + 1)?)),
+                .Unbounded => .Unbounded,
+            }
+            .Range(Box.new(RecordKeyRange { start: move start, end: move end }))
+        },
+    }
+}
+
+pub fn RecordId.new(table: str, key: RecordKey) -> RecordId fails { DecodeError } {
+    if table.is_empty() {
+        fail DecodeError { kind: .InvalidFormat }
+    }
+    let clean_key = canonicalize_record_key(key, 0)?
+    RecordId { table: table.clone(), key: move clean_key }
+}
+
+pub fn RecordId.table(id: RecordId) -> str {
+    id.table.clone()
+}
+
+pub fn RecordId.key(id: RecordId) -> RecordKey {
+    id.key.clone()
+}
+
+/// Lossless, transport-agnostic SurrealDB 4.1.5 value representation covering all 35 wire arms.
+pub enum Value {
+    None
+    Null
+    Bool(bool)
+    I8(i8)
+    U8(u8)
+    I16(i16)
+    U16(u16)
+    I32(i32)
+    U32(u32)
+    Int(i64)
+    Uint(u64)
+    F16(Float16)
+    F32(f32)
+    Float(f64)
+    Decimal(decimal.Decimal)
+    BigDecimal(BigDecimal)
+    Str(str)
+    Bytes(Vec<u8>)
+    Uuid(Vec<u8>)
+    Datetime { seconds: i64, nanos: u32 }
+    Duration { seconds: i64, nanos: u32 }
+    PlainDate { days: i32 }
+    PlainTime { nanos: u64 }
+    NaiveTimestamp { seconds: i64, nanos: u32 }
+    Interval { months: i32, days: i32, micros: i64 }
+    Geometry(Geometry)
+    Table(str)
+    RecordId(RecordId)
+    File(FileRef)
+    Range(ValueRange)
+    Regex(str)
+    Array(Vec<Value>)
+    Set(Vec<Value>)
+    Object(Vec<(str, Value)>)
+    Unsupported { kind_tag: str }
+}
+
+impl std.Eq for Value {
+    fn eq(a: Value, b: Value) -> bool {
+        match (a, b) {
+            (.None, .None) | (.Null, .Null) => true,
+            (.Bool(x), .Bool(y)) => x == y,
+            (.I8(x), .I8(y)) => x == y,
+            (.U8(x), .U8(y)) => x == y,
+            (.I16(x), .I16(y)) => x == y,
+            (.U16(x), .U16(y)) => x == y,
+            (.I32(x), .I32(y)) => x == y,
+            (.U32(x), .U32(y)) => x == y,
+            (.Int(x), .Int(y)) => x == y,
+            (.Uint(x), .Uint(y)) => x == y,
+            (.F16(x), .F16(y)) => x == y,
+            (.F32(x), .F32(y)) => x == y,
+            (.Float(x), .Float(y)) => x == y,
+            (.Decimal(x), .Decimal(y)) => decimal.Decimal.exact_eq(x, y),
+            (.BigDecimal(x), .BigDecimal(y)) => x == y,
+            (.Str(x), .Str(y)) => x == y,
+            (.Bytes(x), .Bytes(y)) => x == y,
+            (.Uuid(x), .Uuid(y)) => x == y,
+            (.Datetime { seconds: s1, nanos: n1 }, .Datetime { seconds: s2, nanos: n2 }) => s1 == s2 && n1 == n2,
+            (.Duration { seconds: s1, nanos: n1 }, .Duration { seconds: s2, nanos: n2 }) => s1 == s2 && n1 == n2,
+            (.PlainDate { days: d1 }, .PlainDate { days: d2 }) => d1 == d2,
+            (.PlainTime { nanos: n1 }, .PlainTime { nanos: n2 }) => n1 == n2,
+            (.NaiveTimestamp { seconds: s1, nanos: n1 }, .NaiveTimestamp { seconds: s2, nanos: n2 }) => s1 == s2 && n1 == n2,
+            (.Interval { months: m1, days: d1, micros: u1 }, .Interval { months: m2, days: d2, micros: u2 }) => m1 == m2 && d1 == d2 && u1 == u2,
+            (.Geometry(x), .Geometry(y)) => x == y,
+            (.Table(x), .Table(y)) => x == y,
+            (.RecordId(x), .RecordId(y)) => x == y,
+            (.File(x), .File(y)) => x == y,
+            (.Range(x), .Range(y)) => x == y,
+            (.Regex(x), .Regex(y)) => x == y,
+            (.Array(x), .Array(y)) => x == y,
+            (.Set(x), .Set(y)) => x == y,
+            (.Object(x), .Object(y)) => x == y,
+            (.Unsupported { kind_tag: x }, .Unsupported { kind_tag: y }) => x == y,
+            _ => false,
+        }
+    }
+}
+
+priv fn push_zero_padded(mut out: str, x: u64, width: u64) {
+    let digits = ""
+    std.text.push_u64(mut digits, x)
+    let pad = if digits.len() < width { width - digits.len() } else { 0 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(digits)
+}
+
+priv fn push_frac_nanos(mut out: str, nanos: u64) {
+    if nanos == 0 { return }
+    let frac = ""
+    push_zero_padded(mut frac, nanos, 9)
+    let end = frac.len()
+    while end > 0 && frac.byte(end - 1) == '0' {
+        end -= 1
+    }
+    out.push(".")
+    out.push(frac[0..end])
+}
+
+priv fn format_uuid(bs: Vec<u8>) -> str {
+    if bs.len() != 16 {
+        return std.enc.hex_str(bs.view_of())
+    }
+    let hex = std.enc.hex_str(bs.view_of())
+    let out = ""
+    out.push(hex[0..8])
+    out.push("-")
+    out.push(hex[8..12])
+    out.push("-")
+    out.push(hex[12..16])
+    out.push("-")
+    out.push(hex[16..20])
+    out.push("-")
+    out.push(hex[20..32])
+    out
+}
+
+priv fn format_datetime_inner(seconds: i64, nanos: u32, with_z: bool) -> str {
+    if nanos >= 1_000_000_000 {
+        return "${seconds}s+${nanos}ns"
+    }
+    let q = seconds / 86400
+    let r = seconds % 86400
+    let days = if r < 0 { q - 1 } else { q }
+    let secs_in_day = (if r < 0 { r + 86400 } else { r }).to_u64()
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        return "${seconds}.${nanos}s"
+    }
+    let d = std.time.civil_from_days(days)
+    let out = std.time.format_date(d)
+    out.push("T")
+    push_zero_padded(mut out, secs_in_day / 3600, 2)
+    out.push(":")
+    push_zero_padded(mut out, (secs_in_day % 3600) / 60, 2)
+    out.push(":")
+    push_zero_padded(mut out, secs_in_day % 60, 2)
+    push_frac_nanos(mut out, nanos.to_u64())
+    if with_z {
+        out.push("Z")
+    }
+    out
+}
+
+priv fn format_datetime(seconds: i64, nanos: u32) -> str {
+    format_datetime_inner(seconds, nanos, true)
+}
+
+priv fn format_plain_date(days: i32) -> str {
+    if days < MIN_PLAIN_DATE_DAYS || days > MAX_PLAIN_DATE_DAYS {
+        return "${days}d"
+    }
+    let clamped = std.num.clamp(days.to_i64(), std.time.CIVIL_MIN_DAY, std.time.CIVIL_MAX_DAY)
+    std.time.format_date(std.time.civil_from_days(clamped))
+}
+
+priv fn format_plain_time(nanos: u64) -> str {
+    if nanos > MAX_PLAIN_TIME_NANOS {
+        return "${nanos}ns"
+    }
+    if nanos == MAX_PLAIN_TIME_NANOS {
+        return "24:00:00"
+    }
+    let total_sec = nanos / 1_000_000_000
+    let rem_ns = nanos % 1_000_000_000
+    let out = ""
+    push_zero_padded(mut out, total_sec / 3600, 2)
+    out.push(":")
+    push_zero_padded(mut out, (total_sec % 3600) / 60, 2)
+    out.push(":")
+    push_zero_padded(mut out, total_sec % 60, 2)
+    push_frac_nanos(mut out, rem_ns)
+    out
+}
+
+priv fn format_duration(seconds: i64, nanos: u32) -> str {
+    if nanos >= 1_000_000_000 {
+        return "${seconds}s+${nanos}ns"
+    }
+    if seconds >= 0 {
+        if seconds == 0 && nanos > 0 {
+            return "${nanos}ns"
+        }
+        if nanos == 0 {
+            return "${seconds}s"
+        }
+        return "${seconds}s${nanos}ns"
+    }
+    if nanos == 0 {
+        let abs_s = (-(seconds + 1)).to_u64() + 1
+        return "-${abs_s}s"
+    }
+    let whole = (-(seconds + 1)).to_u64()
+    let rem_ns = 1_000_000_000u64 - nanos.to_u64()
+    if whole == 0 {
+        return "-${rem_ns}ns"
+    }
+    "-${whole}s${rem_ns}ns"
+}
+
+priv fn expand_json_number_to_bigdecimal(raw: str) -> Option<str> {
+    let n = raw.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    let neg = if raw.byte(0) == '-' {
+        i = 1
+        true
+    } else {
+        false
+    }
+    let int_start = i
+    while i < n && is_ascii_digit(raw.byte(i)) {
+        i += 1
+    }
+    let int_end = i
+    if int_end == int_start { return .None }
+    let frac_start = i
+    let frac_end = i
+    if i < n && raw.byte(i) == '.' {
+        i += 1
+        frac_start = i
+        while i < n && is_ascii_digit(raw.byte(i)) {
+            i += 1
+        }
+        frac_end = i
+        if frac_end == frac_start { return .None }
+    }
+    if i == n {
+        if (int_end - int_start) + (frac_end - frac_start) > MAX_BIGDECIMAL_DIGITS {
+            return .None
+        }
+        return .Some(raw.clone())
+    }
+    let exp_ch = raw.byte(i)
+    if exp_ch != 'e' && exp_ch != 'E' { return .None }
+    i += 1
+    if i >= n { return .None }
+    let exp_neg = false
+    if raw.byte(i) == '-' {
+        exp_neg = true
+        i += 1
+    } else if raw.byte(i) == '+' {
+        i += 1
+    }
+    if i >= n || !is_ascii_digit(raw.byte(i)) { return .None }
+    let exp_abs: u64 = 0
+    let exp_huge = false
+    while i < n {
+        let c = raw.byte(i)
+        if !is_ascii_digit(c) { return .None }
+        if !exp_huge {
+            if exp_abs > 100_000_000 {
+                exp_huge = true
+            } else {
+                exp_abs = exp_abs * 10 + (c - '0').to_u64()
+            }
+        }
+        i += 1
+    }
+    let digits = ""
+    digits.push(raw[int_start..int_end])
+    if frac_end > frac_start {
+        digits.push(raw[frac_start..frac_end])
+    }
+    let lz: u64 = 0
+    while lz < digits.len() && digits.byte(lz) == '0' {
+        lz += 1
+    }
+    if lz == digits.len() {
+        return .Some("0")
+    }
+    if exp_huge || exp_abs > digits.len() + MAX_BIGDECIMAL_DIGITS + 2 {
+        return .None
+    }
+    let int_len = int_end - int_start
+    let sig_len = digits.len() - lz
+    let exp_i64 = if exp_neg { -(exp_abs.to_i64()) } else { exp_abs.to_i64() }
+    let dp = int_len.to_i64() - lz.to_i64() + exp_i64
+    let out = ""
+    if neg { out.push("-") }
+    if dp >= sig_len.to_i64() {
+        let total_digits = dp.to_u64()
+        if total_digits > MAX_BIGDECIMAL_DIGITS { return .None }
+        out.push(digits[lz..digits.len()])
+        for _ in 0..(total_digits - sig_len) {
+            out.push("0")
+        }
+    } else if dp > 0 {
+        if sig_len > MAX_BIGDECIMAL_DIGITS { return .None }
+        let split = lz + dp.to_u64()
+        out.push(digits[lz..split])
+        out.push(".")
+        out.push(digits[split..digits.len()])
+    } else {
+        let lead_zeros = (-dp).to_u64()
+        if 1 + lead_zeros + sig_len > MAX_BIGDECIMAL_DIGITS { return .None }
+        out.push("0.")
+        for _ in 0..lead_zeros {
+            out.push("0")
+        }
+        out.push(digits[lz..digits.len()])
+    }
+    .Some(move out)
+}
+
+pub fn Value.from_json(json: std.json.Value) -> Value {
+    match json {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            if json.as_i64() is .Some(n) {
+                .Int(n)
+            } else if json.as_u64() is .Some(u) {
+                .Uint(u)
+            } else if json.as_f64() is .Some(f) {
+                .Float(f)
+            } else if expand_json_number_to_bigdecimal(value.text) is .Some(expanded) {
+                let bd = BigDecimal.parse(expanded) catch {
+                    DecodeError { .. } => return .Unsupported { kind_tag: "json_number_overflow" },
+                }
+                .BigDecimal(move bd)
+            } else {
+                .Unsupported { kind_tag: "json_number_overflow" }
+            }
+        },
+        .Str { value } => .Str(value.clone()),
+        .List { items } => {
+            let out: Vec<Value> = []
+            let n = std.buf.len(items)
+            for i in 0..n {
+                out.push(Value.from_json(std.buf.get(items, i)))
+            }
+            .Array(move out)
+        },
+        .Object { keys, values } => {
+            let dedup: std.BTreeMap<str, Value> = std.BTreeMap.new()
+            let kl = std.buf.len(keys)
+            let vl = std.buf.len(values)
+            let n = if kl < vl { kl } else { vl }
+            for i in 0..n {
+                let k = std.buf.get(keys, i)
+                let v = Value.from_json(std.buf.get(values, i))
+                dedup.insert(k.clone(), move v)
+            }
+            let pairs: Vec<(str, Value)> = Vec.with_capacity(dedup.len())
+            while dedup.pop_first() is .Some(pair) {
+                pairs.push(move pair)
+            }
+            .Object(move pairs)
+        },
+    }
+}
+
+pub fn Value.from_json_str(raw: str) -> Value fails { std.json.Bad } {
+    Value.from_json(std.json.Value.parse(raw)?)
+}
+
+priv fn point_to_json(p: Point) -> std.json.Value {
+    let coords = std.buf.new<std.json.Value>()
+    coords.push(std.json.Value.from_f64(p.x))
+    coords.push(std.json.Value.from_f64(p.y))
+    std.json.Value.List { items: coords }
+}
+
+priv fn points_to_json(pts: Vec<Point>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for p in pts {
+        items.push(point_to_json(p))
+    }
+    std.json.Value.List { items }
+}
+
+priv fn polygon_coords_to_json(poly: GeoPolygon) -> std.json.Value {
+    let rings = std.buf.new<std.json.Value>()
+    rings.push(points_to_json(poly.exterior))
+    for hole in poly.interiors {
+        rings.push(points_to_json(hole))
+    }
+    std.json.Value.List { items: rings }
+}
+
+priv fn geometry_to_json(g: Geometry) -> std.json.Value {
+    let b = std.json.object()
+    match g {
+        .Point(p) => {
+            b.push("type", std.json.Value.Str { value: "Point" })
+            b.push("coordinates", point_to_json(p))
+        },
+        .Line(pts) => {
+            b.push("type", std.json.Value.Str { value: "LineString" })
+            b.push("coordinates", points_to_json(pts))
+        },
+        .Polygon(poly) => {
+            b.push("type", std.json.Value.Str { value: "Polygon" })
+            b.push("coordinates", polygon_coords_to_json(poly))
+        },
+        .MultiPoint(pts) => {
+            b.push("type", std.json.Value.Str { value: "MultiPoint" })
+            b.push("coordinates", points_to_json(pts))
+        },
+        .MultiLine(lines) => {
+            let items = std.buf.new<std.json.Value>()
+            for line in lines {
+                items.push(points_to_json(line))
+            }
+            b.push("type", std.json.Value.Str { value: "MultiLineString" })
+            b.push("coordinates", std.json.Value.List { items })
+        },
+        .MultiPolygon(polys) => {
+            let items = std.buf.new<std.json.Value>()
+            for poly in polys {
+                items.push(polygon_coords_to_json(poly))
+            }
+            b.push("type", std.json.Value.Str { value: "MultiPolygon" })
+            b.push("coordinates", std.json.Value.List { items })
+        },
+        .Collection(gs) => {
+            let items = std.buf.new<std.json.Value>()
+            for item in gs {
+                items.push(geometry_to_json(item))
+            }
+            b.push("type", std.json.Value.Str { value: "GeometryCollection" })
+            b.push("geometries", std.json.Value.List { items })
+        },
+    }
+    b.finish()
+}
+
+priv fn value_bound_to_json(bound: ValueBound) -> std.json.Value {
+    let b = std.json.object()
+    match bound {
+        .Inclusive(v) => {
+            b.push("kind", std.json.Value.Str { value: "inclusive" })
+            b.push("value", Value.to_json(v))
+        },
+        .Exclusive(v) => {
+            b.push("kind", std.json.Value.Str { value: "exclusive" })
+            b.push("value", Value.to_json(v))
+        },
+        .Unbounded => {
+            b.push("kind", std.json.Value.Str { value: "unbounded" })
+        },
+    }
+    b.finish()
+}
+
+priv fn record_key_bound_to_json(bound: RecordKeyBound) -> std.json.Value {
+    let b = std.json.object()
+    match bound {
+        .Inclusive(rk) => {
+            b.push("kind", std.json.Value.Str { value: "inclusive" })
+            b.push("value", std.json.Value.Str { value: format_record_key(rk.view()) })
+        },
+        .Exclusive(rk) => {
+            b.push("kind", std.json.Value.Str { value: "exclusive" })
+            b.push("value", std.json.Value.Str { value: format_record_key(rk.view()) })
+        },
+        .Unbounded => {
+            b.push("kind", std.json.Value.Str { value: "unbounded" })
+        },
+    }
+    b.finish()
+}
+
+priv fn format_record_key(key: RecordKey) -> str {
+    match key {
+        .Int(n) => {
+            let t = ""
+            std.text.push_i64(mut t, n)
+            t
+        },
+        .Str(s) => s.clone(),
+        .Uuid(u) => u.to_str(),
+        .Decimal(d) => d.to_str(),
+        .Float(x) => std.json.Value.from_f64(x).encode(),
+        .Array(xs) => Value.to_json(.Array(xs.clone())).encode(),
+        .Object(pairs) => Value.to_json(.Object(pairs.clone())).encode(),
+        .Range(r) => {
+            let b = std.json.object()
+            b.push("start", record_key_bound_to_json(r.view().start))
+            b.push("end", record_key_bound_to_json(r.view().end))
+            b.finish().encode()
+        },
+    }
+}
+
+pub fn Value.to_json(v: Value) -> std.json.Value {
+    match v {
+        .None | .Null | .Unsupported { .. } => std.json.Value.Null,
+        .Bool(b) => std.json.Value.Bool { value: b },
+        .I8(n) => std.json.Value.from_i64(n.to_i64()),
+        .U8(n) => std.json.Value.from_u64(n.to_u64()),
+        .I16(n) => std.json.Value.from_i64(n.to_i64()),
+        .U16(n) => std.json.Value.from_u64(n.to_u64()),
+        .I32(n) => std.json.Value.from_i64(n.to_i64()),
+        .U32(n) => std.json.Value.from_u64(n.to_u64()),
+        .Int(n) => std.json.Value.from_i64(n),
+        .Uint(u) => std.json.Value.from_u64(u),
+        .F16(h) => std.json.Value.from_f64(h.to_f64()),
+        .F32(x) => std.json.Value.from_f64(x.to_f64()),
+        .Float(f) => std.json.Value.from_f64(f),
+        .Decimal(d) => std.json.Value.Str { value: d.to_str() },
+        .BigDecimal(b) => std.json.Value.Str { value: b.as_str() },
+        .Str(s) | .Table(s) => std.json.Value.Str { value: s.clone() },
+        .Bytes(bs) => {
+            let items = std.buf.new<std.json.Value>()
+            for b in bs {
+                items.push(std.json.Value.from_u64(b.to_u64()))
+            }
+            std.json.Value.List { items }
+        },
+        .Uuid(bs) => std.json.Value.Str { value: format_uuid(bs) },
+        .Datetime { seconds, nanos } => std.json.Value.Str { value: format_datetime(seconds, nanos) },
+        .Duration { seconds, nanos } => std.json.Value.Str { value: format_duration(seconds, nanos) },
+        .PlainDate { days } => std.json.Value.Str { value: format_plain_date(days) },
+        .PlainTime { nanos } => std.json.Value.Str { value: format_plain_time(nanos) },
+        .NaiveTimestamp { seconds, nanos } => std.json.Value.Str { value: format_datetime_inner(seconds, nanos, false) },
+        .Interval { months, days, micros } => {
+            let b = std.json.object()
+            b.push("months", std.json.Value.from_i64(months.to_i64()))
+            b.push("days", std.json.Value.from_i64(days.to_i64()))
+            b.push("micros", std.json.Value.from_i64(micros))
+            b.finish()
+        },
+        .Geometry(g) => geometry_to_json(g),
+        .File(f) => {
+            let b = std.json.object()
+            b.push("bucket", std.json.Value.Str { value: f.bucket.clone() })
+            b.push("key", std.json.Value.Str { value: f.key.clone() })
+            b.finish()
+        },
+        .Range(r) => {
+            let b = std.json.object()
+            b.push("start", value_bound_to_json(r.start.view()))
+            b.push("end", value_bound_to_json(r.end.view()))
+            b.finish()
+        },
+        .Regex(p) => {
+            let b = std.json.object()
+            b.push("regex", std.json.Value.Str { value: p.clone() })
+            b.finish()
+        },
+        .RecordId(rid) => {
+            let key_str = format_record_key(rid.key)
+            std.json.Value.Str { value: "${rid.table}:$key_str" }
+        },
+        .Array(xs) | .Set(xs) => {
+            let items = std.buf.new<std.json.Value>()
+            for item in xs {
+                items.push(Value.to_json(item))
+            }
+            std.json.Value.List { items }
+        },
+        .Object(pairs) => {
+            let dedup: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for i in 0..pairs.len() {
+                dedup.insert(pairs[i].0.clone(), i)
+            }
+            let builder = std.json.object()
+            while dedup.pop_first() is .Some((k, idx)) {
+                builder.push(k, Value.to_json(pairs[idx].1))
+            }
+            builder.finish()
+        },
+    }
+}
+
+priv fn point_is_finite(p: Point) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+}
+
+priv fn line_has_non_finite(pts: Vec<Point>) -> bool {
+    for p in pts {
+        if !point_is_finite(p) { return true }
+    }
+    false
+}
+
+priv fn polygon_has_non_finite(poly: GeoPolygon) -> bool {
+    if line_has_non_finite(poly.exterior) { return true }
+    for hole in poly.interiors {
+        if line_has_non_finite(hole) { return true }
+    }
+    false
+}
+
+priv fn geometry_has_non_finite(g: Geometry) -> bool {
+    match g {
+        .Point(p) => !point_is_finite(p),
+        .Line(pts) | .MultiPoint(pts) => line_has_non_finite(pts),
+        .Polygon(poly) => polygon_has_non_finite(poly),
+        .MultiLine(lines) => {
+            for line in lines {
+                if line_has_non_finite(line) { return true }
+            }
+            false
+        },
+        .MultiPolygon(polys) => {
+            for poly in polys {
+                if polygon_has_non_finite(poly) { return true }
+            }
+            false
+        },
+        .Collection(gs) => {
+            for item in gs {
+                if geometry_has_non_finite(item) { return true }
+            }
+            false
+        },
+    }
+}
+
+priv fn record_key_contains_unsupported(key: RecordKey) -> bool {
+    match key {
+        .Array(xs) => {
+            for item in xs {
+                if Value.contains_unsupported(item) { return true }
+            }
+            false
+        },
+        .Object(pairs) => {
+            for pair in pairs {
+                if Value.contains_unsupported(pair.1) { return true }
+            }
+            false
+        },
+        .Range(r) => {
+            let s = match r.view().start {
+                .Inclusive(rk) | .Exclusive(rk) => record_key_contains_unsupported(rk.view()),
+                .Unbounded => false,
+            }
+            let e = match r.view().end {
+                .Inclusive(rk) | .Exclusive(rk) => record_key_contains_unsupported(rk.view()),
+                .Unbounded => false,
+            }
+            s || e
+        },
+        _ => false,
+    }
+}
+
+pub fn Value.contains_unsupported(v: Value) -> bool {
+    match v {
+        .Unsupported { .. } => true,
+        .RecordId(rid) => record_key_contains_unsupported(rid.key),
+        .Range(r) => {
+            let s = match r.start.view() {
+                .Inclusive(iv) | .Exclusive(iv) => Value.contains_unsupported(iv),
+                .Unbounded => false,
+            }
+            let e = match r.end.view() {
+                .Inclusive(ev) | .Exclusive(ev) => Value.contains_unsupported(ev),
+                .Unbounded => false,
+            }
+            s || e
+        },
+        .Array(xs) | .Set(xs) => {
+            for item in xs {
+                if Value.contains_unsupported(item) { return true }
+            }
+            false
+        },
+        .Object(pairs) => {
+            for pair in pairs {
+                if Value.contains_unsupported(pair.1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn record_key_contains_non_finite_float(key: RecordKey) -> bool {
+    match key {
+        .Float(f) => !std.f64.is_finite(f),
+        .Array(xs) => {
+            for item in xs {
+                if Value.contains_non_finite_float(item) { return true }
+            }
+            false
+        },
+        .Object(pairs) => {
+            for pair in pairs {
+                if Value.contains_non_finite_float(pair.1) { return true }
+            }
+            false
+        },
+        .Range(r) => {
+            let s = match r.view().start {
+                .Inclusive(rk) | .Exclusive(rk) => record_key_contains_non_finite_float(rk.view()),
+                .Unbounded => false,
+            }
+            let e = match r.view().end {
+                .Inclusive(rk) | .Exclusive(rk) => record_key_contains_non_finite_float(rk.view()),
+                .Unbounded => false,
+            }
+            s || e
+        },
+        _ => false,
+    }
+}
+
+pub fn Value.contains_non_finite_float(v: Value) -> bool {
+    match v {
+        .F16(h) => !h.is_finite(),
+        .F32(x) => !std.f32.is_finite(x),
+        .Float(f) => !std.f64.is_finite(f),
+        .Geometry(g) => geometry_has_non_finite(g),
+        .Range(r) => {
+            let s = match r.start.view() {
+                .Inclusive(iv) | .Exclusive(iv) => Value.contains_non_finite_float(iv),
+                .Unbounded => false,
+            }
+            let e = match r.end.view() {
+                .Inclusive(ev) | .Exclusive(ev) => Value.contains_non_finite_float(ev),
+                .Unbounded => false,
+            }
+            s || e
+        },
+        .RecordId(rid) => record_key_contains_non_finite_float(rid.key),
+        .Array(xs) | .Set(xs) => {
+            for item in xs {
+                if Value.contains_non_finite_float(item) { return true }
+            }
+            false
+        },
+        .Object(pairs) => {
+            for pair in pairs {
+                if Value.contains_non_finite_float(pair.1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn record_key_contains_non_json_native(key: RecordKey) -> bool {
+    match key {
+        .Array(xs) => {
+            for item in xs {
+                if value_contains_non_json_native(item) { return true }
+            }
+            false
+        },
+        .Object(pairs) => {
+            for pair in pairs {
+                if value_contains_non_json_native(pair.1) { return true }
+            }
+            false
+        },
+        .Range(_) => true,
+        _ => false,
+    }
+}
+
+priv fn value_contains_non_json_native(v: Value) -> bool {
+    match v {
+        .Geometry(_) | .Range(_) | .File(_) | .Regex(_)
+        | .PlainDate { .. } | .PlainTime { .. } | .NaiveTimestamp { .. } | .Interval { .. } => true,
+        .RecordId(rid) => record_key_contains_non_json_native(rid.key),
+        .Array(xs) | .Set(xs) => {
+            for item in xs {
+                if value_contains_non_json_native(item) { return true }
+            }
+            false
+        },
+        .Object(pairs) => {
+            for pair in pairs {
+                if value_contains_non_json_native(pair.1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn Value.decode<T: std.Json>(v: Value) -> T fails { std.json.Bad } {
+    if Value.contains_unsupported(v) || Value.contains_non_finite_float(v) || value_contains_non_json_native(v) {
+        fail std.json.Bad {
+            at: 0,
+            expected: "supported JSON-decodable SurrealDB value",
+            found: .Other,
+        }
+    }
+    std.json.decode<T>(Value.to_json(v).encode())?
+}
+
+priv fn object_to_proto_depth(pairs: Vec<(str, Value)>, depth: u64) -> surrealdb.protocol.v1.Object fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let sorted = pairs.clone()
+    sorted.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let items: Vec<surrealdb.protocol.v1.KeyValue> = []
+    for i in 0..sorted.len() {
+        if i > 0 && sorted[i].0 == sorted[i - 1].0 {
+            fail .DuplicateKey
+        }
+        let pv = value_to_proto_depth(sorted[i].1, depth + 1)?
+        items.push(surrealdb.protocol.v1.KeyValue {
+            key: sorted[i].0.clone(),
+            value: .Some(move pv),
+        })
+    }
+    surrealdb.protocol.v1.Object { items: move items }
+}
+
+priv fn object_from_proto_depth(obj: surrealdb.protocol.v1.Object, depth: u64) -> Vec<(str, Value)> fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let pairs: Vec<(str, Value)> = []
+    for kv in obj.items {
+        if kv.value is .Some(pv) {
+            let val = value_from_proto_depth(pv, depth + 1)?
+            pairs.push((kv.key.clone(), move val))
+        } else {
+            fail .UnsetOneof
+        }
+    }
+    pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for i in 0..pairs.len() {
+        if i > 0 && pairs[i].0 == pairs[i - 1].0 {
+            fail .DuplicateKey
+        }
+    }
+    pairs
+}
+
+priv fn array_to_proto_depth(xs: Vec<Value>, depth: u64) -> surrealdb.protocol.v1.Array fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let values: Vec<surrealdb.protocol.v1.Value> = []
+    for item in xs {
+        values.push(value_to_proto_depth(item, depth + 1)?)
+    }
+    surrealdb.protocol.v1.Array { values: move values }
+}
+
+priv fn array_from_proto_depth(arr: surrealdb.protocol.v1.Array, depth: u64) -> Vec<Value> fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let values: Vec<Value> = []
+    for item in arr.values {
+        values.push(value_from_proto_depth(item, depth + 1)?)
+    }
+    values
+}
+
+priv fn point_to_proto(p: Point) -> surrealdb.protocol.v1.Point fails { ValueError } {
+    if !point_is_finite(p) { fail .InvalidGeometry }
+    surrealdb.protocol.v1.Point { x: p.x, y: p.y }
+}
+
+priv fn point_from_proto(p: surrealdb.protocol.v1.Point) -> Point fails { ValueError } {
+    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { fail .InvalidGeometry }
+    Point { x: p.x, y: p.y }
+}
+
+priv fn line_to_proto(pts: Vec<Point>) -> surrealdb.protocol.v1.Line fails { ValueError } {
+    let out: Vec<surrealdb.protocol.v1.Point> = []
+    for p in pts { out.push(point_to_proto(p)?) }
+    surrealdb.protocol.v1.Line { points: move out }
+}
+
+priv fn line_from_proto(line: surrealdb.protocol.v1.Line) -> Vec<Point> fails { ValueError } {
+    let out: Vec<Point> = []
+    for p in line.points { out.push(point_from_proto(p)?) }
+    out
+}
+
+priv fn polygon_to_proto(poly: GeoPolygon) -> surrealdb.protocol.v1.Polygon fails { ValueError } {
+    let ext = line_to_proto(poly.exterior)?
+    let ints: Vec<surrealdb.protocol.v1.Line> = []
+    for hole in poly.interiors { ints.push(line_to_proto(hole)?) }
+    surrealdb.protocol.v1.Polygon { exterior: .Some(move ext), interiors: move ints }
+}
+
+priv fn polygon_from_proto(poly: surrealdb.protocol.v1.Polygon) -> GeoPolygon fails { ValueError } {
+    let .Some(ext) = poly.exterior else { fail .UnsetOneof }
+    let exterior = line_from_proto(ext)?
+    let interiors: Vec<Vec<Point>> = []
+    for hole in poly.interiors { interiors.push(line_from_proto(hole)?) }
+    GeoPolygon { exterior: move exterior, interiors: move interiors }
+}
+
+priv fn geometry_to_proto_depth(g: Geometry, depth: u64) -> surrealdb.protocol.v1.Geometry fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let inner: surrealdb.protocol.v1.Geometry_Geometry = match g {
+        .Point(p) => .Point(point_to_proto(p)?),
+        .Line(pts) => .Line(line_to_proto(pts)?),
+        .Polygon(poly) => .Polygon(polygon_to_proto(poly)?),
+        .MultiPoint(pts) => {
+            let out: Vec<surrealdb.protocol.v1.Point> = []
+            for p in pts { out.push(point_to_proto(p)?) }
+            .MultiPoint(surrealdb.protocol.v1.MultiPoint { points: move out })
+        },
+        .MultiLine(lines) => {
+            let out: Vec<surrealdb.protocol.v1.Line> = []
+            for line in lines { out.push(line_to_proto(line)?) }
+            .MultiLine(surrealdb.protocol.v1.MultiLine { lines: move out })
+        },
+        .MultiPolygon(polys) => {
+            let out: Vec<surrealdb.protocol.v1.Polygon> = []
+            for poly in polys { out.push(polygon_to_proto(poly)?) }
+            .MultiPolygon(surrealdb.protocol.v1.MultiPolygon { polygons: move out })
+        },
+        .Collection(gs) => {
+            let out: Vec<surrealdb.protocol.v1.Geometry> = []
+            for item in gs { out.push(geometry_to_proto_depth(item, depth + 1)?) }
+            .Collection(surrealdb.protocol.v1.GeometryCollection { geometries: move out })
+        },
+    }
+    surrealdb.protocol.v1.Geometry { geometry: .Some(move inner) }
+}
+
+priv fn geometry_from_proto_depth(g: surrealdb.protocol.v1.Geometry, depth: u64) -> Geometry fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    match g.geometry {
+        .None => fail .UnsetOneof,
+        .Some(.Point(p)) => .Point(point_from_proto(p)?),
+        .Some(.Line(l)) => .Line(line_from_proto(l)?),
+        .Some(.Polygon(poly)) => .Polygon(polygon_from_proto(poly)?),
+        .Some(.MultiPoint(mp)) => {
+            let out: Vec<Point> = []
+            for p in mp.points { out.push(point_from_proto(p)?) }
+            .MultiPoint(move out)
+        },
+        .Some(.MultiLine(ml)) => {
+            let out: Vec<Vec<Point>> = []
+            for l in ml.lines { out.push(line_from_proto(l)?) }
+            .MultiLine(move out)
+        },
+        .Some(.MultiPolygon(mp)) => {
+            let out: Vec<GeoPolygon> = []
+            for poly in mp.polygons { out.push(polygon_from_proto(poly)?) }
+            .MultiPolygon(move out)
+        },
+        .Some(.Collection(c)) => {
+            let out: Vec<Geometry> = []
+            for item in c.geometries { out.push(geometry_from_proto_depth(item, depth + 1)?) }
+            .Collection(move out)
+        },
+    }
+}
+
+priv fn value_bound_to_proto_depth(bound: ValueBound, depth: u64) -> surrealdb.protocol.v1.ValueBound fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let inner: surrealdb.protocol.v1.ValueBound_Bound = match bound {
+        .Inclusive(v) => .Inclusive(Box.new(value_to_proto_depth(v, depth + 1)?)),
+        .Exclusive(v) => .Exclusive(Box.new(value_to_proto_depth(v, depth + 1)?)),
+        .Unbounded => .Unbounded(surrealdb.protocol.v1.NullValue {}),
+    }
+    surrealdb.protocol.v1.ValueBound { bound: .Some(move inner) }
+}
+
+priv fn value_bound_from_proto_depth(
+    bound: Option<Box<surrealdb.protocol.v1.ValueBound>>,
+    depth: u64,
+) -> ValueBound fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let .Some(b) = bound else { fail .UnsetOneof }
+    match b.view().bound {
+        .None => fail .UnsetOneof,
+        .Some(.Inclusive(v)) => .Inclusive(value_from_proto_depth(v.view(), depth + 1)?),
+        .Some(.Exclusive(v)) => .Exclusive(value_from_proto_depth(v.view(), depth + 1)?),
+        .Some(.Unbounded(_)) => .Unbounded,
+    }
+}
+
+priv fn record_key_bound_to_proto_depth(bound: RecordKeyBound, depth: u64) -> surrealdb.protocol.v1.RecordIdKeyBound fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let inner: surrealdb.protocol.v1.RecordIdKeyBound_Bound = match bound {
+        .Inclusive(rk) => .Inclusive(Box.new(record_id_key_to_proto_depth(rk.view(), depth + 1)?)),
+        .Exclusive(rk) => .Exclusive(Box.new(record_id_key_to_proto_depth(rk.view(), depth + 1)?)),
+        .Unbounded => .Unbounded(surrealdb.protocol.v1.NullValue {}),
+    }
+    surrealdb.protocol.v1.RecordIdKeyBound { bound: .Some(move inner) }
+}
+
+priv fn record_key_bound_from_proto_depth(
+    bound: Option<Box<surrealdb.protocol.v1.RecordIdKeyBound>>,
+    depth: u64,
+) -> RecordKeyBound fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let .Some(b) = bound else { fail .UnsetOneof }
+    match b.view().bound {
+        .None => fail .UnsetOneof,
+        .Some(.Inclusive(rk)) => .Inclusive(Box.new(record_id_key_from_proto_depth(rk.view(), depth + 1)?)),
+        .Some(.Exclusive(rk)) => .Exclusive(Box.new(record_id_key_from_proto_depth(rk.view(), depth + 1)?)),
+        .Some(.Unbounded(_)) => .Unbounded,
+    }
+}
+
+priv fn record_id_key_to_proto_depth(key: RecordKey, depth: u64) -> surrealdb.protocol.v1.RecordIdKey fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let id: surrealdb.protocol.v1.RecordIdKey_Id = match key {
+        .Int(n) => .Int64(n),
+        .Str(s) => .r#String(s.clone()),
+        .Uuid(u) => {
+            if u.bytes.len() != 16 { fail .InvalidUuid }
+            .Uuid(surrealdb.protocol.v1.Uuid { bytes: u.bytes.clone() })
+        },
+        .Array(xs) => .Array(array_to_proto_depth(xs, depth)?),
+        .Object(pairs) => .Object(object_to_proto_depth(pairs, depth)?),
+        .Float(x) => {
+            if !std.f64.is_finite(x) { fail .InvalidNumberRange }
+            .Float64(x)
+        },
+        .Decimal(d) => .Decimal(surrealdb.protocol.v1.Decimal { value: d.to_str() }),
+        .Range(r) => {
+            let rv = r.view()
+            let start = record_key_bound_to_proto_depth(rv.start, depth)?
+            let end = record_key_bound_to_proto_depth(rv.end, depth)?
+            .Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+                start: .Some(Box.new(move start)),
+                end: .Some(Box.new(move end)),
+            }))
+        },
+    }
+    surrealdb.protocol.v1.RecordIdKey { id: .Some(move id) }
+}
+
+priv fn record_id_key_from_proto_depth(rk: surrealdb.protocol.v1.RecordIdKey, depth: u64) -> RecordKey fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    match rk.id {
+        .None => fail .UnsetOneof,
+        .Some(.Int64(n)) => .Int(n),
+        .Some(.r#String(s)) => .Str(s.clone()),
+        .Some(.Uuid(u)) => {
+            if u.bytes.len() != 16 { fail .InvalidUuid }
+            .Uuid(Uuid { bytes: u.bytes.clone() })
+        },
+        .Some(.Array(arr)) => .Array(array_from_proto_depth(arr, depth)?),
+        .Some(.Object(obj)) => .Object(object_from_proto_depth(obj, depth)?),
+        .Some(.Float64(x)) => {
+            if !std.f64.is_finite(x) { fail .InvalidNumberRange }
+            .Float(x)
+        },
+        .Some(.Decimal(d)) => {
+            let parsed = decimal.Decimal.parse_exact(d.value) catch {
+                _ => fail ValueError.InvalidDecimal,
+            }
+            .Decimal(parsed)
+        },
+        .Some(.Range(r)) => {
+            let range = r.view()
+            let start = record_key_bound_from_proto_depth(range.start, depth)?
+            let end = record_key_bound_from_proto_depth(range.end, depth)?
+            .Range(Box.new(RecordKeyRange { start: move start, end: move end }))
+        },
+    }
+}
+
+priv fn value_to_proto_depth(v: Value, depth: u64) -> surrealdb.protocol.v1.Value fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    let inner: surrealdb.protocol.v1.Value_Value = match v {
+        .None => .None(surrealdb.protocol.v1.NoneValue {}),
+        .Null => .Null(surrealdb.protocol.v1.NullValue {}),
+        .Bool(b) => .Bool(b),
+        .I8(n) => .I8(n.to_i32()),
+        .U8(n) => .U8(n.to_u32()),
+        .I16(n) => .I16(n.to_i32()),
+        .U16(n) => .U16(n.to_u32()),
+        .I32(n) => .I32(n),
+        .U32(n) => .U32(n),
+        .Int(n) => .Int64(n),
+        .Uint(u) => .U64(u),
+        .F16(h) => .F16(h.to_f32()),
+        .F32(x) => .F32(x),
+        .Float(x) => .Float64(x),
+        .Decimal(d) => .Decimal(surrealdb.protocol.v1.Decimal { value: d.to_str() }),
+        .BigDecimal(b) => .Bigdecimal(surrealdb.protocol.v1.BigDecimal { value: b.as_str() }),
+        .Str(s) => .r#String(s.clone()),
+        .Bytes(bs) => .Bytes(bs.clone()),
+        .Uuid(bs) => {
+            if bs.len() != 16 { fail .InvalidUuid }
+            .Uuid(surrealdb.protocol.v1.Uuid { bytes: bs.clone() })
+        },
+        .Datetime { seconds, nanos } => {
+            if nanos >= 1_000_000_000 { fail .InvalidNanos }
+            .Datetime(surrealdb.protocol.v1.Datetime { seconds, nanos })
+        },
+        .Duration { seconds, nanos } => {
+            if nanos >= 1_000_000_000 { fail .InvalidNanos }
+            .Duration(surrealdb.protocol.v1.Duration { seconds, nanos })
+        },
+        .PlainDate { days } => {
+            if days < MIN_PLAIN_DATE_DAYS || days > MAX_PLAIN_DATE_DAYS { fail .InvalidNumberRange }
+            .Date(surrealdb.protocol.v1.PlainDate { days })
+        },
+        .PlainTime { nanos } => {
+            if nanos > MAX_PLAIN_TIME_NANOS { fail .InvalidNumberRange }
+            .Time(surrealdb.protocol.v1.PlainTime { nanos })
+        },
+        .NaiveTimestamp { seconds, nanos } => {
+            if nanos >= 1_000_000_000 { fail .InvalidNanos }
+            .Timestamp(surrealdb.protocol.v1.Timestamp { seconds, nanos })
+        },
+        .Interval { months, days, micros } => .Interval(surrealdb.protocol.v1.Interval { months, days, micros }),
+        .Geometry(g) => .Geometry(geometry_to_proto_depth(g, depth)?),
+        .Table(t) => .Table(t.clone()),
+        .RecordId(rid) => {
+            if rid.table.is_empty() { fail .InvalidRecordKey }
+            let rk = record_id_key_to_proto_depth(rid.key, depth + 1)?
+            .RecordId(surrealdb.protocol.v1.RecordId {
+                table: rid.table.clone(),
+                id: .Some(move rk),
+            })
+        },
+        .File(f) => .File(surrealdb.protocol.v1.File { bucket: f.bucket.clone(), key: f.key.clone() }),
+        .Range(r) => {
+            let start = value_bound_to_proto_depth(r.start.view(), depth)?
+            let end = value_bound_to_proto_depth(r.end.view(), depth)?
+            .Range(Box.new(surrealdb.protocol.v1.Range {
+                start: .Some(Box.new(move start)),
+                end: .Some(Box.new(move end)),
+            }))
+        },
+        .Regex(p) => .Regex(p.clone()),
+        .Array(xs) => .Array(array_to_proto_depth(xs, depth)?),
+        .Set(xs) => {
+            let values: Vec<surrealdb.protocol.v1.Value> = []
+            for item in xs {
+                values.push(value_to_proto_depth(item, depth + 1)?)
+            }
+            .Set(surrealdb.protocol.v1.Set { values: move values })
+        },
+        .Object(pairs) => .Object(object_to_proto_depth(pairs, depth)?),
+        .Unsupported { .. } => fail .UnsupportedValue,
+    }
+    surrealdb.protocol.v1.Value { value: .Some(move inner) }
+}
+
+priv fn value_from_proto_depth(pv: surrealdb.protocol.v1.Value, depth: u64) -> Value fails { ValueError } {
+    if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
+    match pv.value {
+        .None => fail .UnsetOneof,
+        .Some(.None(_)) => .None,
+        .Some(.Null(_)) => .Null,
+        .Some(.Bool(b)) => .Bool(b),
+        .Some(.I8(n)) => {
+            if n < -128 || n > 127 { fail .InvalidNumberRange }
+            .I8(n.to_i8())
+        },
+        .Some(.U8(n)) => {
+            if n > 255 { fail .InvalidNumberRange }
+            .U8(n.to_u8())
+        },
+        .Some(.I16(n)) => {
+            if n < -32768 || n > 32767 { fail .InvalidNumberRange }
+            .I16(n.to_i16())
+        },
+        .Some(.U16(n)) => {
+            if n > 65535 { fail .InvalidNumberRange }
+            .U16(n.to_u16())
+        },
+        .Some(.I32(n)) => .I32(n),
+        .Some(.U32(n)) => .U32(n),
+        .Some(.Int64(n)) => .Int(n),
+        .Some(.U64(n)) => .Uint(n),
+        .Some(.F16(x)) => {
+            let h = Float16.from_f32_exact(x) catch {
+                DecodeError { .. } => fail ValueError.InvalidNumberRange,
+            }
+            .F16(h)
+        },
+        .Some(.F32(x)) => .F32(x),
+        .Some(.Float64(x)) => .Float(x),
+        .Some(.Decimal(d)) => {
+            let parsed = decimal.Decimal.parse_exact(d.value) catch {
+                _ => fail ValueError.InvalidDecimal,
+            }
+            .Decimal(parsed)
+        },
+        .Some(.Bigdecimal(d)) => {
+            let parsed = BigDecimal.parse(d.value) catch {
+                DecodeError { .. } => fail ValueError.InvalidDecimal,
+            }
+            .BigDecimal(move parsed)
+        },
+        .Some(.r#String(s)) => .Str(s.clone()),
+        .Some(.Bytes(bs)) => .Bytes(bs.clone()),
+        .Some(.Duration(d)) => {
+            if d.nanos >= 1_000_000_000 { fail .InvalidNanos }
+            .Duration { seconds: d.seconds, nanos: d.nanos }
+        },
+        .Some(.Datetime(d)) => {
+            if d.nanos >= 1_000_000_000 { fail .InvalidNanos }
+            .Datetime { seconds: d.seconds, nanos: d.nanos }
+        },
+        .Some(.Date(d)) => {
+            if d.days < MIN_PLAIN_DATE_DAYS || d.days > MAX_PLAIN_DATE_DAYS { fail .InvalidNumberRange }
+            .PlainDate { days: d.days }
+        },
+        .Some(.Time(t)) => {
+            if t.nanos > MAX_PLAIN_TIME_NANOS { fail .InvalidNumberRange }
+            .PlainTime { nanos: t.nanos }
+        },
+        .Some(.Timestamp(ts)) => {
+            if ts.nanos >= 1_000_000_000 { fail .InvalidNanos }
+            .NaiveTimestamp { seconds: ts.seconds, nanos: ts.nanos }
+        },
+        .Some(.Interval(iv)) => .Interval { months: iv.months, days: iv.days, micros: iv.micros },
+        .Some(.Uuid(u)) => {
+            if u.bytes.len() != 16 { fail .InvalidUuid }
+            .Uuid(u.bytes.clone())
+        },
+        .Some(.Geometry(g)) => .Geometry(geometry_from_proto_depth(g, depth)?),
+        .Some(.Table(t)) => .Table(t.clone()),
+        .Some(.RecordId(rid)) => {
+            if rid.table.is_empty() { fail .InvalidRecordKey }
+            if rid.id is .Some(rk) {
+                let key = record_id_key_from_proto_depth(rk, depth + 1)?
+                .RecordId(RecordId { table: rid.table.clone(), key: move key })
+            } else {
+                fail .UnsetOneof
+            }
+        },
+        .Some(.StringRecordId(_)) => .Unsupported { kind_tag: "string_record_id" },
+        .Some(.File(f)) => .File(FileRef { bucket: f.bucket.clone(), key: f.key.clone() }),
+        .Some(.Range(r)) => {
+            let range = r.view()
+            let start = value_bound_from_proto_depth(range.start, depth)?
+            let end = value_bound_from_proto_depth(range.end, depth)?
+            .Range(ValueRange { start: Box.new(move start), end: Box.new(move end) })
+        },
+        .Some(.Regex(p)) => .Regex(p.clone()),
+        .Some(.Object(obj)) => .Object(object_from_proto_depth(obj, depth)?),
+        .Some(.Array(arr)) => .Array(array_from_proto_depth(arr, depth)?),
+        .Some(.Set(s)) => {
+            let values: Vec<Value> = []
+            for item in s.values {
+                values.push(value_from_proto_depth(item, depth + 1)?)
+            }
+            .Set(move values)
+        },
+    }
+}
+
+priv fn value_to_proto(v: Value) -> surrealdb.protocol.v1.Value fails { ValueError } {
+    value_to_proto_depth(v, 0)?
+}
+
+priv fn value_from_proto(pv: surrealdb.protocol.v1.Value) -> Value fails { ValueError } {
+    value_from_proto_depth(pv, 0)?
+}

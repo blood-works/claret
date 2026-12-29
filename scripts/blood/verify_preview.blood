@@ -1,0 +1,347 @@
+namespace scripts_verify_preview
+
+priv struct ProbeError {
+    message: str,
+}
+
+priv fn build_env(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let key = pair.0
+        let replaced = false
+        for ov in overrides {
+            if ov.0 == key {
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            entries.push("$key=${pair.1}")
+        }
+    }
+    for ov in overrides {
+        entries.push("${ov.0}=${ov.1}")
+    }
+    entries
+}
+
+priv fn run_claret(args: Vec<str>, overrides: Vec<(str, str)>) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/claret")
+    cmd.args = args.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if !overrides.is_empty() {
+        cmd.env = .Some(build_env(overrides))
+    }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn check_refused_plan(
+    label: str,
+    plan_id: str,
+    before_path: str,
+    before_sql: str,
+    after_path: str,
+    after_sql: str,
+    forbidden: Vec<str>,
+    mut failures: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.write_text(before_path, before_sql)?
+    std.sys.write_text(after_path, after_sql)?
+    let out = run_claret(["plan", plan_id.clone(), before_path.clone(), after_path.clone()], [])?
+    let case_errors: Vec<str> = []
+    if out.status != (std.sys.Exit.Code { code: 1 }) {
+        case_errors.push("expected exit 1, got ${std.text.show(out.status)}")
+    }
+    if !out.stdout.is_empty() {
+        case_errors.push("expected empty stdout, got ${out.stdout.len()} bytes")
+    }
+    let err_trimmed = out.stderr.trim()
+    if err_trimmed != "invalid or unsupported schema" {
+        case_errors.push("expected stderr 'invalid or unsupported schema', got '$err_trimmed'")
+    }
+    for marker in forbidden {
+        if out.stdout.contains(marker) {
+            case_errors.push("stdout leaked forbidden marker '$marker'")
+        }
+        if out.stderr.contains(marker) {
+            case_errors.push("stderr leaked forbidden marker '$marker'")
+        }
+    }
+    if case_errors.is_empty() {
+        std.sys.Stdio.write_out("  PASS: $label\n")?
+    } else {
+        let joined = std.text.join(case_errors, "; ")
+        std.sys.Stdio.eprintln("  FAIL: $label — $joined")
+        failures.push("$label: $joined")
+    }
+}
+
+priv fn check_safe_plan(
+    label: str,
+    plan_id: str,
+    before_path: str,
+    before_sql: str,
+    after_path: str,
+    after_sql: str,
+    mut failures: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.write_text(before_path, before_sql)?
+    std.sys.write_text(after_path, after_sql)?
+    let out = run_claret(["plan", plan_id.clone(), before_path.clone(), after_path.clone()], [])?
+    let case_errors: Vec<str> = []
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        case_errors.push("expected exit 0, got ${std.text.show(out.status)}")
+    }
+    if !out.stderr.is_empty() {
+        case_errors.push("expected empty stderr, got '${out.stderr.trim()}'")
+    }
+    match try std.json.Value.parse(out.stdout) {
+        .Err(_) => case_errors.push("stdout is not valid JSON"),
+        .Ok(parsed) => {
+            if !parsed.is_object() {
+                case_errors.push("expected JSON object on stdout")
+            }
+            if parsed.get_view("id") is .Some(id_val) {
+                if id_val.as_str() != .Some(plan_id.clone()) {
+                    case_errors.push("unexpected ReviewPlan.id")
+                }
+            } else {
+                case_errors.push("stdout JSON missing 'id' field")
+            }
+            if parsed.get_view("expand") is .Some(expand_val) {
+                if !expand_val.is_array() || expand_val.len() != 2 {
+                    case_errors.push("expected 'expand' array of length 2")
+                }
+            } else {
+                case_errors.push("stdout JSON missing 'expand' field")
+            }
+            if parsed.get_view("after") is .Some(after_val) {
+                if !after_val.is_object() {
+                    case_errors.push("expected 'after' to be ReviewSnapshot JSON object")
+                } else if after_val.get_view("entities") is .Some(entities_val) {
+                    if !entities_val.is_array() || entities_val.len() != 3 {
+                        case_errors.push("expected 'after.entities' array of length 3")
+                    }
+                } else {
+                    case_errors.push("'after' missing 'entities' array")
+                }
+            } else {
+                case_errors.push("stdout JSON missing 'after' field")
+            }
+            if parsed.get_view("before").is_none() || parsed.get_view("contract").is_none() || parsed.get_view("revert").is_none() {
+                case_errors.push("stdout JSON missing required ReviewPlan fields")
+            }
+            if !out.stdout.contains("DEFINE USER — café — KEY ok") {
+                case_errors.push("harmless quoted prose missing from ReviewPlan output")
+            }
+        },
+    }
+    if case_errors.is_empty() {
+        std.sys.Stdio.write_out("  PASS: $label\n")?
+    } else {
+        let joined = std.text.join(case_errors, "; ")
+        std.sys.Stdio.eprintln("  FAIL: $label — $joined")
+        failures.push("$label: $joined")
+    }
+}
+
+priv fn check_refused_query_prebuild(
+    label: str,
+    args: Vec<str>,
+    dummy_env: Vec<(str, str)>,
+    forbidden: Vec<str>,
+    mut failures: Vec<str>,
+) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = run_claret(args, dummy_env)?
+    let case_errors: Vec<str> = []
+    if out.status != (std.sys.Exit.Code { code: 1 }) {
+        case_errors.push("expected exit 1, got ${std.text.show(out.status)}")
+    }
+    if !out.stdout.is_empty() {
+        case_errors.push("expected empty stdout, got ${out.stdout.len()} bytes")
+    }
+    let err_trimmed = out.stderr.trim()
+    if err_trimmed != "invalid command, query, or bindings" {
+        case_errors.push("expected pre-connect build error 'invalid command, query, or bindings', got '$err_trimmed'")
+    }
+    for marker in forbidden {
+        if out.stdout.contains(marker) {
+            case_errors.push("stdout leaked forbidden marker '$marker'")
+        }
+        if out.stderr.contains(marker) {
+            case_errors.push("stderr leaked forbidden marker '$marker'")
+        }
+    }
+    if case_errors.is_empty() {
+        std.sys.Stdio.write_out("  PASS: $label\n")?
+    } else {
+        let joined = std.text.join(case_errors, "; ")
+        std.sys.Stdio.eprintln("  FAIL: $label — $joined")
+        failures.push("$label: $joined")
+    }
+}
+
+priv fn run_probes()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { ProbeError, std.sys.IoError } {
+    if !std.sys.Fs.exists("./build/claret")? {
+        fail ProbeError { message: "./build/claret does not exist; build claret_cli.main first" }
+    }
+    let td = std.r#test.TempDir.with_prefix("claret_preview_")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let before_path = td.join("before.surql")?
+    let after_path = td.join("after.surql")?
+    let failures: Vec<str> = []
+
+    // 1. Synthetic access key in BEFORE -> exit 1, stdout empty, stderr clean
+    check_refused_plan(
+        "1_before_access_key",
+        "001_before_secret",
+        before_path,
+        "DEFINE TABLE note SCHEMAFULL;\nDEFINE ACCESS synthetic_jwt_before ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'synthetic-before-key-991';\n",
+        after_path,
+        "DEFINE TABLE note SCHEMAFULL;\nDEFINE FIELD title ON note TYPE string;\n",
+        ["synthetic-before-key-991", "synthetic_jwt_before"],
+        mut failures,
+    )?
+
+    // 2. Synthetic user password in AFTER -> exit 1, stdout empty, stderr clean
+    check_refused_plan(
+        "2_after_user_password",
+        "002_after_secret",
+        before_path,
+        "DEFINE TABLE note SCHEMAFULL;\n",
+        after_path,
+        "DEFINE TABLE note SCHEMAFULL;\nDEFINE USER synthetic_admin_after ON DATABASE PASSWORD 'synthetic-after-pass-992' ROLES OWNER;\n",
+        ["synthetic-after-pass-992", "synthetic_admin_after"],
+        mut failures,
+    )?
+
+    // 3a. Escaped keyword bypass -> exit 1, stdout empty, stderr clean
+    check_refused_plan(
+        "3a_escaped_keyword_bypass",
+        "003a_escaped_kw",
+        before_path,
+        "DEFINE TABLE note SCHEMAFULL;\n",
+        after_path,
+        "DEFINE TABLE note SCHEMAFULL;\nDEFINE `US\\u0045R` esc_u ON DATABASE PASSWORD 'synthetic-esc-993';\n",
+        ["synthetic-esc-993", "esc_u", "US\\u0045R"],
+        mut failures,
+    )?
+
+    // 3b. Malformed string escape -> exit 1, stdout empty, stderr clean
+    check_refused_plan(
+        "3b_malformed_string_escape",
+        "003b_malformed_escape",
+        before_path,
+        "DEFINE TABLE note SCHEMAFULL;\n",
+        after_path,
+        "DEFINE TABLE note SCHEMAFULL COMMENT 'bad \\x41 synthetic-malformed-994';\n",
+        ["synthetic-malformed-994"],
+        mut failures,
+    )?
+
+    // 3c. CR line-comment smuggling (bypassed raw schema_snapshot, caught by schema_review_snapshot) -> exit 1
+    check_refused_plan(
+        "3c_cr_smuggled_user",
+        "003c_cr_smuggle",
+        before_path,
+        "DEFINE TABLE note SCHEMAFULL;\n",
+        after_path,
+        "DEFINE TABLE note SCHEMAFULL;\nDEFINE FIELD title ON note TYPE string;\n-- cr\rDEFINE USER smuggled_u ON DATABASE PASSWORD 'synthetic-cr-997';\n",
+        ["synthetic-cr-997", "smuggled_u"],
+        mut failures,
+    )?
+
+    // 4a. Redacted string marker -> exit 1, stdout empty, stderr clean
+    check_refused_plan(
+        "4a_redacted_string_marker",
+        "004a_redacted_str",
+        before_path,
+        "DEFINE TABLE note SCHEMAFULL;\n",
+        after_path,
+        "DEFINE TABLE t COMMENT '[REDACTED]';\n",
+        ["[REDACTED]"],
+        mut failures,
+    )?
+
+    // 4b. Redacted angle-bracket token -> exit 1, stdout empty, stderr clean
+    check_refused_plan(
+        "4b_redacted_angle_marker",
+        "004b_redacted_tok",
+        before_path,
+        "DEFINE TABLE note SCHEMAFULL;\n",
+        after_path,
+        "DEFINE TABLE t COMMENT <redacted>;\n",
+        ["<redacted>"],
+        mut failures,
+    )?
+
+    // 5. Harmless quoted prose + ordinary field/index addition -> exit 0, valid ReviewPlan JSON
+    check_safe_plan(
+        "5_harmless_prose_and_additions",
+        "005_safe_prose",
+        before_path,
+        "DEFINE TABLE note SCHEMAFULL COMMENT 'DEFINE USER — café — KEY ok';\n",
+        after_path,
+        "DEFINE TABLE note SCHEMAFULL COMMENT 'DEFINE USER — café — KEY ok';\nDEFINE FIELD title ON note TYPE string;\nDEFINE INDEX idx_title ON note FIELDS title UNIQUE;\n",
+        mut failures,
+    )?
+
+    // 6. Pre-connect claret query binding validation (must fail Build before opening connection)
+    let dummy_env: Vec<(str, str)> = [
+        ("SURREALDB_PORT", "1"),
+        ("SURREALDB_NAMESPACE", "claret_local"),
+        ("SURREALDB_NAME", "dev_offline_probe"),
+        ("SURREALDB_USER", "root"),
+        ("SURREALDB_PASSWORD", "synthetic-env-pass-995"),
+    ]
+    check_refused_query_prebuild(
+        "6a_query_malformed_json_before_connect",
+        ["query", "RETURN $$x;", "{bad-json-995"],
+        dummy_env,
+        ["bad-json-995", "synthetic-env-pass-995"],
+        mut failures,
+    )?
+    check_refused_query_prebuild(
+        "6b_query_non_object_json_before_connect",
+        ["query", "RETURN $$x;", "[1, 2, 3]"],
+        dummy_env,
+        ["synthetic-env-pass-995"],
+        mut failures,
+    )?
+    check_refused_query_prebuild(
+        "6c_query_invalid_var_name_before_connect",
+        ["query", "RETURN $$x;", "{\"bad-var-996\":\"synthetic-val-996\"}"],
+        dummy_env,
+        ["bad-var-996", "synthetic-val-996", "synthetic-env-pass-995"],
+        mut failures,
+    )?
+
+    if !failures.is_empty() {
+        fail ProbeError { message: "${failures.len()} preview safety check(s) failed" }
+    }
+    std.sys.Stdio.write_out("ok: preview safety probes passed\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_probes()?
+            0
+        } catch {
+            ProbeError { message } => {
+                std.sys.Stdio.eprintln("verify_preview failed: $message")
+                1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("verify_preview I/O error")
+                1
+            },
+        }
+    }
+}

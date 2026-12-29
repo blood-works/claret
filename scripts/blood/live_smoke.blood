@@ -81,7 +81,11 @@ priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno 
 }
 
 priv fn parse_loopback_port(mapping: str) -> str fails { SmokeError } {
-    let line = mapping.lines()[0]
+    let lines = mapping.lines()
+    if lines.is_empty() {
+        fail SmokeError { message: "empty docker port mapping" }
+    }
+    let line = lines[0]
     if !line.starts_with("127.0.0.1:") {
         fail SmokeError { message: "container port is not bound to loopback 127.0.0.1" }
     }
@@ -119,8 +123,14 @@ priv fn run_smoke()
         ],
         [("SURREAL_USER", "root"), ("SURREAL_PASS", password.clone())],
     )?
+    if container_id.is_empty() {
+        fail SmokeError { message: "docker run returned empty container id" }
+    }
     defer {
-        let _: Option<str> = try run_capture("docker", ["stop", container_id.clone()], [])
+        let stopped: Option<str> = try run_capture("docker", ["stop", container_id.clone()], [])
+        if stopped.is_none() {
+            let _: Option<str> = try run_capture("docker", ["rm", "-f", container_id.clone()], [])
+        }
     }
 
     let port_map = run_capture("docker", ["port", container_id.clone(), "8000/tcp"], [])?

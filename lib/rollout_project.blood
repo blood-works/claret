@@ -16,6 +16,7 @@ pub fn resolve_schema_modules(modules: Vec<SchemaModule>, selected: Vec<str>) ->
         if !rollout_identity(entry.name) || indexes.contains(entry.name) {
             fail RolloutError { message: "invalid or duplicate schema module name" }
         }
+        let _ = rollout_catalog_index(entry.entities)?
         indexes.insert(entry.name.clone(), i)
     }
     let roots: Vec<u64> = []
@@ -43,7 +44,7 @@ priv fn append_schema_module(modules: Vec<SchemaModule>, indexes: Map<str, u64>,
     let entry = modules[index]
     for i in 0..entry.dependencies.len() {
         let .Some(dependency) = indexes.lookup(entry.dependencies[i]) else {
-            fail RolloutError { message: "unknown dependency of schema module ${entry.name}" }
+            fail RolloutError { message: "unknown dependency of schema module" }
         }
         append_schema_module(modules, indexes, dependency, mut loaded, mut visiting, mut entities)?
     }
@@ -95,6 +96,9 @@ pub fn expand_schema_template(sql: str, variables: Map<str, str>) -> str fails {
 
 /// Lints manifests before deployment. The first manifest may follow a pre-existing baseline.
 pub fn lint_rollout_chain(plans: Vec<RolloutPlan>) fails { RolloutError } {
+    for i in 0..plans.len() {
+        rollout_guard_plan(plans[i])?
+    }
     let ids: Set<str> = Set.new()
     for i in 0..plans.len() {
         let plan = plans[i]

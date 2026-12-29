@@ -1,0 +1,637 @@
+namespace claret_cli
+
+// ============================================================================
+// In-process mock upstream SurrealDB gRPC server (pure protobuf wire encoding,
+// zero dependency on internal lib/proto modules)
+// ============================================================================
+
+priv fn mock_uuid_bytes(seed: u8) -> Vec<u8> {
+    [
+        seed, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, seed,
+    ]
+}
+
+// AttachSessionResponse { session: Uuid { bytes: 16B } } and
+// BeginTransactionResponse { transaction: Uuid { bytes: 16B } } share field 1 -> Uuid.
+priv fn mock_encode_uuid_response(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0x0a, 18, 0x0a, 16]
+    let id = mock_uuid_bytes(seed)
+    for b in id {
+        out.push(b)
+    }
+    out
+}
+
+// QueryResponse stream returning 1 statement with Single Value.Int64(value) (0..=127).
+priv fn mock_encode_query_int_frames(val: u8) -> Vec<Vec<u8>> {
+    // Frame 1: QueryResponse { begin: QueryBegin { statement_count: 1 } }
+    let f_begin: Vec<u8> = [0x0a, 2, 0x10, 1]
+    // Frame 2: QueryResponse { batch: QueryBatchFrame { kind: SINGLE(1), values: ValueBatch { values: [Value { int64: val }] } } }
+    let f_batch: Vec<u8> = [0x12, 8, 0x18, 1, 0x3a, 4, 0x0a, 2, 0x20, val]
+    // Frame 3: QueryResponse { end: QueryEnd { result_count: 1 } }
+    let f_end: Vec<u8> = [0x1a, 2, 0x08, 1]
+    [move f_begin, move f_batch, move f_end]
+}
+
+priv fn mock_frame_msg(wire: Vec<u8>) -> Vec<u8> {
+    grpc.frame_message(wire.view_of(), .Identity, grpc.EnvelopeLimits.default()) catch {
+        grpc.Status { .. } => [],
+    }
+}
+
+priv fn mock_h2_respond_ok(
+    mut socket: http.H2Socket,
+    stream: u32,
+    move body: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let msg = http.H2Message {
+        headers: grpc.response_headers(.Identity, grpc.Metadata.new()),
+        body: move body,
+        trailers: grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()),
+    }
+    let _ = try socket.respond(stream, move msg)
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv fn mock_h2_respond_status(
+    mut socket: http.H2Socket,
+    stream: u32,
+    status: grpc.Status,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let msg = http.H2Message {
+        headers: grpc.trailers_only_headers(status, grpc.Metadata.new()),
+        body: [],
+        trailers: [],
+    }
+    let _ = try socket.respond(stream, move msg)
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv struct MockUpstreamState {
+    conn_count: std.sync.Atomic<u64>,
+    attach_count: std.sync.Atomic<u64>,
+    signin_count: std.sync.Atomic<u64>,
+    use_count: std.sync.Atomic<u64>,
+    detach_count: std.sync.Atomic<u64>,
+    begin_count: std.sync.Atomic<u64>,
+    query_count: std.sync.Atomic<u64>,
+    commit_count: std.sync.Atomic<u64>,
+    cancel_count: std.sync.Atomic<u64>,
+    // 0 = OK, 1 = Aborted conflict on CommitTransaction
+    commit_aborted: std.sync.Atomic<u64>,
+    // If > 0, fail Signin with Unauthenticated on that 1-based connection number
+    fail_signin_on_conn: std.sync.Atomic<u64>,
+}
+
+priv fn mock_upstream_state() -> MockUpstreamState {
+    MockUpstreamState {
+        conn_count: std.sync.Atomic.new(0u64),
+        attach_count: std.sync.Atomic.new(0u64),
+        signin_count: std.sync.Atomic.new(0u64),
+        use_count: std.sync.Atomic.new(0u64),
+        detach_count: std.sync.Atomic.new(0u64),
+        begin_count: std.sync.Atomic.new(0u64),
+        query_count: std.sync.Atomic.new(0u64),
+        commit_count: std.sync.Atomic.new(0u64),
+        cancel_count: std.sync.Atomic.new(0u64),
+        commit_aborted: std.sync.Atomic.new(0u64),
+        fail_signin_on_conn: std.sync.Atomic.new(0u64),
+    }
+}
+
+priv fn serve_mock_upstream_conn(
+    move fd: std.os.Fd,
+    conn_num: u64,
+    state: MockUpstreamState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Buffered }) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return,
+    }
+    defer http.H2Socket.close(move socket)
+
+    let tx_seq: u8 = 0
+    while !stop.load(.Acquire) {
+        let ev_opt: Option<http.H2Event> = try {
+            socket.next(std.sys.Clock.now() + 5_000_000u64)?
+        } catch {
+            http.FetchError.Timeout {} => continue,
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+            | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {}
+            | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => break,
+            http.H2Error { .. } => break,
+        }
+        let .Some(ev) = move ev_opt else { break }
+        let http.H2Event.Message { stream, message } = move ev else { continue }
+        let head = grpc.parse_request_headers(message.headers) catch {
+            grpc.Status { .. } => break,
+        }
+        let path = head.path
+
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
+            let n = state.attach_count.fetch_add(1, .SeqCst) + 1
+            let seed = ((n & 0x7f) + 1).to_u8()
+            mock_h2_respond_ok(mut socket, stream, mock_frame_msg(mock_encode_uuid_response(seed)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin" {
+            let _ = state.signin_count.fetch_add(1, .SeqCst)
+            let fail_on = state.fail_signin_on_conn.load(.SeqCst)
+            if fail_on > 0 && conn_num == fail_on {
+                mock_h2_respond_status(mut socket, stream, grpc.Status.unauthenticated("bad creds"))
+                continue
+            }
+            mock_h2_respond_ok(mut socket, stream, mock_frame_msg([]))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Use" {
+            let _ = state.use_count.fetch_add(1, .SeqCst)
+            mock_h2_respond_ok(mut socket, stream, mock_frame_msg([]))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
+            let _ = state.detach_count.fetch_add(1, .SeqCst)
+            mock_h2_respond_ok(mut socket, stream, mock_frame_msg([]))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/BeginTransaction" {
+            let _ = state.begin_count.fetch_add(1, .SeqCst)
+            tx_seq += 1
+            mock_h2_respond_ok(mut socket, stream, mock_frame_msg(mock_encode_uuid_response(100 + tx_seq)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CommitTransaction" {
+            let _ = state.commit_count.fetch_add(1, .SeqCst)
+            if state.commit_aborted.load(.SeqCst) != 0 {
+                mock_h2_respond_status(mut socket, stream, grpc.Status.aborted("write conflict"))
+                continue
+            }
+            mock_h2_respond_ok(mut socket, stream, mock_frame_msg([]))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CancelTransaction" {
+            let _ = state.cancel_count.fetch_add(1, .SeqCst)
+            mock_h2_respond_ok(mut socket, stream, mock_frame_msg([]))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Query" {
+            let _ = state.query_count.fetch_add(1, .SeqCst)
+            let frames = mock_encode_query_int_frames(42)
+            let body: Vec<u8> = []
+            for f in move frames {
+                body.append_move(mock_frame_msg(f))
+            }
+            mock_h2_respond_ok(mut socket, stream, move body)
+            continue
+        }
+        mock_h2_respond_status(mut socket, stream, grpc.Status.unimplemented("unknown method"))
+    }
+}
+
+priv fn serve_mock_upstream_loop(
+    listener: std.os.Fd,
+    state: MockUpstreamState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = move poller_res else { return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() {
+        return
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(16)
+    defer std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..6 {
+            let w = fork {
+                loop {
+                    let fd = ch.recv() catch {
+                        std.sync.ChannelClosed { .. } => break,
+                    }
+                    let conn_num = state.conn_count.fetch_add(1, .SeqCst) + 1
+                    serve_mock_upstream_conn(move fd, conn_num, state, stop)
+                }
+            }
+            workers.push_linear(move w)
+        }
+        defer {
+            ch.close()
+            Vec.drain_with(move workers) { move w =>
+                std.tasks.Task.join_ok(move w)
+            }
+        }
+        while !stop.load(.Acquire) {
+            let n = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64)) catch {
+                std.sys.IoError { .. } => break,
+            }
+            if n == 0 {
+                continue
+            }
+            let fd_res = try std.sys.Net.accept(listener)
+            let .Ok(fd) = move fd_res else { continue }
+            match ch.send(move fd) {
+                .Ok(_) => (),
+                .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+                    std.sys.Net.close_quiet(move item)
+                },
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 1. LiveFixture env / DB-name guard & lifecycle offline tests
+// ============================================================================
+
+test "live_env_parse and live_fixture_case_db enforce port bounds, non-empty creds, and dev_claret_smoke_ prefix" {
+    let ok_env = live_env_parse(LiveEnvRaw {
+        port: "8000",
+        ns: "claret_local",
+        db: "dev_claret_smoke_abc",
+        user: "root",
+        password: "secret",
+    })?
+    assert ok_env.port == 8000
+    assert ok_env.ns == "claret_local"
+    assert ok_env.base_db == "dev_claret_smoke_abc"
+    assert ok_env.user == "root"
+    assert ok_env.password == "secret"
+
+    let invalid = claret.DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+    assert (try live_env_parse(LiveEnvRaw { port: "0", ns: "claret_local", db: "dev_claret_smoke_abc", user: "root", password: "secret" })) == .Err(invalid)
+    assert (try live_env_parse(LiveEnvRaw { port: "65536", ns: "claret_local", db: "dev_claret_smoke_abc", user: "root", password: "secret" })) == .Err(invalid)
+    assert (try live_env_parse(LiveEnvRaw { port: "notaport", ns: "claret_local", db: "dev_claret_smoke_abc", user: "root", password: "secret" })) == .Err(invalid)
+    assert (try live_env_parse(LiveEnvRaw { port: "8000", ns: "", db: "dev_claret_smoke_abc", user: "root", password: "secret" })) == .Err(invalid)
+    assert (try live_env_parse(LiveEnvRaw { port: "8000", ns: "claret_local", db: "dev_other_abc", user: "root", password: "secret" })) == .Err(invalid)
+    assert (try live_env_parse(LiveEnvRaw { port: "8000", ns: "claret_local", db: "prod", user: "root", password: "secret" })) == .Err(invalid)
+    assert (try live_env_parse(LiveEnvRaw { port: "8000", ns: "claret_local", db: "dev_claret_smoke_abc", user: "", password: "secret" })) == .Err(invalid)
+    assert (try live_env_parse(LiveEnvRaw { port: "8000", ns: "claret_local", db: "dev_claret_smoke_abc", user: "root", password: "" })) == .Err(invalid)
+
+    let case_db = live_fixture_case_db("c15_drop_after", "deadbeef")?
+    assert case_db == "dev_claret_smoke_c15_drop_after_deadbeef"
+    assert case_db.starts_with("dev_claret_smoke_")
+    assert (try live_fixture_case_db("", "deadbeef")) == .Err(invalid)
+    assert (try live_fixture_case_db("bad;drop", "deadbeef")) == .Err(invalid)
+    assert (try live_fixture_case_db("bad slug", "deadbeef")) == .Err(invalid)
+    assert (try live_fixture_case_db("ok_slug", "")) == .Err(invalid)
+
+    // CLARET_INTEGRATION enable check under fixed env layers
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("CLARET_INTEGRATION", "0")])?) } {
+        assert !live_fixture_is_enabled()
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        assert !live_fixture_is_enabled()
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("CLARET_INTEGRATION", "1")])?) } {
+        assert live_fixture_is_enabled()
+    }
+}
+
+test "live_fixture_open opens isolated actor/observer sessions, supports tenant/fresh/connect_port, and cleans up actor on observer failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let mock = mock_upstream_state()
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { serve_mock_upstream_loop(listener, mock, stop) }
+            defer {
+                stop.store(true, .Release)
+                srv.join_ok()
+            }
+
+            let env_map = std.sys.EnvMap.from([
+                ("CLARET_INTEGRATION", "1"),
+                ("SURREALDB_PORT", "$port"),
+                ("SURREALDB_NAMESPACE", "claret_local"),
+                ("SURREALDB_NAME", "dev_claret_smoke_root"),
+                ("SURREALDB_USER", "root"),
+                ("SURREALDB_PASSWORD", "test_secret"),
+            ])?
+            provide { std.sys.Env.Fixed(move env_map) } {
+                let opened = live_fixture_open("iso_case")?
+                let .Some(fix) = move opened else {
+                    assert false
+                    return
+                }
+                {
+                    defer live_fixture_close(move fix)
+                    assert fix.port == port
+                    assert fix.ns == "claret_local"
+                    assert fix.db.starts_with("dev_claret_smoke_iso_case_")
+                    assert fix.db.len() == "dev_claret_smoke_iso_case_".len() + 8
+                    assert mock.attach_count.load(.SeqCst) == 2
+                    assert mock.signin_count.load(.SeqCst) == 2
+                    assert mock.use_count.load(.SeqCst) == 2
+
+                    // Both actor and observer execute queries independently
+                    let v1 = fix.actor.execute(claret.Statement { sql: "RETURN 42", writes: false })?
+                    let v2 = fix.observer.execute(claret.Statement { sql: "RETURN 42", writes: false })?
+                    assert v1 == [claret.Value.Int(42)]
+                    assert v2 == [claret.Value.Int(42)]
+
+                    // open_tenant, fresh_observer, connect_port all open distinct sessions
+                    let tenant = live_fixture_open_tenant(fix, "tenant_b")?
+                    defer claret.Session.close(move tenant)
+                    let fresh = live_fixture_fresh_observer(fix)?
+                    defer claret.Session.close(move fresh)
+                    let direct = live_fixture_connect_port(fix, port)?
+                    defer claret.Session.close(move direct)
+                    assert mock.attach_count.load(.SeqCst) == 5
+                }
+                assert mock.detach_count.load(.SeqCst) == 5
+            }
+
+            // Failure during observer acquisition (2nd session of next open) must errdefer-close actor once
+            let detach_before = mock.detach_count.load(.SeqCst)
+            let next_observer_conn = mock.conn_count.load(.SeqCst) + 2
+            mock.fail_signin_on_conn.store(next_observer_conn, .SeqCst)
+            let env_map2 = std.sys.EnvMap.from([
+                ("CLARET_INTEGRATION", "1"),
+                ("SURREALDB_PORT", "$port"),
+                ("SURREALDB_NAMESPACE", "claret_local"),
+                ("SURREALDB_NAME", "dev_claret_smoke_root"),
+                ("SURREALDB_USER", "root"),
+                ("SURREALDB_PASSWORD", "test_secret"),
+            ])?
+            provide { std.sys.Env.Fixed(move env_map2) } {
+                let fail_res = try live_fixture_open("errdefer_case")
+                match move fail_res {
+                    .Ok(.Some(f)) => {
+                        live_fixture_close(move f)
+                        assert false
+                    },
+                    .Ok(.None) => assert false,
+                    .Err(e) => assert e == claret.DbError { kind: .Denied, phase: .Open, write_state: .None },
+                }
+            }
+            // Actor opened cleanly and was detached once via errdefer; observer attached then failed Signin so its errdefer detached once too.
+            assert mock.detach_count.load(.SeqCst) == detach_before + 2
+        }
+    }
+}
+
+// ============================================================================
+// 2. CommitRelay offline tests across ALL 4 FaultModes + clean teardown
+// ============================================================================
+
+test "CommitRelay Passthrough relays unary, streaming Query, Commit, Cancel, and upstream Aborted conflict faithfully" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let upstream_port = std.sys.Net.local_port(listener)?
+        let mock = mock_upstream_state()
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { serve_mock_upstream_loop(listener, mock, stop) }
+            defer {
+                stop.store(true, .Release)
+                srv.join_ok()
+            }
+
+            let captured_mut: u64 = 0
+            let (out, stats) = run_with_grpc_relay(upstream_port, .Passthrough) { proxy_port =>
+                captured_mut += 1
+                let s = claret.connect_local(.{
+                    port: proxy_port,
+                    ns: "claret_local",
+                    db: "dev_claret_smoke_pass",
+                    user: "root",
+                    password: "secret",
+                })?
+                defer claret.Session.close(move s)
+
+                // Streaming Query through relay
+                let q = s.execute(claret.Statement { sql: "RETURN 42", writes: false })?
+                assert q == [claret.Value.Int(42)]
+
+                // Interactive tx commit
+                let tx1 = s.begin()?
+                let tx1_res = try s.tx_execute(tx1, claret.Statement { sql: "UPDATE counter:one SET count += 1", writes: true })
+                s.commit(move tx1)?
+                assert tx1_res == .Ok([claret.Value.Int(42)])
+
+                // Interactive tx cancel
+                let tx2 = s.begin()?
+                s.cancel(move tx2)?
+
+                // Upstream Aborted conflict passes through without breaking session
+                mock.commit_aborted.store(1, .SeqCst)
+                let tx3 = s.begin()?
+                let conflict = try s.commit(move tx3)
+                assert conflict == .Err(claret.DbError { kind: .Conflict, phase: .Commit, write_state: .None })
+                assert !s.is_broken()
+                q
+            }?
+
+            assert captured_mut == 1
+            assert out == [claret.Value.Int(42)]
+            assert stats.commit_attempts == 2
+            assert stats.cancel_attempts == 1
+            assert stats.upstream_commit_ok
+            assert mock.commit_count.load(.SeqCst) == 2
+            assert mock.cancel_count.load(.SeqCst) == 1
+            assert mock.query_count.load(.SeqCst) == 2
+        }
+    }
+}
+
+test "CommitRelay DropBeforeCommitForward drops before forwarding CommitTransaction and yields UnknownCommit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let upstream_port = std.sys.Net.local_port(listener)?
+        let mock = mock_upstream_state()
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { serve_mock_upstream_loop(listener, mock, stop) }
+            defer {
+                stop.store(true, .Release)
+                srv.join_ok()
+            }
+
+            let (res, stats) = run_with_grpc_relay(upstream_port, .DropBeforeCommitForward) { proxy_port =>
+                let s = claret.connect_local(.{
+                    port: proxy_port,
+                    ns: "claret_local",
+                    db: "dev_claret_smoke_before",
+                    user: "root",
+                    password: "secret",
+                })?
+                defer claret.Session.close(move s)
+                let commit_res: Result<(), claret.DbError> = try s.transaction(claret.RequestOptions {}) { mut s, sc =>
+                    try {
+                        let _ = s.scope_execute(sc, claret.Statement { sql: "UPDATE counter:one SET count += 1", writes: true })?
+                        ()
+                    }
+                }
+                assert s.is_broken()
+                commit_res
+            }?
+
+            assert res == .Err(claret.DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown })
+            assert stats == RelayStats { commit_attempts: 1, cancel_attempts: 0, upstream_commit_ok: false }
+            assert mock.begin_count.load(.SeqCst) == 1
+            assert mock.query_count.load(.SeqCst) == 1
+            assert mock.commit_count.load(.SeqCst) == 0
+            assert mock.cancel_count.load(.SeqCst) == 0
+            assert mock.detach_count.load(.SeqCst) == 1
+        }
+    }
+}
+
+test "CommitRelay DropAfterCommitForward forwards CommitTransaction to upstream then drops reply yielding UnknownCommit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let upstream_port = std.sys.Net.local_port(listener)?
+        let mock = mock_upstream_state()
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { serve_mock_upstream_loop(listener, mock, stop) }
+            defer {
+                stop.store(true, .Release)
+                srv.join_ok()
+            }
+
+            let (res, stats) = run_with_grpc_relay(upstream_port, .DropAfterCommitForward) { proxy_port =>
+                let s = claret.connect_local(.{
+                    port: proxy_port,
+                    ns: "claret_local",
+                    db: "dev_claret_smoke_after",
+                    user: "root",
+                    password: "secret",
+                })?
+                defer claret.Session.close(move s)
+                let commit_res: Result<(), claret.DbError> = try s.transaction(claret.RequestOptions {}) { mut s, sc =>
+                    try {
+                        let _ = s.scope_execute(sc, claret.Statement { sql: "UPDATE counter:one SET count += 1", writes: true })?
+                        ()
+                    }
+                }
+                assert s.is_broken()
+                commit_res
+            }?
+
+            assert res == .Err(claret.DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown })
+            assert stats == RelayStats { commit_attempts: 1, cancel_attempts: 0, upstream_commit_ok: true }
+            assert mock.begin_count.load(.SeqCst) == 1
+            assert mock.query_count.load(.SeqCst) == 1
+            assert mock.commit_count.load(.SeqCst) == 1
+            assert mock.cancel_count.load(.SeqCst) == 0
+            assert mock.detach_count.load(.SeqCst) == 1
+        }
+    }
+}
+
+test "CommitRelay DropAfterWritingQueryForward drains upstream Query then drops reply for writing and read queries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let upstream_port = std.sys.Net.local_port(listener)?
+        let mock = mock_upstream_state()
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { serve_mock_upstream_loop(listener, mock, stop) }
+            defer {
+                stop.store(true, .Release)
+                srv.join_ok()
+            }
+
+            // 1. Writing query (e.g. SELECT fn::bump_marker()) -> UnknownCommit + WriteState.Unknown
+            let (write_res, write_stats) = run_with_grpc_relay(upstream_port, .DropAfterWritingQueryForward) { proxy_port =>
+                let s = claret.connect_local(.{
+                    port: proxy_port,
+                    ns: "claret_local",
+                    db: "dev_claret_smoke_qwrite",
+                    user: "root",
+                    password: "secret",
+                })?
+                defer claret.Session.close(move s)
+                let r = try s.execute(claret.Statement { sql: "SELECT fn::bump_marker()", writes: true })
+                assert s.is_broken()
+                r
+            }?
+            assert write_res == .Err(claret.DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown })
+            assert write_stats == RelayStats { commit_attempts: 0, cancel_attempts: 0, upstream_commit_ok: false }
+            assert mock.query_count.load(.SeqCst) == 1
+
+            // 2. Pure read query -> Unavailable or InvalidResponse + WriteState.None (NOT UnknownCommit)
+            let (read_res, read_stats) = run_with_grpc_relay(upstream_port, .DropAfterWritingQueryForward) { proxy_port =>
+                let s = claret.connect_local(.{
+                    port: proxy_port,
+                    ns: "claret_local",
+                    db: "dev_claret_smoke_qread",
+                    user: "root",
+                    password: "secret",
+                })?
+                defer claret.Session.close(move s)
+                let r = try s.execute(claret.Statement { sql: "RETURN 42", writes: false })
+                assert s.is_broken()
+                r
+            }?
+            assert read_res is .Err(e) && e.phase == .Query && e.write_state == .None
+                && (e.kind == .Unavailable || e.kind == .InvalidResponse)
+            assert read_stats == RelayStats { commit_attempts: 0, cancel_attempts: 0, upstream_commit_ok: false }
+            assert mock.query_count.load(.SeqCst) == 2
+            assert mock.detach_count.load(.SeqCst) == 2
+        }
+    }
+}
+
+test "CommitRelay tears down cleanly when body returns or fails without connecting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (val, stats) = run_with_grpc_relay(1, .Passthrough) { proxy_port =>
+            assert proxy_port > 0
+            99u64
+        }?
+        assert val == 99u64
+        assert stats == RelayStats { commit_attempts: 0, cancel_attempts: 0, upstream_commit_ok: false }
+
+        let err_res: Result<(u64, RelayStats), claret.DbError> = try {
+            run_with_grpc_relay(1, .Passthrough) { _proxy_port =>
+                fail claret.DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+                0u64
+            } catch {
+                std.sys.IoError { .. } => fail claret.DbError { kind: .Unavailable, phase: .Open, write_state: .None },
+                e => fail e,
+            }
+        }
+        assert err_res == .Err(claret.DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+    }
+}

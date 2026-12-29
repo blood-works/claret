@@ -1,0 +1,1156 @@
+namespace claret
+
+@derive(std.Json, Eq)
+priv struct TxTestRow {
+    name: str,
+    count: i64,
+}
+
+priv fn pass_linear<T: ?Discard>(move x: T) -> T {
+    x
+}
+
+priv fn fake_uuid(seed: u8) -> Vec<u8> {
+    [
+        seed, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, seed,
+    ]
+}
+
+// ============================================================================
+// 1. Pure offline unit tests (preflight, guardrails, downgrade, decode, ownership)
+// ============================================================================
+
+test "tx_preflight_sql rejects top-level BEGIN, COMMIT, CANCEL case-insensitively while allowing DML, DDL, strings, and comments" {
+    let expected = DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+
+    // Direct top-level transaction control (with and without TRANSACTION, mixed case, comments, multi-statement)
+    let forbidden: Vec<str> = [
+        "BEGIN",
+        "begin",
+        "BEGIN TRANSACTION",
+        "BeGiN tRaNsAcTiOn;",
+        "COMMIT",
+        "commit",
+        "COMMIT TRANSACTION",
+        "Commit Transaction;",
+        "CANCEL",
+        "cancel",
+        "CANCEL TRANSACTION",
+        "CaNcEl TrAnSaCtIoN;",
+        "CREATE person SET name = 'Ada'; COMMIT;",
+        "SELECT * FROM person; begin transaction; CREATE person SET name = 'Grace';",
+        "UPDATE counter:one SET count += 1; CANCEL",
+        "-- leading line comment\nCOMMIT;",
+        "/* leading block comment */ cancel transaction;",
+        "CREATE a -- c\r; COMMIT TRANSACTION; --\n SET x = 1",
+        "CREATE a // c\r; CANCEL;",
+        "; BEGIN;",
+        "CREATE person SET name = 'unterminated",
+        "CREATE person SET x = (1 + 2",
+    ]
+    for sql in forbidden {
+        assert (try tx_preflight_sql(sql)) == .Err(expected)
+    }
+
+    // Ordinary DML, DDL, strings containing COMMIT/BEGIN/CANCEL, comments containing them,
+    // and identifiers/object keys named begin/commit/cancel are all permitted.
+    let allowed: Vec<str> = [
+        "CREATE person:ada SET name = 'Ada', note = 'COMMIT'",
+        "CREATE note SET body = 'a; COMMIT; BEGIN TRANSACTION; CANCEL;'",
+        "RETURN 'COMMIT TRANSACTION'",
+        "SELECT commit, begin, cancel FROM deploys WHERE status = 'COMMIT' AND action != \"CANCEL\"",
+        "UPDATE counter:one SET count += 1 RETURN AFTER",
+        "DELETE person:ada WHERE active = false",
+        "RELATE person:ada->knows->person:grace SET note = 'BEGIN'",
+        "INSERT INTO item { id: item:1, tag: 'COMMIT' } ON DUPLICATE KEY UPDATE tag = 'CANCEL'",
+        "DEFINE TABLE item SCHEMAFULL; DEFINE FIELD name ON item TYPE string;",
+        "-- COMMIT TRANSACTION\nCREATE person SET name = 'Ada' -- BEGIN",
+        "/* BEGIN TRANSACTION; COMMIT; */ SELECT * FROM person",
+        "RETURN { begin: 1, commit: 2, cancel: 3 }",
+        "CREATE a SET ratio = 10 / 2; SELECT * FROM (SELECT * FROM a);",
+        "IF true { CREATE a SET x = 1; };",
+    ]
+    for sql in allowed {
+        tx_preflight_sql(sql)?
+    }
+}
+
+test "active-tx guardrail checks reject mismatched Transaction handles, stale TxScopes, and cross-session scopes" {
+    let id1 = fake_uuid(1)
+    let id2 = fake_uuid(2)
+    let active1 = ActiveTx { id: id1.clone(), seq: 1 }
+
+    // check_no_active_tx refuses non-tx query/batch/begin while active_tx.is_some()
+    check_no_active_tx(.None, .Query)?
+    check_no_active_tx(.None, .Begin)?
+    assert (try check_no_active_tx(.Some(active1.clone()), .Query)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+    assert (try check_no_active_tx(.Some(active1.clone()), .Begin)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Begin, write_state: .None })
+
+    // validate_active_tx_handle requires exact (id, seq) match
+    validate_active_tx_handle(.Some(active1.clone()), id1, 1, .Query)?
+    validate_active_tx_handle(.Some(active1.clone()), id1, 1, .Commit)?
+    validate_active_tx_handle(.Some(active1.clone()), id1, 1, .Cancel)?
+
+    assert (try validate_active_tx_handle(.None, id1, 1, .Query)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+    assert (try validate_active_tx_handle(.Some(active1.clone()), id1, 2, .Query)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+    assert (try validate_active_tx_handle(.Some(active1.clone()), id2, 1, .Query)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+    assert (try validate_active_tx_handle(.Some(active1.clone()), id2, 1, .Commit)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Commit, write_state: .None })
+    assert (try validate_active_tx_handle(.Some(active1.clone()), id1, 9, .Cancel)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Cancel, write_state: .None })
+
+    // validate_active_tx_scope verifies both seq and exact 128-bit UUID (catching stale & cross-session scopes)
+    let tx1 = Transaction { id: id1.clone(), seq: 1 }
+    let tx1 = pass_linear(move tx1)
+    let scope1 = tx1.scope(RequestOptions { timeout_ms: .Some(250) })
+    // Consume linear tx1 explicitly before any fallible `?`
+    let Transaction { .. } = move tx1
+    let scope1_copy = scope1
+    assert scope1 == scope1_copy
+
+    let resolved = validate_active_tx_scope(.Some(active1.clone()), scope1, .Query)?
+    assert resolved == id1
+
+    // Missing active tx -> InvalidInput
+    assert (try validate_active_tx_scope(.None, scope1, .Query)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+    // Different seq -> InvalidInput (stale scope)
+    let active_next = ActiveTx { id: id1.clone(), seq: 2 }
+    assert (try validate_active_tx_scope(.Some(move active_next), scope1, .Query)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+    // Same seq on another session (different tx UUID) -> InvalidInput
+    let active_other_session = ActiveTx { id: id2.clone(), seq: 1 }
+    assert (try validate_active_tx_scope(.Some(move active_other_session), scope1, .Query)) ==
+        .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+}
+
+test "tx_rollback_error downgrades InOpenTransaction to None only when CancelTransaction succeeds" {
+    let timeout_in_tx = DbError {
+        kind: .Timeout,
+        phase: .Query,
+        write_state: .InOpenTransaction,
+        statement_index: .Some(2),
+    }
+    assert tx_rollback_error(timeout_in_tx, true) == DbError {
+        kind: .Timeout,
+        phase: .Query,
+        write_state: .None,
+        statement_index: .Some(2),
+    }
+    assert tx_rollback_error(timeout_in_tx, false) == timeout_in_tx
+
+    let decode_in_tx = DbError {
+        kind: .InvalidResponse,
+        phase: .Decode,
+        write_state: .InOpenTransaction,
+    }
+    assert tx_rollback_error(decode_in_tx, true) == DbError {
+        kind: .InvalidResponse,
+        phase: .Decode,
+        write_state: .None,
+    }
+    assert tx_rollback_error(decode_in_tx, false) == decode_in_tx
+
+    // Never falsely downgrade Committed, Unknown, or None
+    let committed = DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed }
+    assert tx_rollback_error(committed, true) == committed
+
+    let unknown = DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+    assert tx_rollback_error(unknown, true) == unknown
+
+    let none_err = DbError { kind: .Denied, phase: .Query, write_state: .None, statement_index: .Some(0) }
+    assert tx_rollback_error(none_err, true) == none_err
+    assert tx_rollback_error(none_err, false) == none_err
+}
+
+test "decode_tx_fetch_result reports InOpenTransaction on write decode failure and None on read decode failure" {
+    let good_row = Value.Object([
+        ("count", .Int(42)),
+        ("name", .Str("ada")),
+    ])
+    let parsed = decode_tx_fetch_result<TxTestRow>([good_row.clone()], true)?
+    assert parsed == TxTestRow { name: "ada", count: 42 }
+
+    // Incompatible shape on writing statement -> InOpenTransaction (never Committed!)
+    let bad_row = Value.Object([("wrong", .Int(1))])
+    assert (try decode_tx_fetch_result<TxTestRow>([bad_row.clone()], true)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .InOpenTransaction })
+    // Cardinality mismatch on writing statement -> InOpenTransaction
+    assert (try decode_tx_fetch_result<TxTestRow>([], true)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .InOpenTransaction })
+    assert (try decode_tx_fetch_result<TxTestRow>([good_row.clone(), good_row.clone()], true)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .InOpenTransaction })
+
+    // Incompatible shape / cardinality mismatch on read-only statement -> None
+    assert (try decode_tx_fetch_result<TxTestRow>([bad_row], false)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+    assert (try decode_tx_fetch_result<TxTestRow>([], false)) ==
+        .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+}
+
+test "merge_scope_options preserves unspecified base timeout and cancel token" {
+    provide { std.tasks.PoolTasks } {
+        let src1 = std.tasks.CancelSource.new()
+        defer src1.close()
+        let src2 = std.tasks.CancelSource.new()
+        defer src2.close()
+
+        let base = RequestOptions { timeout_ms: .Some(5000), cancel: .Some(src1.token()) }
+        let only_timeout = merge_scope_options(base, RequestOptions { timeout_ms: .Some(200) })
+        assert only_timeout == RequestOptions { timeout_ms: .Some(200), cancel: .Some(src1.token()) }
+
+        let only_cancel = merge_scope_options(base, RequestOptions { cancel: .Some(src2.token()) })
+        assert only_cancel == RequestOptions { timeout_ms: .Some(5000), cancel: .Some(src2.token()) }
+
+        let empty = merge_scope_options(base, RequestOptions {})
+        assert empty == base
+    }
+}
+
+// ============================================================================
+// 2. Offline loopback mock H2/gRPC server for interactive transaction lifecycles
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum MockCommitMode {
+    Ok
+    AbortConflict
+    DropConnection
+}
+
+@derive(Copy, Eq)
+priv enum MockCancelMode {
+    Ok
+    FailUnavailable
+}
+
+@derive(Copy, Eq)
+priv enum MockQueryMode {
+    ReturnRow
+    ReturnBadShape
+    DeadlineExceeded
+    DropConnection
+    FailUnavailable
+    SlowWait
+}
+
+priv fn mock_commit_mode_code(m: MockCommitMode) -> u64 {
+    match m {
+        .Ok => 0,
+        .AbortConflict => 1,
+        .DropConnection => 2,
+    }
+}
+
+priv fn mock_cancel_mode_code(m: MockCancelMode) -> u64 {
+    match m {
+        .Ok => 0,
+        .FailUnavailable => 1,
+    }
+}
+
+priv fn mock_query_mode_code(m: MockQueryMode) -> u64 {
+    match m {
+        .ReturnRow => 0,
+        .ReturnBadShape => 1,
+        .DeadlineExceeded => 2,
+        .DropConnection => 3,
+        .FailUnavailable => 4,
+        .SlowWait => 5,
+    }
+}
+
+priv struct MockTxState {
+    begin_count: std.sync.Atomic<u64>,
+    query_count: std.sync.Atomic<u64>,
+    tx_query_matched: std.sync.Atomic<u64>,
+    commit_count: std.sync.Atomic<u64>,
+    cancel_count: std.sync.Atomic<u64>,
+    commit_mode: std.sync.Atomic<u64>,
+    cancel_mode: std.sync.Atomic<u64>,
+    query_mode: std.sync.Atomic<u64>,
+}
+
+priv fn mock_tx_state(
+    commit_mode: MockCommitMode,
+    cancel_mode: MockCancelMode,
+    query_mode: MockQueryMode,
+) -> MockTxState {
+    MockTxState {
+        begin_count: std.sync.Atomic.new(0u64),
+        query_count: std.sync.Atomic.new(0u64),
+        tx_query_matched: std.sync.Atomic.new(0u64),
+        commit_count: std.sync.Atomic.new(0u64),
+        cancel_count: std.sync.Atomic.new(0u64),
+        commit_mode: std.sync.Atomic.new(mock_commit_mode_code(commit_mode)),
+        cancel_mode: std.sync.Atomic.new(mock_cancel_mode_code(cancel_mode)),
+        query_mode: std.sync.Atomic.new(mock_query_mode_code(query_mode)),
+    }
+}
+
+priv fn mock_respond_ok(
+    mut socket: http.H2Socket,
+    stream: u32,
+    move framed_body: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let msg = http.H2Message {
+        headers: grpc.response_headers(.Identity, grpc.Metadata.new()),
+        body: move framed_body,
+        trailers: grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()),
+    }
+    let _ = try socket.respond(stream, move msg)
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv fn mock_respond_status(
+    mut socket: http.H2Socket,
+    stream: u32,
+    status: grpc.Status,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let msg = http.H2Message {
+        headers: grpc.trailers_only_headers(status, grpc.Metadata.new()),
+        body: [],
+        trailers: [],
+    }
+    let _ = try socket.respond(stream, move msg)
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv fn mock_frame_single(wire: Vec<u8>) -> Vec<u8> {
+    grpc.frame_message(wire.view_of(), .Identity, grpc.EnvelopeLimits.default()) catch {
+        grpc.Status { .. } => [],
+    }
+}
+
+priv fn mock_decode_single(body: Vec<u8>) -> Vec<u8> {
+    let deframer = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits.default())
+    let msgs: Vec<Vec<u8>> = []
+    deframer.feed(body.view_of(), mut msgs) catch {
+        grpc.Status { .. } => return [],
+    }
+    if msgs.len() >= 1 {
+        msgs[0].clone()
+    } else {
+        []
+    }
+}
+
+priv fn assert_mock_tx_context(
+    ctx_opt: Option<surrealdb.protocol.rpc.v1.RequestContext>,
+    session_id: Vec<u8>,
+    last_tx_id: Vec<u8>,
+) {
+    let .Some(ctx) = ctx_opt else {
+        assert false
+        return
+    }
+    let .Some(s_id) = ctx.session else {
+        assert false
+        return
+    }
+    let .Some(t_id) = ctx.transaction else {
+        assert false
+        return
+    }
+    assert s_id.bytes == session_id
+    assert t_id.bytes == last_tx_id
+}
+
+priv fn serve_one_mock_conn(
+    listener: std.os.Fd,
+    state: MockTxState,
+    cancel_on_begin: Option<std.tasks.CancelToken>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+    let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Buffered }) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return,
+    }
+    defer socket.close()
+
+    let session_id = fake_uuid(42)
+    let tx_counter: u8 = 0
+    let last_tx_id: Vec<u8> = []
+    let opts = proto.Options { max_message_bytes: 4_194_304, max_unknown_bytes: 4_194_304 }
+
+    while !stop.load(.Acquire) {
+        let ev_opt: Option<http.H2Event> = try {
+            socket.next(std.sys.Clock.now() + 10_000_000u64)?
+        } catch {
+            http.FetchError.Timeout {} => continue,
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+            | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {}
+            | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => break,
+            http.H2Error { .. } => break,
+        }
+        let .Some(ev) = move ev_opt else { break }
+        let http.H2Event.Message { stream, message } = move ev else { continue }
+        let head = grpc.parse_request_headers(message.headers) catch { grpc.Status { .. } => break }
+        let path = head.path
+
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
+            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
+            }
+            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin" {
+            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.SigninResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Use" {
+            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.UseResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
+            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/BeginTransaction" {
+            tx_counter += 1
+            let tx_id = fake_uuid(100 + tx_counter)
+            last_tx_id = tx_id.clone()
+            let _ = state.begin_count.fetch_add(1, .SeqCst)
+            if cancel_on_begin is .Some(tok) {
+                tok.cancel()
+            }
+            let resp = surrealdb.protocol.rpc.v1.BeginTransactionResponse {
+                transaction: .Some(surrealdb.protocol.v1.Uuid { bytes: move tx_id }),
+            }
+            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.BeginTransactionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CommitTransaction" {
+            let raw = mock_decode_single(message.body)
+            let req = surrealdb.protocol.rpc.v1.CommitTransactionRequest.decode(raw.view_of(), opts) catch {
+                proto.Error { .. } => {
+                    assert false
+                    mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad commit request"))
+                    continue
+                },
+            }
+            assert_mock_tx_context(req.context, session_id, last_tx_id)
+            let _ = state.commit_count.fetch_add(1, .SeqCst)
+            let mode = state.commit_mode.load(.SeqCst)
+            if mode == 1 {
+                mock_respond_status(mut socket, stream, grpc.Status.aborted("write conflict"))
+                continue
+            }
+            if mode == 2 {
+                break
+            }
+            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.CommitTransactionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CancelTransaction" {
+            let raw = mock_decode_single(message.body)
+            let req = surrealdb.protocol.rpc.v1.CancelTransactionRequest.decode(raw.view_of(), opts) catch {
+                proto.Error { .. } => {
+                    assert false
+                    mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad cancel request"))
+                    continue
+                },
+            }
+            assert_mock_tx_context(req.context, session_id, last_tx_id)
+            let _ = state.cancel_count.fetch_add(1, .SeqCst)
+            let mode = state.cancel_mode.load(.SeqCst)
+            if mode == 1 {
+                mock_respond_status(mut socket, stream, grpc.Status.unavailable("cancel rejected"))
+                continue
+            }
+            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.CancelTransactionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Query" {
+            let raw = mock_decode_single(message.body)
+            let req = surrealdb.protocol.rpc.v1.QueryRequest.decode(raw.view_of(), opts) catch {
+                proto.Error { .. } => {
+                    mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad query request"))
+                    continue
+                },
+            }
+            let matched = match req.context {
+                .Some(ctx) => match ctx.transaction {
+                    .Some(u) => u.bytes == last_tx_id,
+                    .None => false,
+                },
+                .None => false,
+            }
+            let _ = state.query_count.fetch_add(1, .SeqCst)
+            if matched {
+                let _ = state.tx_query_matched.fetch_add(1, .SeqCst)
+            }
+            let mode = state.query_mode.load(.SeqCst)
+            if mode == 2 {
+                mock_respond_status(mut socket, stream, grpc.Status.deadline_exceeded("query timed out"))
+                continue
+            }
+            if mode == 3 {
+                break
+            }
+            if mode == 4 {
+                mock_respond_status(mut socket, stream, grpc.Status.unavailable("transport lost"))
+                continue
+            }
+            if mode == 5 {
+                let wf = std.sync.WaitFlag.new()
+                defer wf.close()
+                while !stop.load(.Acquire) {
+                    let _ = wf.wait_timeout(10_000_000u64)
+                }
+                break
+            }
+            let row_val = if mode == 1 {
+                surrealdb.protocol.v1.Value {
+                    value: .Some(.Object(surrealdb.protocol.v1.Object {
+                        items: [
+                            surrealdb.protocol.v1.KeyValue {
+                                key: "wrong",
+                                value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }),
+                            },
+                        ],
+                    })),
+                }
+            } else {
+                surrealdb.protocol.v1.Value {
+                    value: .Some(.Object(surrealdb.protocol.v1.Object {
+                        items: [
+                            surrealdb.protocol.v1.KeyValue {
+                                key: "count",
+                                value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(7)) }),
+                            },
+                            surrealdb.protocol.v1.KeyValue {
+                                key: "name",
+                                value: .Some(surrealdb.protocol.v1.Value { value: .Some(.r#String("ada")) }),
+                            },
+                        ],
+                    })),
+                }
+            }
+            let begin_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Begin(surrealdb.protocol.rpc.v1.QueryBegin { statement_count: 1 })),
+            }
+            let batch_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+                    query_index: 0,
+                    batch_index: 0,
+                    kind: .Single,
+                    payload: .Some(.Values(surrealdb.protocol.rpc.v1.ValueBatch {
+                        values: [move row_val],
+                    })),
+                })),
+            }
+            let end_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.End(surrealdb.protocol.rpc.v1.QueryEnd { result_count: 1 })),
+            }
+            let body: Vec<u8> = []
+            body.append_move(mock_frame_single(surrealdb.protocol.rpc.v1.QueryResponse.encode(begin_f)))
+            body.append_move(mock_frame_single(surrealdb.protocol.rpc.v1.QueryResponse.encode(batch_f)))
+            body.append_move(mock_frame_single(surrealdb.protocol.rpc.v1.QueryResponse.encode(end_f)))
+            mock_respond_ok(mut socket, stream, move body)
+            continue
+        }
+        mock_respond_status(mut socket, stream, grpc.Status.unimplemented("unknown method"))
+    }
+}
+
+priv fn connect_mock(port: u16) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { DbError } {
+    connect_local(.{
+        port,
+        ns: "dev",
+        db: "dev_tx_mock",
+        user: "root",
+        password: "secret",
+    })?
+}
+
+test "manual interactive Transaction lifecycle routes RequestContext.transaction, enforces guardrails, and commits/cancels cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = mock_tx_state(.Ok, .Ok, .ReturnRow)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork {
+                serve_one_mock_conn(listener, state, .None, stop)
+            }
+            defer {
+                stop.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(port)?
+            defer s.close()
+            let tx = s.begin()?
+            let tx = pass_linear(move tx)
+
+            // Guardrails while tx is active: non-tx run/execute/fetch/batch_run/batch and nested begin fail with 0 RPCs
+            let st_read = Statement { sql: "SELECT * FROM item", writes: false }
+            let st_write = Statement { sql: "CREATE item SET name = 'ada'", writes: true }
+            assert (try s.run(st_read)) ==
+                .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+            assert (try s.execute(st_read)) ==
+                .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+            assert (try s.fetch<TxTestRow>(st_read)) ==
+                .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+            assert (try s.batch_run([st_read.clone()])) ==
+                .Err(DbError { kind: .InvalidInput, phase: .Begin, write_state: .None })
+            assert (try s.batch([st_read.clone()])) ==
+                .Err(DbError { kind: .InvalidInput, phase: .Begin, write_state: .None })
+            match try s.begin() {
+                .Ok(nested_tx) => {
+                    let _ = try s.cancel(move nested_tx)
+                    assert false
+                },
+                .Err(e) => assert e == DbError { kind: .InvalidInput, phase: .Begin, write_state: .None },
+            }
+
+            // Preflight rejects raw COMMIT inside tx_run with 0 Query RPCs
+            assert (try s.tx_run(tx, Statement { sql: "COMMIT TRANSACTION", writes: true })) ==
+                .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+            assert state.query_count.load(.SeqCst) == 0
+
+            // Valid tx_run / tx_execute / tx_fetch route with RequestContext.transaction
+            let rep_res = try s.tx_run(tx, st_write)
+            assert rep_res is .Ok(rep) && rep.in_transaction && rep.all_ok()
+            let vals_res = try s.tx_execute(tx, st_read)
+            assert vals_res is .Ok(vals) && vals.len() == 1
+            let row_res = try s.tx_fetch<TxTestRow>(tx, st_write)
+            assert row_res == .Ok(TxTestRow { name: "ada", count: 7 })
+            assert state.query_count.load(.SeqCst) == 3
+            assert state.tx_query_matched.load(.SeqCst) == 3
+
+            // Write decode failure inside open tx sets WriteState.InOpenTransaction
+            state.query_mode.store(mock_query_mode_code(.ReturnBadShape), .SeqCst)
+            assert (try s.tx_fetch<TxTestRow>(tx, st_write)) ==
+                .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .InOpenTransaction })
+            assert (try s.tx_fetch<TxTestRow>(tx, st_read)) ==
+                .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+
+            s.commit(move tx)?
+            assert !s.is_broken()
+            assert state.commit_count.load(.SeqCst) == 1
+            assert state.cancel_count.load(.SeqCst) == 0
+
+            // Second tx cancelled explicitly
+            let tx2 = s.begin()?
+            s.cancel(move tx2)?
+            assert !s.is_broken()
+            assert state.begin_count.load(.SeqCst) == 2
+            assert state.cancel_count.load(.SeqCst) == 1
+        }
+    }
+}
+
+test "commit handles Aborted conflict without breaking session and drop as UnknownCommit with zero retry or cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Case A: Aborted conflict keeps session healthy, 1 commit, 0 cancels
+        let l1 = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move l1)
+        let p1 = std.sys.Net.local_port(l1)?
+        let st1 = mock_tx_state(.AbortConflict, .Ok, .ReturnRow)
+        let stop1 = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { serve_one_mock_conn(l1, st1, .None, stop1) }
+            defer {
+                stop1.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(p1)?
+            defer s.close()
+            let tx = s.begin()?
+            assert (try s.commit(move tx)) ==
+                .Err(DbError { kind: .Conflict, phase: .Commit, write_state: .None })
+            assert !s.is_broken()
+            assert st1.commit_count.load(.SeqCst) == 1
+            assert st1.cancel_count.load(.SeqCst) == 0
+            // Session stays usable for next transaction
+            st1.commit_mode.store(mock_commit_mode_code(.Ok), .SeqCst)
+            let tx_ok = s.begin()?
+            s.commit(move tx_ok)?
+            assert st1.commit_count.load(.SeqCst) == 2
+        }
+
+        // Case B: Connection drop during CommitTransaction -> UnknownCommit, WriteState.Unknown, broken, 1 commit, 0 cancels
+        let l2 = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move l2)
+        let p2 = std.sys.Net.local_port(l2)?
+        let st2 = mock_tx_state(.DropConnection, .Ok, .ReturnRow)
+        let stop2 = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { serve_one_mock_conn(l2, st2, .None, stop2) }
+            defer {
+                stop2.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(p2)?
+            defer s.close()
+            let tx = s.begin()?
+            assert (try s.commit(move tx)) ==
+                .Err(DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown })
+            assert s.is_broken()
+            assert st2.commit_count.load(.SeqCst) == 1
+            assert st2.cancel_count.load(.SeqCst) == 0
+        }
+    }
+}
+
+test "defer-masked commit and cancel complete cleanly even inside an already-cancelled ambient task scope" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let state = mock_tx_state(.Ok, .Ok, .ReturnRow)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { serve_one_mock_conn(listener, state, .None, stop) }
+            defer {
+                stop.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(port)?
+            defer s.close()
+
+            // Unmasked commit inside cancelled ambient scope
+            let commit_ok: bool = scope {
+                let tx = s.begin()?
+                std.tasks.scope_token().cancel()
+                assert std.tasks.scope_cancelled()
+                s.commit(move tx)?
+                true
+            }
+            assert commit_ok
+            assert !s.is_broken()
+            assert state.commit_count.load(.SeqCst) == 1
+
+            // Unmasked cancel inside cancelled ambient scope
+            let cancel_ok: bool = scope {
+                let tx = s.begin()?
+                std.tasks.scope_token().cancel()
+                assert std.tasks.scope_cancelled()
+                s.cancel(move tx)?
+                true
+            }
+            assert cancel_ok
+            assert !s.is_broken()
+            assert state.cancel_count.load(.SeqCst) == 1
+
+            // Deterministic post-begin cancellation helper cancels unmasked and fails Cancelled at Phase.Begin
+            let post_begin_res: Result<(), DbError> = scope {
+                let tx = s.begin()?
+                std.tasks.scope_token().cancel()
+                match try finish_begin_checked(mut s, move tx, RequestOptions {}) {
+                    .Ok(tx_alive) => {
+                        s.cancel(move tx_alive)?
+                        .Ok(())
+                    },
+                    .Err(e) => .Err(e),
+                }
+            }
+            assert post_begin_res == .Err(DbError { kind: .Cancelled, phase: .Begin, write_state: .None })
+            assert !s.is_broken()
+            assert state.cancel_count.load(.SeqCst) == 2
+        }
+    }
+}
+
+test "Session.transaction lifecycle covers commit, rollback downgrade, cancel failure, broken-session skip, and cancellation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Happy path + stale TxScope rejection + Timeout rollback downgrade + Cancel failure preservation + Pre-send cancel
+        let l1 = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move l1)
+        let p1 = std.sys.Net.local_port(l1)?
+        let st1 = mock_tx_state(.Ok, .Ok, .ReturnRow)
+        let stop1 = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { serve_one_mock_conn(l1, st1, .None, stop1) }
+            defer {
+                stop1.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(p1)?
+            defer s.close()
+
+            // Happy path with scope_run / scope_execute / scope_fetch and _with overrides
+            let leaked_scope: Option<TxScope> = .None
+            let row = s.transaction(RequestOptions { timeout_ms: .Some(5000) }) { mut s, scope =>
+                try {
+                    leaked_scope = .Some(scope)
+                    let st = Statement { sql: "CREATE item SET name = 'ada'", writes: true }
+                    let _ = s.scope_run(scope, st)?
+                    let _ = s.scope_execute_with(scope, st, RequestOptions { timeout_ms: .Some(3000) })?
+                    s.scope_fetch<TxTestRow>(scope, st)?
+                }
+            }?
+            assert row == TxTestRow { name: "ada", count: 7 }
+            assert st1.commit_count.load(.SeqCst) == 1
+            assert st1.cancel_count.load(.SeqCst) == 0
+
+            // Leaked TxScope is unusable after transaction completes (0 extra Query RPCs)
+            let q_before = st1.query_count.load(.SeqCst)
+            if leaked_scope is .Some(stale) {
+                assert (try s.scope_run(stale, Statement { sql: "SELECT 1", writes: false })) ==
+                    .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+            } else {
+                assert false
+            }
+            assert st1.query_count.load(.SeqCst) == q_before
+
+            // Body failure: DeadlineExceeded on writing query inside tx -> (Timeout, Query, InOpenTransaction)
+            // CancelTransaction succeeds -> downgraded to WriteState.None, session stays healthy!
+            st1.query_mode.store(mock_query_mode_code(.DeadlineExceeded), .SeqCst)
+            let rb_ok: Result<i64, DbError> = try s.transaction(RequestOptions {}) { mut s, scope =>
+                try {
+                    let _ = s.scope_run(scope, Statement { sql: "CREATE item SET name = 'slow'", writes: true })?
+                    1i64
+                }
+            }
+            assert rb_ok == .Err(DbError { kind: .Timeout, phase: .Query, write_state: .None })
+            assert !s.is_broken()
+            assert st1.cancel_count.load(.SeqCst) == 1
+            assert st1.commit_count.load(.SeqCst) == 1
+
+            // Pre-send cancellation (explicit CancelToken) sends 0 BeginTransaction RPCs, never invokes body, and keeps session healthy
+            let b_before = st1.begin_count.load(.SeqCst)
+            let pre_src = std.tasks.CancelSource.new()
+            defer pre_src.close()
+            pre_src.cancel()
+            let pre_body_ran = false
+            let pre_res: Result<i64, DbError> = try s.transaction(RequestOptions { cancel: .Some(pre_src.token()) }) { _s, _scope =>
+                pre_body_ran = true
+                .Ok(1i64)
+            }
+            assert !pre_body_ran
+            assert pre_res == .Err(DbError { kind: .Cancelled, phase: .Begin, write_state: .None })
+            assert st1.begin_count.load(.SeqCst) == b_before
+            assert !s.is_broken()
+
+            // Pre-send ambient scope cancellation sends 0 BeginTransaction RPCs and keeps session healthy
+            let amb_body_ran = false
+            let amb_res: Result<i64, DbError> = scope {
+                std.tasks.scope_token().cancel()
+                try s.transaction(RequestOptions {}) { _s, _scope =>
+                    amb_body_ran = true
+                    .Ok(1i64)
+                }
+            }
+            assert !amb_body_ran
+            assert amb_res == .Err(DbError { kind: .Cancelled, phase: .Begin, write_state: .None })
+            assert st1.begin_count.load(.SeqCst) == b_before
+            assert !s.is_broken()
+
+            // Body failure when CancelTransaction fails -> preserves primary error AND WriteState.InOpenTransaction!
+            st1.cancel_mode.store(mock_cancel_mode_code(.FailUnavailable), .SeqCst)
+            let rb_fail: Result<i64, DbError> = try s.transaction(RequestOptions {}) { mut s, scope =>
+                try {
+                    let _ = s.scope_run(scope, Statement { sql: "CREATE item SET name = 'slow'", writes: true })?
+                    1i64
+                }
+            }
+            assert rb_fail == .Err(DbError { kind: .Timeout, phase: .Query, write_state: .InOpenTransaction })
+            assert st1.cancel_count.load(.SeqCst) == 2
+            assert s.is_broken()
+        }
+
+        // 2a. Broken session via Unavailable during body skips CancelTransaction (cancel_count == 0)
+        //     and preserves primary error + InOpenTransaction, clearing active_tx
+        let l2a = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move l2a)
+        let p2a = std.sys.Net.local_port(l2a)?
+        let st2a = mock_tx_state(.Ok, .Ok, .FailUnavailable)
+        let stop2a = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { serve_one_mock_conn(l2a, st2a, .None, stop2a) }
+            defer {
+                stop2a.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(p2a)?
+            defer s.close()
+            let broken_res: Result<i64, DbError> = try s.transaction(RequestOptions {}) { mut s, scope =>
+                try {
+                    let _ = s.scope_run(scope, Statement { sql: "CREATE item SET name = 'unavail'", writes: true })?
+                    1i64
+                }
+            }
+            assert broken_res == .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .InOpenTransaction })
+            assert s.is_broken()
+            assert s.active_tx.is_none()
+            assert st2a.cancel_count.load(.SeqCst) == 0
+            assert st2a.commit_count.load(.SeqCst) == 0
+        }
+
+        // 2b. Abrupt TCP drop during body quarantines session, skips CancelTransaction (cancel_count == 0),
+        //     preserves primary Phase.Query + InOpenTransaction, and clears active_tx
+        let l2 = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move l2)
+        let p2 = std.sys.Net.local_port(l2)?
+        let st2 = mock_tx_state(.Ok, .Ok, .DropConnection)
+        let stop2 = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { serve_one_mock_conn(l2, st2, .None, stop2) }
+            defer {
+                stop2.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(p2)?
+            defer s.close()
+            let drop_res: Result<i64, DbError> = try s.transaction(RequestOptions {}) { mut s, scope =>
+                try {
+                    let _ = s.scope_run(scope, Statement { sql: "CREATE item SET name = 'drop'", writes: true })?
+                    1i64
+                }
+            }
+            assert drop_res is .Err(e) && e.phase == .Query && e.write_state == .InOpenTransaction &&
+                (e.kind == .Unavailable || e.kind == .InvalidResponse)
+            assert s.is_broken()
+            assert s.active_tx.is_none()
+            assert st2.cancel_count.load(.SeqCst) == 0
+            assert st2.commit_count.load(.SeqCst) == 0
+        }
+
+        // 3. Mid-begin cancellation (CancelSource cancelled while server handles BeginTransaction):
+        //    body never runs, fails Cancelled at Phase.Begin with WriteState.None, 0 commits
+        let l3 = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move l3)
+        let p3 = std.sys.Net.local_port(l3)?
+        let mid_src = std.tasks.CancelSource.new()
+        defer mid_src.close()
+        let st3 = mock_tx_state(.Ok, .Ok, .ReturnRow)
+        let stop3 = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { serve_one_mock_conn(l3, st3, .Some(mid_src.token()), stop3) }
+            defer {
+                stop3.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(p3)?
+            defer s.close()
+            let body_ran = false
+            let mid_res: Result<i64, DbError> = try s.transaction(RequestOptions { cancel: .Some(mid_src.token()) }) { _s, _scope =>
+                body_ran = true
+                .Ok(1i64)
+            }
+            assert !body_ran
+            assert mid_res == .Err(DbError { kind: .Cancelled, phase: .Begin, write_state: .None })
+            assert st3.begin_count.load(.SeqCst) == 1
+            assert st3.commit_count.load(.SeqCst) == 0
+        }
+
+        // 4. Outer scope cancelled right before body returns Ok -> unmasked commit still succeeds cleanly!
+        let l4 = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move l4)
+        let p4 = std.sys.Net.local_port(l4)?
+        let st4 = mock_tx_state(.Ok, .Ok, .ReturnRow)
+        let stop4 = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { serve_one_mock_conn(l4, st4, .None, stop4) }
+            defer {
+                stop4.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(p4)?
+            defer s.close()
+            let val: i64 = scope {
+                s.transaction(RequestOptions {}) { _s, _scope =>
+                    std.tasks.scope_token().cancel()
+                    .Ok(99i64)
+                }?
+            }
+            assert val == 99
+            assert !s.is_broken()
+            assert st4.commit_count.load(.SeqCst) == 1
+            assert st4.cancel_count.load(.SeqCst) == 0
+        }
+
+        // 5. scope_execute_with keeps transaction-level scope.options.cancel active mid-flight
+        //    even when a separate per-query options.cancel is supplied
+        let l5 = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move l5)
+        let p5 = std.sys.Net.local_port(l5)?
+        let st5 = mock_tx_state(.Ok, .Ok, .SlowWait)
+        let stop5 = std.sync.Atomic.new(false)
+        let tx_src = std.tasks.CancelSource.new()
+        defer tx_src.close()
+        let tx_tok = tx_src.token()
+        let step_src = std.tasks.CancelSource.new()
+        defer step_src.close()
+        let step_tok = step_src.token()
+        let trigger_stop = std.sync.WaitFlag.new()
+        defer trigger_stop.close()
+        scope {
+            let srv = fork { serve_one_mock_conn(l5, st5, .None, stop5) }
+            defer {
+                stop5.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(p5)?
+            defer s.close()
+            let trigger = fork {
+                let h = tx_src.share()
+                defer h.close()
+                let aborted = false
+                while st5.query_count.load(.SeqCst) == 0 {
+                    if trigger_stop.wait_timeout(1_000_000u64) {
+                        aborted = true
+                        break
+                    }
+                }
+                if !aborted && !trigger_stop.wait_timeout(20_000_000u64) {
+                    h.cancel()
+                }
+            }
+            let t0 = std.sys.Clock.now()
+            let dual_res: Result<i64, DbError> = try s.transaction(
+                RequestOptions { cancel: .Some(tx_tok) },
+            ) { mut s, sc =>
+                try {
+                    let _ = s.scope_execute_with(
+                        sc,
+                        Statement { sql: "SELECT * FROM slow_table", writes: false },
+                        RequestOptions { timeout_ms: .Some(5000), cancel: .Some(step_tok) },
+                    )?
+                    1i64
+                }
+            }
+            let elapsed_ns = std.sys.Clock.now() - t0
+            trigger_stop.notify_all()
+            std.tasks.Task.join_ok(move trigger)
+            assert dual_res == .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+            assert elapsed_ns < 2_000_000_000u64
+            assert s.is_broken()
+            assert st5.commit_count.load(.SeqCst) == 0
+        }
+    }
+}
+
+test "retry_on_conflict composes cleanly around Session.transaction for Commit Conflict and refuses to retry UnknownCommit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Commit Conflict retries cleanly and succeeds on attempt 2 (zero cancels!)
+        let l1 = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move l1)
+        let p1 = std.sys.Net.local_port(l1)?
+        let st1 = mock_tx_state(.AbortConflict, .Ok, .ReturnRow)
+        let stop1 = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { serve_one_mock_conn(l1, st1, .None, stop1) }
+            defer {
+                stop1.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(p1)?
+            defer s.close()
+            let attempts: u64 = 0
+            let row = retry_on_conflict(
+                RetryPolicy { max_attempts: 3, base_delay_ms: 0, max_delay_ms: 0 },
+                RequestOptions {},
+            ) {
+                attempts += 1
+                if attempts == 2 {
+                    st1.commit_mode.store(mock_commit_mode_code(.Ok), .SeqCst)
+                }
+                try s.transaction(RequestOptions {}) { mut s, scope =>
+                    try {
+                        let st = Statement { sql: "UPDATE counter:one SET count += 1", writes: true }
+                        let _ = s.scope_run_with(scope, st, RequestOptions { timeout_ms: .Some(2000) })?
+                        let _ = s.scope_execute(scope, st)?
+                        s.scope_fetch_with<TxTestRow>(scope, st, RequestOptions { timeout_ms: .Some(2000) })?
+                    }
+                }
+            }?
+            assert row == TxTestRow { name: "ada", count: 7 }
+            assert attempts == 2
+            assert st1.commit_count.load(.SeqCst) == 2
+            assert st1.cancel_count.load(.SeqCst) == 0
+            assert !s.is_broken()
+        }
+
+        // 2. Dropped CommitTransaction -> UnknownCommit is NEVER retried (attempts == 1, commit_count == 1, cancel_count == 0)
+        let l2 = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move l2)
+        let p2 = std.sys.Net.local_port(l2)?
+        let st2 = mock_tx_state(.DropConnection, .Ok, .ReturnRow)
+        let stop2 = std.sync.Atomic.new(false)
+        scope {
+            let srv = fork { serve_one_mock_conn(l2, st2, .None, stop2) }
+            defer {
+                stop2.store(true, .Release)
+                srv.join_ok()
+            }
+            let s = connect_mock(p2)?
+            defer s.close()
+            let attempts: u64 = 0
+            let res: Result<TxTestRow, DbError> = try retry_on_conflict(
+                RetryPolicy { max_attempts: 4, base_delay_ms: 0, max_delay_ms: 0 },
+                RequestOptions {},
+            ) {
+                attempts += 1
+                try s.transaction(RequestOptions {}) { mut s, scope =>
+                    try {
+                        s.scope_fetch<TxTestRow>(scope, Statement { sql: "UPDATE counter:one SET count += 1", writes: true })?
+                    }
+                }
+            }
+            assert res == .Err(DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown })
+            assert attempts == 1
+            assert st2.commit_count.load(.SeqCst) == 1
+            assert st2.cancel_count.load(.SeqCst) == 0
+            assert s.is_broken()
+        }
+    }
+}

@@ -1,0 +1,1038 @@
+namespace claret
+
+@derive(std.Json, Eq)
+priv struct ValueJsonFixture {
+    name: str,
+    count: i64,
+    big: u64,
+    ratio: f64,
+    active: bool,
+    tag: Option<str>,
+    bytes: Vec<u8>,
+}
+
+@derive(std.Json, Eq)
+priv struct OptLocRow {
+    loc: Option<str>,
+}
+
+priv fn sample_uuid_bytes() -> Vec<u8> {
+    [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10]
+}
+
+priv fn sample_uuid() -> Uuid fails { DecodeError } {
+    Uuid.from_bytes(sample_uuid_bytes())?
+}
+
+priv fn dec(s: str) -> decimal.Decimal fails { DecodeError } {
+    BigDecimal.parse(s)?.to_decimal()?
+}
+
+priv fn assert_proto_round_trip(v: Value) fails { ValueError, proto.Error } {
+    let pv = value_to_proto(v)?
+    let wire = surrealdb.protocol.v1.Value.encode(pv)
+    let decoded_pv = surrealdb.protocol.v1.Value.decode(wire.view_of(), proto.Options {})?
+    let round_tripped = value_from_proto(decoded_pv)?
+    assert round_tripped == v
+}
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(ch)
+    }
+    out
+}
+
+priv fn gen_finite_f64(mut t: std.Tape) -> f64 {
+    let choice = t.pick(8)
+    match choice {
+        0 => 0.0,
+        1 => 1.5,
+        2 => -2.25,
+        3 => 12345.625,
+        4 => -99999.0,
+        5 => 0.125,
+        6 => 1.0e20,
+        _ => (t.int_span(-100_000, 100_000)).to_f64() / 8.0,
+    }
+}
+
+priv fn gen_point(mut t: std.Tape) -> Point {
+    let x = gen_finite_f64(mut t)
+    let y = gen_finite_f64(mut t)
+    Point { x, y }
+}
+
+priv fn gen_polygon(mut t: std.Tape) -> GeoPolygon {
+    let ext_len = t.uint_span(1, 4)
+    let exterior: Vec<Point> = []
+    for _ in 0..ext_len {
+        exterior.push(gen_point(mut t))
+    }
+    let hole_count = t.pick(2)
+    let interiors: Vec<Vec<Point>> = []
+    for _ in 0..hole_count {
+        let hole: Vec<Point> = []
+        let hlen = t.uint_span(1, 3)
+        for _ in 0..hlen {
+            hole.push(gen_point(mut t))
+        }
+        interiors.push(move hole)
+    }
+    GeoPolygon { exterior: move exterior, interiors: move interiors }
+}
+
+priv fn gen_geometry(mut t: std.Tape, depth: u64) -> Geometry {
+    let max_kind = if depth >= 3 { 6 } else { 7 }
+    let kind = t.pick(max_kind)
+    match kind {
+        0 => .Point(gen_point(mut t)),
+        1 => {
+            let pts: Vec<Point> = []
+            let n = t.uint_span(0, 3)
+            for _ in 0..n { pts.push(gen_point(mut t)) }
+            .Line(move pts)
+        },
+        2 => .Polygon(gen_polygon(mut t)),
+        3 => {
+            let pts: Vec<Point> = []
+            let n = t.uint_span(0, 3)
+            for _ in 0..n { pts.push(gen_point(mut t)) }
+            .MultiPoint(move pts)
+        },
+        4 => {
+            let lines: Vec<Vec<Point>> = []
+            let n = t.uint_span(0, 2)
+            for _ in 0..n {
+                let line: Vec<Point> = []
+                let m = t.uint_span(0, 3)
+                for _ in 0..m { line.push(gen_point(mut t)) }
+                lines.push(move line)
+            }
+            .MultiLine(move lines)
+        },
+        5 => {
+            let polys: Vec<GeoPolygon> = []
+            let n = t.uint_span(0, 2)
+            for _ in 0..n { polys.push(gen_polygon(mut t)) }
+            .MultiPolygon(move polys)
+        },
+        _ => {
+            let gs: Vec<Geometry> = []
+            let n = t.uint_span(0, 2)
+            for _ in 0..n { gs.push(gen_geometry(mut t, depth + 1)) }
+            .Collection(move gs)
+        },
+    }
+}
+
+priv fn gen_decimal(mut t: std.Tape) -> decimal.Decimal fails { decimal.InvalidScale } {
+    let raw = t.int_span(-1_000_000, 1_000_000)
+    let scale = t.uint_span(0, 6).to_u8()
+    decimal.Decimal.from_i64_scale(raw, scale)?
+}
+
+priv fn gen_bigdecimal(mut t: std.Tape) -> BigDecimal fails { DecodeError } {
+    let neg = if t.bool() { "-" } else { "" }
+    let digits = t.uint_span(1, 20)
+    let s = neg
+    for i in 0..digits {
+        let d = t.pick(10)
+        if i == 0 && d == 0 {
+            s.push("1")
+        } else {
+            std.text.push_u64(mut s, d)
+        }
+    }
+    if t.bool() {
+        s.push(".")
+        let fdigits = t.uint_span(1, 6)
+        for _ in 0..fdigits {
+            std.text.push_u64(mut s, t.pick(10))
+        }
+    }
+    BigDecimal.parse(s)?
+}
+
+priv fn gen_unique_object(mut t: std.Tape, depth: u64) -> Vec<(str, Value)> fails { decimal.InvalidScale, DecodeError } {
+    let n = t.uint_span(0, 3)
+    let pairs: Vec<(str, Value)> = []
+    let keys: Vec<str> = ["a", "b", "m", "z", "k_é"]
+    for i in 0..n {
+        let key = keys[i].clone()
+        let v = gen_value(mut t, depth + 1)?
+        pairs.push((move key, move v))
+    }
+    pairs.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    pairs
+}
+
+priv fn gen_record_key(mut t: std.Tape, depth: u64) -> RecordKey fails { decimal.InvalidScale, DecodeError } {
+    let max_kind = if depth >= 3 { 6 } else { 8 }
+    let kind = t.pick(max_kind)
+    match kind {
+        0 => .Int(t.int_span(-1000, 1000)),
+        1 => .Str(t.ascii(8)),
+        2 => {
+            let bs: Vec<u8> = []
+            for i in 0..16 { bs.push(i.to_u8()) }
+            .Uuid(Uuid { bytes: bs })
+        },
+        3 => .Float(gen_finite_f64(mut t)),
+        4 => .Decimal(gen_decimal(mut t)?),
+        5 => {
+            let xs: Vec<Value> = []
+            let n = t.uint_span(0, 2)
+            for _ in 0..n { xs.push(gen_value(mut t, depth + 1)?) }
+            .Array(move xs)
+        },
+        6 => .Object(gen_unique_object(mut t, depth)?),
+        _ => {
+            let s_kind = t.pick(3)
+            let start: RecordKeyBound = match s_kind {
+                0 => .Inclusive(Box.new(gen_record_key(mut t, depth + 1)?)),
+                1 => .Exclusive(Box.new(gen_record_key(mut t, depth + 1)?)),
+                _ => .Unbounded,
+            }
+            let e_kind = t.pick(3)
+            let end: RecordKeyBound = match e_kind {
+                0 => .Inclusive(Box.new(gen_record_key(mut t, depth + 1)?)),
+                1 => .Exclusive(Box.new(gen_record_key(mut t, depth + 1)?)),
+                _ => .Unbounded,
+            }
+            .Range(Box.new(RecordKeyRange { start: move start, end: move end }))
+        },
+    }
+}
+
+priv fn gen_value(mut t: std.Tape, depth: u64) -> Value fails { decimal.InvalidScale, DecodeError } {
+    let max_kind = if depth >= 3 { 27 } else { 34 }
+    let kind = t.pick(max_kind)
+    match kind {
+        0 => .None,
+        1 => .Null,
+        2 => .Bool(t.bool()),
+        3 => .I8(t.int_span(-128, 127).to_i8()),
+        4 => .U8(t.uint_span(0, 255).to_u8()),
+        5 => .I16(t.int_span(-32768, 32767).to_i16()),
+        6 => .U16(t.uint_span(0, 65535).to_u16()),
+        7 => .I32(t.int_span(-100_000, 100_000).to_i32()),
+        8 => .U32(t.uint_span(0, 100_000).to_u32()),
+        9 => .Int(t.int_span(-1_000_000, 1_000_000)),
+        10 => .Uint(t.uint_span(0, 1_000_000)),
+        11 => {
+            let candidates: Vec<u16> = [0x0000u16, 0x8000u16, 0x3c00u16, 0x3e00u16, 0xc000u16, 0x7bffu16, 0x7c00u16, 0xfc00u16]
+            .F16(Float16.from_bits(candidates[t.pick(candidates.len())]))
+        },
+        12 => .F32(gen_finite_f64(mut t).to_f32()),
+        13 => .Float(gen_finite_f64(mut t)),
+        14 => .Decimal(gen_decimal(mut t)?),
+        15 => .BigDecimal(gen_bigdecimal(mut t)?),
+        16 => .Str(t.ascii(12)),
+        17 => .Bytes(t.bytes(12)),
+        18 => {
+            let bs: Vec<u8> = []
+            for i in 0..16 { bs.push(t.uint_span(0, 255).to_u8()) }
+            .Uuid(move bs)
+        },
+        19 => .Datetime { seconds: t.int_span(-1_000_000, 2_000_000_000), nanos: t.uint_span(0, 999_999_999).to_u32() },
+        20 => .Duration { seconds: t.int_span(-10_000, 10_000), nanos: t.uint_span(0, 999_999_999).to_u32() },
+        21 => .PlainDate { days: t.int_span(-96_465_292, 95_026_236).to_i32() },
+        22 => .PlainTime { nanos: t.uint_span(0, 86_400_000_000_000) },
+        23 => .NaiveTimestamp { seconds: t.int_span(-1_000_000, 2_000_000_000), nanos: t.uint_span(0, 999_999_999).to_u32() },
+        24 => .Interval { months: t.int_span(-120, 120).to_i32(), days: t.int_span(-365, 365).to_i32(), micros: t.int_span(-1_000_000, 1_000_000) },
+        25 => .Table("tbl_${t.pick(5)}"),
+        26 => .Regex("^[a-z]{1,${t.uint_span(1, 5)}}$"),
+        27 => .File(FileRef { bucket: "b_${t.pick(4)}", key: "k_${t.pick(4)}.bin" }),
+        28 => .Geometry(gen_geometry(mut t, depth + 1)),
+        29 => {
+            let start: ValueBound = match t.pick(3) {
+                0 => .Inclusive(gen_value(mut t, depth + 1)?),
+                1 => .Exclusive(gen_value(mut t, depth + 1)?),
+                _ => .Unbounded,
+            }
+            let end: ValueBound = match t.pick(3) {
+                0 => .Inclusive(gen_value(mut t, depth + 1)?),
+                1 => .Exclusive(gen_value(mut t, depth + 1)?),
+                _ => .Unbounded,
+            }
+            .Range(ValueRange { start: Box.new(move start), end: Box.new(move end) })
+        },
+        30 => .RecordId(RecordId { table: "org-1.user_${t.pick(3)}", key: gen_record_key(mut t, depth + 1)? }),
+        31 => {
+            let xs: Vec<Value> = []
+            let n = t.uint_span(0, 3)
+            for _ in 0..n { xs.push(gen_value(mut t, depth + 1)?) }
+            .Array(move xs)
+        },
+        32 => {
+            let xs: Vec<Value> = []
+            let n = t.uint_span(0, 3)
+            for _ in 0..n { xs.push(gen_value(mut t, depth + 1)?) }
+            .Set(move xs)
+        },
+        _ => .Object(gen_unique_object(mut t, depth)?),
+    }
+}
+
+test "lossless proto round-trip preserves all 35 wire variants, domain types, and record id keys" {
+    let uuid_bs = sample_uuid_bytes()
+    let uuid = sample_uuid()?
+    let d12_50 = decimal.Decimal.parse_exact("12.50")?
+    let big_d = BigDecimal.parse("123456789012345678901234567890.00000100")?
+    let p1 = Point.new(1.0, 2.0)?
+    let p2 = Point.new(3.0, 4.0)?
+    let p3 = Point.new(1.0, 4.0)?
+    let poly = GeoPolygon {
+        exterior: [p1, p2, p3, p1],
+        interiors: [[Point.new(1.5, 2.5)?, Point.new(2.0, 3.0)?, Point.new(1.5, 3.0)?, Point.new(1.5, 2.5)?]],
+    }
+
+    assert Value.None != Value.Null
+    assert_proto_round_trip(.None)?
+    assert_proto_round_trip(.Null)?
+    assert_proto_round_trip(.Bool(true))?
+    assert_proto_round_trip(.Bool(false))?
+    assert_proto_round_trip(.I8(-128))?
+    assert_proto_round_trip(.I8(127))?
+    assert_proto_round_trip(.U8(0))?
+    assert_proto_round_trip(.U8(255))?
+    assert_proto_round_trip(.I16(-32768))?
+    assert_proto_round_trip(.I16(32767))?
+    assert_proto_round_trip(.U16(0))?
+    assert_proto_round_trip(.U16(65535))?
+    assert_proto_round_trip(.I32(std.i32.MIN))?
+    assert_proto_round_trip(.I32(std.i32.MAX))?
+    assert_proto_round_trip(.U32(0))?
+    assert_proto_round_trip(.U32(std.u32.MAX))?
+    assert_proto_round_trip(.Int(0))?
+    assert_proto_round_trip(.Int(-42))?
+    assert_proto_round_trip(.Int(std.i64.MAX))?
+    assert_proto_round_trip(.Int(std.i64.MIN))?
+    assert_proto_round_trip(.Uint(0))?
+    assert_proto_round_trip(.Uint(std.u64.MAX))?
+    assert_proto_round_trip(.F16(Float16.from_f32_exact(1.5f32)?))?
+    assert_proto_round_trip(.F16(Float16.from_f32_exact(-0.0f32)?))?
+    assert_proto_round_trip(.F32(2.25f32))?
+    assert_proto_round_trip(.Float(3.25))?
+    assert_proto_round_trip(.Float(-123.5))?
+    assert_proto_round_trip(.Decimal(d12_50))?
+    assert_proto_round_trip(.BigDecimal(big_d))?
+    assert_proto_round_trip(.Str(""))?
+    assert_proto_round_trip(.Str("Zoë'; -- $$q0"))?
+    assert_proto_round_trip(.Bytes([]))?
+    assert_proto_round_trip(.Bytes([0, 1, 255]))?
+    assert_proto_round_trip(.Uuid(uuid_bs))?
+    assert_proto_round_trip(.Datetime { seconds: 1700000000, nanos: 123_456_789 })?
+    assert_proto_round_trip(.Datetime { seconds: -1, nanos: 999_999_999 })?
+    assert_proto_round_trip(.Duration { seconds: 60, nanos: 500_000_000 })?
+    assert_proto_round_trip(.Duration { seconds: -2, nanos: 500_000_000 })?
+    assert_proto_round_trip(.PlainDate { days: -96_465_292 })?
+    assert_proto_round_trip(.PlainDate { days: 95_026_236 })?
+    assert_proto_round_trip(.PlainTime { nanos: 0 })?
+    assert_proto_round_trip(.PlainTime { nanos: 43_200_123_456_789 })?
+    assert_proto_round_trip(.PlainTime { nanos: 86_400_000_000_000 })?
+    assert_proto_round_trip(.NaiveTimestamp { seconds: -1, nanos: 500 })?
+    assert_proto_round_trip(.NaiveTimestamp { seconds: 1_700_000_000, nanos: 999_999_999 })?
+    assert_proto_round_trip(.Interval { months: -14, days: 30, micros: -500_000 })?
+    assert_proto_round_trip(.Table("people"))?
+    assert_proto_round_trip(.File(FileRef { bucket: "media", key: "docs/a.pdf" }))?
+    assert_proto_round_trip(.Regex("^[a-z0-9_]+$"))?
+
+    // All 7 Geometry variants
+    assert_proto_round_trip(.Geometry(.Point(p1)))?
+    assert_proto_round_trip(.Geometry(.Line([p1, p2])))?
+    assert_proto_round_trip(.Geometry(.Polygon(poly.clone())))?
+    assert_proto_round_trip(.Geometry(.MultiPoint([p1, p2, p3])))?
+    assert_proto_round_trip(.Geometry(.MultiLine([[p1, p2], [p2, p3]])))?
+    assert_proto_round_trip(.Geometry(.MultiPolygon([poly.clone()])))?
+    assert_proto_round_trip(.Geometry(.Collection([.Point(p1), .Line([p2, p3]), .Polygon(poly)])))?
+
+    // ValueRange variants
+    assert_proto_round_trip(.Range(ValueRange {
+        start: Box.new(.Inclusive(.Int(1))),
+        end: Box.new(.Exclusive(.Int(10))),
+    }))?
+    assert_proto_round_trip(.Range(ValueRange {
+        start: Box.new(.Unbounded),
+        end: Box.new(.Unbounded),
+    }))?
+
+    // RecordId with all 8 RecordKey arms and hyphenated/Unicode table name
+    let tbl = "org-1.user_✨"
+    assert_proto_round_trip(.RecordId(RecordId.new(tbl, .Str("ada"))?))?
+    assert_proto_round_trip(.RecordId(RecordId.new(tbl, .Int(42))?))?
+    assert_proto_round_trip(.RecordId(RecordId.new(tbl, .Uuid(uuid))?))?
+    assert_proto_round_trip(.RecordId(RecordId.new(tbl, .Decimal(dec("1.50")?))?))?
+    assert_proto_round_trip(.RecordId(RecordId.new(tbl, .Float(2.5))?))?
+    assert_proto_round_trip(.RecordId(RecordId.new(tbl, .Array([.Str("tenant_a"), .Int(12)]))?))?
+    assert_proto_round_trip(.RecordId(RecordId.new(tbl, .Object([("id", .Int(9)), ("org", .Str("acme"))]))?))?
+    assert_proto_round_trip(.RecordId(RecordId.new(tbl, .Range(Box.new(RecordKeyRange {
+        start: .Inclusive(Box.new(.Int(1))),
+        end: .Exclusive(Box.new(.Int(10))),
+    })))?))?
+    assert_proto_round_trip(.RecordId(RecordId.new(tbl, .Range(Box.new(RecordKeyRange {
+        start: .Unbounded,
+        end: .Unbounded,
+    })))?))?
+
+    // Array, Set, and Object distinguishing NONE vs NULL vs absent key
+    assert_proto_round_trip(.Array([.None, .Null, .Bool(true), .Int(1), .Str("hi")]))?
+    assert_proto_round_trip(.Set([.Str("a"), .Str("b")]))?
+    assert_proto_round_trip(.Object([
+        ("a", .None),
+        ("b", .Null),
+        ("c", .Object([("nested", .Decimal(dec("0.00")?))])),
+    ]))?
+}
+
+test "scale-exact decimal equality on Value and RecordKey vs bare decimal.Decimal" {
+    let d12_50 = decimal.Decimal.parse_exact("12.50")?
+    let d12_5 = decimal.Decimal.parse_exact("12.5")?
+    assert d12_50 == d12_5
+    assert !decimal.Decimal.exact_eq(d12_50, d12_5)
+    assert Value.Decimal(d12_50) != Value.Decimal(d12_5)
+    assert Value.Decimal(d12_50) == Value.Decimal(decimal.Decimal.parse_exact("12.50")?)
+    let rk1 = RecordId.new("price", .Decimal(d12_50))?
+    let rk2 = RecordId.new("price", .Decimal(d12_5))?
+    assert rk1 != rk2
+    assert Value.RecordId(rk1) != Value.RecordId(rk2)
+    assert Float16.from_bits(0x0000u16) != Float16.from_bits(0x8000u16)
+    assert Value.F16(Float16.from_bits(0x3c00u16)) == Value.F16(Float16.from_f32_exact(1.0f32)?)
+}
+
+test "checked domain constructors and std.time conversions" {
+    // Datetime <-> std.time.Timestamp
+    assert (try Datetime.new(300_000_000_000, 0)?.to_std_timestamp()) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert (try Datetime.new(0, 1_000_000_000)) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert (try Datetime.new(-9_223_372_037, 145_224_191)?.to_std_timestamp()) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert (try Datetime.new(9_223_372_036, 854_775_808)?.to_std_timestamp()) is .Err(DecodeError { kind: .OutOfRange, .. })
+    let dt_min = Datetime.from_std_timestamp(std.time.Timestamp { ns: std.i64.MIN })
+    assert dt_min.to_std_timestamp()?.ns == std.i64.MIN
+    let dt_max = Datetime.from_std_timestamp(std.time.Timestamp { ns: std.i64.MAX })
+    assert dt_max.to_std_timestamp()?.ns == std.i64.MAX
+    let dt_neg = Datetime.from_std_timestamp(std.time.Timestamp { ns: -1 })
+    assert dt_neg == Datetime { seconds: -1, nanos: 999_999_999 }
+    assert dt_neg.to_std_timestamp()?.ns == -1
+    let parsed_dt = Datetime.parse_rfc3339("2023-11-14T22:13:20.5Z")?
+    assert parsed_dt == Datetime { seconds: 1_700_000_000, nanos: 500_000_000 }
+    assert parsed_dt.to_rfc3339() == "2023-11-14T22:13:20.5Z"
+    assert (try Datetime.parse_rfc3339("not-a-date")) is .Err(DecodeError { kind: .InvalidFormat, .. })
+
+    // Duration <-> std.time.Duration
+    assert (try Duration.new(300_000_000_000, 0)?.to_std()) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert (try Duration.new(0, 1_000_000_000)) is .Err(DecodeError { kind: .OutOfRange, .. })
+    let dur_min = Duration.from_std(std.time.Duration { ns: std.i64.MIN })
+    assert dur_min.to_std()?.ns == std.i64.MIN
+
+    // PlainDate <-> std.time.Date
+    let d_epoch = PlainDate.new(0)?
+    let std_epoch = d_epoch.to_std_date()
+    assert std_epoch.year == 1970 && std_epoch.month == 1 && std_epoch.day == 1
+    assert PlainDate.from_std_date(std_epoch)? == d_epoch
+    assert (try PlainDate.new(-96_465_293)) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert (try PlainDate.new(95_026_237)) is .Err(DecodeError { kind: .OutOfRange, .. })
+
+    // PlainTime <-> std.time.TimeOfDay (24:00:00 explicitly fails to_std_time)
+    let t_noon = PlainTime.new(43_200_123_456_789)?
+    let std_noon = t_noon.to_std_time()?
+    assert std_noon.hour == 12 && std_noon.minute == 0 && std_noon.second == 0 && std_noon.nano == 123_456_789
+    assert PlainTime.from_std_time(std_noon) == t_noon
+    assert (try PlainTime.new(86_400_000_000_000)?.to_std_time()) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert (try PlainTime.new(86_400_000_000_001)) is .Err(DecodeError { kind: .OutOfRange, .. })
+
+    // NaiveTimestamp, Point, Uuid, BigDecimal, RecordId, DecodeError
+    assert (try NaiveTimestamp.new(0, 1_000_000_000)) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert (try Point.new(std.f64.NAN, 0.0)) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert (try Point.new(0.0, std.f64.INFINITY)) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert (try Point.new(-std.f64.INFINITY, 0.0)) is .Err(DecodeError { kind: .OutOfRange, .. })
+
+    let u = Uuid.parse("01234567-89AB-CDEF-fedc-ba9876543210")?
+    assert u.to_str() == "01234567-89ab-cdef-fedc-ba9876543210"
+    assert u.as_bytes() == sample_uuid_bytes().view_of()
+    assert (try Uuid.parse("01234567-89ab-cdef-fedc-ba987654321")) is .Err(DecodeError { kind: .InvalidFormat, .. })
+    assert (try Uuid.from_bytes([1, 2, 3])) is .Err(DecodeError { kind: .InvalidFormat, .. })
+
+    assert (try BigDecimal.parse("+1.0")) is .Err(DecodeError { kind: .InvalidFormat, .. })
+    assert (try BigDecimal.parse("1e5")) is .Err(DecodeError { kind: .InvalidFormat, .. })
+    assert (try BigDecimal.parse("1.")) is .Err(DecodeError { kind: .InvalidFormat, .. })
+    assert (try BigDecimal.parse(".5")) is .Err(DecodeError { kind: .InvalidFormat, .. })
+    assert (try BigDecimal.parse(repeat_char("9", 4_097))) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert BigDecimal.parse(repeat_char("9", 4_096))?.as_str().len() == 4_096
+    assert (try BigDecimal.parse("123456789012345678901234567890.00000100")?.to_decimal()) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert BigDecimal.parse("12.50")?.to_decimal()?.to_str() == "12.50"
+
+    assert (try RecordId.new("", .Str("a"))) is .Err(DecodeError { kind: .InvalidFormat, .. })
+    assert (try RecordId.new("t", .Float(std.f64.NAN))) is .Err(DecodeError { kind: .OutOfRange, .. })
+    assert (try RecordId.new("t", .Object([("a", .Int(1)), ("a", .Int(2))]))) is .Err(DecodeError { kind: .DuplicateKey, .. })
+
+    let derr = DecodeError { kind: .TypeMismatch }
+        .at_field("owner")
+        .at_field("meta")
+        .at_index(2)
+        .at_field("items")
+    assert derr == DecodeError { kind: .TypeMismatch, path: "items[2].meta.owner" }
+}
+
+test "value_from_proto and value_to_proto reject malformed wire inputs, unset oneofs, and depth > 64" {
+    // Unset Value.value oneof MUST fail
+    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .None })) is .Err(.UnsetOneof)
+
+    // Malformed Decimal and BigDecimal on wire MUST fail
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Decimal(surrealdb.protocol.v1.Decimal { value: "not-a-num" })),
+    })) is .Err(.InvalidDecimal)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Bigdecimal(surrealdb.protocol.v1.BigDecimal { value: "1e5" })),
+    })) is .Err(.InvalidDecimal)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Bigdecimal(surrealdb.protocol.v1.BigDecimal { value: repeat_char("1", 4_097) })),
+    })) is .Err(.InvalidDecimal)
+
+    // Non-finite Point, unset Geometry, missing Polygon.exterior MUST fail on both decode and encode
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Geometry(surrealdb.protocol.v1.Geometry { geometry: .None })),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Geometry(surrealdb.protocol.v1.Geometry {
+            geometry: .Some(.Point(surrealdb.protocol.v1.Point { x: std.f64.INFINITY, y: 0.0 })),
+        })),
+    })) is .Err(.InvalidGeometry)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Geometry(surrealdb.protocol.v1.Geometry {
+            geometry: .Some(.Polygon(surrealdb.protocol.v1.Polygon { exterior: .None, interiors: [] })),
+        })),
+    })) is .Err(.UnsetOneof)
+    assert (try value_to_proto(.Geometry(.Point(Point { x: std.f64.NAN, y: 0.0 })))) is .Err(.InvalidGeometry)
+
+    // Object with unset KeyValue.value or nested unset oneof MUST fail
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Object(surrealdb.protocol.v1.Object {
+            items: [surrealdb.protocol.v1.KeyValue { key: "k", value: .None }],
+        })),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Object(surrealdb.protocol.v1.Object {
+            items: [surrealdb.protocol.v1.KeyValue {
+                key: "k",
+                value: .Some(surrealdb.protocol.v1.Value { value: .None }),
+            }],
+        })),
+    })) is .Err(.UnsetOneof)
+
+    // Duplicate keys in proto Object MUST fail
+    let dup_obj = surrealdb.protocol.v1.Value {
+        value: .Some(.Object(surrealdb.protocol.v1.Object {
+            items: [
+                surrealdb.protocol.v1.KeyValue {
+                    key: "a",
+                    value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }),
+                },
+                surrealdb.protocol.v1.KeyValue {
+                    key: "b",
+                    value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(2)) }),
+                },
+                surrealdb.protocol.v1.KeyValue {
+                    key: "a",
+                    value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(3)) }),
+                },
+            ],
+        })),
+    }
+    assert (try value_from_proto(dup_obj)) is .Err(.DuplicateKey)
+
+    // Invalid UUID length and temporal ranges from wire MUST fail
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Uuid(surrealdb.protocol.v1.Uuid { bytes: [1, 2, 3] })),
+    })) is .Err(.InvalidUuid)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Datetime(surrealdb.protocol.v1.Datetime { seconds: 0, nanos: 1_000_000_000 })),
+    })) is .Err(.InvalidNanos)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Duration(surrealdb.protocol.v1.Duration { seconds: 0, nanos: 1_000_000_000 })),
+    })) is .Err(.InvalidNanos)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Timestamp(surrealdb.protocol.v1.Timestamp { seconds: 0, nanos: 1_000_000_000 })),
+    })) is .Err(.InvalidNanos)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Date(surrealdb.protocol.v1.PlainDate { days: -96_465_293 })),
+    })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Time(surrealdb.protocol.v1.PlainTime { nanos: 86_400_000_000_001 })),
+    })) is .Err(.InvalidNumberRange)
+
+    // RecordId with unset id, unset RecordIdKey.id, invalid-length Uuid, or duplicate object key MUST fail
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId { table: "person", id: .None })),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "person",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .None }),
+        })),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "person",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Uuid(surrealdb.protocol.v1.Uuid { bytes: [1, 2, 3, 4] })),
+            }),
+        })),
+    })) is .Err(.InvalidUuid)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "event",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Object(surrealdb.protocol.v1.Object {
+                    items: [
+                        surrealdb.protocol.v1.KeyValue {
+                            key: "k",
+                            value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }),
+                        },
+                        surrealdb.protocol.v1.KeyValue {
+                            key: "k",
+                            value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(2)) }),
+                        },
+                    ],
+                })),
+            }),
+        })),
+    })) is .Err(.DuplicateKey)
+
+    // Non-finite Float64 inside RecordIdKey MUST fail symmetrically with RecordId.new and encode
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "t",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .Some(.Float64(std.f64.NAN)) }),
+        })),
+    })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "t",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .Some(.Float64(std.f64.INFINITY)) }),
+        })),
+    })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "t",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .Some(.Float64(-std.f64.INFINITY)) }),
+        })),
+    })) is .Err(.InvalidNumberRange)
+
+    // Unset Value inside Array or Set MUST fail
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Array(surrealdb.protocol.v1.Array {
+            values: [surrealdb.protocol.v1.Value { value: .None }],
+        })),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Set(surrealdb.protocol.v1.Set {
+            values: [surrealdb.protocol.v1.Value { value: .None }],
+        })),
+    })) is .Err(.UnsetOneof)
+
+    // Sized numbers: out-of-range and inexact F16 MUST fail; NaN and +/-Inf F16 are representable
+    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.I8(128)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.I8(-129)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.U8(256)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.I16(32768)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.U16(65536)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(0.1f32)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(65536.0f32)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(-65536.0f32)) })) is .Err(.InvalidNumberRange)
+    let f16_nan = value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(std.f32.NAN)) })?
+    assert f16_nan is .F16(h) && h.is_nan()
+    assert value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(std.f32.INFINITY)) })? == .F16(Float16.from_bits(0x7c00u16))
+    assert value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(-std.f32.INFINITY)) })? == .F16(Float16.from_bits(0xfc00u16))
+
+    // StringRecordId wire decode -> Value.Unsupported { kind_tag: "string_record_id" }
+    let srid = value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.StringRecordId("person:ada")) })?
+    assert srid == .Unsupported { kind_tag: "string_record_id" }
+
+    // Unset Range and RecordIdKeyRange oneofs (start/end missing, unset, and unset inner bound) MUST fail
+    let unbounded_v = surrealdb.protocol.v1.ValueBound {
+        bound: .Some(.Unbounded(surrealdb.protocol.v1.NullValue {})),
+    }
+    let unset_v = surrealdb.protocol.v1.ValueBound { bound: .None }
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range { start: .None, end: .Some(Box.new(unbounded_v.clone())) }))),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range { start: .Some(Box.new(unbounded_v.clone())), end: .None }))),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range {
+            start: .Some(Box.new(unset_v.clone())),
+            end: .Some(Box.new(unbounded_v.clone())),
+        }))),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range {
+            start: .Some(Box.new(unbounded_v.clone())),
+            end: .Some(Box.new(unset_v)),
+        }))),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range {
+            start: .Some(Box.new(surrealdb.protocol.v1.ValueBound {
+                bound: .Some(.Inclusive(Box.new(surrealdb.protocol.v1.Value { value: .None }))),
+            })),
+            end: .Some(Box.new(unbounded_v)),
+        }))),
+    })) is .Err(.UnsetOneof)
+
+    let unbounded_rk = surrealdb.protocol.v1.RecordIdKeyBound {
+        bound: .Some(.Unbounded(surrealdb.protocol.v1.NullValue {})),
+    }
+    let unset_rk = surrealdb.protocol.v1.RecordIdKeyBound { bound: .None }
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "t",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+                    start: .None,
+                    end: .Some(Box.new(unbounded_rk.clone())),
+                }))),
+            }),
+        })),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "t",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+                    start: .Some(Box.new(unbounded_rk.clone())),
+                    end: .None,
+                }))),
+            }),
+        })),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "t",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+                    start: .Some(Box.new(unset_rk.clone())),
+                    end: .Some(Box.new(unbounded_rk.clone())),
+                }))),
+            }),
+        })),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "t",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+                    start: .Some(Box.new(unbounded_rk.clone())),
+                    end: .Some(Box.new(unset_rk)),
+                }))),
+            }),
+        })),
+    })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "t",
+            id: .Some(surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+                    start: .Some(Box.new(surrealdb.protocol.v1.RecordIdKeyBound {
+                        bound: .Some(.Exclusive(Box.new(surrealdb.protocol.v1.RecordIdKey { id: .None }))),
+                    })),
+                    end: .Some(Box.new(unbounded_rk)),
+                }))),
+            }),
+        })),
+    })) is .Err(.UnsetOneof)
+
+    // Nesting depth > 64 MUST fail on both encode and decode (Array, GeometryCollection, Range, RecordKeyRange)
+    let deep_arr = Value.Int(1)
+    let deep_geom = Geometry.Point(Point.new(0.0, 0.0)?)
+    let deep_range = Value.Int(1)
+    let deep_rk_range = RecordKey.Int(1)
+    let deep_pv = surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }
+    let deep_pg = surrealdb.protocol.v1.Geometry {
+        geometry: .Some(.Point(surrealdb.protocol.v1.Point { x: 0.0, y: 0.0 })),
+    }
+    let deep_pr = surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }
+    let deep_prk = surrealdb.protocol.v1.RecordIdKey { id: .Some(.Int64(1)) }
+    for _ in 0..65 {
+        deep_arr = Value.Array([move deep_arr])
+        deep_geom = Geometry.Collection([move deep_geom])
+        deep_range = Value.Range(ValueRange {
+            start: Box.new(.Inclusive(move deep_range)),
+            end: Box.new(.Unbounded),
+        })
+        deep_rk_range = RecordKey.Range(Box.new(RecordKeyRange {
+            start: .Inclusive(Box.new(move deep_rk_range)),
+            end: .Unbounded,
+        }))
+        deep_pv = surrealdb.protocol.v1.Value {
+            value: .Some(.Array(surrealdb.protocol.v1.Array { values: [move deep_pv] })),
+        }
+        deep_pg = surrealdb.protocol.v1.Geometry {
+            geometry: .Some(.Collection(surrealdb.protocol.v1.GeometryCollection { geometries: [move deep_pg] })),
+        }
+        deep_pr = surrealdb.protocol.v1.Value {
+            value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range {
+                start: .Some(Box.new(surrealdb.protocol.v1.ValueBound {
+                    bound: .Some(.Inclusive(Box.new(move deep_pr))),
+                })),
+                end: .Some(Box.new(surrealdb.protocol.v1.ValueBound {
+                    bound: .Some(.Unbounded(surrealdb.protocol.v1.NullValue {})),
+                })),
+            }))),
+        }
+        deep_prk = surrealdb.protocol.v1.RecordIdKey {
+            id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+                start: .Some(Box.new(surrealdb.protocol.v1.RecordIdKeyBound {
+                    bound: .Some(.Inclusive(Box.new(move deep_prk))),
+                })),
+                end: .Some(Box.new(surrealdb.protocol.v1.RecordIdKeyBound {
+                    bound: .Some(.Unbounded(surrealdb.protocol.v1.NullValue {})),
+                })),
+            }))),
+        }
+    }
+    assert (try value_to_proto(deep_arr)) is .Err(.NestingTooDeep)
+    assert (try value_from_proto(deep_pv)) is .Err(.NestingTooDeep)
+    assert (try value_to_proto(.Geometry(deep_geom))) is .Err(.NestingTooDeep)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.Geometry(deep_pg)) })) is .Err(.NestingTooDeep)
+    assert (try value_to_proto(deep_range)) is .Err(.NestingTooDeep)
+    assert (try value_from_proto(deep_pr)) is .Err(.NestingTooDeep)
+    assert (try value_to_proto(.RecordId(RecordId { table: "t", key: move deep_rk_range }))) is .Err(.NestingTooDeep)
+    assert (try value_from_proto(surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+            table: "t",
+            id: .Some(move deep_prk),
+        })),
+    })) is .Err(.NestingTooDeep)
+
+    // Value.Unsupported write refusal (Phase.Build)
+    let bad_val = Statement { sql: "RETURN $$x", writes: false }
+        .bind_value("x", .Unsupported { kind_tag: "string_record_id" })
+    assert (try statement_to_variables(bad_val)) is .Err(.UnsupportedValue)
+}
+
+test "value_to_proto sorts object keys in ascending UTF-8 order and rejects invalid values" {
+    let unsorted = Value.Object([
+        ("z", .Int(1)),
+        ("a", .Int(2)),
+        ("m", .Int(3)),
+        ("Z", .Int(4)),
+        ("é", .Int(5)),
+        ("ä", .Int(6)),
+    ])
+    let pv = value_to_proto(unsorted)?
+    let .Some(.Object(obj)) = pv.value else { assert false; return }
+    assert obj.items.len() == 6
+    assert obj.items[0].key == "Z"
+    assert obj.items[1].key == "a"
+    assert obj.items[2].key == "m"
+    assert obj.items[3].key == "z"
+    assert obj.items[4].key == "ä"
+    assert obj.items[5].key == "é"
+
+    // Compound RecordId object key is canonically sorted
+    let rid = Value.RecordId(RecordId.new("event", .Object([("z", .Int(1)), ("a", .Int(2))]))?)
+    let rid_pv = value_to_proto(rid)?
+    let .Some(.RecordId(proto_rid)) = rid_pv.value else { assert false; return }
+    let .Some(proto_rk) = proto_rid.id else { assert false; return }
+    let .Some(.Object(rk_obj)) = proto_rk.id else { assert false; return }
+    assert rk_obj.items.len() == 2
+    assert rk_obj.items[0].key == "a"
+    assert rk_obj.items[1].key == "z"
+
+    // Reject duplicate keys in Value.Object
+    assert (try value_to_proto(.Object([("a", .Int(1)), ("a", .Int(2))]))) is .Err(.DuplicateKey)
+    assert (try value_to_proto(.Object([("b", .Int(1)), ("a", .Int(2)), ("b", .Int(3))]))) is .Err(.DuplicateKey)
+
+    // Reject invalid UUID lengths (15 & 17 bytes), RecordId Uuid/duplicate object/non-finite float, invalid nanos, Value.Unsupported
+    let uuid15: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let uuid17: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    assert (try value_to_proto(.Uuid(uuid15.clone()))) is .Err(.InvalidUuid)
+    assert (try value_to_proto(.Uuid(uuid17))) is .Err(.InvalidUuid)
+    assert (try value_to_proto(.RecordId(RecordId { table: "t", key: .Uuid(Uuid { bytes: uuid15 }) }))) is .Err(.InvalidUuid)
+    assert (try value_to_proto(.RecordId(RecordId { table: "event", key: .Object([("a", .Int(1)), ("a", .Int(2))]) }))) is .Err(.DuplicateKey)
+    assert (try value_to_proto(.RecordId(RecordId { table: "t", key: .Float(std.f64.NAN) }))) is .Err(.InvalidNumberRange)
+    assert (try value_to_proto(.RecordId(RecordId { table: "t", key: .Float(std.f64.INFINITY) }))) is .Err(.InvalidNumberRange)
+    assert (try value_to_proto(.Datetime { seconds: 10, nanos: 1_000_000_000 })) is .Err(.InvalidNanos)
+    assert (try value_to_proto(.Duration { seconds: 10, nanos: 1_000_000_000 })) is .Err(.InvalidNanos)
+    assert (try value_to_proto(.Unsupported { kind_tag: "geometry" })) is .Err(.UnsupportedValue)
+}
+
+test "statement_to_variables sorts keys ascending UTF-8 and rejects invalid variable names and values" {
+    let st = Statement { sql: "RETURN [$$z, $$a, $$m]", writes: false }
+        .bind("z", 1i64)
+        .bind("a", "hello")
+        .bind_value("m", .Decimal(dec("99.95")?))
+        .bind("Z", true)
+    let vars = statement_to_variables(st)?
+    assert vars.variables.len() == 4
+    assert vars.variables[0].key == "Z"
+    assert vars.variables[1].key == "a"
+    assert vars.variables[2].key == "m"
+    assert vars.variables[3].key == "z"
+
+    assert (try statement_to_variables(Statement { sql: "RETURN 1", writes: false }.bind("", 1i64))) is .Err(.InvalidVariableName)
+    assert (try statement_to_variables(Statement { sql: "RETURN 1", writes: false }.bind("a b", 1i64))) is .Err(.InvalidVariableName)
+    assert (try statement_to_variables(Statement { sql: "RETURN 1", writes: false }.bind("1abc", 1i64))) is .Err(.InvalidVariableName)
+    assert (try statement_to_variables(Statement { sql: "RETURN 1", writes: false }.bind("$$x", 1i64))) is .Err(.InvalidVariableName)
+    assert (try statement_to_variables(Statement { sql: "RETURN $$x", writes: false }.bind_value("x", .Unsupported { kind_tag: "range" }))) is .Err(.UnsupportedValue)
+}
+
+test "BigDecimal scientific expansion and JSON DoS cap" {
+    let huge = Value.from_json_str("1e309")?
+    let expected_310 = "1"
+    expected_310.push(repeat_char("0", 309))
+    assert huge == .BigDecimal(BigDecimal.parse(expected_310)?)
+    assert Value.to_json(huge).as_str() == .Some(expected_310)
+
+    let neg_huge = Value.from_json_str("-1.25e309")?
+    let expected_neg = "-125"
+    expected_neg.push(repeat_char("0", 307))
+    assert neg_huge == .BigDecimal(BigDecimal.parse(expected_neg)?)
+
+    let overflow_dos = Value.from_json_str("1e999999999")?
+    assert overflow_dos == .Unsupported { kind_tag: "json_number_overflow" }
+
+    let cap_edge = Value.from_json_str("1e4096")?
+    assert cap_edge == .Unsupported { kind_tag: "json_number_overflow" }
+
+    let exact_max = Value.from_json_str("1e4095")?
+    let expected_4096 = "1"
+    expected_4096.push(repeat_char("0", 4_095))
+    assert exact_max == .BigDecimal(BigDecimal.parse(expected_4096)?)
+
+    let zero_exp = Value.from_json_str("0e999999999")?
+    assert zero_exp == .Int(0) || zero_exp == .Float(0.0) || zero_exp == .BigDecimal(BigDecimal.parse("0")?)
+}
+
+test "strict Value.decode refuses all 8 rich types, Unsupported, and non-finite floats while to_json is canonical" {
+    let p1 = Point.new(1.0, 2.0)?
+    let p2 = Point.new(3.0, 4.0)?
+    let rich_values: Vec<Value> = [
+        .Geometry(.Point(p1)),
+        .Range(ValueRange { start: Box.new(.Inclusive(.Int(1))), end: Box.new(.Unbounded) }),
+        .File(FileRef { bucket: "b", key: "k" }),
+        .Regex("^abc$"),
+        .PlainDate { days: 0 },
+        .PlainTime { nanos: 86_400_000_000_000 },
+        .NaiveTimestamp { seconds: 0, nanos: 0 },
+        .Interval { months: 1, days: 2, micros: 3 },
+        .Unsupported { kind_tag: "string_record_id" },
+    ]
+    for rv in rich_values {
+        assert (try Value.decode<Option<str>>(rv.clone())).is_err()
+        assert (try Value.decode<Vec<Option<str>>>(.Array([rv.clone()]))).is_err()
+        assert (try Value.decode<OptLocRow>(.Object([("loc", rv.clone())]))).is_err()
+    }
+
+    // Nested rich type inside RecordId compound key MUST also be refused by Value.decode
+    let rid_with_regex = Value.RecordId(RecordId.new("t", .Array([.Regex("^a")]))?)
+    assert (try Value.decode<Option<str>>(rid_with_regex)).is_err()
+
+    // Non-finite floats (F16, F32, Float, Point, RecordKey.Float) detected and refused by Value.decode
+    let non_finite: Vec<Value> = [
+        .Float(std.f64.NAN),
+        .Float(std.f64.INFINITY),
+        .Float(-std.f64.INFINITY),
+        .F32(std.f32.NAN),
+        .F32(std.f32.INFINITY),
+        .F16(Float16.from_bits(0x7c00u16)),
+        .F16(Float16.from_bits(0x7e00u16)),
+        .Geometry(.Point(Point { x: std.f64.NAN, y: 0.0 })),
+        .RecordId(RecordId { table: "t", key: .Float(std.f64.INFINITY) }),
+    ]
+    for nf in non_finite {
+        assert Value.contains_non_finite_float(nf)
+        assert (try Value.decode<Option<f64>>(nf.clone())).is_err()
+        assert (try Value.decode<Vec<Option<f64>>>(.Array([nf.clone()]))).is_err()
+    }
+    assert !Value.contains_non_finite_float(.Geometry(.Point(p1)))
+    assert !Value.contains_non_finite_float(.F16(Float16.from_f32_exact(1.5f32)?))
+
+    // Canonical to_json projections for all rich types (including Polygon, MultiPoint, MultiLine, MultiPolygon, Collection, RecordKey.Range)
+    let p3 = Point.new(1.0, 4.0)?
+    let poly = GeoPolygon {
+        exterior: [p1, p2, p3, p1],
+        interiors: [[Point.new(1.5, 2.5)?, Point.new(2.0, 3.0)?, Point.new(1.5, 3.0)?, Point.new(1.5, 2.5)?]],
+    }
+    assert Value.to_json(.Geometry(.Point(p1))).encode() == "{\"type\":\"Point\",\"coordinates\":[1.0,2.0]}"
+    assert Value.to_json(.Geometry(.Line([p1, p2]))).encode() == "{\"type\":\"LineString\",\"coordinates\":[[1.0,2.0],[3.0,4.0]]}"
+    assert Value.to_json(.Geometry(.Polygon(poly.clone()))).encode() == "{\"type\":\"Polygon\",\"coordinates\":[[[1.0,2.0],[3.0,4.0],[1.0,4.0],[1.0,2.0]],[[1.5,2.5],[2.0,3.0],[1.5,3.0],[1.5,2.5]]]}"
+    assert Value.to_json(.Geometry(.MultiPoint([p1, p2]))).encode() == "{\"type\":\"MultiPoint\",\"coordinates\":[[1.0,2.0],[3.0,4.0]]}"
+    assert Value.to_json(.Geometry(.MultiLine([[p1, p2], [p2, p3]]))).encode() == "{\"type\":\"MultiLineString\",\"coordinates\":[[[1.0,2.0],[3.0,4.0]],[[3.0,4.0],[1.0,4.0]]]}"
+    assert Value.to_json(.Geometry(.MultiPolygon([poly.clone()]))).encode() == "{\"type\":\"MultiPolygon\",\"coordinates\":[[[[1.0,2.0],[3.0,4.0],[1.0,4.0],[1.0,2.0]],[[1.5,2.5],[2.0,3.0],[1.5,3.0],[1.5,2.5]]]]}"
+    assert Value.to_json(.Geometry(.Collection([.Point(p1), .Line([p2, p3])]))).encode() == "{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"Point\",\"coordinates\":[1.0,2.0]},{\"type\":\"LineString\",\"coordinates\":[[3.0,4.0],[1.0,4.0]]}]}"
+    assert Value.to_json(.RecordId(RecordId.new("t", .Range(Box.new(RecordKeyRange {
+        start: .Inclusive(Box.new(.Int(1))),
+        end: .Exclusive(Box.new(.Int(5))),
+    })))?)).as_str() == .Some("t:{\"start\":{\"kind\":\"inclusive\",\"value\":\"1\"},\"end\":{\"kind\":\"exclusive\",\"value\":\"5\"}}")
+    assert Value.to_json(.PlainDate { days: 0 }).as_str() == .Some("1970-01-01")
+    assert Value.to_json(.PlainTime { nanos: 86_400_000_000_000 }).as_str() == .Some("24:00:00")
+    assert Value.to_json(.PlainTime { nanos: 3_661_500_000_000 }).as_str() == .Some("01:01:01.5")
+    assert Value.to_json(.NaiveTimestamp { seconds: 0, nanos: 0 }).as_str() == .Some("1970-01-01T00:00:00")
+    assert Value.to_json(.Interval { months: 1, days: 2, micros: 3 }).encode() == "{\"months\":1,\"days\":2,\"micros\":3}"
+    assert Value.to_json(.File(FileRef { bucket: "b", key: "k" })).encode() == "{\"bucket\":\"b\",\"key\":\"k\"}"
+    assert Value.to_json(.Regex("^a$")).encode() == "{\"regex\":\"^a$\"}"
+    assert Value.to_json(.Range(ValueRange {
+        start: Box.new(.Inclusive(.Int(1))),
+        end: Box.new(.Unbounded),
+    })).encode() == "{\"start\":{\"kind\":\"inclusive\",\"value\":1},\"end\":{\"kind\":\"unbounded\"}}"
+
+    // Restored JSON bridge regressions: malformed/empty/trailing, wrong shape, object sort/dedup, Bytes, non-finite -> null
+    assert (try Value.from_json_str("null},{}")).is_err()
+    assert (try Value.from_json_str("")).is_err()
+    assert (try Value.from_json_str("42 43")).is_err()
+    let wrong_shape = Value.from_json_str("{\"name\":false,\"count\":1,\"big\":1,\"ratio\":1.0,\"active\":true,\"tag\":null,\"bytes\":[]}")?
+    assert (try Value.decode<ValueJsonFixture>(wrong_shape)).is_err()
+    assert Value.from_json_str("{\"z\":1,\"a\":2,\"m\":3}")? == .Object([("a", .Int(2)), ("m", .Int(3)), ("z", .Int(1))])
+    assert Value.from_json_str("{\"a\":1,\"a\":2}")? == .Object([("a", .Int(2))])
+    let dup_obj = Value.Object([
+        ("z", .Int(1)),
+        ("a", .Int(10)),
+        ("m", .Str("mid")),
+        ("z", .Int(2)),
+        ("a", .Int(20)),
+    ])
+    assert Value.to_json(dup_obj).encode() == "{\"a\":20,\"m\":\"mid\",\"z\":2}"
+    assert Value.to_json(.Float(std.f64.NAN)).is_null()
+    assert Value.to_json(.Float(std.f64.INFINITY)).is_null()
+    assert Value.to_json(.Float(-std.f64.INFINITY)).is_null()
+    let raw_bytes: Vec<u8> = [0, 1, 127, 255]
+    assert Value.to_json(.Bytes(raw_bytes.clone())).encode() == "[0,1,127,255]"
+    assert Value.decode<Vec<u8>>(.Bytes(raw_bytes))? == [0, 1, 127, 255]
+    assert Value.decode<Vec<u8>>(.Bytes([]))? == []
+
+    // Existing JSON bridge sanity
+    let fixture = ValueJsonFixture {
+        name: "Zoë'; -- $$q0",
+        count: -7,
+        big: std.u64.MAX,
+        ratio: 3.25,
+        active: true,
+        tag: .Some("alpha"),
+        bytes: [0, 1, 255],
+    }
+    let val = Value.from_json_str(std.json.encode(fixture))?
+    assert Value.decode<ValueJsonFixture>(val)? == fixture
+    assert Value.decode<OptLocRow>(.Object([("loc", .Null)]))? == OptLocRow { loc: .None }
+    assert Value.decode<Option<f64>>(.Float(1.5))? == .Some(1.5)
+    assert Value.to_json(.RecordId(RecordId.new("person", .Str("ada"))?)).as_str() == .Some("person:ada")
+    assert Value.to_json(.RecordId(RecordId.new("person", .Int(42))?)).as_str() == .Some("person:42")
+    assert Value.to_json(.RecordId(RecordId.new("event", .Object([("z", .Int(1)), ("a", .Int(2))]))?)).as_str() == .Some("event:{\"a\":2,\"z\":1}")
+    assert Value.to_json(.Decimal(dec("123.4500")?)).as_str() == .Some("123.4500")
+    assert Value.to_json(.Uuid(sample_uuid_bytes())).as_str() == .Some("01234567-89ab-cdef-fedc-ba9876543210")
+    assert Value.to_json(.Datetime { seconds: 0, nanos: 0 }).as_str() == .Some("1970-01-01T00:00:00Z")
+    assert Value.to_json(.Datetime { seconds: 1700000000, nanos: 500_000_000 }).as_str() == .Some("2023-11-14T22:13:20.5Z")
+    assert Value.to_json(.Datetime { seconds: -1, nanos: 250_000_000 }).as_str() == .Some("1969-12-31T23:59:59.25Z")
+    assert Value.to_json(.Duration { seconds: 60, nanos: 0 }).as_str() == .Some("60s")
+    assert Value.to_json(.Duration { seconds: -2, nanos: 500_000_000 }).as_str() == .Some("-1s500000000ns")
+    assert Value.to_json(.Duration { seconds: std.i64.MIN, nanos: 0 }).as_str() == .Some("-9223372036854775808s")
+}
+
+test "value proto round-trip fuzz" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let v = gen_value(mut t, 0)?
+    assert_proto_round_trip(v)?
+}

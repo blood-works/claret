@@ -1,0 +1,1069 @@
+namespace claret
+
+/// Configuration for a reset-verified concurrent `SessionPool`.
+@derive(Copy, Eq)
+pub struct SessionPoolConfig {
+    max_size: u64 = 8,
+    min_idle: u64 = 0,
+    idle_ttl_ns: u64 = 300_000_000_000,
+    max_lifetime_ns: u64 = 3_600_000_000_000,
+    acquire_timeout_ms: u64 = 5_000,
+    reset_timeout_ms: u64 = 2_000,
+}
+
+/// Isolation and authentication discipline for a `SessionPool`.
+pub enum PoolMode {
+    /// Default: idle sessions are unauthenticated and server-reset via `ResetSession` on every release.
+    ResetOnRelease
+    /// Opt-in: entire pool is pinned to one immutable renewable principal + scope.
+    /// Rejects `AuthSpec.Token` at `SessionPool.new` (use `ResetOnRelease` for ephemeral/rotating tokens).
+    PinnedPrincipal { auth: AuthSpec, scope: ScopeSelection }
+}
+
+/// Point-in-time occupancy, lifecycle, and reset-verification counters for a `SessionPool`.
+@derive(Eq)
+pub struct PoolStats {
+    idle: u64,
+    in_use: u64,
+    max_size: u64,
+    hits: u64,
+    misses: u64,
+    evicted_idle: u64,
+    evicted_lifetime: u64,
+    invalidated: u64,
+    rejected_full: u64,
+    resets_ok: u64,
+    resets_failed: u64,
+}
+
+priv struct PoolWaiter {
+    id: u64,
+    notified: bool,
+    flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+priv struct PoolInner {
+    pool: pool.Pool<Session>,
+    endpoint: EndpointConfig,
+    mode_is_pinned: bool,
+    pinned_auth: Option<AuthSpec>,
+    pinned_scope: ScopeSelection,
+    acquire_timeout_ms: u64,
+    reset_timeout_ms: u64,
+    resets_ok: u64,
+    resets_failed: u64,
+    next_waiter_id: u64,
+    waiters: Vec<PoolWaiter>,
+}
+
+/// Shared handle to a concurrent reset-verified session pool backed by `pkg/pool`.
+pub linear struct SessionPool {
+    priv inner: std.sync.Shared<std.sync.Mutex<PoolInner>>,
+    priv mode_is_pinned: bool,
+}
+
+/// Linear lease token sealed to `claret` that forces unconditional return or discard.
+pub linear struct PoolReturnToken {
+    priv ticket: pool.LeaseTicket,
+    priv pool_ref: std.sync.Shared<std.sync.Mutex<PoolInner>>,
+    priv mode_is_pinned: bool,
+}
+
+priv fn to_pool_config(cfg: SessionPoolConfig) -> pool.Config {
+    pool.Config {
+        max_size: cfg.max_size,
+        min_idle: cfg.min_idle,
+        idle_ttl_ns: cfg.idle_ttl_ns,
+        max_lifetime_ns: cfg.max_lifetime_ns,
+        max_keys: 0,
+    }
+}
+
+priv fn pool_stats_of(st: PoolInner) -> PoolStats {
+    let ps = st.pool.stats()
+    PoolStats {
+        idle: ps.idle,
+        in_use: ps.in_use,
+        max_size: ps.max_size,
+        hits: ps.hits,
+        misses: ps.misses,
+        evicted_idle: ps.evicted_idle,
+        evicted_lifetime: ps.evicted_lifetime,
+        invalidated: ps.invalidated,
+        rejected_full: ps.rejected_full,
+        resets_ok: st.resets_ok,
+        resets_failed: st.resets_failed,
+    }
+}
+
+priv fn add_ms_deadline(now_ns: u64, ms: u64) -> u64 {
+    let add_ns: u64 = if ms > std.u64.MAX / 1_000_000u64 {
+        std.u64.MAX
+    } else {
+        ms * 1_000_000u64
+    }
+    if now_ns > std.u64.MAX - add_ns { std.u64.MAX } else { now_ns + add_ns }
+}
+
+priv fn remaining_ms(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns {
+        return 0
+    }
+    let rem_ns = deadline_ns - now_ns
+    let whole = rem_ns / 1_000_000u64
+    if whole > 0 { whole } else { 1 }
+}
+
+priv fn release_wait_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move flag) { move wf =>
+        std.sync.WaitFlag.close(move wf)
+    }
+}
+
+priv fn release_wait_flag_opt(move flag_opt: Option<std.sync.Shared<std.sync.WaitFlag>>) {
+    match move flag_opt {
+        .Some(f) => release_wait_flag(move f),
+        .None => (),
+    }
+}
+
+priv fn release_waiter(move w: PoolWaiter) {
+    let PoolWaiter { flag, .. } = move w
+    release_wait_flag(move flag)
+}
+
+priv fn release_waiter_opt(move w_opt: Option<PoolWaiter>) {
+    match move w_opt {
+        .Some(w) => release_waiter(move w),
+        .None => (),
+    }
+}
+
+priv fn share_wait_flag_opt(
+    mut slot: Option<std.sync.Shared<std.sync.WaitFlag>>,
+) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    let taken = std.mem.replace(mut slot, .None)
+    match move taken {
+        .Some(f) => {
+            let c = f.share()
+            release_wait_flag_opt(std.mem.replace(mut slot, .Some(move f)))
+            .Some(move c)
+        },
+        .None => .None,
+    }
+}
+
+priv fn notify_and_release_wait_flags(move flags: Vec<std.sync.Shared<std.sync.WaitFlag>>) {
+    std.Vec.drain_with(move flags) { move flag =>
+        std.sync.Shared.with(flag) { wf => wf.notify_all() }
+        release_wait_flag(move flag)
+    }
+}
+
+priv fn close_sessions(move sessions: Vec<Session>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for s in move sessions {
+        Session.close(move s)
+    }
+}
+
+priv fn wipe_auth_opt(mut auth_opt: Option<AuthSpec>) {
+    let prev = std.mem.replace(mut auth_opt, .None)
+    match move prev {
+        .Some(a) => {
+            let owned = a
+            owned.wipe()
+        },
+        .None => (),
+    }
+}
+
+priv fn pool_inner_drop(move st: PoolInner) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let PoolInner { pool: inner_pool, pinned_auth, waiters, .. } = move st
+    let idle_left = pool.Pool.into_idle(move inner_pool)
+    let wake_flags = drain_all_waiter_flags(mut waiters)
+    notify_and_release_wait_flags(move wake_flags)
+    std.Vec.drain_with(move waiters) { move w => release_waiter(move w) }
+    close_sessions(move idle_left)
+    wipe_auth_opt(mut pinned_auth)
+}
+
+priv fn release_pool_handle(move h: std.sync.Shared<std.sync.Mutex<PoolInner>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sync.Shared.release_mutex_with(move h) { move st =>
+        pool_inner_drop(move st)
+    }
+}
+
+priv fn drain_all_waiter_flags(mut waiters: Vec<PoolWaiter>) -> Vec<std.sync.Shared<std.sync.WaitFlag>> {
+    let out: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear()
+    let rev: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear()
+    while !waiters.is_empty() {
+        let w = std.Vec.pop_linear(mut waiters) catch { NotFound { .. } => break }
+        let PoolWaiter { flag, .. } = move w
+        std.Vec.push_linear(mut rev, move flag)
+    }
+    while !rev.is_empty() {
+        let f = std.Vec.pop_linear(mut rev) catch { NotFound { .. } => break }
+        std.Vec.push_linear(mut out, move f)
+    }
+    std.Vec.drain_with(move rev) { move f => release_wait_flag(move f) }
+    out
+}
+
+priv fn remove_waiter(mut waiters: Vec<PoolWaiter>, target_id: u64) -> Option<PoolWaiter> {
+    let rev: Vec<PoolWaiter> = Vec.new_linear()
+    let found: Option<PoolWaiter> = .None
+    while !waiters.is_empty() {
+        let w = std.Vec.pop_linear(mut waiters) catch { NotFound { .. } => break }
+        if w.id == target_id && found.is_none() {
+            release_waiter_opt(std.mem.replace(mut found, .Some(move w)))
+        } else {
+            std.Vec.push_linear(mut rev, move w)
+        }
+    }
+    while !rev.is_empty() {
+        let w = std.Vec.pop_linear(mut rev) catch { NotFound { .. } => break }
+        std.Vec.push_linear(mut waiters, move w)
+    }
+    std.Vec.drain_with(move rev) { move w => release_waiter(move w) }
+    found
+}
+
+priv fn take_waiters_to_wake(
+    mut waiters: Vec<PoolWaiter>,
+    free_slots: u64,
+) -> Vec<std.sync.Shared<std.sync.WaitFlag>> {
+    let out: Vec<std.sync.Shared<std.sync.WaitFlag>> = Vec.new_linear()
+    if free_slots == 0 || waiters.is_empty() {
+        return out
+    }
+    let rev: Vec<PoolWaiter> = Vec.new_linear()
+    let notified_count: u64 = 0
+    while !waiters.is_empty() {
+        let w = std.Vec.pop_linear(mut waiters) catch { NotFound { .. } => break }
+        if w.notified {
+            notified_count += 1
+        }
+        std.Vec.push_linear(mut rev, move w)
+    }
+    while !rev.is_empty() {
+        let w = std.Vec.pop_linear(mut rev) catch { NotFound { .. } => break }
+        if !w.notified && notified_count < free_slots {
+            w.notified = true
+            notified_count += 1
+            let copy = w.flag.share()
+            std.Vec.push_linear(mut out, move copy)
+        }
+        std.Vec.push_linear(mut waiters, move w)
+    }
+    std.Vec.drain_with(move rev) { move w => release_waiter(move w) }
+    out
+}
+
+priv fn waiter_index(mut waiters: Vec<PoolWaiter>, target_id: u64) -> Option<u64> {
+    let rev: Vec<PoolWaiter> = Vec.new_linear()
+    while !waiters.is_empty() {
+        let w = std.Vec.pop_linear(mut waiters) catch { NotFound { .. } => break }
+        std.Vec.push_linear(mut rev, move w)
+    }
+    let idx: u64 = 0
+    let found: Option<u64> = .None
+    while !rev.is_empty() {
+        let w = std.Vec.pop_linear(mut rev) catch { NotFound { .. } => break }
+        if w.id == target_id && found.is_none() {
+            found = .Some(idx)
+        }
+        idx += 1
+        std.Vec.push_linear(mut waiters, move w)
+    }
+    std.Vec.drain_with(move rev) { move w => release_waiter(move w) }
+    found
+}
+
+priv fn replace_waiter_flag_if_notified(
+    mut waiters: Vec<PoolWaiter>,
+    target_id: u64,
+    move new_flag: std.sync.Shared<std.sync.WaitFlag>,
+) -> (Option<std.sync.Shared<std.sync.WaitFlag>>, bool) {
+    let rev: Vec<PoolWaiter> = Vec.new_linear()
+    let pending_new: Option<std.sync.Shared<std.sync.WaitFlag>> = .Some(move new_flag)
+    let replaced_old: Option<std.sync.Shared<std.sync.WaitFlag>> = .None
+    let did_replace = false
+    while !waiters.is_empty() {
+        let w = std.Vec.pop_linear(mut waiters) catch { NotFound { .. } => break }
+        if w.id == target_id && w.notified && !did_replace {
+            let PoolWaiter { id, flag: old_flag, .. } = move w
+            let next_flag_opt = std.mem.replace(mut pending_new, .None)
+            match move next_flag_opt {
+                .Some(nf) => {
+                    did_replace = true
+                    release_wait_flag_opt(std.mem.replace(mut replaced_old, .Some(move old_flag)))
+                    std.Vec.push_linear(mut rev, PoolWaiter { id, notified: false, flag: move nf })
+                },
+                .None => {
+                    std.Vec.push_linear(mut rev, PoolWaiter { id, notified: true, flag: move old_flag })
+                },
+            }
+        } else {
+            std.Vec.push_linear(mut rev, move w)
+        }
+    }
+    while !rev.is_empty() {
+        let w = std.Vec.pop_linear(mut rev) catch { NotFound { .. } => break }
+        std.Vec.push_linear(mut waiters, move w)
+    }
+    std.Vec.drain_with(move rev) { move w => release_waiter(move w) }
+    match move pending_new {
+        .Some(unused) => release_wait_flag(move unused),
+        .None => (),
+    }
+    (move replaced_old, did_replace)
+}
+
+priv fn free_slot_count(p: pool.Pool<Session>) -> u64 {
+    let ps = p.stats()
+    std.u64.saturating_sub(ps.max_size, ps.in_use)
+}
+
+priv fn clone_auth_opt(auth_opt: Option<AuthSpec>) -> Option<AuthSpec> {
+    match auth_opt {
+        .Some(a) => .Some(a.clone()),
+        .None => .None,
+    }
+}
+
+priv enum ClaimOutcome {
+    Reused {
+        session: Session,
+        ticket: pool.LeaseTicket,
+        expired: Vec<Session>,
+        wake: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    }
+    Create {
+        ticket: pool.LeaseTicket,
+        endpoint: EndpointConfig,
+        pinned_auth: Option<AuthSpec>,
+        pinned_scope: ScopeSelection,
+        expired: Vec<Session>,
+        wake: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    }
+    Wait {
+        expired: Vec<Session>,
+        wake: Vec<std.sync.Shared<std.sync.WaitFlag>>,
+    }
+    Closed {
+        expired: Vec<Session>,
+    }
+}
+
+priv fn discard_ticket_and_wake(
+    inner: view std.sync.Shared<std.sync.Mutex<PoolInner>>,
+    move ticket: pool.LeaseTicket,
+) {
+    let wake: Vec<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(inner) { mut st =>
+        st.pool.discard(move ticket)
+        if st.pool.is_closed() {
+            Vec.new_linear()
+        } else {
+            take_waiters_to_wake(mut st.waiters, free_slot_count(st.pool))
+        }
+    }
+    notify_and_release_wait_flags(move wake)
+}
+
+priv fn cleanup_waiter_on_exit(
+    inner: view std.sync.Shared<std.sync.Mutex<PoolInner>>,
+    waiter_id: u64,
+) {
+    let (removed_flag, wake): (Option<std.sync.Shared<std.sync.WaitFlag>>, Vec<std.sync.Shared<std.sync.WaitFlag>>) =
+        std.sync.Shared.with_mutex(inner) { mut st =>
+            let rem = remove_waiter(mut st.waiters, waiter_id)
+            let (was_notified, rem_flag): (bool, Option<std.sync.Shared<std.sync.WaitFlag>>) = match move rem {
+                .Some(w) => {
+                    let PoolWaiter { notified, flag, .. } = move w
+                    (notified, .Some(move flag))
+                },
+                .None => (false, .None),
+            }
+            let to_wake = if was_notified && !st.pool.is_closed() {
+                take_waiters_to_wake(mut st.waiters, free_slot_count(st.pool))
+            } else {
+                Vec.new_linear()
+            }
+            (move rem_flag, move to_wake)
+        }
+    release_wait_flag_opt(move removed_flag)
+    notify_and_release_wait_flags(move wake)
+}
+
+priv fn session_restore_pinned(
+    mut s: Session,
+    auth: AuthSpec,
+    scope: ScopeSelection,
+    reset_timeout_ms: u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.broken || session_has_active_tx(s) || session_channel_failed(s) {
+        s.broken = true
+        return false
+    }
+    let deadline_ns = add_ms_deadline(std.sys.Clock.now(), reset_timeout_ms)
+    if !session_reset_unmasked(mut s, reset_timeout_ms) {
+        return false
+    }
+
+    let rem_auth = remaining_ms(deadline_ns, std.sys.Clock.now())
+    if rem_auth == 0 {
+        s.broken = true
+        return false
+    }
+    let access_method = auth_spec_to_access_method(auth, .Auth) catch {
+        DbError { .. } => {
+            s.broken = true
+            return false
+        },
+    }
+    let auth_out: Result<(), grpc.Status> = .Err(grpc.Status.internal("uninitialized"))
+    {
+        defer {
+            let req = surrealdb.protocol.rpc.v1.SigninRequest {
+                context: .Some(session_context(s.session_id, .None)),
+                access_method: .Some(move access_method),
+            }
+            let opts = grpc.CallOptions.default().with_timeout_ms(rem_auth)
+            auth_out = try {
+                let _ = s.client.signin_with(req, move opts)?
+                .Ok(())
+            } catch {
+                st => .Err(st),
+            }
+        }
+    }
+    if auth_out.is_err() || session_channel_failed(s) {
+        s.broken = true
+        return false
+    }
+
+    if scope.ns.is_some() || scope.db.is_some() {
+        let rem_use = remaining_ms(deadline_ns, std.sys.Clock.now())
+        if rem_use == 0 {
+            s.broken = true
+            return false
+        }
+        let ns_change: ScopeChange = match scope.ns {
+            .Some(x) => .Set(x.clone()),
+            .None => .Keep,
+        }
+        let db_change: ScopeChange = match scope.db {
+            .Some(x) => .Set(x.clone()),
+            .None => .Keep,
+        }
+        let ns_proto = scope_change_to_proto(ns_change, .Use) catch {
+            DbError { .. } => {
+                s.broken = true
+                return false
+            },
+        }
+        let db_proto = scope_change_to_proto(db_change, .Use) catch {
+            DbError { .. } => {
+                s.broken = true
+                return false
+            },
+        }
+        let use_out: Result<surrealdb.protocol.rpc.v1.UseResponse, grpc.Status> =
+            .Err(grpc.Status.internal("uninitialized"))
+        {
+            defer {
+                let req = surrealdb.protocol.rpc.v1.UseRequest {
+                    context: .Some(session_context(s.session_id, .None)),
+                    r#namespace: move ns_proto,
+                    database: move db_proto,
+                }
+                let opts = grpc.CallOptions.default().with_timeout_ms(rem_use)
+                use_out = try s.client.use_with(req, move opts)
+            }
+        }
+        match move use_out {
+            .Ok(resp) => {
+                if session_channel_failed(s) {
+                    s.broken = true
+                    return false
+                }
+                s.current_ns = if resp.r#namespace.is_empty() { .None } else { .Some(resp.r#namespace.clone()) }
+                s.current_db = if resp.database.is_empty() { .None } else { .Some(resp.database.clone()) }
+            },
+            .Err(_) => {
+                s.broken = true
+                return false
+            },
+        }
+    }
+
+    session_clear_dirty(mut s)
+    true
+}
+
+priv fn wait_for_pool_flag(
+    flag: std.sync.Shared<std.sync.WaitFlag>,
+    deadline_ns: u64,
+    options: RequestOptions,
+) needs { std.sys.Clock, std.tasks.Tasks } fails { DbError } {
+    check_pre_cancel(options, .Open)?
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail DbError { kind: .Timeout, phase: .Open, write_state: .None }
+    }
+    let rem_ns = deadline_ns - now
+    match options.cancel {
+        .Some(tok) if !std.tasks.scope_watches(tok) => {
+            let slice = if rem_ns > 2_000_000u64 { 2_000_000u64 } else { rem_ns }
+            let notified = std.sync.Shared.with(flag) { wf =>
+                wf.wait_cancel(.Some(slice))
+            }
+            if notified {
+                return
+            }
+            if tok.is_cancelled() || std.tasks.scope_cancelled() {
+                fail DbError { kind: .Cancelled, phase: .Open, write_state: .None }
+            }
+            if std.sys.Clock.now() >= deadline_ns {
+                fail DbError { kind: .Timeout, phase: .Open, write_state: .None }
+            }
+        },
+        _ => {
+            let notified = std.sync.Shared.with(flag) { wf =>
+                wf.wait_cancel(.Some(rem_ns))
+            }
+            if notified {
+                return
+            }
+            if is_cancelled(options) {
+                fail DbError { kind: .Cancelled, phase: .Open, write_state: .None }
+            }
+            if std.sys.Clock.now() >= deadline_ns {
+                fail DbError { kind: .Timeout, phase: .Open, write_state: .None }
+            }
+        },
+    }
+}
+
+priv fn pool_acquire_impl(
+    p: SessionPool,
+    expect_pinned: bool,
+    auth: Option<AuthSpec>,
+    scope: ScopeSelection,
+    options: RequestOptions,
+) -> (Session, PoolReturnToken)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    if p.mode_is_pinned != expect_pinned {
+        fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+    }
+    check_pre_cancel(options, .Open)?
+    if !expect_pinned {
+        if auth is .Some(a) {
+            validate_auth_spec(a, .Auth)?
+        }
+        validate_scope_selection(scope, .Use)?
+    }
+
+    let (cfg_wait_ms, already_closed) = std.sync.Shared.with_mutex(p.inner) { mut st =>
+        (st.acquire_timeout_ms, st.pool.is_closed())
+    }
+    if already_closed {
+        fail DbError { kind: .Unavailable, phase: .Open, write_state: .None }
+    }
+    let start_ns = std.sys.Clock.now()
+    let effective_wait_ms = match options.timeout_ms {
+        .Some(ms) if ms < cfg_wait_ms => ms,
+        _ => cfg_wait_ms,
+    }
+    let deadline_ns = add_ms_deadline(start_ns, effective_wait_ms)
+    let caller_deadline_opt: Option<u64> = match options.timeout_ms {
+        .Some(ms) => .Some(add_ms_deadline(start_ns, ms)),
+        .None => .None,
+    }
+
+    let my_id: u64 = 0
+    let my_flag: Option<std.sync.Shared<std.sync.WaitFlag>> = .None
+    defer {
+        if my_id != 0 {
+            cleanup_waiter_on_exit(p.inner, my_id)
+        }
+        match move my_flag {
+            .Some(f) => release_wait_flag(move f),
+            .None => (),
+        }
+    }
+
+    loop {
+        check_pre_cancel(options, .Open)?
+        let now_ns = std.sys.Clock.now()
+        let claim: ClaimOutcome = std.sync.Shared.with_mutex(p.inner) { mut st =>
+            let expired = st.pool.evict_expired(now_ns)
+            if st.pool.is_closed() {
+                if my_id != 0 {
+                    let rem = remove_waiter(mut st.waiters, my_id)
+                    match move rem {
+                        .Some(w) => release_waiter(move w),
+                        .None => (),
+                    }
+                    my_id = 0
+                }
+                .Closed { expired: move expired }
+            } else {
+                let can_try = if my_id == 0 {
+                    st.waiters.is_empty()
+                } else {
+                    match waiter_index(mut st.waiters, my_id) {
+                        .Some(idx) => idx < free_slot_count(st.pool),
+                        .None => false,
+                    }
+                }
+                if can_try {
+                    let acq_res = try st.pool.acquire(now_ns)
+                    match move acq_res {
+                        .Ok(.Reused { value, ticket }) => {
+                            if my_id != 0 {
+                                let rem = remove_waiter(mut st.waiters, my_id)
+                                match move rem {
+                                    .Some(w) => release_waiter(move w),
+                                    .None => (),
+                                }
+                                my_id = 0
+                            }
+                            let wake = take_waiters_to_wake(mut st.waiters, free_slot_count(st.pool))
+                            .Reused { session: move value, ticket: move ticket, expired: move expired, wake: move wake }
+                        },
+                        .Ok(.Create { ticket }) => {
+                            if my_id != 0 {
+                                let rem = remove_waiter(mut st.waiters, my_id)
+                                match move rem {
+                                    .Some(w) => release_waiter(move w),
+                                    .None => (),
+                                }
+                                my_id = 0
+                            }
+                            let wake = take_waiters_to_wake(mut st.waiters, free_slot_count(st.pool))
+                            .Create {
+                                ticket: move ticket,
+                                endpoint: st.endpoint.clone(),
+                                pinned_auth: clone_auth_opt(st.pinned_auth),
+                                pinned_scope: st.pinned_scope.clone(),
+                                expired: move expired,
+                                wake: move wake,
+                            }
+                        },
+                        .Err(.Closed) => {
+                            if my_id != 0 {
+                                let rem = remove_waiter(mut st.waiters, my_id)
+                                match move rem {
+                                    .Some(w) => release_waiter(move w),
+                                    .None => (),
+                                }
+                                my_id = 0
+                            }
+                            .Closed { expired: move expired }
+                        },
+                        .Err(.Full) | .Err(.InvalidConfig) | .Err(.KeyLimitReached) => {
+                            if my_id == 0 {
+                                st.next_waiter_id += 1
+                                let nid = st.next_waiter_id
+                                let nf = std.sync.Shared.new(std.sync.WaitFlag.new())
+                                let entry_f = nf.share()
+                                my_id = nid
+                                release_wait_flag_opt(std.mem.replace(mut my_flag, .Some(move nf)))
+                                std.Vec.push_linear(mut st.waiters, PoolWaiter {
+                                    id: nid,
+                                    notified: false,
+                                    flag: move entry_f,
+                                })
+                            } else {
+                                let fresh = std.sync.Shared.new(std.sync.WaitFlag.new())
+                                let fresh_local = fresh.share()
+                                let (old_opt, replaced) = replace_waiter_flag_if_notified(mut st.waiters, my_id, move fresh)
+                                if replaced {
+                                    release_wait_flag_opt(std.mem.replace(mut my_flag, .Some(move fresh_local)))
+                                } else {
+                                    release_wait_flag(move fresh_local)
+                                }
+                                release_wait_flag_opt(move old_opt)
+                            }
+                            let wake = take_waiters_to_wake(mut st.waiters, free_slot_count(st.pool))
+                            .Wait { expired: move expired, wake: move wake }
+                        },
+                    }
+                } else if my_id == 0 {
+                    st.next_waiter_id += 1
+                    let nid = st.next_waiter_id
+                    let nf = std.sync.Shared.new(std.sync.WaitFlag.new())
+                    let entry_f = nf.share()
+                    my_id = nid
+                    release_wait_flag_opt(std.mem.replace(mut my_flag, .Some(move nf)))
+                    std.Vec.push_linear(mut st.waiters, PoolWaiter {
+                        id: nid,
+                        notified: false,
+                        flag: move entry_f,
+                    })
+                    let wake = take_waiters_to_wake(mut st.waiters, free_slot_count(st.pool))
+                    .Wait { expired: move expired, wake: move wake }
+                } else {
+                    let fresh = std.sync.Shared.new(std.sync.WaitFlag.new())
+                    let fresh_local = fresh.share()
+                    let (old_opt, replaced) = replace_waiter_flag_if_notified(mut st.waiters, my_id, move fresh)
+                    if replaced {
+                        release_wait_flag_opt(std.mem.replace(mut my_flag, .Some(move fresh_local)))
+                    } else {
+                        release_wait_flag(move fresh_local)
+                    }
+                    release_wait_flag_opt(move old_opt)
+                    let wake = take_waiters_to_wake(mut st.waiters, free_slot_count(st.pool))
+                    .Wait { expired: move expired, wake: move wake }
+                }
+            }
+        }
+
+        match move claim {
+            .Closed { expired } => {
+                close_sessions(move expired)
+                fail DbError { kind: .Unavailable, phase: .Open, write_state: .None }
+            },
+            .Wait { expired, wake } => {
+                notify_and_release_wait_flags(move wake)
+                close_sessions(move expired)
+                let wait_clone_opt = share_wait_flag_opt(mut my_flag)
+                match move wait_clone_opt {
+                    .Some(wf) => {
+                        let wait_res = try wait_for_pool_flag(wf, deadline_ns, options)
+                        release_wait_flag(move wf)
+                        wait_res?
+                    },
+                    .None => {
+                        if std.sys.Clock.now() >= deadline_ns {
+                            fail DbError { kind: .Timeout, phase: .Open, write_state: .None }
+                        }
+                    },
+                }
+            },
+            .Reused { session, ticket, expired, wake } => {
+                notify_and_release_wait_flags(move wake)
+                close_sessions(move expired)
+                let token = PoolReturnToken {
+                    ticket: move ticket,
+                    pool_ref: p.inner.share(),
+                    mode_is_pinned: expect_pinned,
+                }
+                if !expect_pinned {
+                    let setup_res: Result<(), DbError> = try {
+                        if auth is .Some(a) {
+                            let auth_opts = step_deadline_options(caller_deadline_opt, options, .Open)?
+                            wipe_auth_result_tokens(session.signin(a, auth_opts)?)
+                        }
+                        let use_opts = if scope.ns.is_some() || scope.db.is_some() {
+                            step_deadline_options(caller_deadline_opt, options, .Open)?
+                        } else {
+                            options
+                        }
+                        session_apply_scope_and_clean(mut session, scope, use_opts)?
+                    }
+                    if setup_res is .Err(err) {
+                        if err.kind == .Timeout {
+                            session_mark_broken(mut session)
+                        }
+                        SessionPool.discard_session(move token, move session)
+                        fail err
+                    }
+                }
+                return (move session, move token)
+            },
+            .Create { ticket, endpoint, pinned_auth, pinned_scope, expired, wake } => {
+                notify_and_release_wait_flags(move wake)
+                close_sessions(move expired)
+                let eff_auth: Option<AuthSpec> = if expect_pinned {
+                    move pinned_auth
+                } else {
+                    wipe_auth_opt(mut pinned_auth)
+                    clone_auth_opt(auth)
+                }
+                let eff_scope = if expect_pinned { pinned_scope.clone() } else { scope.clone() }
+                let conn_opts_res: Result<RequestOptions, DbError> =
+                    try step_deadline_options(caller_deadline_opt, options, .Open)
+                let conn_opts = match conn_opts_res {
+                    .Ok(o) => o,
+                    .Err(err) => {
+                        wipe_auth_opt(mut eff_auth)
+                        discard_ticket_and_wake(p.inner, move ticket)
+                        fail err
+                    },
+                }
+                let conn_res = try connect_with_deadline(
+                    endpoint,
+                    move eff_auth,
+                    eff_scope,
+                    conn_opts,
+                    caller_deadline_opt,
+                )
+                match move conn_res {
+                    .Ok(session) => {
+                        let token = PoolReturnToken {
+                            ticket: move ticket,
+                            pool_ref: p.inner.share(),
+                            mode_is_pinned: expect_pinned,
+                        }
+                        return (move session, move token)
+                    },
+                    .Err(err) => {
+                        discard_ticket_and_wake(p.inner, move ticket)
+                        fail err
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Creates a new concurrent reset-verified `SessionPool`.
+pub fn SessionPool.new(
+    endpoint: EndpointConfig,
+    mode: PoolMode,
+    config: SessionPoolConfig = SessionPoolConfig {},
+) -> SessionPool fails { DbError } {
+    validate_endpoint(endpoint)?
+    pool.Config.validate(to_pool_config(config)) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None },
+    }
+    if config.acquire_timeout_ms == 0 || config.reset_timeout_ms == 0 {
+        fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+    }
+
+    let (mode_is_pinned, pinned_auth, pinned_scope): (bool, Option<AuthSpec>, ScopeSelection) = match mode {
+        .ResetOnRelease => (false, .None, ScopeSelection {}),
+        .PinnedPrincipal { auth, scope } => {
+            if auth is .Token { .. } {
+                fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+            }
+            validate_auth_spec(auth, .Open)?
+            validate_scope_selection(scope, .Open)?
+            (true, .Some(auth.clone()), scope.clone())
+        },
+    }
+
+    let inner_pool: pool.Pool<Session> = pool.Pool.new(to_pool_config(config)) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None },
+    }
+    let inner_state = PoolInner {
+        pool: move inner_pool,
+        endpoint: endpoint.clone(),
+        mode_is_pinned,
+        pinned_auth: move pinned_auth,
+        pinned_scope: move pinned_scope,
+        acquire_timeout_ms: config.acquire_timeout_ms,
+        reset_timeout_ms: config.reset_timeout_ms,
+        resets_ok: 0,
+        resets_failed: 0,
+        next_waiter_id: 0,
+        waiters: Vec.new_linear(),
+    }
+    SessionPool {
+        inner: std.sync.Shared.new_mutex(move inner_state),
+        mode_is_pinned,
+    }
+}
+
+/// Clones a shared handle to `p` so sibling tasks can lease concurrently.
+pub fn SessionPool.share(p: SessionPool) -> SessionPool {
+    SessionPool {
+        inner: p.inner.share(),
+        mode_is_pinned: p.mode_is_pinned,
+    }
+}
+
+/// Drops this handle without closing the pool. Closes idle sessions and wipes pinned
+/// credentials only when the final shared reference drops.
+pub fn SessionPool.release(move p: SessionPool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let SessionPool { inner, .. } = move p
+    release_pool_handle(move inner)
+}
+
+/// Marks the pool closed immediately (non-blocking), wakes all blocked waiters with
+/// `Unavailable`, closes currently idle sessions outside the mutex, and releases this handle.
+/// Live leases discard and close when returned; pinned credentials wipe on final ref drop.
+pub fn SessionPool.close(move p: SessionPool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let SessionPool { inner, .. } = move p
+    let (idle_to_close, wake_flags): (Vec<Session>, Vec<std.sync.Shared<std.sync.WaitFlag>>) =
+        std.sync.Shared.with_mutex(inner) { mut st =>
+            let idle = st.pool.close()
+            let wake = drain_all_waiter_flags(mut st.waiters)
+            (move idle, move wake)
+        }
+    notify_and_release_wait_flags(move wake_flags)
+    close_sessions(move idle_to_close)
+    release_pool_handle(move inner)
+}
+
+/// Returns a point-in-time snapshot of pool occupancy and reset-verification counters.
+pub fn SessionPool.stats(p: SessionPool) -> PoolStats {
+    std.sync.Shared.with_mutex(p.inner) { mut st =>
+        pool_stats_of(st)
+    }
+}
+
+/// Checks out a session from a `ResetOnRelease` pool using `auth` and `scope`.
+pub fn SessionPool.acquire(
+    p: SessionPool,
+    auth: Option<AuthSpec>,
+    scope: ScopeSelection,
+    options: RequestOptions = RequestOptions {},
+) -> (Session, PoolReturnToken)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    pool_acquire_impl(p, false, auth, scope, options)?
+}
+
+/// Checks out a pre-authenticated session from a `PinnedPrincipal` pool.
+pub fn SessionPool.acquire_pinned(
+    p: SessionPool,
+    options: RequestOptions = RequestOptions {},
+) -> (Session, PoolReturnToken)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    pool_acquire_impl(p, true, .None, ScopeSelection {}, options)?
+}
+
+/// Explicitly discards the lease slot, wakes the next waiter, and closes `session`.
+pub fn SessionPool.discard_session(move token: PoolReturnToken, move session: Session)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let PoolReturnToken { ticket, pool_ref, .. } = move token
+    discard_ticket_and_wake(pool_ref, move ticket)
+    Session.close(move session)
+    release_pool_handle(move pool_ref)
+}
+
+/// Returns `session` unconditionally: discards immediately if broken, dirty-tx, channel-failed,
+/// or pool-closed; otherwise proves `ResetSession` (or pinned re-auth on dirty pinned leases)
+/// inside a `defer`-masked block outside the mutex before returning to idle.
+pub fn SessionPool.return_session(move token: PoolReturnToken, move session: Session)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let PoolReturnToken { ticket, pool_ref, mode_is_pinned } = move token
+    let (is_closed, reset_timeout_ms, pinned_auth, pinned_scope) =
+        std.sync.Shared.with_mutex(pool_ref) { mut st =>
+            let closed = st.pool.is_closed()
+            let will_restore = !closed
+                && mode_is_pinned
+                && session.is_dirty()
+                && !session.is_broken()
+                && !session_has_active_tx(session)
+                && !session_channel_failed(session)
+            let auth_copy: Option<AuthSpec> = if will_restore {
+                clone_auth_opt(st.pinned_auth)
+            } else {
+                .None
+            }
+            (closed, st.reset_timeout_ms, move auth_copy, st.pinned_scope.clone())
+        }
+
+    let immediate_discard = is_closed
+        || session.is_broken()
+        || session_has_active_tx(session)
+        || session_channel_failed(session)
+
+    if immediate_discard {
+        wipe_auth_opt(mut pinned_auth)
+        discard_ticket_and_wake(pool_ref, move ticket)
+        Session.close(move session)
+        release_pool_handle(move pool_ref)
+        return
+    }
+
+    let (healthy, counted_reset_ok, counted_reset_failed): (bool, bool, bool) = if !mode_is_pinned {
+        wipe_auth_opt(mut pinned_auth)
+        if session_reset_unmasked(mut session, reset_timeout_ms) {
+            (true, true, false)
+        } else {
+            (false, false, true)
+        }
+    } else if !session.is_dirty() {
+        wipe_auth_opt(mut pinned_auth)
+        (true, false, false)
+    } else {
+        match move pinned_auth {
+            .Some(auth) => {
+                defer auth.wipe()
+                if session_restore_pinned(mut session, auth, pinned_scope, reset_timeout_ms) {
+                    (true, true, false)
+                } else {
+                    (false, false, true)
+                }
+            },
+            .None => (false, false, true),
+        }
+    }
+
+    let now_ns = std.sys.Clock.now()
+    let (evicted, wake): (Option<Session>, Vec<std.sync.Shared<std.sync.WaitFlag>>) =
+        std.sync.Shared.with_mutex(pool_ref) { mut st =>
+            if counted_reset_ok {
+                st.resets_ok += 1
+            }
+            if counted_reset_failed {
+                st.resets_failed += 1
+            }
+            let ev = st.pool.release_if_healthy(move ticket, move session, healthy, now_ns)
+            let to_wake = if st.pool.is_closed() {
+                Vec.new_linear()
+            } else {
+                take_waiters_to_wake(mut st.waiters, free_slot_count(st.pool))
+            }
+            (move ev, move to_wake)
+        }
+
+    notify_and_release_wait_flags(move wake)
+    match move evicted {
+        .Some(ev_session) => Session.close(move ev_session),
+        .None => (),
+    }
+    release_pool_handle(move pool_ref)
+}
+
+/// Scoped checkout helper for `ResetOnRelease` pools. Unconditionally returns `session`
+/// on both `Ok` and `Err` outcomes; callers using `AuthSpec.Token` can inspect
+/// `session.take_rotated_tokens()` inside `body`.
+@inline
+pub fn SessionPool.with_session<T>(
+    p: SessionPool,
+    auth: Option<AuthSpec>,
+    scope: ScopeSelection,
+    options: RequestOptions,
+    body: (mut Session) -> Result<T, DbError>,
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    let (session, token) = SessionPool.acquire(p, auth, scope, options)?
+    let out: Result<T, DbError> = body(mut session)
+    SessionPool.return_session(move token, move session)
+    match move out {
+        .Ok(val) => val,
+        .Err(err) => fail err,
+    }
+}
+
+/// Scoped checkout helper for `PinnedPrincipal` pools. Unconditionally returns `session`
+/// on both `Ok` and `Err` outcomes.
+@inline
+pub fn SessionPool.with_pinned<T>(
+    p: SessionPool,
+    options: RequestOptions,
+    body: (mut Session) -> Result<T, DbError>,
+) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    let (session, token) = SessionPool.acquire_pinned(p, options)?
+    let out: Result<T, DbError> = body(mut session)
+    SessionPool.return_session(move token, move session)
+    match move out {
+        .Ok(val) => val,
+        .Err(err) => fail err,
+    }
+}

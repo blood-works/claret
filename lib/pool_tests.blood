@@ -1,0 +1,1652 @@
+namespace claret
+
+// ============================================================================
+// Task 4: Reset-Verified Concurrent SessionPool Tests
+// ============================================================================
+
+priv fn pool_fake_uuid(seed: u8) -> Vec<u8> {
+    [
+        seed, 31, 41, 59, 26, 53, 58, 97,
+        93, 23, 84, 62, 64, 33, 83, seed,
+    ]
+}
+
+priv fn pool_mock_respond_ok(
+    mut socket: http.H2Socket,
+    stream: u32,
+    move framed_body: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let msg = http.H2Message {
+        headers: grpc.response_headers(.Identity, grpc.Metadata.new()),
+        body: move framed_body,
+        trailers: grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()),
+    }
+    let _ = try socket.respond(stream, move msg)
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv fn pool_mock_respond_status(
+    mut socket: http.H2Socket,
+    stream: u32,
+    status: grpc.Status,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let msg = http.H2Message {
+        headers: grpc.trailers_only_headers(status, grpc.Metadata.new()),
+        body: [],
+        trailers: [],
+    }
+    let _ = try socket.respond(stream, move msg)
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv fn pool_mock_frame(wire: Vec<u8>) -> Vec<u8> {
+    grpc.frame_message(wire.view_of(), .Identity, grpc.EnvelopeLimits.default()) catch {
+        grpc.Status { .. } => [],
+    }
+}
+
+priv struct PoolMockState {
+    attach_count: std.sync.Atomic<u64>,
+    detach_count: std.sync.Atomic<u64>,
+    reset_count: std.sync.Atomic<u64>,
+    signin_count: std.sync.Atomic<u64>,
+    auth_count: std.sync.Atomic<u64>,
+    use_count: std.sync.Atomic<u64>,
+    set_var_count: std.sync.Atomic<u64>,
+    query_count: std.sync.Atomic<u64>,
+    reset_mode: std.sync.Atomic<u64>,  // 0=OK, 4=Unavailable
+    signin_mode: std.sync.Atomic<u64>, // 0=OK, 3=PermissionDenied, 5=slow wait until stop or release_signin_slow, 7=90ms delay then OK
+    use_mode: std.sync.Atomic<u64>,    // 0=OK, 3=PermissionDenied
+    auth_mode: std.sync.Atomic<u64>,   // 0=OK, 6=rotated tokens
+    health_mode: std.sync.Atomic<u64>, // 0=OK, 5=slow wait until stop or release_health_slow
+    entered_health_slow: std.sync.WaitFlag,
+    release_health_slow: std.sync.Atomic<bool>,
+    entered_signin_slow: std.sync.WaitFlag,
+    release_signin_slow: std.sync.Atomic<bool>,
+    detached_flag: std.sync.WaitFlag,
+}
+
+priv fn pool_mock_state() -> PoolMockState {
+    PoolMockState {
+        attach_count: std.sync.Atomic.new(0u64),
+        detach_count: std.sync.Atomic.new(0u64),
+        reset_count: std.sync.Atomic.new(0u64),
+        signin_count: std.sync.Atomic.new(0u64),
+        auth_count: std.sync.Atomic.new(0u64),
+        use_count: std.sync.Atomic.new(0u64),
+        set_var_count: std.sync.Atomic.new(0u64),
+        query_count: std.sync.Atomic.new(0u64),
+        reset_mode: std.sync.Atomic.new(0u64),
+        signin_mode: std.sync.Atomic.new(0u64),
+        use_mode: std.sync.Atomic.new(0u64),
+        auth_mode: std.sync.Atomic.new(0u64),
+        health_mode: std.sync.Atomic.new(0u64),
+        entered_health_slow: std.sync.WaitFlag.new(),
+        release_health_slow: std.sync.Atomic.new(false),
+        entered_signin_slow: std.sync.WaitFlag.new(),
+        release_signin_slow: std.sync.Atomic.new(false),
+        detached_flag: std.sync.WaitFlag.new(),
+    }
+}
+
+priv fn pool_mock_close(move st: PoolMockState) {
+    st.entered_health_slow.close()
+    st.entered_signin_slow.close()
+    st.detached_flag.close()
+}
+
+priv fn pool_mock_wait_slow(
+    wf_ready: std.sync.WaitFlag,
+    stop: std.sync.Atomic<bool>,
+    release: std.sync.Atomic<bool>,
+) {
+    wf_ready.notify_all()
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+    while !stop.load(.Acquire) && !release.load(.Acquire) {
+        let _ = wf.wait_timeout(10_000_000u64)
+    }
+}
+
+priv fn pool_mock_serve_conn(
+    move fd: std.os.Fd,
+    session_seed: u8,
+    state: PoolMockState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Buffered }) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return,
+    }
+    defer socket.close()
+
+    let session_id = pool_fake_uuid(session_seed)
+    let tx_seq: u8 = 0
+    while !stop.load(.Acquire) {
+        let ev_opt: Option<http.H2Event> = try {
+            socket.next(std.sys.Clock.now() + 10_000_000u64)?
+        } catch {
+            http.FetchError.Timeout {} => continue,
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+            | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {}
+            | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => break,
+            http.H2Error { .. } => break,
+        }
+        let .Some(ev) = move ev_opt else { break }
+        let http.H2Event.Message { stream, message } = move ev else { continue }
+        let head = grpc.parse_request_headers(message.headers) catch { grpc.Status { .. } => break }
+        let path = head.path
+
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
+            let _ = state.attach_count.fetch_add(1, .SeqCst)
+            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
+            }
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
+            let _ = state.detach_count.fetch_add(1, .SeqCst)
+            state.detached_flag.notify_all()
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/ResetSession" {
+            let _ = state.reset_count.fetch_add(1, .SeqCst)
+            if state.reset_mode.load(.SeqCst) == 4 {
+                pool_mock_respond_status(mut socket, stream, grpc.Status.unavailable("reset failed"))
+                continue
+            }
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.ResetSessionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin" {
+            let _ = state.signin_count.fetch_add(1, .SeqCst)
+            let sm = state.signin_mode.load(.SeqCst)
+            if sm == 3 {
+                pool_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("bad creds"))
+                continue
+            }
+            if sm == 5 {
+                pool_mock_wait_slow(state.entered_signin_slow, stop, state.release_signin_slow)
+                break
+            }
+            if sm == 7 {
+                let wf = std.sync.WaitFlag.new()
+                defer wf.close()
+                let _ = wf.wait_timeout(90_000_000u64)
+            }
+            let resp = surrealdb.protocol.rpc.v1.SigninResponse {
+                tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                    access: "acc-signin",
+                    refresh: "ref-signin",
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_000, nanos: 0 }),
+                }),
+            }
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.SigninResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Authenticate" {
+            let _ = state.auth_count.fetch_add(1, .SeqCst)
+            let resp = if state.auth_mode.load(.SeqCst) == 6 {
+                surrealdb.protocol.rpc.v1.AuthenticateResponse {
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_001, nanos: 0 }),
+                    tokens: .Some(surrealdb.protocol.rpc.v1.Tokens {
+                        access: "acc-rotated",
+                        refresh: "ref-rotated",
+                        expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_009_999, nanos: 42 }),
+                    }),
+                }
+            } else {
+                surrealdb.protocol.rpc.v1.AuthenticateResponse {
+                    expires_at: .Some(surrealdb.protocol.v1.Datetime { seconds: 1_700_000_555, nanos: 0 }),
+                }
+            }
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.AuthenticateResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Use" {
+            let _ = state.use_count.fetch_add(1, .SeqCst)
+            if state.use_mode.load(.SeqCst) == 3 {
+                pool_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("no scope"))
+                continue
+            }
+            let resp = surrealdb.protocol.rpc.v1.UseResponse {
+                r#namespace: "dev",
+                database: "dev_pool",
+            }
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.UseResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/SetVariable" {
+            let _ = state.set_var_count.fetch_add(1, .SeqCst)
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.SetVariableResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Health" {
+            if state.health_mode.load(.SeqCst) == 5 {
+                pool_mock_wait_slow(state.entered_health_slow, stop, state.release_health_slow)
+                break
+            }
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.HealthResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/BeginTransaction" {
+            tx_seq += 1
+            let resp = surrealdb.protocol.rpc.v1.BeginTransactionResponse {
+                transaction: .Some(surrealdb.protocol.v1.Uuid { bytes: pool_fake_uuid(200 + tx_seq) }),
+            }
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.BeginTransactionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Query" {
+            let _ = state.query_count.fetch_add(1, .SeqCst)
+            let begin_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Begin(surrealdb.protocol.rpc.v1.QueryBegin { statement_count: 1 })),
+            }
+            let batch_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+                    query_index: 0,
+                    batch_index: 0,
+                    kind: .Single,
+                    payload: .Some(.Values(surrealdb.protocol.rpc.v1.ValueBatch {
+                        values: [surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }],
+                    })),
+                })),
+            }
+            let end_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.End(surrealdb.protocol.rpc.v1.QueryEnd { result_count: 1 })),
+            }
+            let body: Vec<u8> = []
+            body.append_move(pool_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(begin_f)))
+            body.append_move(pool_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(batch_f)))
+            body.append_move(pool_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(end_f)))
+            pool_mock_respond_ok(mut socket, stream, move body)
+            continue
+        }
+        pool_mock_respond_status(mut socket, stream, grpc.Status.unimplemented("unknown"))
+    }
+}
+
+priv fn pool_mock_serve_one(
+    listener: std.os.Fd,
+    seed: u8,
+    state: PoolMockState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+    pool_mock_serve_conn(move fd, seed, state, stop)
+}
+
+priv fn pool_mock_serve_seq(
+    listener: std.os.Fd,
+    state: PoolMockState,
+    stop: std.sync.Atomic<bool>,
+    count: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for i in 0..count {
+        pool_mock_serve_one(listener, (i + 1).to_u8(), state, stop)
+    }
+}
+
+test "SessionPool.new validates endpoint, pool config, and rejects AuthSpec.Token in PinnedPrincipal at Phase.Open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let invalid_open = DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+        let ok_ep = EndpointConfig.local(8000)
+        let ok_cfg = SessionPoolConfig { max_size: 2 }
+
+        // Invalid EndpointConfig
+        let bad_eps: Vec<EndpointConfig> = [
+            EndpointConfig { port: 0 },
+            EndpointConfig { host: "example.com", port: 8000 },
+            EndpointConfig { port: 8000, connect_timeout_ms: 0 },
+            EndpointConfig { port: 8000, default_timeout_ms: 0 },
+            EndpointConfig { port: 8000, max_message_bytes: .Some(512) },
+        ]
+        for ep in bad_eps {
+            let res = try SessionPool.new(ep, .ResetOnRelease, ok_cfg)
+            match move res {
+                .Ok(p) => { SessionPool.close(move p); assert false },
+                .Err(e) => assert e == invalid_open,
+            }
+        }
+
+        // Invalid SessionPoolConfig
+        let bad_cfgs: Vec<SessionPoolConfig> = [
+            SessionPoolConfig { max_size: 0 },
+            SessionPoolConfig { max_size: 1, min_idle: 2 },
+            SessionPoolConfig { max_size: 1, acquire_timeout_ms: 0 },
+            SessionPoolConfig { max_size: 1, reset_timeout_ms: 0 },
+        ]
+        for cfg in bad_cfgs {
+            let res = try SessionPool.new(ok_ep, .ResetOnRelease, cfg)
+            match move res {
+                .Ok(p) => { SessionPool.close(move p); assert false },
+                .Err(e) => assert e == invalid_open,
+            }
+        }
+
+        // PinnedPrincipal rejects AuthSpec.Token at Phase.Open
+        let tok_res = try SessionPool.new(
+            ok_ep,
+            .PinnedPrincipal {
+                auth: AuthSpec.token("ephemeral-jwt"),
+                scope: ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+            },
+            ok_cfg,
+        )
+        match move tok_res {
+            .Ok(p) => { SessionPool.close(move p); assert false },
+            .Err(e) => assert e == invalid_open,
+        }
+
+        // PinnedPrincipal rejects empty credentials / scope at Phase.Open
+        let bad_pin_auth = try SessionPool.new(
+            ok_ep,
+            .PinnedPrincipal {
+                auth: AuthSpec.root("", "secret"),
+                scope: ScopeSelection {},
+            },
+            ok_cfg,
+        )
+        match move bad_pin_auth {
+            .Ok(p) => { SessionPool.close(move p); assert false },
+            .Err(e) => assert e == invalid_open,
+        }
+        let bad_pin_scope = try SessionPool.new(
+            ok_ep,
+            .PinnedPrincipal {
+                auth: AuthSpec.root("root", "secret"),
+                scope: ScopeSelection { ns: .Some(""), db: .None },
+            },
+            ok_cfg,
+        )
+        match move bad_pin_scope {
+            .Ok(p) => { SessionPool.close(move p); assert false },
+            .Err(e) => assert e == invalid_open,
+        }
+
+        // Mode mismatch: acquire on PinnedPrincipal, acquire_pinned on ResetOnRelease
+        let pinned = SessionPool.new(
+            ok_ep,
+            .PinnedPrincipal {
+                auth: AuthSpec.root("root", "secret"),
+                scope: ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+            },
+            ok_cfg,
+        )?
+        defer SessionPool.close(move pinned)
+        let mm1 = try SessionPool.acquire(pinned, .None, ScopeSelection {})
+        match move mm1 {
+            .Ok((s, tok)) => { SessionPool.discard_session(move tok, move s); assert false },
+            .Err(e) => assert e == invalid_open,
+        }
+
+        let reset_pool = SessionPool.new(ok_ep, .ResetOnRelease, ok_cfg)?
+        defer SessionPool.close(move reset_pool)
+        let mm2 = try SessionPool.acquire_pinned(reset_pool)
+        match move mm2 {
+            .Ok((s, tok)) => { SessionPool.discard_session(move tok, move s); assert false },
+            .Err(e) => assert e == invalid_open,
+        }
+    }
+}
+
+test "ResetOnRelease reuses slot with verified ResetSession, discards on reset failure, cancel, and active tx, and rotates tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = pool_mock_state()
+        defer pool_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        // Connections:
+        // 1: two sequential leases (reset OK) -> failed reset discards conn 1
+        // 2: fresh checkout after failed reset -> pre-send cancel keeps healthy -> mid-flight cancel discards conn 2
+        // 3: abandoned active tx discards + detaches conn 3
+        // 4: AuthSpec.Token rotation exposed in body and wiped on release
+        scope {
+            let srv = fork { pool_mock_serve_seq(listener, state, stop, 4) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let pool = SessionPool.new(
+                EndpointConfig.local(port),
+                .ResetOnRelease,
+                SessionPoolConfig { max_size: 1, acquire_timeout_ms: 500, reset_timeout_ms: 500 },
+            )?
+            defer SessionPool.close(move pool)
+
+            // 1. Two sequential with_session leases attach 1 channel and execute 1 ResetSession between them
+            let _ = SessionPool.with_session(
+                pool,
+                .Some(AuthSpec.root("root", "secret")),
+                ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+                RequestOptions {},
+            ) { mut s =>
+                try s.health()
+            }?
+            assert state.attach_count.load(.SeqCst) == 1
+            assert state.reset_count.load(.SeqCst) == 1
+            let st1 = SessionPool.stats(pool)
+            assert st1.idle == 1
+            assert st1.in_use == 0
+            assert st1.hits == 0
+            assert st1.misses == 1
+            assert st1.resets_ok == 1
+            assert st1.resets_failed == 0
+
+            let _ = SessionPool.with_session(
+                pool,
+                .Some(AuthSpec.root("root", "secret")),
+                ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+                RequestOptions {},
+            ) { mut s =>
+                // Before second release, 1 reset happened between leases and hits == 1
+                let mid = SessionPool.stats(pool)
+                assert mid.hits == 1
+                assert mid.resets_ok == 1
+                assert state.attach_count.load(.SeqCst) == 1
+                assert state.reset_count.load(.SeqCst) == 1
+                try s.health()
+            }?
+            let st2 = SessionPool.stats(pool)
+            assert st2.hits == 1
+            assert st2.resets_ok == 2
+            assert st2.idle == 1
+
+            // 2. Failed ResetSession discards slot and closes channel; next checkout opens fresh session (conn 2)
+            state.reset_mode.store(4, .SeqCst)
+            let _ = SessionPool.with_session(pool, .None, ScopeSelection {}, RequestOptions {}) { mut s =>
+                try s.health()
+            }?
+            let st3 = SessionPool.stats(pool)
+            assert st3.resets_failed == 1
+            assert st3.invalidated == 1
+            assert st3.idle == 0
+
+            // Next checkout opens conn 2
+            state.reset_mode.store(0, .SeqCst)
+            let pre_src = std.tasks.CancelSource.new()
+            defer pre_src.close()
+            pre_src.cancel()
+            let pre_opts = RequestOptions { cancel: .Some(pre_src.token()) }
+            let _ = SessionPool.with_session(pool, .None, ScopeSelection {}, RequestOptions {}) { mut s =>
+                // Pre-send cancel fails Cancelled without poisoning channel
+                let err_res = try s.health(pre_opts)
+                assert err_res == .Err(DbError { kind: .Cancelled, phase: .Open, write_state: .None })
+                assert !s.is_broken()
+                .Ok(())
+            }?
+            assert state.attach_count.load(.SeqCst) == 2
+            let st4 = SessionPool.stats(pool)
+            assert st4.idle == 1
+            assert st4.invalidated == 1
+
+            // Pre-cancelled acquire fails Cancelled without touching idle slot
+            let pre_acq = try SessionPool.acquire(pool, .None, ScopeSelection {}, pre_opts)
+            match move pre_acq {
+                .Ok((s, tok)) => { SessionPool.discard_session(move tok, move s); assert false },
+                .Err(e) => assert e == DbError { kind: .Cancelled, phase: .Open, write_state: .None },
+            }
+            assert SessionPool.stats(pool).idle == 1
+
+            // 3. Mid-flight cancel inside with_session quarantines channel -> return skips ResetSession and discards conn 2
+            state.health_mode.store(5, .SeqCst)
+            let resets_before_cancel = state.reset_count.load(.SeqCst)
+            let inv_before_cancel = SessionPool.stats(pool).invalidated
+            let mid_src = std.tasks.CancelSource.new()
+            defer mid_src.close()
+            let cancel_res: Result<(), DbError> = scope {
+                let killer = fork {
+                    let h = mid_src.share()
+                    defer h.close()
+                    let _ = state.entered_health_slow.wait_timeout(1_000_000_000u64)
+                    h.cancel()
+                }
+                let out = try SessionPool.with_session(pool, .None, ScopeSelection {}, RequestOptions {}) { mut s =>
+                    let _ = s.health(RequestOptions { timeout_ms: .Some(5_000), cancel: .Some(mid_src.token()) }) catch {
+                        e => return .Err(e),
+                    }
+                    .Ok(())
+                }
+                killer.join_ok()
+                out
+            }
+            assert cancel_res == .Err(DbError { kind: .Cancelled, phase: .Open, write_state: .None })
+            assert state.reset_count.load(.SeqCst) == resets_before_cancel
+            assert SessionPool.stats(pool).invalidated == inv_before_cancel + 1
+            assert SessionPool.stats(pool).idle == 0
+
+            // Release the stalled conn-2 Health handler so the sequential mock server accepts conn 3
+            state.release_health_slow.store(true, .Release)
+
+            // 4. Abandoned open transaction triggers mandatory discard + DetachSession (conn 3)
+            state.health_mode.store(0, .SeqCst)
+            let resets_before_tx = state.reset_count.load(.SeqCst)
+            let detaches_before_tx = state.detach_count.load(.SeqCst)
+            let inv_before_tx = SessionPool.stats(pool).invalidated
+            let (tx_sess, tx_tok) = SessionPool.acquire(pool, .None, ScopeSelection {}, RequestOptions {})?
+            let tx_res = try tx_sess.begin()
+            SessionPool.return_session(move tx_tok, move tx_sess)
+            match move tx_res {
+                .Ok(abandoned_tx) => { let Transaction { .. } = move abandoned_tx },
+                .Err(e) => fail e,
+            }
+            assert state.attach_count.load(.SeqCst) == 3
+            assert state.reset_count.load(.SeqCst) == resets_before_tx
+            assert state.detach_count.load(.SeqCst) == detaches_before_tx + 1
+            assert SessionPool.stats(pool).invalidated == inv_before_tx + 1
+            assert SessionPool.stats(pool).idle == 0
+
+            // 5. Server-rotated token on AuthSpec.Token checkout is accessible inside with_session and wiped on release (conn 4)
+            state.auth_mode.store(6, .SeqCst)
+            let saw_rotated = SessionPool.with_session(
+                pool,
+                .Some(AuthSpec.token("tok-initial")),
+                ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+                RequestOptions {},
+            ) { mut s =>
+                match s.take_rotated_tokens() {
+                    .Some(pair) => .Ok(pair.access_token() == "acc-rotated" && pair.refresh_token() == .Some("ref-rotated")),
+                    .None => .Ok(false),
+                }
+            }?
+            assert saw_rotated
+
+            // Untaken rotated token is wiped by ResetSession on release
+            let _ = SessionPool.with_session(
+                pool,
+                .Some(AuthSpec.token("tok-initial-2")),
+                ScopeSelection {},
+                RequestOptions {},
+            ) { mut _s =>
+                .Ok(())
+            }?
+            state.auth_mode.store(0, .SeqCst)
+            let leaked_rotated = SessionPool.with_session(
+                pool,
+                .None,
+                ScopeSelection {},
+                RequestOptions {},
+            ) { mut s =>
+                .Ok(s.take_rotated_tokens().is_some())
+            }?
+            assert !leaked_rotated
+        }
+    }
+}
+
+test "PinnedPrincipal skips reset/re-auth when clean, resets+re-auths on dirty/raw USE, and discards on failed restore or active tx" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = pool_mock_state()
+        defer pool_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        // Connections:
+        // 1: clean x2 -> set_var dirty -> use_scope dirty -> mark_dirty dirty -> raw SQL USE dirty -> failed re-auth discards conn 1
+        // 2: fresh conn -> abandoned active tx discards + detaches conn 2
+        // 3: fresh conn -> failed re-Use discards conn 3
+        scope {
+            let srv = fork { pool_mock_serve_seq(listener, state, stop, 3) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let pool = SessionPool.new(
+                EndpointConfig.local(port),
+                .PinnedPrincipal {
+                    auth: AuthSpec.root("root", "secret"),
+                    scope: ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+                },
+                SessionPoolConfig { max_size: 1, acquire_timeout_ms: 500, reset_timeout_ms: 500 },
+            )?
+            defer SessionPool.close(move pool)
+
+            // 1. Two sequential clean leases skip ResetSession and second Signin
+            let _ = SessionPool.with_pinned(pool, RequestOptions {}) { mut s => try s.health() }?
+            let _ = SessionPool.with_pinned(pool, RequestOptions {}) { mut s => try s.health() }?
+            assert state.attach_count.load(.SeqCst) == 1
+            assert state.signin_count.load(.SeqCst) == 1
+            assert state.use_count.load(.SeqCst) == 1
+            assert state.reset_count.load(.SeqCst) == 0
+            assert SessionPool.stats(pool).hits == 1
+            assert SessionPool.stats(pool).resets_ok == 0
+
+            // 2. Dirty via set_var triggers ResetSession + re-Signin + re-Use on release
+            let _ = SessionPool.with_pinned(pool, RequestOptions {}) { mut s =>
+                try s.set_var("tenant", .Str("acme"))
+            }?
+            assert state.reset_count.load(.SeqCst) == 1
+            assert state.signin_count.load(.SeqCst) == 2
+            assert state.use_count.load(.SeqCst) == 2
+            assert SessionPool.stats(pool).resets_ok == 1
+
+            // 3. Dirty via use_scope triggers ResetSession + re-Signin + re-Use on release
+            let _ = SessionPool.with_pinned(pool, RequestOptions {}) { mut s =>
+                let _ = s.use_scope(.Set("other"), .Keep) catch { e => return .Err(e) }
+                .Ok(())
+            }?
+            assert state.reset_count.load(.SeqCst) == 2
+            assert state.signin_count.load(.SeqCst) == 3
+            assert state.use_count.load(.SeqCst) == 4 // 1 inside body + 1 restore
+            assert SessionPool.stats(pool).resets_ok == 2
+
+            // 4. Dirty via mark_dirty triggers ResetSession + re-Signin + re-Use on release
+            let _ = SessionPool.with_pinned(pool, RequestOptions {}) { mut s =>
+                s.mark_dirty()
+                .Ok(())
+            }?
+            assert state.reset_count.load(.SeqCst) == 3
+            assert state.signin_count.load(.SeqCst) == 4
+            assert state.use_count.load(.SeqCst) == 5
+            assert SessionPool.stats(pool).resets_ok == 3
+
+            // 5. Dirty via raw SQL USE NS x DB y triggers ResetSession + re-Signin + re-Use on release
+            let _ = SessionPool.with_pinned(pool, RequestOptions {}) { mut s =>
+                let _ = s.execute(Statement { sql: "USE NS other DB alt;", writes: false }) catch { e => return .Err(e) }
+                .Ok(())
+            }?
+            assert state.reset_count.load(.SeqCst) == 4
+            assert state.signin_count.load(.SeqCst) == 5
+            assert state.use_count.load(.SeqCst) == 6
+            assert SessionPool.stats(pool).resets_ok == 4
+
+            // 6. Failed re-Signin during dirty restore discards slot and closes channel
+            state.signin_mode.store(3, .SeqCst)
+            let _ = SessionPool.with_pinned(pool, RequestOptions {}) { mut s =>
+                s.mark_dirty()
+                .Ok(())
+            }?
+            assert SessionPool.stats(pool).resets_failed == 1
+            assert SessionPool.stats(pool).invalidated == 1
+            assert SessionPool.stats(pool).idle == 0
+
+            // 7. Abandoned active tx on conn 2 always discards + detaches without ResetSession or re-Signin
+            state.signin_mode.store(0, .SeqCst)
+            let resets_before_tx = state.reset_count.load(.SeqCst)
+            let detaches_before_tx = state.detach_count.load(.SeqCst)
+            let (tx_sess, tx_tok) = SessionPool.acquire_pinned(pool, RequestOptions {})?
+            let tx_res = try tx_sess.begin()
+            SessionPool.return_session(move tx_tok, move tx_sess)
+            match move tx_res {
+                .Ok(abandoned_tx) => { let Transaction { .. } = move abandoned_tx },
+                .Err(e) => fail e,
+            }
+            assert state.attach_count.load(.SeqCst) == 2
+            assert state.reset_count.load(.SeqCst) == resets_before_tx
+            assert state.detach_count.load(.SeqCst) == detaches_before_tx + 1
+            assert SessionPool.stats(pool).invalidated == 2
+            assert SessionPool.stats(pool).idle == 0
+
+            // 8. Failed re-Use during dirty restore on conn 3 discards slot
+            let _ = SessionPool.with_pinned(pool, RequestOptions {}) { mut s =>
+                state.use_mode.store(3, .SeqCst)
+                s.mark_dirty()
+                .Ok(())
+            }?
+            assert state.attach_count.load(.SeqCst) == 3
+            assert SessionPool.stats(pool).resets_failed == 2
+            assert SessionPool.stats(pool).invalidated == 3
+            assert SessionPool.stats(pool).idle == 0
+        }
+    }
+}
+
+test "SessionPool contention wakes FIFO waiter promptly, honors timeout/cancel, share/release keeps pool open, and close is non-blocking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = pool_mock_state()
+        defer pool_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { pool_mock_serve_one(listener, 1, state, stop) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let pool = SessionPool.new(
+                EndpointConfig.local(port),
+                .PinnedPrincipal {
+                    auth: AuthSpec.root("root", "secret"),
+                    scope: ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+                },
+                SessionPoolConfig { max_size: 1, acquire_timeout_ms: 2_000, reset_timeout_ms: 500 },
+            )?
+
+            // 1. release(share) drops clone without closing pool
+            let clone_handle = SessionPool.share(pool)
+            SessionPool.release(move clone_handle)
+            let health_res = try SessionPool.with_pinned(pool, RequestOptions {}) { mut s => try s.health() }
+            if health_res is .Err(e) {
+                SessionPool.close(move pool)
+                fail e
+            }
+            assert state.attach_count.load(.SeqCst) == 1
+
+            // 2. Task A holds lease while Task B blocks in acquire; releasing Task A wakes Task B < 500ms
+            let acq_a = try SessionPool.acquire_pinned(pool)
+            let .Ok((s_a, tok_a)) = move acq_a else {
+                SessionPool.close(move pool)
+                fail DbError { kind: .Failed, phase: .Open, write_state: .None }
+            }
+            let b_entered = std.sync.WaitFlag.new()
+            defer b_entered.close()
+            let b_done_ns = std.sync.Atomic.new(0u64)
+            let ch_b: std.sync.Channel<SessionPool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move ch_b) { move p => SessionPool.release(move p) }
+            match ch_b.try_send(SessionPool.share(pool)) {
+                .Ok(()) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    SessionPool.release(move item)
+                    assert false
+                },
+            }
+            let release_ns: u64 = 0
+            let b_res: Result<(), DbError> = scope {
+                let task_b = fork {
+                    let recv_b = try ch_b.recv()
+                    let b_out: Result<(), DbError> = match move recv_b {
+                        .Ok(p_b) => {
+                            defer SessionPool.release(move p_b)
+                            b_entered.notify_all()
+                            let r = try SessionPool.acquire_pinned(p_b)
+                            b_done_ns.store(std.sys.Clock.now(), .SeqCst)
+                            let out: Result<(), DbError> = match move r {
+                                .Ok((sb, tb)) => {
+                                    SessionPool.return_session(move tb, move sb)
+                                    .Ok(())
+                                },
+                                .Err(e) => .Err(e),
+                            }
+                            out
+                        },
+                        .Err(std.sync.ChannelClosed {}) => .Err(DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                    }
+                    b_out
+                }
+                let _ = b_entered.wait_timeout(1_000_000_000u64)
+                let b_wait = std.sync.WaitFlag.new()
+                defer b_wait.close()
+                let b_dl = std.sys.Clock.now() + 1_000_000_000u64
+                while SessionPool.stats(pool).rejected_full < 1 && std.sys.Clock.now() < b_dl {
+                    let _ = b_wait.wait_timeout(1_000_000u64)
+                }
+                assert SessionPool.stats(pool).rejected_full >= 1
+                release_ns = std.sys.Clock.now()
+                SessionPool.return_session(move tok_a, move s_a)
+                task_b.join_ok()
+            }
+            assert b_res == .Ok(())
+            let wake_elapsed = b_done_ns.load(.SeqCst) - release_ns
+            assert wake_elapsed < 500_000_000u64
+
+            // 3. acquire with firing CancelToken fails Cancelled promptly
+            let acq_c = try SessionPool.acquire_pinned(pool)
+            let .Ok((s_c, tok_c)) = move acq_c else {
+                SessionPool.close(move pool)
+                fail DbError { kind: .Failed, phase: .Open, write_state: .None }
+            }
+            let prev_rejected = SessionPool.stats(pool).rejected_full
+            let cancel_src = std.tasks.CancelSource.new()
+            defer cancel_src.close()
+            let ch_c: std.sync.Channel<SessionPool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move ch_c) { move p => SessionPool.release(move p) }
+            match ch_c.try_send(SessionPool.share(pool)) {
+                .Ok(()) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    SessionPool.release(move item)
+                    assert false
+                },
+            }
+            let c_start = std.sys.Clock.now()
+            let c_res: Result<(), DbError> = scope {
+                let killer = fork {
+                    let h = cancel_src.share()
+                    defer h.close()
+                    let recv_c = try ch_c.recv()
+                    match move recv_c {
+                        .Ok(p_c) => {
+                            defer SessionPool.release(move p_c)
+                            let cw = std.sync.WaitFlag.new()
+                            defer cw.close()
+                            let c_dl = std.sys.Clock.now() + 1_000_000_000u64
+                            while SessionPool.stats(p_c).rejected_full <= prev_rejected && std.sys.Clock.now() < c_dl {
+                                let _ = cw.wait_timeout(1_000_000u64)
+                            }
+                        },
+                        .Err(std.sync.ChannelClosed {}) => (),
+                    }
+                    h.cancel()
+                }
+                let r = try SessionPool.acquire_pinned(pool, RequestOptions { cancel: .Some(cancel_src.token()) })
+                killer.join_ok()
+                let out: Result<(), DbError> = match move r {
+                    .Ok((sc, tc)) => { SessionPool.return_session(move tc, move sc); .Ok(()) },
+                    .Err(e) => .Err(e),
+                }
+                out
+            }
+            let c_elapsed = std.sys.Clock.now() - c_start
+            assert c_res == .Err(DbError { kind: .Cancelled, phase: .Open, write_state: .None })
+            assert c_elapsed < 500_000_000u64
+
+            // 4. Non-blocking close() racing with live lease (Task A) and blocked waiter (Task B)
+            let prev_rejected_w = SessionPool.stats(pool).rejected_full
+            let waiter_ready = std.sync.WaitFlag.new()
+            defer waiter_ready.close()
+            let waiter_done_ns = std.sync.Atomic.new(0u64)
+            let ch_w: std.sync.Channel<SessionPool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move ch_w) { move p => SessionPool.release(move p) }
+            match ch_w.try_send(SessionPool.share(pool)) {
+                .Ok(()) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    SessionPool.release(move item)
+                    assert false
+                },
+            }
+            let close_start_ns: u64 = 0
+            let close_end_ns: u64 = 0
+            let waiter_res: Result<(), DbError> = scope {
+                let waiter = fork {
+                    let recv_w = try ch_w.recv()
+                    let w_out: Result<(), DbError> = match move recv_w {
+                        .Ok(p_waiter) => {
+                            defer SessionPool.release(move p_waiter)
+                            waiter_ready.notify_all()
+                            let r = try SessionPool.acquire_pinned(p_waiter)
+                            waiter_done_ns.store(std.sys.Clock.now(), .SeqCst)
+                            let out: Result<(), DbError> = match move r {
+                                .Ok((sw, tw)) => { SessionPool.return_session(move tw, move sw); .Ok(()) },
+                                .Err(e) => .Err(e),
+                            }
+                            out
+                        },
+                        .Err(std.sync.ChannelClosed {}) => .Err(DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                    }
+                    w_out
+                }
+                let _ = waiter_ready.wait_timeout(1_000_000_000u64)
+                let w_wait = std.sync.WaitFlag.new()
+                defer w_wait.close()
+                let w_dl = std.sys.Clock.now() + 1_000_000_000u64
+                while SessionPool.stats(pool).rejected_full <= prev_rejected_w && std.sys.Clock.now() < w_dl {
+                    let _ = w_wait.wait_timeout(1_000_000u64)
+                }
+                assert SessionPool.stats(pool).rejected_full > prev_rejected_w
+                close_start_ns = std.sys.Clock.now()
+                SessionPool.close(move pool)
+                close_end_ns = std.sys.Clock.now()
+                waiter.join_ok()
+            }
+            assert close_end_ns - close_start_ns < 500_000_000u64
+            assert waiter_res == .Err(DbError { kind: .Unavailable, phase: .Open, write_state: .None })
+            assert waiter_done_ns.load(.SeqCst) - close_start_ns < 500_000_000u64
+
+            // Task A's live lease holds pinned credentials intact after close() until final Shared ref drop
+            let creds_still_present = std.sync.Shared.with_mutex(tok_c.pool_ref) { mut st =>
+                match st.pinned_auth {
+                    .Some(a) => (try validate_auth_spec(a, .Auth)).is_ok(),
+                    .None => false,
+                }
+            }
+            assert creds_still_present
+
+            // Task A's live lease still discards & closes cleanly with DetachSession observed
+            let detaches_before = state.detach_count.load(.SeqCst)
+            SessionPool.return_session(move tok_c, move s_c)
+            assert state.detach_count.load(.SeqCst) == detaches_before + 1
+        }
+    }
+}
+
+test "wipe_auth_opt wipes pinned credentials and pool_inner_drop clears PoolInner cleanly" {
+    provide { std.sys.Host } {
+        let auth_opt: Option<AuthSpec> = .Some(AuthSpec.root("root", "secret-pw"))
+        wipe_auth_opt(mut auth_opt)
+        assert auth_opt.is_none()
+
+        let inner_pool: pool.Pool<Session> = pool.Pool.new(pool.Config { max_size: 1 })?
+        let inner = PoolInner {
+            pool: move inner_pool,
+            endpoint: EndpointConfig.local(8000),
+            mode_is_pinned: true,
+            pinned_auth: .Some(AuthSpec.bearer("ns", "db", "svc", "bearer-secret")),
+            pinned_scope: ScopeSelection { ns: .Some("ns"), db: .Some("db") },
+            acquire_timeout_ms: 100,
+            reset_timeout_ms: 100,
+            resets_ok: 0,
+            resets_failed: 0,
+            next_waiter_id: 0,
+            waiters: Vec.new_linear(),
+        }
+        pool_inner_drop(move inner)
+    }
+}
+
+test "SessionPool waiter queue enforces FIFO wake order, flag replacement, and notified-waiter exit handoff" {
+    provide { std.sys.Host } {
+        let inner_pool: pool.Pool<Session> = pool.Pool.new(pool.Config { max_size: 1 })?
+        let inner_state = PoolInner {
+            pool: move inner_pool,
+            endpoint: EndpointConfig.local(8000),
+            mode_is_pinned: true,
+            pinned_auth: .Some(AuthSpec.root("root", "secret")),
+            pinned_scope: ScopeSelection {},
+            acquire_timeout_ms: 500,
+            reset_timeout_ms: 500,
+            resets_ok: 0,
+            resets_failed: 0,
+            next_waiter_id: 2,
+            waiters: Vec.new_linear(),
+        }
+        let shared = std.sync.Shared.new_mutex(move inner_state)
+        defer release_pool_handle(move shared)
+
+        let fb = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer release_wait_flag(move fb)
+        let fc = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer release_wait_flag(move fc)
+        let fb_next = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer release_wait_flag(move fb_next)
+
+        // Enqueue B (id 1) ahead of C (id 2)
+        let (idx_b, idx_c, woken_1, woken_2) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let fb_entry = fb.share()
+            let fc_entry = fc.share()
+            std.Vec.push_linear(mut st.waiters, PoolWaiter { id: 1, notified: false, flag: move fb_entry })
+            std.Vec.push_linear(mut st.waiters, PoolWaiter { id: 2, notified: false, flag: move fc_entry })
+            let ib = waiter_index(mut st.waiters, 1)
+            let ic = waiter_index(mut st.waiters, 2)
+            // free_slots == 1 wakes strictly B (index 0); second call suppresses waking C while B is notified
+            let w1 = take_waiters_to_wake(mut st.waiters, 1)
+            let w2 = take_waiters_to_wake(mut st.waiters, 1)
+            (ib, ic, move w1, move w2)
+        }
+        assert idx_b == .Some(0)
+        assert idx_c == .Some(1)
+        assert woken_1.len() == 1
+        assert woken_2.len() == 0
+        notify_and_release_wait_flags(move woken_1)
+        notify_and_release_wait_flags(move woken_2)
+        assert std.sync.Shared.with(fb) { wf => wf.is_set() }
+        assert !std.sync.Shared.with(fc) { wf => wf.is_set() }
+
+        // replace_waiter_flag_if_notified: false on unnotified C, true on notified B (resets B.notified = false)
+        let (rep_c_ok, rep_b_ok, rep_b_old, woken_b2) = std.sync.Shared.with_mutex(shared) { mut st =>
+            let unused_c = std.sync.Shared.new(std.sync.WaitFlag.new())
+            let (old_c, did_c) = replace_waiter_flag_if_notified(mut st.waiters, 2, move unused_c)
+            release_wait_flag_opt(move old_c)
+            let nb = fb_next.share()
+            let (old_b, did_b) = replace_waiter_flag_if_notified(mut st.waiters, 1, move nb)
+            // Re-waking with free_slots == 1 now notifies B's replacement flag, still leaving C unset
+            let wb2 = take_waiters_to_wake(mut st.waiters, 1)
+            (did_c, did_b, move old_b, move wb2)
+        }
+        assert !rep_c_ok
+        assert rep_b_ok
+        release_wait_flag_opt(move rep_b_old)
+        assert woken_b2.len() == 1
+        assert !std.sync.Shared.with(fb_next) { wf => wf.is_set() }
+        notify_and_release_wait_flags(move woken_b2)
+        assert std.sync.Shared.with(fb_next) { wf => wf.is_set() }
+        assert !std.sync.Shared.with(fc) { wf => wf.is_set() }
+
+        // Notified waiter B exits via cleanup_waiter_on_exit -> MUST hand off wake to unnotified successor C
+        cleanup_waiter_on_exit(shared, 1)
+        assert std.sync.Shared.with(fc) { wf => wf.is_set() }
+        let (after_b, after_c) = std.sync.Shared.with_mutex(shared) { mut st =>
+            (waiter_index(mut st.waiters, 1), waiter_index(mut st.waiters, 2))
+        }
+        assert after_b == .None
+        assert after_c == .Some(0)
+
+        // Unnotified waiter exit with free_slots == 0 must NOT wake successor E
+        let fd = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer release_wait_flag(move fd)
+        let fe = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer release_wait_flag(move fe)
+        let held_ticket_opt: Option<pool.LeaseTicket> = std.sync.Shared.with_mutex(shared) { mut st =>
+            let acq = try st.pool.acquire(100)
+            let tk: Option<pool.LeaseTicket> = match move acq {
+                .Ok(.Create { ticket }) => .Some(move ticket),
+                .Ok(.Reused { ticket, value }) => {
+                    Session.close(move value)
+                    .Some(move ticket)
+                },
+                .Err(_) => .None,
+            }
+            let fd_entry = fd.share()
+            let fe_entry = fe.share()
+            std.Vec.push_linear(mut st.waiters, PoolWaiter { id: 3, notified: false, flag: move fd_entry })
+            std.Vec.push_linear(mut st.waiters, PoolWaiter { id: 4, notified: false, flag: move fe_entry })
+            move tk
+        }
+        cleanup_waiter_on_exit(shared, 3)
+        assert !std.sync.Shared.with(fe) { wf => wf.is_set() }
+        cleanup_waiter_on_exit(shared, 4)
+        cleanup_waiter_on_exit(shared, 2)
+        match move held_ticket_opt {
+            .Some(tk) => discard_ticket_and_wake(shared, move tk),
+            .None => assert false,
+        }
+    }
+}
+
+priv fn wait_until_waiters_len(
+    p: SessionPool,
+    target: u64,
+) needs { std.sys.Clock } {
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+    let dl = std.sys.Clock.now() + 1_000_000_000u64
+    loop {
+        let count = std.sync.Shared.with_mutex(p.inner) { mut st => st.waiters.len() }
+        if count >= target { return }
+        if std.sys.Clock.now() >= dl { break }
+        let _ = wf.wait_timeout(1_000_000u64)
+    }
+    assert std.sync.Shared.with_mutex(p.inner) { mut st => st.waiters.len() } >= target
+}
+
+test "SessionPool multi-waiter FIFO ordering, anti-barging, and cancelled-waiter handoff under max_size 1" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = pool_mock_state()
+        defer pool_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { pool_mock_serve_one(listener, 1, state, stop) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let pool = SessionPool.new(
+                EndpointConfig.local(port),
+                .PinnedPrincipal {
+                    auth: AuthSpec.root("root", "secret"),
+                    scope: ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+                },
+                SessionPoolConfig { max_size: 1, acquire_timeout_ms: 2_000, reset_timeout_ms: 500 },
+            )?
+            defer SessionPool.close(move pool)
+
+            // Part A: Strict FIFO order B -> C and anti-barging against racing newcomer D
+            let (s_a, tok_a) = SessionPool.acquire_pinned(pool)?
+
+            let order_ch: std.sync.Channel<u64> = std.sync.Channel.new(4)
+            defer std.sync.Channel.release(move order_ch)
+            let b_hold = std.sync.WaitFlag.new()
+            defer b_hold.close()
+            let c_hold = std.sync.WaitFlag.new()
+            defer c_hold.close()
+            let d_ready = std.sync.WaitFlag.new()
+            defer d_ready.close()
+            let c_done_ns = std.sync.Atomic.new(0u64)
+            let d_done_ns = std.sync.Atomic.new(0u64)
+
+            let ch_b: std.sync.Channel<SessionPool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move ch_b) { move p => SessionPool.release(move p) }
+            let ch_c: std.sync.Channel<SessionPool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move ch_c) { move p => SessionPool.release(move p) }
+            let ch_d: std.sync.Channel<SessionPool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move ch_d) { move p => SessionPool.release(move p) }
+
+            let b_rel_ns: u64 = 0
+            let c_rel_ns: u64 = 0
+            let (res_b, res_c, res_d): (Result<(), DbError>, Result<(), DbError>, Result<(), DbError>) = scope {
+                let task_b = fork {
+                    let rb = try ch_b.recv()
+                    let out: Result<(), DbError> = match move rb {
+                        .Ok(pb) => {
+                            defer SessionPool.release(move pb)
+                            let r = try SessionPool.acquire_pinned(pb)
+                            match move r {
+                                .Ok((sb, tb)) => {
+                                    let _ = order_ch.try_send(1)
+                                    let _ = b_hold.wait_timeout(1_000_000_000u64)
+                                    SessionPool.return_session(move tb, move sb)
+                                    .Ok(())
+                                },
+                                .Err(e) => .Err(e),
+                            }
+                        },
+                        .Err(std.sync.ChannelClosed {}) => .Err(DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                    }
+                    out
+                }
+                let task_c = fork {
+                    let rc = try ch_c.recv()
+                    let out: Result<(), DbError> = match move rc {
+                        .Ok(pc) => {
+                            defer SessionPool.release(move pc)
+                            let r = try SessionPool.acquire_pinned(pc)
+                            c_done_ns.store(std.sys.Clock.now(), .SeqCst)
+                            match move r {
+                                .Ok((sc, tc)) => {
+                                    let _ = order_ch.try_send(2)
+                                    let _ = c_hold.wait_timeout(1_000_000_000u64)
+                                    SessionPool.return_session(move tc, move sc)
+                                    .Ok(())
+                                },
+                                .Err(e) => .Err(e),
+                            }
+                        },
+                        .Err(std.sync.ChannelClosed {}) => .Err(DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                    }
+                    out
+                }
+                let task_d = fork {
+                    let rd = try ch_d.recv()
+                    let out: Result<(), DbError> = match move rd {
+                        .Ok(pd) => {
+                            defer SessionPool.release(move pd)
+                            d_ready.notify_all()
+                            let r = try SessionPool.acquire_pinned(pd)
+                            d_done_ns.store(std.sys.Clock.now(), .SeqCst)
+                            match move r {
+                                .Ok((sd, td)) => {
+                                    let _ = order_ch.try_send(3)
+                                    SessionPool.return_session(move td, move sd)
+                                    .Ok(())
+                                },
+                                .Err(e) => .Err(e),
+                            }
+                        },
+                        .Err(std.sync.ChannelClosed {}) => .Err(DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                    }
+                    out
+                }
+
+                // Deterministically enqueue B first, then C
+                match ch_b.try_send(SessionPool.share(pool)) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { SessionPool.release(move item); assert false },
+                }
+                wait_until_waiters_len(pool, 1)
+
+                match ch_c.try_send(SessionPool.share(pool)) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { SessionPool.release(move item); assert false },
+                }
+                wait_until_waiters_len(pool, 2)
+
+                // Release Task A and immediately race newcomer D against B/C
+                SessionPool.return_session(move tok_a, move s_a)
+                match ch_d.try_send(SessionPool.share(pool)) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { SessionPool.release(move item); assert false },
+                }
+
+                let first = order_ch.recv_timeout(1_000_000_000u64)
+                assert first == .Ok(1)
+                let _ = d_ready.wait_timeout(1_000_000_000u64)
+                // Both C and D must be queued behind B before B releases
+                wait_until_waiters_len(pool, 2)
+                b_rel_ns = std.sys.Clock.now()
+                b_hold.notify_all()
+
+                let second = order_ch.recv_timeout(1_000_000_000u64)
+                assert second == .Ok(2)
+                c_rel_ns = std.sys.Clock.now()
+                c_hold.notify_all()
+
+                let third = order_ch.recv_timeout(1_000_000_000u64)
+                assert third == .Ok(3)
+
+                (task_b.join_ok(), task_c.join_ok(), task_d.join_ok())
+            }
+            assert res_b == .Ok(())
+            assert res_c == .Ok(())
+            assert res_d == .Ok(())
+            assert c_done_ns.load(.SeqCst) - b_rel_ns < 500_000_000u64
+            assert d_done_ns.load(.SeqCst) - c_rel_ns < 500_000_000u64
+
+            // Part B: Cancelled waiter B ahead of waiter C hands off cleanly without stalling C
+            let (s_h, tok_h) = SessionPool.acquire_pinned(pool)?
+            let cancel_b = std.tasks.CancelSource.new()
+            defer cancel_b.close()
+            let ch_cb: std.sync.Channel<SessionPool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move ch_cb) { move p => SessionPool.release(move p) }
+            let ch_cc: std.sync.Channel<SessionPool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move ch_cc) { move p => SessionPool.release(move p) }
+            let cc_done_ns = std.sync.Atomic.new(0u64)
+            let h_rel_ns: u64 = 0
+
+            let (cb_res, cc_res): (Result<(), DbError>, Result<(), DbError>) = scope {
+                let task_cb = fork {
+                    let rb = try ch_cb.recv()
+                    let out: Result<(), DbError> = match move rb {
+                        .Ok(pb) => {
+                            defer SessionPool.release(move pb)
+                            let r = try SessionPool.acquire_pinned(pb, RequestOptions { cancel: .Some(cancel_b.token()) })
+                            match move r {
+                                .Ok((sb, tb)) => { SessionPool.return_session(move tb, move sb); .Ok(()) },
+                                .Err(e) => .Err(e),
+                            }
+                        },
+                        .Err(std.sync.ChannelClosed {}) => .Err(DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                    }
+                    out
+                }
+                let task_cc = fork {
+                    let rc = try ch_cc.recv()
+                    let out: Result<(), DbError> = match move rc {
+                        .Ok(pc) => {
+                            defer SessionPool.release(move pc)
+                            let r = try SessionPool.acquire_pinned(pc)
+                            cc_done_ns.store(std.sys.Clock.now(), .SeqCst)
+                            match move r {
+                                .Ok((sc, tc)) => { SessionPool.return_session(move tc, move sc); .Ok(()) },
+                                .Err(e) => .Err(e),
+                            }
+                        },
+                        .Err(std.sync.ChannelClosed {}) => .Err(DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                    }
+                    out
+                }
+
+                match ch_cb.try_send(SessionPool.share(pool)) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { SessionPool.release(move item); assert false },
+                }
+                wait_until_waiters_len(pool, 1)
+
+                match ch_cc.try_send(SessionPool.share(pool)) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { SessionPool.release(move item); assert false },
+                }
+                wait_until_waiters_len(pool, 2)
+
+                cancel_b.cancel()
+                h_rel_ns = std.sys.Clock.now()
+                SessionPool.return_session(move tok_h, move s_h)
+                (task_cb.join_ok(), task_cc.join_ok())
+            }
+            assert cb_res == .Err(DbError { kind: .Cancelled, phase: .Open, write_state: .None })
+            assert cc_res == .Ok(())
+            assert cc_done_ns.load(.SeqCst) - h_rel_ns < 500_000_000u64
+            let final_st = SessionPool.stats(pool)
+            assert final_st.in_use == 0
+            assert final_st.idle == 1
+            assert state.attach_count.load(.SeqCst) == 1
+        }
+    }
+}
+
+test "SessionPool acquire with short acquire_timeout_ms fails Timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = pool_mock_state()
+        defer pool_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { pool_mock_serve_one(listener, 1, state, stop) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let pool = SessionPool.new(
+                EndpointConfig.local(port),
+                .ResetOnRelease,
+                SessionPoolConfig { max_size: 1, acquire_timeout_ms: 40, reset_timeout_ms: 500 },
+            )?
+            defer SessionPool.close(move pool)
+
+            let (held, tok) = SessionPool.acquire(pool, .None, ScopeSelection {})?
+            let start = std.sys.Clock.now()
+            let timeout_res = try SessionPool.acquire(pool, .None, ScopeSelection {})
+            let elapsed = std.sys.Clock.now() - start
+            match move timeout_res {
+                .Ok((s2, tok2)) => { SessionPool.discard_session(move tok2, move s2); assert false },
+                .Err(e) => assert e == DbError { kind: .Timeout, phase: .Open, write_state: .None },
+            }
+            assert elapsed < 500_000_000u64
+            SessionPool.return_session(move tok, move held)
+        }
+    }
+}
+
+test "SessionPool acquire clips post-wait setup and Session.connect handshake to caller deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = pool_mock_state()
+        defer pool_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        // Part A: .Reused post-wait slow Signin clips to remaining caller deadline and discards slot cleanly
+        scope {
+            let srv = fork { pool_mock_serve_one(listener, 1, state, stop) }
+            defer {
+                state.release_signin_slow.store(true, .Release)
+                stop.store(true, .Release)
+                srv.join_ok()
+            }
+
+            let pool = SessionPool.new(
+                EndpointConfig.local(port),
+                .ResetOnRelease,
+                SessionPoolConfig { max_size: 1, acquire_timeout_ms: 2_000, reset_timeout_ms: 500 },
+            )?
+            defer SessionPool.close(move pool)
+
+            // Pre-expired timeout fails immediately without opening a connection
+            let zero_res = try Session.connect(EndpointConfig.local(port), RequestOptions { timeout_ms: .Some(0) })
+            match move zero_res {
+                .Ok(s0) => { Session.close(move s0); assert false },
+                .Err(e) => assert e == DbError { kind: .Timeout, phase: .Open, write_state: .None },
+            }
+            assert state.attach_count.load(.SeqCst) == 0
+
+            // Warm conn 1, then hold it while waiter queues with a 180ms total budget
+            let (held, tok) = SessionPool.acquire(pool, .None, ScopeSelection {})?
+            state.signin_mode.store(5, .SeqCst)
+
+            let ch_w: std.sync.Channel<SessionPool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move ch_w) { move p => SessionPool.release(move p) }
+            match ch_w.try_send(SessionPool.share(pool)) {
+                .Ok(()) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => { SessionPool.release(move item); assert false },
+            }
+
+            let w_start = std.sys.Clock.now()
+            let w_res: Result<(), DbError> = scope {
+                let waiter = fork {
+                    let recv_w = try ch_w.recv()
+                    let out: Result<(), DbError> = match move recv_w {
+                        .Ok(pw) => {
+                            defer SessionPool.release(move pw)
+                            let r = try SessionPool.acquire(
+                                pw,
+                                .Some(AuthSpec.root("root", "secret")),
+                                ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+                                RequestOptions { timeout_ms: .Some(180) },
+                            )
+                            match move r {
+                                .Ok((sw, tw)) => { SessionPool.discard_session(move tw, move sw); .Ok(()) },
+                                .Err(e) => .Err(e),
+                            }
+                        },
+                        .Err(std.sync.ChannelClosed {}) => .Err(DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                    }
+                    out
+                }
+                wait_until_waiters_len(pool, 1)
+                let pause = std.sync.WaitFlag.new()
+                defer pause.close()
+                let _ = pause.wait_timeout(40_000_000u64)
+                SessionPool.return_session(move tok, move held)
+                waiter.join_ok()
+            }
+            let w_elapsed = std.sys.Clock.now() - w_start
+            match move w_res {
+                .Ok(()) => assert false,
+                .Err(e) => assert e.kind == .Timeout && e.write_state == .None && (e.phase == .Auth || e.phase == .Open),
+            }
+            assert w_elapsed < 600_000_000u64
+            assert SessionPool.stats(pool).in_use == 0
+            assert SessionPool.stats(pool).idle == 0
+        }
+
+        // Part B: .Create path clips post-Attach Signin to caller's 100ms timeout
+        let listener_b = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener_b)
+        let port_b = std.sys.Net.local_port(listener_b)?
+        let state_b = pool_mock_state()
+        defer pool_mock_close(move state_b)
+        state_b.signin_mode.store(5, .SeqCst)
+        let stop_b = std.sync.Atomic.new(false)
+        scope {
+            let srv_b = fork { pool_mock_serve_one(listener_b, 2, state_b, stop_b) }
+            defer {
+                state_b.release_signin_slow.store(true, .Release)
+                stop_b.store(true, .Release)
+                srv_b.join_ok()
+            }
+            let pool_b = SessionPool.new(
+                EndpointConfig.local(port_b),
+                .ResetOnRelease,
+                SessionPoolConfig { max_size: 1, acquire_timeout_ms: 2_000, reset_timeout_ms: 500 },
+            )?
+            defer SessionPool.close(move pool_b)
+            let c_start = std.sys.Clock.now()
+            let c_res = try SessionPool.acquire(
+                pool_b,
+                .Some(AuthSpec.root("root", "secret")),
+                ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+                RequestOptions { timeout_ms: .Some(100) },
+            )
+            let c_elapsed = std.sys.Clock.now() - c_start
+            match move c_res {
+                .Ok((sc, tc)) => { SessionPool.discard_session(move tc, move sc); assert false },
+                .Err(e) => assert e.kind == .Timeout && e.write_state == .None && (e.phase == .Auth || e.phase == .Open),
+            }
+            assert c_elapsed < 600_000_000u64
+            assert SessionPool.stats(pool_b).in_use == 0
+            assert SessionPool.stats(pool_b).idle == 0
+        }
+
+        // Part C: Session.connect clips connect_timeout_ms (5_000) down to caller timeout_ms (80)
+        let stall_listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move stall_listener)
+        let stall_port = std.sys.Net.local_port(stall_listener)?
+        let stall_done = std.sync.Atomic.new(false)
+        scope {
+            let acceptor = fork {
+                let fd_res = try std.sys.Net.accept(stall_listener)
+                match move fd_res {
+                    .Ok(fd) => {
+                        defer std.sys.Net.close_quiet(move fd)
+                        let wf = std.sync.WaitFlag.new()
+                        defer wf.close()
+                        while !stall_done.load(.Acquire) {
+                            let _ = wf.wait_timeout(10_000_000u64)
+                        }
+                    },
+                    .Err(std.sys.IoError { .. }) => (),
+                }
+            }
+            defer {
+                stall_done.store(true, .Release)
+                acceptor.join_ok()
+            }
+            let ep = EndpointConfig { port: stall_port, connect_timeout_ms: 5_000, default_timeout_ms: 15_000 }
+            let h_start = std.sys.Clock.now()
+            let h_res = try Session.connect(ep, RequestOptions { timeout_ms: .Some(80) })
+            let h_elapsed = std.sys.Clock.now() - h_start
+            match move h_res {
+                .Ok(sh) => { Session.close(move sh); assert false },
+                .Err(e) => assert e == DbError { kind: .Timeout, phase: .Open, write_state: .None },
+            }
+            assert h_elapsed < 600_000_000u64
+        }
+
+        // Part D: options.timeout_ms (1_000ms) > acquire_timeout_ms (40ms) is NOT clamped on post-wait setup
+        let listener_d = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener_d)
+        let port_d = std.sys.Net.local_port(listener_d)?
+        let state_d = pool_mock_state()
+        defer pool_mock_close(move state_d)
+        state_d.signin_mode.store(7, .SeqCst)
+        let stop_d = std.sync.Atomic.new(false)
+        scope {
+            let srv_d = fork { pool_mock_serve_one(listener_d, 3, state_d, stop_d) }
+            defer {
+                stop_d.store(true, .Release)
+                srv_d.join_ok()
+            }
+            let pool_d = SessionPool.new(
+                EndpointConfig.local(port_d),
+                .ResetOnRelease,
+                SessionPoolConfig { max_size: 1, acquire_timeout_ms: 40, reset_timeout_ms: 500 },
+            )?
+            defer SessionPool.close(move pool_d)
+            let (sd1, td1) = SessionPool.acquire(
+                pool_d,
+                .Some(AuthSpec.root("root", "secret")),
+                ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+                RequestOptions { timeout_ms: .Some(1_000) },
+            )?
+            SessionPool.return_session(move td1, move sd1)
+            let (sd2, td2) = SessionPool.acquire(
+                pool_d,
+                .Some(AuthSpec.root("root", "secret")),
+                ScopeSelection { ns: .Some("dev"), db: .Some("dev_pool") },
+                RequestOptions { timeout_ms: .Some(1_000) },
+            )?
+            SessionPool.return_session(move td2, move sd2)
+            assert state_d.attach_count.load(.SeqCst) == 1
+            assert state_d.signin_count.load(.SeqCst) == 2
+            assert SessionPool.stats(pool_d).hits == 1
+            assert SessionPool.stats(pool_d).in_use == 0
+            assert SessionPool.stats(pool_d).idle == 1
+        }
+    }
+}
+
+test "session pool state machine fuzz" (seed: u64, mut t: std.Tape) {
+    let max_size = 1 + t.pick(5)
+    let min_idle = t.pick(max_size + 1)
+    let idle_ttl_ns: u64 = if t.pick(2) == 0 { 0 } else { (1 + t.pick(20)) * 100 }
+    let max_lifetime_ns: u64 = if t.pick(2) == 0 { 0 } else { (1 + t.pick(40)) * 100 }
+
+    let cfg = pool.Config {
+        max_size,
+        min_idle,
+        idle_ttl_ns,
+        max_lifetime_ns,
+    }
+    let p: pool.Pool<u64> = pool.Pool.new(cfg)?
+    let live_tickets: Vec<pool.LeaseTicket> = Vec.new_linear()
+    let live_vals: Vec<u64> = []
+    let next_val: u64 = 1
+    let now_ns: u64 = 100
+    let closed_drained: u64 = 0
+    let closed = false
+
+    let steps = 20 + t.pick(80)
+    for _ in 0..steps {
+        now_ns += t.pick(150)
+        let op = t.pick(6)
+        if op == 0 || op == 1 {
+            // acquire
+            let res = try p.acquire(now_ns)
+            match move res {
+                .Ok(.Reused { value, ticket }) => {
+                    assert !closed
+                    std.Vec.push_linear(mut live_tickets, move ticket)
+                    live_vals.push(value)
+                },
+                .Ok(.Create { ticket }) => {
+                    assert !closed
+                    std.Vec.push_linear(mut live_tickets, move ticket)
+                    live_vals.push(next_val)
+                    next_val += 1
+                },
+                .Err(.Full) => {
+                    assert !closed
+                    assert p.stats().in_use == max_size
+                },
+                .Err(.Closed) => {
+                    assert closed
+                },
+                .Err(.InvalidConfig) | .Err(.KeyLimitReached) => assert false,
+            }
+        } else if op == 2 {
+            // release_if_healthy (healthy or unhealthy)
+            if !live_tickets.is_empty() {
+                let ticket = std.Vec.pop_linear(mut live_tickets) catch { NotFound { .. } => { assert false; break } }
+                let val = live_vals.pop() catch { NotFound { .. } => { assert false; break } }
+                let healthy = t.pick(4) != 0
+                let returned = p.release_if_healthy(move ticket, val, healthy, now_ns)
+                if closed && healthy && returned.is_some() {
+                    closed_drained += 1
+                }
+            }
+        } else if op == 3 {
+            // discard
+            if !live_tickets.is_empty() {
+                let ticket = std.Vec.pop_linear(mut live_tickets) catch { NotFound { .. } => { assert false; break } }
+                let _ = live_vals.pop() catch { NotFound { .. } => 0 }
+                p.discard(move ticket)
+            }
+        } else if op == 4 {
+            // evict_expired
+            let _ = p.evict_expired(now_ns)
+        } else {
+            // close (idempotent)
+            let drained = p.close()
+            closed_drained += drained.len()
+            closed = true
+        }
+
+        let st = p.stats()
+        assert st.idle + st.in_use <= st.max_size
+        assert live_tickets.len() == st.in_use
+        assert live_vals.len() == st.in_use
+        let accounted = st.idle + st.in_use + st.evicted_idle + st.evicted_lifetime + st.invalidated + closed_drained
+        assert st.misses == accounted
+    }
+
+    // Drain any remaining live tickets and idle entries; verify exact conservation to 0 live.
+    while !live_tickets.is_empty() {
+        let ticket = std.Vec.pop_linear(mut live_tickets) catch { NotFound { .. } => break }
+        let val = live_vals.pop() catch { NotFound { .. } => 0 }
+        let returned = p.release_if_healthy(move ticket, val, true, now_ns)
+        if closed && returned.is_some() {
+            closed_drained += 1
+        }
+    }
+    let final_drained = p.close()
+    closed_drained += final_drained.len()
+    let fst = p.stats()
+    assert fst.idle == 0
+    assert fst.in_use == 0
+    assert fst.misses == fst.evicted_idle + fst.evicted_lifetime + fst.invalidated + closed_drained
+    std.Vec.drain_with(move live_tickets) { move ticket => p.discard(move ticket) }
+    assert seed == seed
+}
