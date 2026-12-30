@@ -11,6 +11,7 @@ namespace claret
 pub shareable service QueryExecutor {
     fn run_statement(statement: Statement, options: RequestOptions) -> ExecutionReport fails { DbError }
     fn run_batch(statements: Vec<Statement>, options: RequestOptions) -> ExecutionReport fails { DbError }
+    fn run_function(name: str, args: Vec<Value>, may_write: bool, version: str, options: RequestOptions) -> Value fails { DbError }
     fn begin_tx(options: RequestOptions) -> u64 fails { DbError }
     fn tx_run_statement(tx_id: u64, statement: Statement, options: RequestOptions) -> ExecutionReport fails { DbError }
     fn commit_tx(tx_id: u64, options: RequestOptions) fails { DbError }
@@ -159,6 +160,44 @@ pub fn exec_batch(
     report.into_values()?
 }
 
+pub fn exec_run_function(
+    name: str,
+    args: Vec<Value>,
+    may_write: bool = true,
+    version: str = "",
+    options: RequestOptions = RequestOptions {},
+) -> Value
+    needs { QueryExecutor }
+    fails { DbError } {
+    let effective_may_write = effective_run_may_write(name, may_write)
+    QueryExecutor.run_function(name, args, effective_may_write, version, options)?
+}
+
+pub fn exec_run_function_typed<R: FromValue>(
+    name: str,
+    args: Vec<Value>,
+    may_write: bool = true,
+    version: str = "",
+    options: RequestOptions = RequestOptions {},
+) -> R
+    needs { QueryExecutor }
+    fails { DbError } {
+    let effective_may_write = effective_run_may_write(name, may_write)
+    let val = exec_run_function(name, args, effective_may_write, version, options)?
+    decode_run_function_result<R>(val, effective_may_write)?
+}
+
+pub fn exec_run_schema_fn<R: FromValue>(
+    schema: FnSchema,
+    args: Vec<Value>,
+    options: RequestOptions = RequestOptions {},
+) -> R
+    needs { QueryExecutor }
+    fails { DbError } {
+    let full_name = prepare_schema_fn_call(schema, args)?
+    exec_run_function_typed<R>(full_name, args, schema.may_write, "", options)?
+}
+
 // ============================================================================
 // LiveSessionHandle & QueryExecutor.LiveSession Layer (Review Focus #3)
 // ============================================================================
@@ -302,6 +341,28 @@ pub layer QueryExecutor.LiveSession(
         out?
     }
 
+    fn run_function(
+        name: str,
+        args: Vec<Value>,
+        may_write: bool,
+        version: str,
+        options: RequestOptions,
+    ) -> Value fails { DbError } {
+        let out: Result<Value, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            let .Some(s) = std.mem.replace(mut st.session, .None) else {
+                return .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+            }
+            if st.active_tx.is_some() {
+                restore_session(mut st.session, move s)
+                return .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+            }
+            let res: Result<Value, DbError> = try s.run_function(name, args, may_write, version, options)
+            restore_session(mut st.session, move s)
+            res
+        }
+        out?
+    }
+
     fn begin_tx(options: RequestOptions) -> u64 fails { DbError } {
         let out: Result<u64, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
             let .Some(s) = std.mem.replace(mut st.session, .None) else {
@@ -428,6 +489,7 @@ pub layer QueryExecutor.LiveSession(
 pub enum FakeCallKind {
     Statement
     Batch
+    RunFunction
     TxBegin
     TxStatement
     TxCommit
@@ -441,6 +503,8 @@ pub struct FakeCall {
     vars: Vec<(str, Value)>,
     writes: bool,
     tx_id: Option<u64> = .None,
+    args: Vec<Value> = [],
+    version: str = "",
 }
 
 pub fn FakeCall.var(call: FakeCall, name: str) -> Option<Value> {
@@ -478,6 +542,8 @@ pub struct FakeState {
     priv replies: Vec<FakeReply> = [],
     priv replies_head: u64 = 0,
     priv sql_rules: Vec<FakeSqlRule> = [],
+    priv run_replies: Vec<FakeReply> = [],
+    priv run_head: u64 = 0,
     priv begin_replies: Vec<FakeReply> = [],
     priv begin_head: u64 = 0,
     priv commit_replies: Vec<FakeReply> = [],
@@ -525,6 +591,12 @@ pub fn FakeExecutor.close(move f: FakeExecutor) {
 pub fn FakeExecutor.push_reply(f: FakeExecutor, reply: FakeReply) {
     std.sync.Shared.with_mutex(f.state) { mut st =>
         st.replies.push(reply.clone())
+    }
+}
+
+pub fn FakeExecutor.push_run_reply(f: FakeExecutor, reply: FakeReply) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.run_replies.push(reply.clone())
     }
 }
 
@@ -577,10 +649,11 @@ pub fn FakeExecutor.clear_calls(f: FakeExecutor) {
 pub fn FakeExecutor.pending_replies(f: FakeExecutor) -> u64 {
     std.sync.Shared.with_mutex(f.state) { mut st =>
         let stmt_rem = if st.replies.len() >= st.replies_head { st.replies.len() - st.replies_head } else { 0 }
+        let run_rem = if st.run_replies.len() >= st.run_head { st.run_replies.len() - st.run_head } else { 0 }
         let begin_rem = if st.begin_replies.len() >= st.begin_head { st.begin_replies.len() - st.begin_head } else { 0 }
         let commit_rem = if st.commit_replies.len() >= st.commit_head { st.commit_replies.len() - st.commit_head } else { 0 }
         let cancel_rem = if st.cancel_replies.len() >= st.cancel_head { st.cancel_replies.len() - st.cancel_head } else { 0 }
-        stmt_rem + begin_rem + commit_rem + cancel_rem
+        stmt_rem + run_rem + begin_rem + commit_rem + cancel_rem
     }
 }
 
@@ -698,6 +771,51 @@ priv fn fake_apply_tx_lifecycle_reply(reply: FakeReply, phase: Phase) fails { Db
     }
 }
 
+priv fn fake_apply_run_reply(reply: FakeReply, may_write: bool) -> Value fails { DbError } {
+    let post_ack_ws: WriteState = if may_write { .Committed } else { .None }
+    match reply {
+        .Ok(values) => {
+            if values.len() != 1 {
+                fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: post_ack_ws }
+            }
+            let val = values[0].clone()
+            if Value.contains_unsupported(val) || Value.contains_non_finite_float(val) {
+                fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: post_ack_ws }
+            }
+            val
+        },
+        .Report(_) => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: post_ack_ws },
+        .Conflict => fail DbError { kind: .Conflict, phase: .Query, write_state: .None },
+        .Denied => fail DbError { kind: .Denied, phase: .Query, write_state: .None },
+        .AlreadyExists => fail DbError { kind: .AlreadyExists, phase: .Query, write_state: .None },
+        .Disconnect => {
+            if may_write {
+                fail DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+            }
+            fail DbError { kind: .Unavailable, phase: .Query, write_state: .None }
+        },
+        .Timeout => {
+            if may_write {
+                fail DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+            }
+            fail DbError { kind: .Timeout, phase: .Query, write_state: .None }
+        },
+        .Cancelled => {
+            if may_write {
+                fail DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+            }
+            fail DbError { kind: .Cancelled, phase: .Query, write_state: .None }
+        },
+        .StatementFailed { statement_index } => fail DbError {
+            kind: .StatementFailed,
+            phase: .Query,
+            write_state: .None,
+            statement_index: .Some(statement_index),
+        },
+        .Error(err) => fail err,
+    }
+}
+
 pub layer QueryExecutor.Fake(
     move handle: std.sync.Shared<std.sync.Mutex<FakeState>>,
 ): QueryExecutor {
@@ -754,6 +872,37 @@ pub layer QueryExecutor.Fake(
         }
         let reply = reply_res?
         fake_apply_query_reply(reply, combined.writes, true, true)?
+    }
+
+    fn run_function(
+        name: str,
+        args: Vec<Value>,
+        may_write: bool,
+        version: str,
+        _options: RequestOptions,
+    ) -> Value fails { DbError } {
+        let _ = validate_run_args(name, args)?
+        let effective_may_write = effective_run_may_write(name, may_write)
+        let reply_res: Result<FakeReply, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            if st.active_tx.is_some() {
+                return .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+            }
+            st.calls.push(FakeCall {
+                kind: .RunFunction,
+                sql: name.clone(),
+                vars: [],
+                writes: effective_may_write,
+                tx_id: .None,
+                args: args.clone(),
+                version: version.clone(),
+            })
+            match fake_pop_queue(mut st.run_replies, mut st.run_head) {
+                .Some(r) => .Ok(move r),
+                .None => .Err(DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }),
+            }
+        }
+        let reply = reply_res?
+        fake_apply_run_reply(reply, effective_may_write)?
     }
 
     fn begin_tx(_options: RequestOptions) -> u64 fails { DbError } {

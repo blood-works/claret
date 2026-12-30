@@ -1,0 +1,894 @@
+namespace claret
+
+priv fn assert_validation_redacted(err: ValidationError, sentinel: str) {
+    assert !err.subject.contains(sentinel)
+    for issue in err.issues {
+        assert !issue.path.contains(sentinel)
+        assert !issue.expected.contains(sentinel)
+    }
+}
+
+test "Q32 string functions render bound SQL with read-only flag and write propagation" {
+    let s = field<str>("title")?
+    let suspect = "a'); DROP TABLE users; --"
+    let st_len = evaluate(fn_string_len(s))
+    assert !st_len.writes
+    assert st_len.sql == "RETURN string::len(`title`)"
+    assert st_len.vars.len() == 0
+
+    let st_case = evaluate(fn_string_lowercase(fn_string_uppercase(fn_string_capitalize(fn_string_trim(s)))))
+    assert !st_case.writes
+    assert st_case.sql == "RETURN string::lowercase(string::uppercase(string::capitalize(string::trim(`title`))))"
+
+    let st_concat = evaluate(fn_string_concat([s.erase(), param(suspect).erase(), param(42i64).erase()]))
+    assert !st_concat.writes
+    assert st_concat.sql == "RETURN string::concat(`title`, $$q0, $$q1)"
+    assert st_concat.vars.get("q0")? == .Str(suspect)
+    assert st_concat.vars.get("q1")? == .Int(42)
+
+    let st_pred = evaluate(and_all([
+        fn_string_contains(s, param("ell")),
+        fn_string_starts_with(s, param("he")),
+        fn_string_ends_with(s, param("lo")),
+        fn_string_matches(s, param("^h.*o$")),
+        fn_string_is_email(s),
+        fn_string_is_url(s),
+        fn_string_is_uuid(s),
+        fn_string_is_alphanum(s),
+        fn_string_is_numeric(s),
+        fn_string_is_alpha(s),
+        fn_string_is_ascii(s),
+        fn_string_is_semver(s),
+    ]))
+    assert !st_pred.writes
+    assert st_pred.sql.contains("string::contains(")
+    assert st_pred.sql.contains("string::starts_with(")
+    assert st_pred.sql.contains("string::ends_with(")
+    assert st_pred.sql.contains("string::matches(")
+    assert st_pred.sql.contains("string::is_email(")
+    assert st_pred.sql.contains("string::is_url(")
+    assert st_pred.sql.contains("string::is_uuid(")
+    assert st_pred.sql.contains("string::is_alphanum(")
+    assert st_pred.sql.contains("string::is_numeric(")
+    assert st_pred.sql.contains("string::is_alpha(")
+    assert st_pred.sql.contains("string::is_ascii(")
+    assert st_pred.sql.contains("string::is_semver(")
+    assert st_pred.vars.len() == 4
+
+    assert evaluate(fn_string_split(s, param(","))).sql == "RETURN string::split(`title`, $$q0)"
+    assert evaluate(fn_string_join(param("-"), [param("a").erase(), param("b").erase()])).sql == "RETURN string::join($$q0, $$q1, $$q2)"
+    assert evaluate(fn_string_replace(s, param("a"), param("b"))).sql == "RETURN string::replace(`title`, $$q0, $$q1)"
+    assert evaluate(fn_string_slice(s, param(1i64), .None)).sql == "RETURN string::slice(`title`, $$q0)"
+    assert evaluate(fn_string_slice(s, param(1i64), .Some(param(3i64)))).sql == "RETURN string::slice(`title`, $$q0, $$q1)"
+    assert evaluate(fn_string_slug(s)).sql == "RETURN string::slug(`title`)"
+    assert evaluate(fn_string_reverse(s)).sql == "RETURN string::reverse(`title`)"
+    assert evaluate(fn_string_repeat(s, param(3u64))).sql == "RETURN string::repeat(`title`, $$q0)"
+    assert evaluate(fn_string_words(s)).sql == "RETURN string::words(`title`)"
+    assert evaluate(fn_string_distance_levenshtein(s, param("kitten"))).sql == "RETURN string::distance::levenshtein(`title`, $$q0)"
+    assert evaluate(fn_string_similarity_fuzzy(s, param("hello"))).sql == "RETURN string::similarity::fuzzy(`title`, $$q0)"
+    assert evaluate(fn_string_similarity_jaro(s, param("hello"))).sql == "RETURN string::similarity::jaro(`title`, $$q0)"
+
+    // Read-only wrapper MUST propagate may_write from a writing inner expression.
+    let writing_str = trusted_expression<str>("fn::side_effect()")
+    assert evaluate(fn_string_len(writing_str)).writes
+    assert evaluate(fn_string_join(param(","), [param("a").erase(), writing_str.erase()])).writes
+    assert evaluate(fn_string_join(writing_str, [param("a").erase()])).writes
+}
+
+test "Q33 array functions render typed SQL with bound values" {
+    let tags = field<Vec<str>>("tags")?
+    let nested = field<Vec<Vec<str>>>("nested")?
+    let other = param<Vec<str>>(["x", "y"])
+
+    assert !evaluate(fn_array_len(tags)).writes
+    assert evaluate(fn_array_len(tags)).sql == "RETURN array::len(`tags`)"
+    assert evaluate(fn_array_first(tags)).sql == "RETURN array::first(`tags`)"
+    assert evaluate(fn_array_last(tags)).sql == "RETURN array::last(`tags`)"
+    assert evaluate(fn_array_at(tags, param(-1i64))).sql == "RETURN array::at(`tags`, $$q0)"
+    assert evaluate(fn_array_distinct(tags)).sql == "RETURN array::distinct(`tags`)"
+    assert evaluate(fn_array_flatten(nested)).sql == "RETURN array::flatten(`nested`)"
+    assert evaluate(fn_array_group(nested)).sql == "RETURN array::group(`nested`)"
+    assert evaluate(fn_array_sort(tags)).sql == "RETURN array::sort(`tags`)"
+    assert evaluate(fn_array_sort_asc(tags)).sql == "RETURN array::sort::asc(`tags`)"
+    assert evaluate(fn_array_sort_desc(tags)).sql == "RETURN array::sort::desc(`tags`)"
+    assert evaluate(fn_array_reverse(tags)).sql == "RETURN array::reverse(`tags`)"
+    assert evaluate(fn_array_concat(tags, other)).sql == "RETURN array::concat(`tags`, $$q0)"
+    assert evaluate(fn_array_append(tags, param("z"))).sql == "RETURN array::append(`tags`, $$q0)"
+    assert evaluate(fn_array_prepend(tags, param("a"))).sql == "RETURN array::prepend(`tags`, $$q0)"
+    assert evaluate(fn_array_push(tags, param("z"))).sql == "RETURN array::push(`tags`, $$q0)"
+    assert evaluate(fn_array_pop(tags)).sql == "RETURN array::pop(`tags`)"
+    assert evaluate(fn_array_slice(tags, param(1i64), .None)).sql == "RETURN array::slice(`tags`, $$q0)"
+    assert evaluate(fn_array_slice(tags, param(1i64), .Some(param(2i64)))).sql == "RETURN array::slice(`tags`, $$q0, $$q1)"
+    assert evaluate(fn_array_clump(tags, param(2u64))).sql == "RETURN array::clump(`tags`, $$q0)"
+    assert evaluate(fn_array_union(tags, other)).sql == "RETURN array::union(`tags`, $$q0)"
+    assert evaluate(fn_array_intersect(tags, other)).sql == "RETURN array::intersect(`tags`, $$q0)"
+    assert evaluate(fn_array_complement(tags, other)).sql == "RETURN array::complement(`tags`, $$q0)"
+    assert evaluate(fn_array_difference(tags, other)).sql == "RETURN array::difference(`tags`, $$q0)"
+    assert evaluate(fn_array_is_empty(tags)).sql == "RETURN array::is_empty(`tags`)"
+    assert evaluate(fn_array_all(tags)).sql == "RETURN array::all(`tags`)"
+    assert evaluate(fn_array_any(tags)).sql == "RETURN array::any(`tags`)"
+    assert evaluate(fn_array_includes(tags, param("a"))).sql == "RETURN array::includes(`tags`, $$q0)"
+    assert evaluate(fn_array_matches(tags, param("a"))).sql == "RETURN array::matches(`tags`, $$q0)"
+    assert evaluate(fn_array_join(tags, param(","))).sql == "RETURN array::join(`tags`, $$q0)"
+}
+
+test "Q34 math functions support int, float, decimal, and paren-free constants" {
+    let n = field<i64>("n")?
+    let x = field<f64>("x")?
+    let xs = field<Vec<f64>>("xs")?
+    let dec_val = decimal.Decimal.parse_exact("12.34")?
+    let d = param(dec_val)
+
+    assert !evaluate(fn_math_abs(n)).writes
+    assert evaluate(fn_math_abs(n)).sql == "RETURN math::abs(`n`)"
+    assert evaluate(fn_math_abs(d)).sql == "RETURN math::abs($$q0)"
+    assert evaluate(fn_math_abs(d)).vars.get("q0")? == .Decimal(dec_val)
+    assert evaluate(fn_math_ceil(x)).sql == "RETURN math::ceil(`x`)"
+    assert evaluate(fn_math_floor(x)).sql == "RETURN math::floor(`x`)"
+    assert evaluate(fn_math_round(x)).sql == "RETURN math::round(`x`)"
+    assert evaluate(fn_math_sqrt(x)).sql == "RETURN math::sqrt(`x`)"
+    assert evaluate(fn_math_pow(n, param(3i64))).sql == "RETURN math::pow(`n`, $$q0)"
+    assert evaluate(fn_math_fixed(x, param(2u64))).sql == "RETURN math::fixed(`x`, $$q0)"
+    assert evaluate(fn_math_min(xs)).sql == "RETURN math::min(`xs`)"
+    assert evaluate(fn_math_max(xs)).sql == "RETURN math::max(`xs`)"
+    assert evaluate(fn_math_sum(xs)).sql == "RETURN math::sum(`xs`)"
+    assert evaluate(fn_math_mean(xs)).sql == "RETURN math::mean(`xs`)"
+    assert evaluate(fn_math_median(xs)).sql == "RETURN math::median(`xs`)"
+    assert evaluate(fn_math_product(xs)).sql == "RETURN math::product(`xs`)"
+    assert evaluate(fn_math_clamp(x, param(0.0), param(1.0))).sql == "RETURN math::clamp(`x`, $$q0, $$q1)"
+    assert evaluate(fn_math_sign(n)).sql == "RETURN math::sign(`n`)"
+
+    // SurrealDB 4 math constants are written without parentheses.
+    assert !evaluate(fn_math_pi()).writes
+    assert evaluate(fn_math_pi()).sql == "RETURN math::pi"
+    assert evaluate(fn_math_e()).sql == "RETURN math::e"
+    assert evaluate(fn_math_inf()).sql == "RETURN math::inf"
+    assert evaluate(fn_math_neg_inf()).sql == "RETURN math::neg_inf"
+}
+
+test "Q35 option helpers and not contrast NONE, NULL, and zero" {
+    let opt = field<Option<i64>>("note")?
+    let flag = field<bool>("active")?
+
+    let st_none = evaluate(fn_option_is_none(opt))
+    assert !st_none.writes
+    assert st_none.sql == "RETURN (`note` IS NONE)"
+
+    assert evaluate(fn_option_is_some(opt)).sql == "RETURN (`note` IS NOT NONE)"
+    assert evaluate(fn_option_is_null(opt)).sql == "RETURN (`note` IS NULL)"
+    assert evaluate(fn_option_is_not_null(opt)).sql == "RETURN (`note` IS NOT NULL)"
+    assert evaluate(fn_option_unwrap_or(opt, param(0i64))).sql == "RETURN (`note` ?? $$q0)"
+    assert evaluate(fn_option_unwrap_or(opt, param(0i64))).vars.get("q0")? == .Int(0)
+    assert evaluate(fn_option_unwrap(opt)).sql == "RETURN `note`"
+    assert evaluate(fn_not(flag)).sql == "RETURN not(`active`)"
+    assert evaluate(fn_not_any(param(0i64))).sql == "RETURN not($$q0)"
+
+    let writing_opt = trusted_expression<Option<i64>>("fn::touch()")
+    assert evaluate(fn_option_is_none(writing_opt)).writes
+    assert evaluate(fn_option_is_some(writing_opt)).writes
+    assert evaluate(fn_option_unwrap_or(writing_opt, param(1i64))).writes
+    assert evaluate(fn_option_unwrap(writing_opt)).writes
+    assert evaluate(fn_not(trusted_expression<bool>("fn::flag()"))).writes
+}
+
+test "Q36 time and Q37 duration functions render SurrealDB 4 SQL" {
+    let ts = field<Datetime>("created_at")?
+    let step = param(Duration.new(3600, 0)?)
+    let ts_list = field<Vec<Datetime>>("stamps")?
+
+    assert !evaluate(fn_time_now()).writes
+    assert evaluate(fn_time_now()).sql == "RETURN time::now()"
+    assert evaluate(fn_time_epoch()).sql == "RETURN time::epoch"
+    assert evaluate(fn_time_year(ts)).sql == "RETURN time::year(`created_at`)"
+    assert evaluate(fn_time_month(ts)).sql == "RETURN time::month(`created_at`)"
+    assert evaluate(fn_time_day(ts)).sql == "RETURN time::day(`created_at`)"
+    assert evaluate(fn_time_hour(ts)).sql == "RETURN time::hour(`created_at`)"
+    assert evaluate(fn_time_minute(ts)).sql == "RETURN time::minute(`created_at`)"
+    assert evaluate(fn_time_second(ts)).sql == "RETURN time::second(`created_at`)"
+    assert evaluate(fn_time_wday(ts)).sql == "RETURN time::wday(`created_at`)"
+    assert evaluate(fn_time_week(ts)).sql == "RETURN time::week(`created_at`)"
+    assert evaluate(fn_time_yday(ts)).sql == "RETURN time::yday(`created_at`)"
+    assert evaluate(fn_time_is_leap_year(ts)).sql == "RETURN time::is_leap_year(`created_at`)"
+    assert evaluate(fn_time_unix(ts)).sql == "RETURN time::unix(`created_at`)"
+    assert evaluate(fn_time_millis(ts)).sql == "RETURN time::millis(`created_at`)"
+    assert evaluate(fn_time_micros(ts)).sql == "RETURN time::micros(`created_at`)"
+    assert evaluate(fn_time_nano(ts)).sql == "RETURN time::nano(`created_at`)"
+    assert evaluate(fn_time_format(ts, param("%Y-%m-%d"))).sql == "RETURN time::format(`created_at`, $$q0)"
+    assert evaluate(fn_time_floor(ts, step)).sql == "RETURN time::floor(`created_at`, $$q0)"
+    assert evaluate(fn_time_ceil(ts, step)).sql == "RETURN time::ceil(`created_at`, $$q0)"
+    assert evaluate(fn_time_round(ts, step)).sql == "RETURN time::round(`created_at`, $$q0)"
+    assert evaluate(fn_time_group(ts, param("day"))).sql == "RETURN time::group(`created_at`, $$q0)"
+    assert evaluate(fn_time_trunc(ts, param("month"))).sql == "RETURN time::trunc(`created_at`, $$q0)"
+    assert evaluate(fn_time_timezone()).sql == "RETURN time::timezone()"
+    assert evaluate(fn_time_from_secs(param(10i64))).sql == "RETURN time::from_secs($$q0)"
+    assert evaluate(fn_time_from_millis(param(10i64))).sql == "RETURN time::from_millis($$q0)"
+    assert evaluate(fn_time_from_micros(param(10i64))).sql == "RETURN time::from_micros($$q0)"
+    assert evaluate(fn_time_from_nanos(param(10i64))).sql == "RETURN time::from_nanos($$q0)"
+    assert evaluate(fn_time_from_unix(param(10i64))).sql == "RETURN time::from_unix($$q0)"
+    assert evaluate(fn_time_min(ts_list)).sql == "RETURN time::min(`stamps`)"
+    assert evaluate(fn_time_max(ts_list)).sql == "RETURN time::max(`stamps`)"
+
+    let dur = field<Duration>("elapsed")?
+    assert !evaluate(fn_duration_nanos(dur)).writes
+    assert evaluate(fn_duration_nanos(dur)).sql == "RETURN duration::nanos(`elapsed`)"
+    assert evaluate(fn_duration_micros(dur)).sql == "RETURN duration::micros(`elapsed`)"
+    assert evaluate(fn_duration_millis(dur)).sql == "RETURN duration::millis(`elapsed`)"
+    assert evaluate(fn_duration_secs(dur)).sql == "RETURN duration::secs(`elapsed`)"
+    assert evaluate(fn_duration_mins(dur)).sql == "RETURN duration::mins(`elapsed`)"
+    assert evaluate(fn_duration_hours(dur)).sql == "RETURN duration::hours(`elapsed`)"
+    assert evaluate(fn_duration_days(dur)).sql == "RETURN duration::days(`elapsed`)"
+    assert evaluate(fn_duration_weeks(dur)).sql == "RETURN duration::weeks(`elapsed`)"
+    assert evaluate(fn_duration_years(dur)).sql == "RETURN duration::years(`elapsed`)"
+    assert evaluate(fn_duration_from_nanos(param(1i64))).sql == "RETURN duration::from_nanos($$q0)"
+    assert evaluate(fn_duration_from_micros(param(1i64))).sql == "RETURN duration::from_micros($$q0)"
+    assert evaluate(fn_duration_from_millis(param(1i64))).sql == "RETURN duration::from_millis($$q0)"
+    assert evaluate(fn_duration_from_secs(param(1i64))).sql == "RETURN duration::from_secs($$q0)"
+    assert evaluate(fn_duration_from_mins(param(1i64))).sql == "RETURN duration::from_mins($$q0)"
+    assert evaluate(fn_duration_from_hours(param(1i64))).sql == "RETURN duration::from_hours($$q0)"
+    assert evaluate(fn_duration_from_days(param(1i64))).sql == "RETURN duration::from_days($$q0)"
+    assert evaluate(fn_duration_from_weeks(param(1i64))).sql == "RETURN duration::from_weeks($$q0)"
+    assert evaluate(fn_duration_max()).sql == "RETURN duration::max"
+}
+
+test "Q38 bytes, Q39 encoding, Q40 geo, and Q41 search with pre-dispatch guards" {
+    let raw = ByteBuf { bytes: [0u8, 1u8, 255u8] }
+    let st_bytes = evaluate(fn_bytes_len(param(raw)))
+    assert !st_bytes.writes
+    assert st_bytes.sql == "RETURN bytes::len($$q0)"
+    assert st_bytes.vars.get("q0")? == .Bytes([0u8, 1u8, 255u8])
+
+    let st_b64_enc = evaluate(fn_encoding_base64_encode(param(raw)))
+    assert !st_b64_enc.writes
+    assert st_b64_enc.sql == "RETURN encoding::base64::encode($$q0)"
+    let st_b64_dec = evaluate(fn_encoding_base64_decode(param("AAH/")))
+    assert !st_b64_dec.writes
+    assert st_b64_dec.sql == "RETURN encoding::base64::decode($$q0)"
+    assert evaluate(fn_encoding_cbor_encode(param(1i64))).sql == "RETURN encoding::cbor::encode($$q0)"
+    assert evaluate(fn_encoding_cbor_decode(param(raw))).sql == "RETURN encoding::cbor::decode($$q0)"
+    assert evaluate(fn_encoding_json_encode(param(1i64))).sql == "RETURN encoding::json::encode($$q0)"
+    assert evaluate(fn_encoding_json_decode(param("{\"a\":1}"))).sql == "RETURN encoding::json::decode($$q0)"
+
+    let p1 = param(Point.new(0.0, 0.0)?)
+    let p2 = param(Point.new(1.0, 1.0)?)
+    let poly = field<Geometry>("region")?
+    assert !evaluate(fn_geo_distance(p1, p2)).writes
+    assert evaluate(fn_geo_distance(p1, p2)).sql == "RETURN geo::distance($$q0, $$q1)"
+    assert evaluate(fn_geo_bearing(p1, p2)).sql == "RETURN geo::bearing($$q0, $$q1)"
+    assert evaluate(fn_geo_area(poly)).sql == "RETURN geo::area(`region`)"
+    assert evaluate(fn_geo_centroid(poly)).sql == "RETURN geo::centroid(`region`)"
+    assert evaluate(fn_geo_hash_encode(p1, .None)).sql == "RETURN geo::hash::encode($$q0)"
+    assert evaluate(fn_geo_hash_encode(p1, .Some(param(6u64)))).sql == "RETURN geo::hash::encode($$q0, $$q1)"
+    assert evaluate(fn_geo_hash_decode(param("s02eq"))).sql == "RETURN geo::hash::decode($$q0)"
+    assert evaluate(fn_geo_is_valid(poly)).sql == "RETURN geo::is_valid(`region`)"
+
+    // Q41 search functions + pre-dispatch validation
+    let st_score = evaluate(fn_search_score(0)?)
+    assert !st_score.writes
+    assert st_score.sql == "RETURN search::score(0)"
+    assert evaluate(fn_search_score(255)?).sql == "RETURN search::score(255)"
+    assert evaluate(fn_search_offsets(1)?).sql == "RETURN search::offsets(1)"
+    let st_hl = evaluate(fn_search_highlight("<b>", "</b>", 1)?)
+    assert !st_hl.writes
+    assert st_hl.sql == "RETURN search::highlight($$q0, $$q1, 1)"
+    assert st_hl.vars.get("q0")? == .Str("<b>")
+    assert st_hl.vars.get("q1")? == .Str("</b>")
+    assert evaluate(fn_search_analyze(param("simple"), param("Hello world"))).sql == "RETURN search::analyze($$q0, $$q1)"
+
+    assert (try fn_search_highlight("", "</b>", 1)) is .Err(.InvalidClause)
+    assert (try fn_search_highlight("<b>", "", 1)) is .Err(.InvalidClause)
+    assert (try fn_search_highlight("<b>", "</b>", 256)) is .Err(.InvalidClause)
+    assert (try fn_search_score(256)) is .Err(.InvalidClause)
+    assert (try fn_search_offsets(256)) is .Err(.InvalidClause)
+}
+
+test "Q42 vector, Q43 object, and Q44 set functions render typed SurrealDB 4 SQL" {
+    let a = field<Vec<f64>>("emb_a")?
+    let b = field<Vec<f64>>("emb_b")?
+    assert !evaluate(fn_vector_distance_cosine(a, b)).writes
+    assert evaluate(fn_vector_distance_cosine(a, b)).sql == "RETURN vector::distance::cosine(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_distance_euclidean(a, b)).sql == "RETURN vector::distance::euclidean(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_distance_manhattan(a, b)).sql == "RETURN vector::distance::manhattan(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_distance_minkowski(a, b, param(3.0f64))).sql == "RETURN vector::distance::minkowski(`emb_a`, `emb_b`, $$q0)"
+    assert evaluate(fn_vector_distance_chebyshev(a, b)).sql == "RETURN vector::distance::chebyshev(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_distance_hamming(a, b)).sql == "RETURN vector::distance::hamming(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_distance_knn()).sql == "RETURN vector::distance::knn()"
+    assert evaluate(fn_vector_similarity_cosine(a, b)).sql == "RETURN vector::similarity::cosine(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_similarity_jaccard(a, b)).sql == "RETURN vector::similarity::jaccard(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_similarity_pearson(a, b)).sql == "RETURN vector::similarity::pearson(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_similarity_spearman(a, b)).sql == "RETURN vector::similarity::spearman(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_add(a, b)).sql == "RETURN vector::add(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_subtract(a, b)).sql == "RETURN vector::subtract(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_multiply(a, b)).sql == "RETURN vector::multiply(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_divide(a, b)).sql == "RETURN vector::divide(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_dot(a, b)).sql == "RETURN vector::dot(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_magnitude(a)).sql == "RETURN vector::magnitude(`emb_a`)"
+    assert evaluate(fn_vector_normalize(a)).sql == "RETURN vector::normalize(`emb_a`)"
+    assert evaluate(fn_vector_cross(a, b)).sql == "RETURN vector::cross(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_project(a, b)).sql == "RETURN vector::project(`emb_a`, `emb_b`)"
+    assert evaluate(fn_vector_scale(a, param(2.0))).sql == "RETURN vector::scale(`emb_a`, $$q0)"
+    let iv = field<Vec<i64>>("iv")?
+    assert evaluate(fn_vector_scale(iv, param(3i64))).sql == "RETURN vector::scale(`iv`, $$q0)"
+    let dec_factor = decimal.Decimal.parse_exact("2.5")?
+    let dv = field<Vec<decimal.Decimal>>("dv")?
+    assert evaluate(fn_vector_scale(dv, param(dec_factor))).sql == "RETURN vector::scale(`dv`, $$q0)"
+    assert evaluate(fn_vector_angle(a, b)).sql == "RETURN vector::angle(`emb_a`, `emb_b`)"
+    let vecs = field<Vec<Vec<f64>>>("vecs")?
+    assert evaluate(fn_vector_sum(vecs)).sql == "RETURN vector::sum(`vecs`)"
+
+    let obj = field<ValueObject>("meta")?
+    let obj2 = param(ValueObject.new().with("k", .Int(1)))
+    assert !evaluate(fn_object_keys(obj)).writes
+    assert evaluate(fn_object_keys(obj)).sql == "RETURN object::keys(`meta`)"
+    assert evaluate(fn_object_values(obj)).sql == "RETURN object::values(`meta`)"
+    assert evaluate(fn_object_entries(obj)).sql == "RETURN object::entries(`meta`)"
+    assert evaluate(fn_object_from_entries(fn_object_entries(obj))).sql == "RETURN object::from_entries(object::entries(`meta`))"
+    assert evaluate(fn_object_len(obj)).sql == "RETURN object::len(`meta`)"
+    assert evaluate(fn_object_is_empty(obj)).sql == "RETURN object::is_empty(`meta`)"
+    assert evaluate(fn_object_extend(obj, obj2)).sql == "RETURN object::extend(`meta`, $$q0)"
+    assert evaluate(fn_object_remove(obj, param("k"))).sql == "RETURN object::remove(`meta`, $$q0)"
+    assert evaluate(fn_object_remove_keys(obj, param<Vec<str>>(["k"]))).sql == "RETURN object::remove(`meta`, $$q0)"
+
+    let s1 = field<ValueSet<str>>("roles")?
+    let s2_items: Vec<str> = ["admin"]
+    let s2 = param(ValueSet { items: move s2_items })
+    let nested_set = field<ValueSet<ValueSet<str>>>("nested_roles")?
+    assert !evaluate(fn_set_union(s1, s2)).writes
+    assert evaluate(fn_set_union(s1, s2)).sql == "RETURN set::union(`roles`, $$q0)"
+    assert evaluate(fn_set_complement(s1, s2)).sql == "RETURN set::complement(`roles`, $$q0)"
+    assert evaluate(fn_set_difference(s1, s2)).sql == "RETURN set::difference(`roles`, $$q0)"
+    assert evaluate(fn_set_intersect(s1, s2)).sql == "RETURN set::intersect(`roles`, $$q0)"
+    assert evaluate(fn_set_add(s1, param("ops"))).sql == "RETURN set::add(`roles`, $$q0)"
+    assert evaluate(fn_set_remove(s1, param("ops"))).sql == "RETURN set::remove(`roles`, $$q0)"
+    assert evaluate(fn_set_contains(s1, param("ops"))).sql == "RETURN (`roles` CONTAINS $$q0)"
+    assert evaluate(fn_set_contains(trusted_expression<ValueSet<str>>("fn::roles()"), param("ops"))).writes
+    assert evaluate(fn_set_len(s1)).sql == "RETURN set::len(`roles`)"
+    assert evaluate(fn_set_is_empty(s1)).sql == "RETURN set::is_empty(`roles`)"
+    assert evaluate(fn_set_flatten(nested_set)).sql == "RETURN set::flatten(`nested_roles`)"
+    assert evaluate(fn_set_first(s1)).sql == "RETURN set::first(`roles`)"
+    assert evaluate(fn_set_last(s1)).sql == "RETURN set::last(`roles`)"
+    assert evaluate(fn_set_join(s1, param(","))).sql == "RETURN set::join(`roles`, $$q0)"
+}
+
+test "Q45 meta, Q46 parse, Q47 type, Q48 value, Q53 crypto, and Q54 record functions" {
+    let people = Table.named("person")?
+    let rid = RecordId.text(people, "ann").value()
+    let rid_field = field<RecordId>("author")?
+
+    // Q45 meta::* (SurrealDB 4.1.5 exposes meta::id and meta::tb; fn_meta_table aliases meta::tb)
+    assert !evaluate(fn_meta_id(rid)).writes
+    assert evaluate(fn_meta_id(rid_field)).sql == "RETURN meta::id(`author`)"
+    assert evaluate(fn_meta_tb(rid_field)).sql == "RETURN meta::tb(`author`)"
+    assert evaluate(fn_meta_table(rid_field)).sql == "RETURN meta::tb(`author`)"
+
+    // Q54 record::* (strictly Expr<RecordId>)
+    assert !evaluate(fn_record_exists(rid)).writes
+    assert evaluate(fn_record_exists(rid_field)).sql == "RETURN record::exists(`author`)"
+    assert evaluate(fn_record_id(rid_field)).sql == "RETURN record::id(`author`)"
+    assert evaluate(fn_record_is_edge(rid_field)).sql == "RETURN record::is_edge(`author`)"
+    assert evaluate(fn_record_table(rid_field)).sql == "RETURN record::table(`author`)"
+    assert evaluate(fn_record_tb(rid_field)).sql == "RETURN record::tb(`author`)"
+
+    // Q46 parse::*
+    let email = param("ada@example.test")
+    let url = param("https://example.test:8443/docs?q=1#top")
+    assert !evaluate(fn_parse_email_host(email)).writes
+    assert evaluate(fn_parse_email_host(email)).sql == "RETURN parse::email::host($$q0)"
+    assert evaluate(fn_parse_email_user(email)).sql == "RETURN parse::email::user($$q0)"
+    assert evaluate(fn_parse_url_domain(url)).sql == "RETURN parse::url::domain($$q0)"
+    assert evaluate(fn_parse_url_fragment(url)).sql == "RETURN parse::url::fragment($$q0)"
+    assert evaluate(fn_parse_url_host(url)).sql == "RETURN parse::url::host($$q0)"
+    assert evaluate(fn_parse_url_path(url)).sql == "RETURN parse::url::path($$q0)"
+    assert evaluate(fn_parse_url_port(url)).sql == "RETURN parse::url::port($$q0)"
+    assert evaluate(fn_parse_url_query(url)).sql == "RETURN parse::url::query($$q0)"
+    assert evaluate(fn_parse_url_scheme(url)).sql == "RETURN parse::url::scheme($$q0)"
+
+    // Q47 type::*
+    let v = field<Value>("payload")?
+    assert !evaluate(fn_type_string(v)).writes
+    assert evaluate(fn_type_string(v)).sql == "RETURN type::string(`payload`)"
+    assert evaluate(fn_type_bool(v)).sql == "RETURN type::bool(`payload`)"
+    assert evaluate(fn_type_int(v)).sql == "RETURN type::int(`payload`)"
+    assert evaluate(fn_type_float(v)).sql == "RETURN type::float(`payload`)"
+    assert evaluate(fn_type_decimal(v)).sql == "RETURN type::decimal(`payload`)"
+    assert evaluate(fn_type_number(v)).sql == "RETURN type::number(`payload`)"
+    assert evaluate(fn_type_datetime(v)).sql == "RETURN type::datetime(`payload`)"
+    assert evaluate(fn_type_duration(v)).sql == "RETURN type::duration(`payload`)"
+    assert evaluate(fn_type_bytes(v)).sql == "RETURN type::bytes(`payload`)"
+    assert evaluate(fn_type_uuid(v)).sql == "RETURN type::uuid(`payload`)"
+    assert evaluate(fn_type_record(param("person:ann"))).sql == "RETURN type::record($$q0)"
+    assert evaluate(fn_type_record_key(param("person"), param("ann"))).sql == "RETURN type::record($$q0, $$q1)"
+    assert evaluate(fn_type_point(v)).sql == "RETURN type::point(`payload`)"
+    assert evaluate(fn_type_geometry(v)).sql == "RETURN type::geometry(`payload`)"
+    assert evaluate(fn_type_array(v)).sql == "RETURN type::array(`payload`)"
+    assert evaluate(fn_type_set(v)).sql == "RETURN type::set(`payload`)"
+    assert evaluate(fn_type_of(v)).sql == "RETURN type::of(`payload`)"
+    assert evaluate(fn_type_table(param("person"))).sql == "RETURN type::table($$q0)"
+    assert evaluate(fn_type_is_string(v)).sql == "RETURN type::is_string(`payload`)"
+    assert evaluate(fn_type_is_int(v)).sql == "RETURN type::is_int(`payload`)"
+    assert evaluate(fn_type_is_float(v)).sql == "RETURN type::is_float(`payload`)"
+    assert evaluate(fn_type_is_decimal(v)).sql == "RETURN type::is_decimal(`payload`)"
+    assert evaluate(fn_type_is_number(v)).sql == "RETURN type::is_number(`payload`)"
+    assert evaluate(fn_type_is_bool(v)).sql == "RETURN type::is_bool(`payload`)"
+    assert evaluate(fn_type_is_array(v)).sql == "RETURN type::is_array(`payload`)"
+    assert evaluate(fn_type_is_set(v)).sql == "RETURN type::is_set(`payload`)"
+    assert evaluate(fn_type_is_object(v)).sql == "RETURN type::is_object(`payload`)"
+    assert evaluate(fn_type_is_record(v, .None)).sql == "RETURN type::is_record(`payload`)"
+    assert evaluate(fn_type_is_record(v, .Some(param("person")))).sql == "RETURN type::is_record(`payload`, $$q0)"
+    assert evaluate(fn_type_is_none(v)).sql == "RETURN type::is_none(`payload`)"
+    assert evaluate(fn_type_is_null(v)).sql == "RETURN type::is_null(`payload`)"
+    assert evaluate(fn_type_is_datetime(v)).sql == "RETURN type::is_datetime(`payload`)"
+    assert evaluate(fn_type_is_duration(v)).sql == "RETURN type::is_duration(`payload`)"
+    assert evaluate(fn_type_is_bytes(v)).sql == "RETURN type::is_bytes(`payload`)"
+    assert evaluate(fn_type_is_uuid(v)).sql == "RETURN type::is_uuid(`payload`)"
+    assert evaluate(fn_type_is_geometry(v)).sql == "RETURN type::is_geometry(`payload`)"
+    assert evaluate(fn_type_is_point(v)).sql == "RETURN type::is_point(`payload`)"
+    assert evaluate(fn_type_is_range(v)).sql == "RETURN type::is_range(`payload`)"
+
+    // Q48 value::*
+    let o1 = param(ValueObject.new().with("a", .Int(1)))
+    let o2 = param(ValueObject.new().with("a", .Int(2)))
+    let diff_expr = fn_value_diff(o1, o2)
+    assert !evaluate(diff_expr).writes
+    assert evaluate(diff_expr).sql == "RETURN value::diff($$q0, $$q1)"
+    assert evaluate(fn_value_patch_raw(o1, diff_expr)).sql == "RETURN value::patch($$q0, value::diff($$q1, $$q2))"
+    let st_patch = evaluate(fn_value_patch(o1, param<Vec<PatchOp>>([PatchOp.replace("/a", .Int(2))])))
+    assert !st_patch.writes
+    assert st_patch.sql == "RETURN value::patch($$q0, $$q1)"
+
+    // Q53 crypto::*
+    let msg = param("fictional-input")
+    assert !evaluate(fn_crypto_sha256(msg)).writes
+    assert evaluate(fn_crypto_md5(msg)).sql == "RETURN crypto::md5($$q0)"
+    assert evaluate(fn_crypto_sha1(msg)).sql == "RETURN crypto::sha1($$q0)"
+    assert evaluate(fn_crypto_sha256(msg)).sql == "RETURN crypto::sha256($$q0)"
+    assert evaluate(fn_crypto_sha512(msg)).sql == "RETURN crypto::sha512($$q0)"
+    assert evaluate(fn_crypto_blake3(msg)).sql == "RETURN crypto::blake3($$q0)"
+    assert evaluate(fn_crypto_joaat(msg)).sql == "RETURN crypto::joaat($$q0)"
+    let h = param("fictional-hash")
+    assert evaluate(fn_crypto_argon2_generate(msg)).sql == "RETURN crypto::argon2::generate($$q0)"
+    assert evaluate(fn_crypto_argon2_compare(h, msg)).sql == "RETURN crypto::argon2::compare($$q0, $$q1)"
+    assert evaluate(fn_crypto_bcrypt_generate(msg)).sql == "RETURN crypto::bcrypt::generate($$q0)"
+    assert evaluate(fn_crypto_bcrypt_compare(h, msg)).sql == "RETURN crypto::bcrypt::compare($$q0, $$q1)"
+    assert evaluate(fn_crypto_pbkdf2_generate(msg)).sql == "RETURN crypto::pbkdf2::generate($$q0)"
+    assert evaluate(fn_crypto_pbkdf2_compare(h, msg)).sql == "RETURN crypto::pbkdf2::compare($$q0, $$q1)"
+    assert evaluate(fn_crypto_scrypt_generate(msg)).sql == "RETURN crypto::scrypt::generate($$q0)"
+    assert evaluate(fn_crypto_scrypt_compare(h, msg)).sql == "RETURN crypto::scrypt::compare($$q0, $$q1)"
+}
+
+test "Q49 rand, Q50 session, and Q51 sleep enforce pre-dispatch bounds" {
+    assert !evaluate(fn_rand()).writes
+    assert evaluate(fn_rand()).sql == "RETURN rand()"
+    assert evaluate(fn_rand_bool()).sql == "RETURN rand::bool()"
+    assert evaluate(fn_rand_float()).sql == "RETURN rand::float()"
+    assert evaluate(fn_rand_float_between(1.0, 2.5)?).sql == "RETURN rand::float($$q0, $$q1)"
+    assert evaluate(fn_rand_float_between(2.5, 2.5)?).sql == "RETURN rand::float($$q0, $$q1)"
+    assert evaluate(fn_rand_int()).sql == "RETURN rand::int()"
+    assert evaluate(fn_rand_int_between(1, 10)?).sql == "RETURN rand::int($$q0, $$q1)"
+    assert evaluate(fn_rand_int_between(7, 7)?).sql == "RETURN rand::int($$q0, $$q1)"
+    assert evaluate(fn_rand_string()).sql == "RETURN rand::string()"
+    assert evaluate(fn_rand_string_len(12)).sql == "RETURN rand::string($$q0)"
+    assert evaluate(fn_rand_string_between(4, 8)?).sql == "RETURN rand::string($$q0, $$q1)"
+    assert evaluate(fn_rand_uuid()).sql == "RETURN rand::uuid()"
+    assert evaluate(fn_rand_uuid_v4()).sql == "RETURN rand::uuid::v4()"
+    assert evaluate(fn_rand_uuid_v7()).sql == "RETURN rand::uuid::v7()"
+    assert evaluate(fn_rand_ulid()).sql == "RETURN rand::ulid()"
+    assert evaluate(fn_rand_enum([param("a"), param("b")])?).sql == "RETURN rand::enum($$q0, $$q1)"
+    assert evaluate(fn_rand_enum([param("a"), trusted_expression<str>("fn::pick()")])?).writes
+    assert evaluate(fn_rand_time()).sql == "RETURN rand::time()"
+    let t0 = Datetime.new(1_700_000_000, 0)?
+    let t1 = Datetime.new(1_700_003_600, 0)?
+    assert evaluate(fn_rand_time_between(t0, t1)?).sql == "RETURN rand::time($$q0, $$q1)"
+    let d0 = Duration.new(1, 0)?
+    let d1 = Duration.new(5, 0)?
+    assert evaluate(fn_rand_duration_between(d0, d1)?).sql == "RETURN rand::duration($$q0, $$q1)"
+
+    // Review Focus #2: empty rand::enum and inverted bounds fail before dispatch.
+    let empty_choices: Vec<Expr<str>> = []
+    assert (try fn_rand_enum(empty_choices)) is .Err(.InvalidClause)
+    assert (try fn_rand_int_between(10, 5)) is .Err(.InvalidClause)
+    assert (try fn_rand_float_between(2.0, 1.0)) is .Err(.InvalidClause)
+    assert (try fn_rand_float_between(0.0 / 0.0, 1.0)) is .Err(.InvalidClause)
+    assert (try fn_rand_float_between(1.0, 1.0 / 0.0)) is .Err(.InvalidClause)
+    assert (try fn_rand_string_between(10, 5)) is .Err(.InvalidClause)
+    assert (try fn_rand_time_between(t1, t0)) is .Err(.InvalidClause)
+    assert (try fn_rand_duration_between(d1, d0)) is .Err(.InvalidClause)
+    assert (try fn_rand_duration_between(Duration { seconds: -1, nanos: 0 }, d1)) is .Err(.InvalidClause)
+
+    // Q50 session::*
+    assert !evaluate(fn_session_db()).writes
+    assert evaluate(fn_session_db()).sql == "RETURN session::db()"
+    assert evaluate(fn_session_ns()).sql == "RETURN session::ns()"
+    assert evaluate(fn_session_id()).sql == "RETURN session::id()"
+    assert evaluate(fn_session_ip()).sql == "RETURN session::ip()"
+    assert evaluate(fn_session_origin()).sql == "RETURN session::origin()"
+    assert evaluate(fn_session_ac()).sql == "RETURN session::ac()"
+    assert evaluate(fn_session_rd()).sql == "RETURN session::rd()"
+    assert evaluate(fn_session_token()).sql == "RETURN session::token()"
+
+    // Q51 sleep: accepts 0 and positive durations, rejects negative / invalid nanos pre-dispatch.
+    let st_sleep_zero = evaluate(fn_sleep(Duration { seconds: 0, nanos: 0 })?)
+    assert !st_sleep_zero.writes
+    assert st_sleep_zero.sql == "RETURN sleep($$q0)"
+    assert st_sleep_zero.vars.get("q0")? == .Duration { seconds: 0, nanos: 0 }
+
+    let st_sleep_pos = evaluate(fn_sleep(Duration.new(0, 25_000_000)?)?)
+    assert !st_sleep_pos.writes
+    assert st_sleep_pos.vars.get("q0")? == .Duration { seconds: 0, nanos: 25_000_000 }
+
+    assert (try fn_sleep(Duration { seconds: -1, nanos: 0 })) is .Err(.InvalidClause)
+    assert (try fn_sleep(Duration.from_std(std.time.millis(-1)))) is .Err(.InvalidClause)
+    assert (try fn_sleep(Duration { seconds: 0, nanos: 1_000_000_000 })) is .Err(.InvalidClause)
+    assert (try fn_sleep_expr(param(Duration { seconds: -1, nanos: 0 }))) is .Err(.InvalidClause)
+    let dur_field = field<Duration>("delay")?
+    assert !evaluate(fn_sleep_expr(dur_field)?).writes
+    assert evaluate(fn_sleep_expr(dur_field)?).sql == "RETURN sleep(`delay`)"
+    assert evaluate(fn_sleep_expr(trusted_expression<Duration>("fn::delay()"))?).writes
+}
+
+test "Q52 all six http functions compile with writes=true and propagate through SELECT" {
+    let url = param("http://127.0.0.1:1/probe")
+    let body = param(ValueObject.new().with("ping", .Bool(true)))
+    let hdrs = param(ValueObject.new().with("X-Test", .Str("1")))
+
+    let st_head = evaluate(fn_http_head(url, .None))
+    let st_get = evaluate(fn_http_get(url, .Some(hdrs.clone())))
+    let st_put = evaluate(fn_http_put(url, body, .None))
+    let st_post = evaluate(fn_http_post(url, body, .Some(hdrs)))
+    let st_patch = evaluate(fn_http_patch(url, body, .None))
+    let st_del = evaluate(fn_http_delete(url, .None))
+
+    assert st_head.writes
+    assert st_get.writes
+    assert st_put.writes
+    assert st_post.writes
+    assert st_patch.writes
+    assert st_del.writes
+
+    assert st_head.sql == "RETURN http::head($$q0)"
+    assert st_get.sql == "RETURN http::get($$q0, $$q1)"
+    assert st_put.sql == "RETURN http::put($$q0, $$q1)"
+    assert st_post.sql == "RETURN http::post($$q0, $$q1, $$q2)"
+    assert st_patch.sql == "RETURN http::patch($$q0, $$q1)"
+    assert st_del.sql == "RETURN http::delete($$q0)"
+
+    // Embedding http::get inside a SELECT projection or read-only wrapper MUST keep writes=true.
+    let sel_stmt = select("items")?.project([fn_http_get(url, .None).erase()]).build()?
+    assert sel_stmt.writes
+    let wrapped = evaluate(fn_string_len(fn_type_string(fn_http_get(url, .None))))
+    assert wrapped.writes
+}
+
+test "K43 signature registry covers all 23 namespaces with strict validation and redaction" {
+    let sigs = builtin_function_signatures()
+    assert sigs.len() >= 150
+
+    // No duplicate function names in registry.
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for sig in sigs {
+        assert seen.insert(sig.name.clone())
+        if sig.name.starts_with("http::") {
+            assert sig.may_write
+        } else {
+            assert !sig.may_write
+        }
+    }
+
+    // Lookup sanity across namespaces
+    assert lookup_builtin_signature("string::len").is_some()
+    assert lookup_builtin_signature("array::distinct").is_some()
+    assert lookup_builtin_signature("math::abs").is_some()
+    assert lookup_builtin_signature("not").is_some()
+    assert lookup_builtin_signature("time::now").is_some()
+    assert lookup_builtin_signature("duration::millis").is_some()
+    assert lookup_builtin_signature("bytes::len").is_some()
+    assert lookup_builtin_signature("encoding::base64::encode").is_some()
+    assert lookup_builtin_signature("geo::distance").is_some()
+    assert lookup_builtin_signature("search::highlight").is_some()
+    assert lookup_builtin_signature("vector::distance::cosine").is_some()
+    assert lookup_builtin_signature("object::keys").is_some()
+    assert lookup_builtin_signature("set::union").is_some()
+    assert lookup_builtin_signature("meta::id").is_some()
+    assert lookup_builtin_signature("meta::tb").is_some()
+    // Regression (SurrealDB 4.1.5 live probe): meta::table is rejected by SurrealDB 4.1.5.
+    assert lookup_builtin_signature("meta::table").is_none()
+    let err_meta_table = validate_builtin_call("meta::table", [.RecordId(RecordId.new("person", .Str("ann"))?)])
+    let .Err(e_meta_table) = err_meta_table else { assert false; return }
+    assert e_meta_table.issues.len() == 1
+    assert e_meta_table.issues[0].kind == .UnsupportedValue
+    assert lookup_builtin_signature("parse::email::host").is_some()
+    assert lookup_builtin_signature("type::record").is_some()
+    assert lookup_builtin_signature("value::diff").is_some()
+    assert lookup_builtin_signature("rand::enum").is_some()
+    assert lookup_builtin_signature("session::db").is_some()
+    assert lookup_builtin_signature("sleep").is_some()
+    assert lookup_builtin_signature("http::post").is_some()
+    assert lookup_builtin_signature("crypto::sha256").is_some()
+    assert lookup_builtin_signature("record::exists").is_some()
+    assert lookup_builtin_signature("does::not::exist").is_none()
+
+    // Positive validations
+    let ok_str = validate_builtin_call("string::contains", [.Str("hello"), .Str("ell")])
+    assert ok_str == .Ok(.Bool)
+
+    let ok_variadic = validate_builtin_call("string::concat", [.Str("a"), .Int(1), .Bool(true)])
+    assert ok_variadic == .Ok(.String)
+
+    let ok_bytes = validate_builtin_call("bytes::len", [.Bytes([0u8, 1u8])])
+    assert ok_bytes == .Ok(.Int)
+
+    let ok_rec = validate_builtin_call("record::exists", [.RecordId(RecordId.new("person", .Str("ann"))?)])
+    assert ok_rec == .Ok(.Bool)
+
+    let ok_obj = validate_builtin_call("object::keys", [.Object([("a", .Int(1))])])
+    assert ok_obj == .Ok(.Array { item: Box.new(.String), max: .None })
+
+    let ok_set = validate_builtin_call("set::union", [.Set([.Str("a")]), .Set([.Str("b")])])
+    assert ok_set == .Ok(.Set { item: Box.new(.Any), max: .None })
+
+    let ok_hl = validate_builtin_call("search::highlight", [.Str("<b>"), .Str("</b>"), .Int(1)])
+    assert ok_hl == .Ok(.String)
+
+    let ok_sleep = validate_builtin_call("sleep", [.Duration { seconds: 0, nanos: 1000 }])
+    assert ok_sleep == .Ok(.None)
+
+    // Unknown function MUST be rejected and strictly redacted.
+    let secret_fn = "SECRET_FN_TOKEN_999::call"
+    let err_unknown = validate_builtin_call(secret_fn, [.Str("SECRET_ARG_VALUE_888")])
+    let .Err(e_unknown) = err_unknown else { assert false; return }
+    assert e_unknown.issues.len() == 1
+    assert e_unknown.issues[0].kind == .UnsupportedValue
+    assert_validation_redacted(e_unknown, "SECRET_FN_TOKEN_999")
+    assert_validation_redacted(e_unknown, "SECRET_ARG_VALUE_888")
+
+    // Wrong arity (too few and too many)
+    let err_few = validate_builtin_call("string::contains", [.Str("only_one")])
+    let .Err(e_few) = err_few else { assert false; return }
+    assert e_few.issues[0].kind == .InvalidArity
+    assert_validation_redacted(e_few, "only_one")
+
+    let err_many = validate_builtin_call("bytes::len", [.Bytes([1u8]), .Bytes([2u8])])
+    let .Err(e_many) = err_many else { assert false; return }
+    assert e_many.issues[0].kind == .InvalidArity
+
+    let err_enum_empty = validate_builtin_call("rand::enum", [])
+    let .Err(e_enum) = err_enum_empty else { assert false; return }
+    assert e_enum.issues[0].kind == .InvalidArity
+
+    // Wrong type: plain string masquerading as record or bytes, with secret redaction
+    let err_rec_str = validate_builtin_call("record::exists", [.Str("SECRET_RECORD_STR_777")])
+    let .Err(e_rec) = err_rec_str else { assert false; return }
+    assert e_rec.issues[0].path == "arg[0]"
+    assert e_rec.issues[0].kind == .TypeMismatch
+    assert e_rec.issues[0].expected == "record"
+    assert_validation_redacted(e_rec, "SECRET_RECORD_STR_777")
+
+    let err_bytes_str = validate_builtin_call("bytes::len", [.Str("SECRET_BYTES_STR_666")])
+    let .Err(e_bytes) = err_bytes_str else { assert false; return }
+    assert e_bytes.issues[0].path == "arg[0]"
+    assert e_bytes.issues[0].kind == .TypeMismatch
+    assert e_bytes.issues[0].expected == "bytes"
+    assert_validation_redacted(e_bytes, "SECRET_BYTES_STR_666")
+
+    // Domain bounds in validate_builtin_call
+    let err_sleep_neg = validate_builtin_call("sleep", [.Duration { seconds: -1, nanos: 0 }])
+    let .Err(e_sleep) = err_sleep_neg else { assert false; return }
+    assert e_sleep.issues[0].kind == .OutOfRange
+
+    let err_hl_ref = validate_builtin_call("search::highlight", [.Str("<b>"), .Str("</b>"), .Int(256)])
+    let .Err(e_hl_ref) = err_hl_ref else { assert false; return }
+    assert e_hl_ref.issues[0].kind == .OutOfRange
+
+    let err_hl_empty = validate_builtin_call("search::highlight", [.Str(""), .Str("</b>"), .Int(1)])
+    let .Err(e_hl_empty) = err_hl_empty else { assert false; return }
+    assert e_hl_empty.issues[0].kind == .OutOfRange
+
+    let err_rand_inv = validate_builtin_call("rand::int", [.Int(10), .Int(5)])
+    let .Err(e_rand_inv) = err_rand_inv else { assert false; return }
+    assert e_rand_inv.issues[0].kind == .OutOfRange
+
+    let err_rand_one = validate_builtin_call("rand::int", [.Int(5)])
+    let .Err(e_rand_one) = err_rand_one else { assert false; return }
+    assert e_rand_one.issues[0].kind == .InvalidArity
+
+    let err_vec_type = validate_builtin_call("vector::distance::cosine", [.Array([.Str("bad")]), .Array([.Float(1.0)])])
+    let .Err(e_vec) = err_vec_type else { assert false; return }
+    assert e_vec.issues[0].path == "arg[0][0]"
+    assert e_vec.issues[0].kind == .TypeMismatch
+
+    let err_set_arr = validate_builtin_call("set::union", [.Array([.Str("a")]), .Set([.Str("b")])])
+    let .Err(e_set) = err_set_arr else { assert false; return }
+    assert e_set.issues[0].path == "arg[0]"
+    assert e_set.issues[0].kind == .TypeMismatch
+
+    // Additional domain checks in K43 validator
+    let err_rand_flt_inv = validate_builtin_call("rand::float", [.Float(2.0), .Float(1.0)])
+    let .Err(e_rf_inv) = err_rand_flt_inv else { assert false; return }
+    assert e_rf_inv.issues[0].kind == .OutOfRange
+
+    let err_rand_str_inv = validate_builtin_call("rand::string", [.Int(10), .Int(4)])
+    let .Err(e_rs_inv) = err_rand_str_inv else { assert false; return }
+    assert e_rs_inv.issues[0].kind == .OutOfRange
+
+    let err_rand_time_inv = validate_builtin_call("rand::time", [
+        .Datetime { seconds: 200, nanos: 0 },
+        .Datetime { seconds: 100, nanos: 0 },
+    ])
+    let .Err(e_rt_inv) = err_rand_time_inv else { assert false; return }
+    assert e_rt_inv.issues[0].kind == .OutOfRange
+
+    let err_rand_dur_neg = validate_builtin_call("rand::duration", [
+        .Duration { seconds: -1, nanos: 0 },
+        .Duration { seconds: 5, nanos: 0 },
+    ])
+    let .Err(e_rd_neg) = err_rand_dur_neg else { assert false; return }
+    assert e_rd_neg.issues[0].kind == .OutOfRange
+
+    let err_geohash_acc = validate_builtin_call("geo::hash::encode", [
+        .Geometry(.Point(Point.new(0.0, 0.0)?)),
+        .Int(13),
+    ])
+    let .Err(e_geo) = err_geohash_acc else { assert false; return }
+    assert e_geo.issues[0].kind == .OutOfRange
+
+    let err_clump_zero = validate_builtin_call("array::clump", [.Array([.Int(1)]), .Int(0)])
+    let .Err(e_clump) = err_clump_zero else { assert false; return }
+    assert e_clump.issues[0].kind == .OutOfRange
+
+    let ok_http_post = validate_builtin_call("http::post", [
+        .Str("http://127.0.0.1:1/probe"),
+        .Object([("k", .Int(1))]),
+    ])
+    assert ok_http_post == .Ok(.Any)
+
+    let err_http_secret = validate_builtin_call("http::get", [
+        .Str("http://127.0.0.1:1/SECRET_URL_555"),
+        .Str("SECRET_HEADER_555"),
+    ])
+    let .Err(e_http) = err_http_secret else { assert false; return }
+    assert e_http.issues[0].path == "arg[1]"
+    assert e_http.issues[0].kind == .TypeMismatch
+    assert_validation_redacted(e_http, "SECRET_URL_555")
+    assert_validation_redacted(e_http, "SECRET_HEADER_555")
+
+    // Regression: rand::float fails closed on out-of-f64-range BigDecimal and non-finite float bounds.
+    let huge_digits = "1"
+    for _ in 0..400 {
+        huge_digits.push("0")
+    }
+    let huge_bd = BigDecimal.parse(huge_digits)?
+
+    let err_rf_huge_lo = validate_builtin_call("rand::float", [.BigDecimal(huge_bd.clone()), .Float(1.0)])
+    let .Err(e_rf_huge_lo) = err_rf_huge_lo else { assert false; return }
+    assert e_rf_huge_lo.issues.len() == 1
+    assert e_rf_huge_lo.issues[0].path == "arg[0]"
+    assert e_rf_huge_lo.issues[0].kind == .OutOfRange
+    assert e_rf_huge_lo.issues[0].expected == "finite float"
+
+    let err_rf_huge_hi = validate_builtin_call("rand::float", [.Float(1.0), .BigDecimal(huge_bd.clone())])
+    let .Err(e_rf_huge_hi) = err_rf_huge_hi else { assert false; return }
+    assert e_rf_huge_hi.issues.len() == 1
+    assert e_rf_huge_hi.issues[0].path == "arg[1]"
+    assert e_rf_huge_hi.issues[0].kind == .OutOfRange
+    assert e_rf_huge_hi.issues[0].expected == "finite float"
+
+    let err_rf_huge_both = validate_builtin_call("rand::float", [.BigDecimal(huge_bd.clone()), .BigDecimal(huge_bd)])
+    let .Err(e_rf_huge_both) = err_rf_huge_both else { assert false; return }
+    assert e_rf_huge_both.issues.len() == 2
+    assert e_rf_huge_both.issues[0].path == "arg[0]"
+    assert e_rf_huge_both.issues[0].kind == .OutOfRange
+    assert e_rf_huge_both.issues[1].path == "arg[1]"
+    assert e_rf_huge_both.issues[1].kind == .OutOfRange
+
+    let err_rf_nan = validate_builtin_call("rand::float", [.Float(0.0 / 0.0), .Float(1.0)])
+    let .Err(e_rf_nan) = err_rf_nan else { assert false; return }
+    assert e_rf_nan.issues[0].path == "arg[0]"
+    assert e_rf_nan.issues[0].kind == .OutOfRange
+
+    let err_rf_inf = validate_builtin_call("rand::float", [.Float(1.0), .Float(1.0 / 0.0)])
+    let .Err(e_rf_inf) = err_rf_inf else { assert false; return }
+    assert e_rf_inf.issues[0].path == "arg[1]"
+    assert e_rf_inf.issues[0].kind == .OutOfRange
+
+    // Regression: decimal-preserving functions accept both Float and Decimal return values.
+    let dec_sample = decimal.Decimal.parse_exact("0.75")?
+    let dec_vec = Value.Array([.Decimal(dec_sample), .Decimal(dec_sample)])
+
+    let .Ok(ret_sqrt) = validate_builtin_call("math::sqrt", [.Decimal(dec_sample)]) else { assert false; return }
+    assert validate_value(ret_sqrt, .Float(0.5)).is_empty()
+    assert validate_value(ret_sqrt, .Decimal(dec_sample)).is_empty()
+    assert !validate_value(ret_sqrt, .Str("bad")).is_empty()
+
+    let .Ok(ret_mean) = validate_builtin_call("math::mean", [dec_vec.clone()]) else { assert false; return }
+    assert validate_value(ret_mean, .Float(0.5)).is_empty()
+    assert validate_value(ret_mean, .Decimal(dec_sample)).is_empty()
+    assert !validate_value(ret_mean, .Str("bad")).is_empty()
+
+    let .Ok(ret_vdist) = validate_builtin_call("vector::distance::cosine", [dec_vec.clone(), dec_vec.clone()]) else { assert false; return }
+    assert validate_value(ret_vdist, .Float(0.0)).is_empty()
+    assert validate_value(ret_vdist, .Decimal(dec_sample)).is_empty()
+    assert !validate_value(ret_vdist, .Str("bad")).is_empty()
+
+    let .Ok(ret_vsim) = validate_builtin_call("vector::similarity::cosine", [dec_vec.clone(), dec_vec]) else { assert false; return }
+    assert validate_value(ret_vsim, .Float(1.0)).is_empty()
+    assert validate_value(ret_vsim, .Decimal(dec_sample)).is_empty()
+    assert !validate_value(ret_vsim, .Str("bad")).is_empty()
+
+    // Regression: sleep, rand::time, and rand::duration enforce nanos < 1_000_000_000 with redacted OutOfRange issues.
+    let err_sleep_nanos = validate_builtin_call("sleep", [.Duration { seconds: 0, nanos: 1_000_000_000 }])
+    let .Err(e_sleep_nanos) = err_sleep_nanos else { assert false; return }
+    assert e_sleep_nanos.issues.len() == 1
+    assert e_sleep_nanos.issues[0].path == "arg[0]"
+    assert e_sleep_nanos.issues[0].kind == .OutOfRange
+
+    let err_rt_nanos0 = validate_builtin_call("rand::time", [
+        .Datetime { seconds: 100, nanos: 1_000_000_000 },
+        .Datetime { seconds: 200, nanos: 0 },
+    ])
+    let .Err(e_rt_nanos0) = err_rt_nanos0 else { assert false; return }
+    assert e_rt_nanos0.issues.len() == 1
+    assert e_rt_nanos0.issues[0].path == "arg[0]"
+    assert e_rt_nanos0.issues[0].kind == .OutOfRange
+
+    let err_rt_nanos1 = validate_builtin_call("rand::time", [
+        .Datetime { seconds: 100, nanos: 0 },
+        .Datetime { seconds: 200, nanos: 1_000_000_000 },
+    ])
+    let .Err(e_rt_nanos1) = err_rt_nanos1 else { assert false; return }
+    assert e_rt_nanos1.issues.len() == 1
+    assert e_rt_nanos1.issues[0].path == "arg[1]"
+    assert e_rt_nanos1.issues[0].kind == .OutOfRange
+
+    let err_rd_nanos0 = validate_builtin_call("rand::duration", [
+        .Duration { seconds: 1, nanos: 1_000_000_000 },
+        .Duration { seconds: 5, nanos: 0 },
+    ])
+    let .Err(e_rd_nanos0) = err_rd_nanos0 else { assert false; return }
+    assert e_rd_nanos0.issues.len() == 1
+    assert e_rd_nanos0.issues[0].path == "arg[0]"
+    assert e_rd_nanos0.issues[0].kind == .OutOfRange
+
+    let err_rd_nanos1 = validate_builtin_call("rand::duration", [
+        .Duration { seconds: 1, nanos: 0 },
+        .Duration { seconds: 5, nanos: 1_000_000_000 },
+    ])
+    let .Err(e_rd_nanos1) = err_rd_nanos1 else { assert false; return }
+    assert e_rd_nanos1.issues.len() == 1
+    assert e_rd_nanos1.issues[0].path == "arg[1]"
+    assert e_rd_nanos1.issues[0].kind == .OutOfRange
+
+    // Direct fn_validate_domain_rules check proving defense-in-depth nanos bounds and strict redaction.
+    let .Some(sig_sleep) = lookup_builtin_signature("sleep") else { assert false; return }
+    let sleep_dom_issues: Vec<ValidationIssue> = []
+    fn_validate_domain_rules(sig_sleep, [.Duration { seconds: 0, nanos: 1_000_000_000 }], mut sleep_dom_issues)
+    assert sleep_dom_issues.len() == 1
+    assert sleep_dom_issues[0].path == "arg[0]"
+    assert sleep_dom_issues[0].kind == .OutOfRange
+
+    let .Some(sig_rt) = lookup_builtin_signature("rand::time") else { assert false; return }
+    let rt_dom_issues: Vec<ValidationIssue> = []
+    fn_validate_domain_rules(
+        sig_rt,
+        [.Datetime { seconds: 200, nanos: 1_987_654_321 }, .Datetime { seconds: 100, nanos: 1_000_000_000 }],
+        mut rt_dom_issues,
+    )
+    assert rt_dom_issues.len() == 2
+    assert rt_dom_issues[0].path == "arg[0]"
+    assert rt_dom_issues[0].kind == .OutOfRange
+    assert rt_dom_issues[1].path == "arg[1]"
+    assert rt_dom_issues[1].kind == .OutOfRange
+    assert_validation_redacted(ValidationError { subject: "rand::time", issues: move rt_dom_issues }, "1987654321")
+
+    let .Some(sig_rd) = lookup_builtin_signature("rand::duration") else { assert false; return }
+    let rd_dom_issues: Vec<ValidationIssue> = []
+    fn_validate_domain_rules(
+        sig_rd,
+        [.Duration { seconds: 5, nanos: 1_987_654_321 }, .Duration { seconds: 1, nanos: 1_000_000_000 }],
+        mut rd_dom_issues,
+    )
+    assert rd_dom_issues.len() == 2
+    assert rd_dom_issues[0].path == "arg[0]"
+    assert rd_dom_issues[0].kind == .OutOfRange
+    assert rd_dom_issues[1].path == "arg[1]"
+    assert rd_dom_issues[1].kind == .OutOfRange
+    assert_validation_redacted(ValidationError { subject: "rand::duration", issues: move rd_dom_issues }, "1987654321")
+}

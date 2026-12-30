@@ -1,0 +1,951 @@
+namespace claret
+
+priv enum MockHttpOutcome {
+    Reply { status: u16, headers: Vec<(str, str)>, body: Vec<u8> }
+    Fail(http.ClientError)
+}
+
+priv struct MockOpenBody {
+    slot: u32,
+    gen: u32,
+    data: Vec<u8>,
+    offset: u64,
+    closed: bool,
+}
+
+priv struct MockHttpState {
+    cap: http.BodyMintCap,
+    recorded: Vec<http.ClientRequest> = [],
+    outcomes: Vec<MockHttpOutcome> = [],
+    outcome_idx: u64 = 0,
+    bodies: Vec<MockOpenBody> = [],
+    open_count: u64 = 0,
+    chunk_size: u64 = 0,
+}
+
+priv struct MockHttp {
+    state: std.sync.Shared<std.sync.Mutex<MockHttpState>>,
+}
+
+priv fn MockHttp.new(outcomes: Vec<MockHttpOutcome>, chunk_size: u64 = 0) -> MockHttp {
+    let st = MockHttpState {
+        cap: http.next_client_issuer(),
+        outcomes: outcomes.clone(),
+        chunk_size,
+    }
+    MockHttp {
+        state: std.sync.Shared.new_mutex(move st),
+    }
+}
+
+priv fn MockHttp.handle(m: MockHttp) -> std.sync.Shared<std.sync.Mutex<MockHttpState>> {
+    m.state.share()
+}
+
+priv fn MockHttp.close(move m: MockHttp) {
+    let MockHttp { state } = move m
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn MockHttp.requests(m: MockHttp) -> Vec<http.ClientRequest> {
+    std.sync.Shared.with_mutex(m.state) { mut st =>
+        let out: Vec<http.ClientRequest> = Vec.with_capacity(st.recorded.len())
+        for req in st.recorded {
+            out.push(req.clone())
+        }
+        out
+    }
+}
+
+priv fn MockHttp.request_count(m: MockHttp) -> u64 {
+    std.sync.Shared.with_mutex(m.state) { mut st =>
+        st.recorded.len()
+    }
+}
+
+priv fn MockHttp.open_body_count(m: MockHttp) -> u64 {
+    std.sync.Shared.with_mutex(m.state) { mut st =>
+        st.open_count
+    }
+}
+
+priv fn mock_open_request(
+    handle: std.sync.Shared<std.sync.Mutex<MockHttpState>>,
+    req: http.ClientRequest,
+) -> http.OpenedResponse fails { http.ClientError } {
+    let out: Result<http.OpenedResponse, http.ClientError> = std.sync.Shared.with_mutex(handle) { mut st =>
+        st.recorded.push(req.clone())
+        if st.outcome_idx >= st.outcomes.len() {
+            return .Err(http.ClientError.Request {
+                method: req.method,
+                url: req.url.clone(),
+                kind: .Transport { detail: "mock queue exhausted" },
+            })
+        }
+        let outcome = st.outcomes[st.outcome_idx].clone()
+        st.outcome_idx += 1
+        match move outcome {
+            .Fail(err) => .Err(err),
+            .Reply { status, headers, body } => {
+                let hdrs = http.ClientHeaders.new()
+                for pair in headers {
+                    let added = try hdrs.append(pair.0, pair.1)
+                    if added is .Err(err) {
+                        return .Err(http.ClientError.Request {
+                            method: req.method,
+                            url: req.url.clone(),
+                            kind: .InvalidHeader { err },
+                        })
+                    }
+                }
+                let slot = st.bodies.len().to_u32()
+                let gen: u32 = 1
+                st.bodies.push(MockOpenBody {
+                    slot,
+                    gen,
+                    data: move body,
+                    offset: 0,
+                    closed: false,
+                })
+                st.open_count += 1
+                let body_handle = http.BodyHandle.mint(st.cap, slot, gen)
+                .Ok(http.OpenedResponse.new(status, move hdrs, move body_handle))
+            },
+        }
+    }
+    match move out {
+        .Ok(opened) => opened,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn mock_read_body(
+    handle: std.sync.Shared<std.sync.Mutex<MockHttpState>>,
+    body: http.BodyHandle,
+    max_bytes: u64,
+) -> http.ClientBodyChunk fails { http.ClientError } {
+    let out: Result<http.ClientBodyChunk, http.ClientError> = std.sync.Shared.with_mutex(handle) { mut st =>
+        let .Some((slot, gen)) = http.BodyHandle.parts(st.cap, body) else {
+            return .Err(http.ClientError.Request {
+                method: .Get,
+                url: "",
+                kind: .BodyRead { detail: "invalid body handle" },
+            })
+        }
+        let idx = slot.to_u64()
+        if idx >= st.bodies.len() || st.bodies[idx].gen != gen || st.bodies[idx].closed {
+            return .Err(http.ClientError.Request {
+                method: .Get,
+                url: "",
+                kind: .BodyRead { detail: "closed body handle" },
+            })
+        }
+        let total = st.bodies[idx].data.len()
+        let off = st.bodies[idx].offset
+        if off >= total {
+            return .Ok(http.ClientBodyChunk { data: [], done: true })
+        }
+        let rem = total - off
+        let cap_take = if st.chunk_size > 0 && st.chunk_size < max_bytes {
+            st.chunk_size
+        } else {
+            max_bytes
+        }
+        let take = std.num.min(rem, cap_take)
+        let chunk_bytes: Vec<u8> = Vec.with_capacity(take)
+        for i in off..(off + take) {
+            chunk_bytes.push(st.bodies[idx].data[i])
+        }
+        st.bodies[idx].offset = off + take
+        let done = st.bodies[idx].offset >= total
+        .Ok(http.ClientBodyChunk { data: move chunk_bytes, done })
+    }
+    out?
+}
+
+priv fn mock_close_body(
+    handle: std.sync.Shared<std.sync.Mutex<MockHttpState>>,
+    move body: http.BodyHandle,
+) fails { http.ClientError } {
+    let cap = std.sync.Shared.with_mutex(handle) { mut st => st.cap }
+    let .Some((slot, gen)) = http.BodyHandle.unpack(cap, move body) else {
+        fail http.ClientError.Request {
+            method: .Get,
+            url: "",
+            kind: .BodyRead { detail: "invalid body handle on close" },
+        }
+    }
+    std.sync.Shared.with_mutex(handle) { mut st =>
+        let idx = slot.to_u64()
+        if idx < st.bodies.len() && st.bodies[idx].gen == gen && !st.bodies[idx].closed {
+            st.bodies[idx].closed = true
+            st.open_count -= 1
+        }
+    }
+}
+
+priv layer MockHttpClient(move handle: std.sync.Shared<std.sync.Mutex<MockHttpState>>): http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        mock_open_request(handle, req)?
+    }
+
+    fn read_body(mut body: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        mock_read_body(handle, body, max_bytes)?
+    }
+
+    fn close_body(move body: http.BodyHandle) fails { http.ClientError } {
+        mock_close_body(handle, move body)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            let res: Result<http.ClientResponse, http.ClientError> = try {
+                let opened = mock_open_request(handle, req)?
+                let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+                defer {
+                    let _ = try mock_close_body(handle, move body)
+                }
+                let buf: Vec<u8> = []
+                loop {
+                    let chunk = mock_read_body(handle, body, 65_536)?
+                    for b in chunk.data {
+                        buf.push(b)
+                    }
+                    if chunk.done { break }
+                }
+                http.ClientResponse {
+                    status,
+                    headers,
+                    body: move buf,
+                    method: req.method,
+                    url: req.url.clone(),
+                }
+            }
+            out.push(move res)
+        }
+        out
+    }
+}
+
+@derive(Eq)
+priv struct ApiUserInput {
+    name: str,
+    age: i64,
+}
+
+impl ToValue for ApiUserInput {
+    fn to_value(x: ApiUserInput) -> Value {
+        .Object([
+            ("age", .Int(x.age)),
+            ("name", .Str(x.name.clone())),
+        ])
+    }
+}
+
+@derive(Eq)
+priv struct ApiUserOutput {
+    id: str,
+    name: str,
+}
+
+impl FromValue for ApiUserOutput {
+    fn from_value(v: Value) -> ApiUserOutput fails { DecodeError } {
+        let r = ObjectReader.from_value(v)?
+        let id: str = r.require<str>("id")?
+        let name: str = r.require<str>("name")?
+        r.reject_unknown(["id", "name"])?
+        ApiUserOutput { id, name }
+    }
+}
+
+priv fn assert_api_error_redacted(err: ApiError, forbidden: Vec<str>) {
+    match err.kind {
+        .Validation(verr) => {
+            for marker in forbidden {
+                assert !verr.subject.contains(marker)
+            }
+            for issue in verr.issues {
+                for marker in forbidden {
+                    assert !issue.path.contains(marker)
+                    assert !issue.expected.contains(marker)
+                }
+            }
+        },
+        .InvalidRequest | .HttpStatus { .. } | .MalformedResponse | .Denied | .Timeout | .Unavailable => (),
+    }
+}
+
+priv fn make_test_endpoints() -> Vec<ApiEndpointSpec> fails { ApiError } {
+    let user_req = TypeSpec.object([
+        ("name", .String),
+        ("age", .Int),
+    ]) catch {
+        _ => fail ApiError { kind: .InvalidRequest },
+    }
+    let user_res = TypeSpec.object([
+        ("id", .String),
+        ("name", .String),
+    ]) catch {
+        _ => fail ApiError { kind: .InvalidRequest },
+    }
+    let users_ep = ApiEndpointSpec.new("/users")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(user_res.clone()) })?
+        .with_method(.Post, ApiMethodSpec { request: .Some(user_req.clone()), response: .Some(user_res.clone()) })?
+        .with_method(.Put, ApiMethodSpec { request: .Some(user_req.clone()), response: .Some(user_res.clone()) })?
+        .with_method(.Patch, ApiMethodSpec { request: .Some(user_req), response: .Some(user_res.clone()) })?
+        .with_method(.Delete, ApiMethodSpec { response: .Some(.Option(Box.new(.String))) })?
+        .with_method(.Trace, ApiMethodSpec { response: .Some(.String) })?
+    let greet_ep = ApiEndpointSpec.new("/greet/:name")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.String) })?
+    [move users_ep, move greet_ep]
+}
+
+priv fn make_test_config(auth: ApiAuth = ApiAuth.none(), validate: bool = true) -> ApiClientConfig {
+    ApiClientConfig {
+        endpoint: EndpointConfig.local(8000),
+        ns: "dev_ns",
+        db: "dev_db",
+        auth: auth.clone(),
+        validate,
+        timeout_ms: 5_000,
+        max_response_bytes: 1_048_576,
+    }
+}
+
+test "ApiClient.new validates loopback endpoint, ns/db segments, limits, credentials, and endpoint specs" {
+    let eps = make_test_endpoints()?
+
+    // Valid 127.0.0.1 and localhost configs succeed.
+    let c1 = ApiClient.new(make_test_config(), eps)?
+    let _ = c1
+    let c2 = ApiClient.new(ApiClientConfig {
+        endpoint: EndpointConfig { host: "localhost", port: 8080 },
+        ns: "ns_1",
+        db: "db-2",
+    }, eps)?
+    let _ = c2
+
+    // Non-loopback hosts, zero port, zero timeouts, tiny max_message_bytes, and zero response limit fail.
+    let bad_configs: Vec<ApiClientConfig> = [
+        ApiClientConfig { endpoint: EndpointConfig { host: "10.0.0.1", port: 8000 }, ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig { host: "example.com", port: 8000 }, ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig { host: "", port: 8000 }, ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig { host: "127.0.0.2", port: 8000 }, ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig { host: "127.0.0.1", port: 0 }, ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig { host: "127.0.0.1", port: 8000, connect_timeout_ms: 0 }, ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig { host: "127.0.0.1", port: 8000, default_timeout_ms: 0 }, ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig { host: "127.0.0.1", port: 8000, max_message_bytes: .Some(512) }, ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d", timeout_ms: 0 },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d", max_response_bytes: 0 },
+        // Invalid ns/db path/header segments
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "a/b", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "a?x=1" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n#f", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "..", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "." },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "a%2eb", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "a\\b", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "a b", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "a\r\n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d\0" },
+        // Invalid credentials
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d", auth: ApiAuth.basic("", "pass") },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d", auth: ApiAuth.basic("bad:user", "pass") },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d", auth: ApiAuth.basic("user", "") },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d", auth: ApiAuth.basic("user\r\n", "pass") },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d", auth: ApiAuth.basic("user", "pass\n") },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d", auth: ApiAuth.bearer("") },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d", auth: ApiAuth.bearer("tok en") },
+        ApiClientConfig { endpoint: EndpointConfig.local(8000), ns: "n", db: "d", auth: ApiAuth.bearer("tok\r\nX: 1") },
+    ]
+    for cfg in bad_configs {
+        let res = try ApiClient.new(cfg, eps)
+        assert res.err() == .Some(ApiError { kind: .InvalidRequest })
+    }
+
+    // ApiEndpointSpec.new rejects invalid paths and duplicate methods.
+    let bad_paths: Vec<str> = [
+        "",
+        "users",
+        "/users/..",
+        "/../admin",
+        "/users/.",
+        "//evil.com",
+        "/a//b",
+        "/users/",
+        "/users/%2e%2e",
+        "/users/%2E",
+        "/users\\admin",
+        "/users?a=1",
+        "/users#frag",
+        "/users\r\n",
+        "/users\0",
+        "/users bad",
+    ]
+    for p in bad_paths {
+        assert (try ApiEndpointSpec.new(p)) == .Err(ApiError { kind: .InvalidRequest })
+    }
+
+    let dup_method_ep = ApiEndpointSpec.new("/dup")?
+        .with_method(.Get, ApiMethodSpec {})?
+    assert (try dup_method_ep.with_method(.Get, ApiMethodSpec {})) == .Err(ApiError { kind: .InvalidRequest })
+
+    // Struct-literal invalid endpoint paths and duplicate endpoint paths rejected in ApiClient.new.
+    assert (try ApiClient.new(make_test_config(), [ApiEndpointSpec { path: "../evil", methods: [(.Get, ApiMethodSpec {})] }])).err() == .Some(ApiError { kind: .InvalidRequest })
+    let ep_a = ApiEndpointSpec.new("/same")?.with_method(.Get, ApiMethodSpec {})?
+    let ep_b = ApiEndpointSpec.new("/same")?.with_method(.Post, ApiMethodSpec {})?
+    assert (try ApiClient.new(make_test_config(), [move ep_a, move ep_b])).err() == .Some(ApiError { kind: .InvalidRequest })
+}
+
+test "ApiClient rejects invalid paths, unregistered routes/methods, and bad/forbidden headers with zero HTTP calls" {
+    let client = ApiClient.new(make_test_config(ApiAuth.bearer("tok-123")), make_test_endpoints()?)?
+    let mock = MockHttp.new([])
+    defer MockHttp.close(move mock)
+
+    provide { MockHttpClient(mock.handle()) } {
+        let bad_paths: Vec<str> = [
+            "",
+            "users",
+            "/users/..",
+            "/../admin",
+            "/users/.",
+            "//users",
+            "/users//1",
+            "/users/",
+            "/users/%2e%2e/admin",
+            "/users/%2E./admin",
+            "/users/.%2e/admin",
+            "/users/%2f/admin",
+            "/users/%5c/admin",
+            "/users/%252e/admin",
+            "/users/%00/admin",
+            "/users/%0d%0a/admin",
+            "/users/%zz/admin",
+            "/users\\admin",
+            "/users?admin=1",
+            "/users#section",
+            "/users\r\nX-Inject: 1",
+            "/users\n",
+            "/users\0",
+            "/users space",
+            "/users\x7f",
+        ]
+        for p in bad_paths {
+            let res = try client.call_value(.Get, p)
+            assert res == .Err(ApiError { kind: .InvalidRequest })
+        }
+
+        // Unregistered endpoint & unregistered method
+        assert (try client.call_value(.Get, "/missing")) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.call_value(.Post, "/greet/alice")) == .Err(ApiError { kind: .InvalidRequest })
+
+        // Invalid custom header names/values & forbidden case-insensitive header overrides
+        let bad_headers: Vec<(str, str)> = [
+            ("", "val"),
+            ("Bad Header", "val"),
+            ("X-Bad\r\n", "val"),
+            ("X-Good", "bad\r\nInjected: 1"),
+            ("X-Good", "bad\nval"),
+            ("X-Good", "bad\0val"),
+            ("X-Good", "bad\x7fval"),
+            ("Authorization", "Bearer evil"),
+            ("authorization", "Basic evil"),
+            ("AUTHORIZATION", "Bearer evil"),
+            ("Surreal-NS", "other_ns"),
+            ("surreal-ns", "other_ns"),
+            ("Surreal-DB", "other_db"),
+            ("SURREAL-DB", "other_db"),
+            ("Host", "evil.example"),
+            ("host", "evil.example"),
+            ("Content-Length", "0"),
+            ("content-length", "0"),
+            ("Transfer-Encoding", "chunked"),
+            ("transfer-encoding", "chunked"),
+        ]
+        for hdr in bad_headers {
+            let res = try client.call_value(.Get, "/users", .None, [hdr.clone()])
+            assert res == .Err(ApiError { kind: .InvalidRequest })
+        }
+        // TRACE rejects request body and Cookie/Proxy-Authorization headers (RFC 9110 §9.3.8)
+        assert (try client.call_value(.Trace, "/users", .Some(.Str("body")))) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.call_value(.Trace, "/users", .None, [("Cookie", "sid=1")])) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.call_value(.Trace, "/users", .None, [("Proxy-Authorization", "Basic x")])) == .Err(ApiError { kind: .InvalidRequest })
+    }
+
+    assert mock.request_count() == 0
+}
+
+test "ApiClient pre-send validation refuses invalid request bodies, unsupported values, and non-finite floats with zero HTTP calls" {
+    let client = ApiClient.new(make_test_config(), make_test_endpoints()?)?
+    let mock = MockHttp.new([])
+    defer MockHttp.close(move mock)
+
+    provide { MockHttpClient(mock.handle()) } {
+        // Missing required field + wrong type with sentinel value must be rejected and redacted.
+        let bad_body = Value.Object([
+            ("name", .Str("SENTINEL_SECRET_REQ_VALUE_111")),
+            ("age", .Str("NOT_AN_INT_SENTINEL_222")),
+            ("extra_secret", .Str("SENTINEL_EXTRA_333")),
+        ])
+        let res = try client.call_value(.Post, "/users", .Some(bad_body))
+        match move res {
+            .Err(err) => {
+                assert err.kind is .Validation(_)
+                assert_api_error_redacted(err, [
+                    "SENTINEL_SECRET_REQ_VALUE_111",
+                    "NOT_AN_INT_SENTINEL_222",
+                    "SENTINEL_EXTRA_333",
+                ])
+            },
+            .Ok(_) => assert false,
+        }
+
+        // Missing body on endpoint requiring an object body
+        let res_missing = try client.call_value(.Post, "/users", .None)
+        match move res_missing {
+            .Err(err) => assert err.kind is .Validation(_),
+            .Ok(_) => assert false,
+        }
+
+        // Unsupported value, non-finite float, and > MAX_VALUE_DEPTH nesting refused pre-send (even when validate == false!)
+        let no_val_client = ApiClient.new(make_test_config(ApiAuth.none(), false), make_test_endpoints()?)?
+        let unsup = Value.Object([("x", .Unsupported { kind_tag: "raw" })])
+        assert (try no_val_client.call_value(.Post, "/users", .Some(unsup))) == .Err(ApiError { kind: .InvalidRequest })
+        let nan_val = Value.Object([("x", .Float(0.0 / 0.0))])
+        assert (try no_val_client.call_value(.Post, "/users", .Some(nan_val))) == .Err(ApiError { kind: .InvalidRequest })
+        let deep: Value = .Int(1)
+        for _ in 0..70 {
+            deep = .Array([move deep])
+        }
+        assert (try no_val_client.call_value(.Post, "/users", .Some(deep))) == .Err(ApiError { kind: .InvalidRequest })
+        let bad_rk = Value.RecordId(RecordId { table: "t", key: .Float(1.0 / 0.0) })
+        assert (try no_val_client.call_value(.Post, "/users", .Some(bad_rk))) == .Err(ApiError { kind: .InvalidRequest })
+    }
+
+    assert mock.request_count() == 0
+}
+
+test "ApiClient executes 2xx typed verbs, auth headers, dynamic routes, 204 empty body, and response validation" {
+    let ok_user_json = std.bytes.of_str(r#"{"id":"u:1","name":"Alice"}"#)
+    let mock = MockHttp.new([
+        .Reply { status: 200, headers: [("Content-Type", "application/json"), ("X-Resp", "r1")], body: ok_user_json.clone() },
+        .Reply { status: 201, headers: [("Content-Type", "application/json")], body: ok_user_json.clone() },
+        .Reply { status: 200, headers: [], body: ok_user_json.clone() },
+        .Reply { status: 200, headers: [], body: ok_user_json.clone() },
+        .Reply { status: 204, headers: [], body: [] },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str(r#""traced""#) },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str(r#""hello alice""#) },
+    ], 7)
+    defer MockHttp.close(move mock)
+
+    let client = ApiClient.new(
+        make_test_config(ApiAuth.basic("root", "s3cr3t")),
+        make_test_endpoints()?,
+    )?
+
+    provide { MockHttpClient(mock.handle()) } {
+        let g = client.get<ApiUserOutput>("/users", [("X-Custom", "v1")])?
+        assert g.status == 200
+        assert g.body == ApiUserOutput { id: "u:1", name: "Alice" }
+        assert g.headers.contains(("X-Resp", "r1"))
+
+        let p = client.post<ApiUserInput, ApiUserOutput>("/users", ApiUserInput { name: "Alice", age: 30 })?
+        assert p.status == 201
+        assert p.body == ApiUserOutput { id: "u:1", name: "Alice" }
+
+        let u = client.put<ApiUserInput, ApiUserOutput>("/users", ApiUserInput { name: "Alice", age: 31 })?
+        assert u.status == 200
+
+        let pa = client.patch<ApiUserInput, ApiUserOutput>("/users", ApiUserInput { name: "Alice", age: 32 })?
+        assert pa.status == 200
+
+        let del = client.delete<Option<str>>("/users")?
+        assert del.status == 204
+        assert del.body == .None
+
+        let tr = client.trace<str>("/users")?
+        assert tr.status == 200
+        assert tr.body == "traced"
+
+        let dyn_resp = client.get<str>("/greet/alice")?
+        assert dyn_resp.status == 200
+        assert dyn_resp.body == "hello alice"
+    }
+
+    let reqs = mock.requests()
+    assert reqs.len() == 7
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "http://127.0.0.1:8000/api/dev_ns/dev_db/users"
+    assert reqs[0].headers.get("Surreal-NS") == .Some("dev_ns")
+    assert reqs[0].headers.get("Surreal-DB") == .Some("dev_db")
+    assert reqs[0].headers.get("Accept") == .Some("application/json")
+    assert reqs[0].headers.get("X-Custom") == .Some("v1")
+    // Basic base64("root:s3cr3t") == "cm9vdDpzM2NyM3Q="
+    assert reqs[0].headers.get("Authorization") == .Some("Basic cm9vdDpzM2NyM3Q=")
+
+    assert reqs[1].method == .Post
+    assert reqs[1].headers.get("Content-Type") == .Some("application/json")
+    assert reqs[1].body == .Json { data: r#"{"age":30,"name":"Alice"}"# }
+    assert reqs[2].method == .Put
+    assert reqs[3].method == .Patch
+    assert reqs[4].method == .Delete
+    assert reqs[5].method == .Trace
+    assert reqs[5].headers.get("Authorization") == .None
+    assert reqs[6].url == "http://127.0.0.1:8000/api/dev_ns/dev_db/greet/alice"
+    assert mock.open_body_count() == 0
+}
+
+test "ApiClient handles non-2xx without parsing body, malformed/oversized redaction, validation errors, and ClientError mappings" {
+    let secret_body = "RAW_SERVER_SECRET_BODY_DO_NOT_LEAK_999"
+    let mock = MockHttp.new([
+        // 1. Non-2xx with non-JSON secret body -> HttpStatus (NOT MalformedResponse)
+        .Reply { status: 403, headers: [], body: std.bytes.of_str(secret_body) },
+        // 2. Non-2xx 500 with garbage bytes -> HttpStatus { status: 500 }
+        .Reply { status: 500, headers: [], body: [0xffu8, 0xfeu8, 0x00u8] },
+        // 3. 2xx with malformed JSON containing sentinel secret -> MalformedResponse
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("not json RAW_SECRET_888") },
+        // 4. 2xx with non-UTF-8 bytes -> MalformedResponse
+        .Reply { status: 200, headers: [], body: [0xffu8, 0xfeu8] },
+        // 5. 2xx with valid JSON failing response TypeSpec -> Validation (redacted!)
+        .Reply { status: 200, headers: [], body: std.bytes.of_str(r#"{"id":123,"name":"SECRET_RESP_VAL_777"}"#) },
+        // 6. 2xx oversized response (> max_response_bytes = 16) -> MalformedResponse
+        .Reply { status: 200, headers: [], body: std.bytes.of_str(r#"{"id":"u:1","name":"this response exceeds sixteen bytes"}"#) },
+        // 6b. Non-2xx oversized response (> max_response_bytes = 16) -> HttpStatus { status: 500 } (NOT MalformedResponse)
+        .Reply { status: 500, headers: [], body: std.bytes.of_str("OVER_LIMIT_500_SECRET_BODY_DO_NOT_LEAK_999") },
+        // 7. 2xx valid JSON failing FromValue decode when validate == false -> MalformedResponse
+        .Reply { status: 200, headers: [], body: std.bytes.of_str(r#"{"wrong":true}"#) },
+        // 8..14 transport and response errors
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users", kind: .Timeout { phase: .Header } }),
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users", kind: .PrivateAddress { host: "127.0.0.1", addr: "127.0.0.1" } }),
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users", kind: .Insecure }),
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users", kind: .Connect { detail: "refused" } }),
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users", kind: .BadRedirect { detail: "loop" } }),
+        .Fail(.Response { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users", status: 502, headers: http.ClientHeaders.new(), body: std.bytes.of_str(secret_body), kind: .Status }),
+        .Fail(.Response { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users", status: 502, headers: http.ClientHeaders.new(), body: std.bytes.of_str(secret_body), kind: .BodyTooLarge { seen: 1000, max: 16 } }),
+    ])
+    defer MockHttp.close(move mock)
+
+    let client = ApiClient.new(make_test_config(), make_test_endpoints()?)?
+    let small_cfg = ApiClientConfig {
+        endpoint: EndpointConfig.local(8000),
+        ns: "dev_ns",
+        db: "dev_db",
+        max_response_bytes: 16,
+    }
+    let small_client = ApiClient.new(small_cfg, make_test_endpoints()?)?
+    let unval_client = ApiClient.new(make_test_config(ApiAuth.none(), false), make_test_endpoints()?)?
+
+    provide { MockHttpClient(mock.handle()) } {
+        let r1 = try client.get<ApiUserOutput>("/users")
+        assert r1 == .Err(ApiError { kind: .HttpStatus { status: 403 } })
+
+        let r2 = try client.get<ApiUserOutput>("/users")
+        assert r2 == .Err(ApiError { kind: .HttpStatus { status: 500 } })
+
+        let r3 = try client.get<ApiUserOutput>("/users")
+        assert r3 == .Err(ApiError { kind: .MalformedResponse })
+
+        let r4 = try client.get<ApiUserOutput>("/users")
+        assert r4 == .Err(ApiError { kind: .MalformedResponse })
+
+        let r5 = try client.get<ApiUserOutput>("/users")
+        match move r5 {
+            .Err(err) => {
+                assert err.kind is .Validation(_)
+                assert_api_error_redacted(err, ["SECRET_RESP_VAL_777"])
+            },
+            .Ok(_) => assert false,
+        }
+
+        let r6 = try small_client.get<ApiUserOutput>("/users")
+        assert r6 == .Err(ApiError { kind: .MalformedResponse })
+
+        let r6b = try small_client.get<ApiUserOutput>("/users")
+        assert r6b == .Err(ApiError { kind: .HttpStatus { status: 500 } })
+
+        let r7 = try unval_client.get<ApiUserOutput>("/users")
+        assert r7 == .Err(ApiError { kind: .MalformedResponse })
+
+        assert (try client.call_value(.Get, "/users")) == .Err(ApiError { kind: .Timeout })
+        assert (try client.call_value(.Get, "/users")) == .Err(ApiError { kind: .Denied })
+        assert (try client.call_value(.Get, "/users")) == .Err(ApiError { kind: .Denied })
+        assert (try client.call_value(.Get, "/users")) == .Err(ApiError { kind: .Unavailable })
+        assert (try client.call_value(.Get, "/users")) == .Err(ApiError { kind: .MalformedResponse })
+        assert (try client.call_value(.Get, "/users")) == .Err(ApiError { kind: .HttpStatus { status: 502 } })
+        assert (try client.call_value(.Get, "/users")) == .Err(ApiError { kind: .HttpStatus { status: 502 } })
+    }
+
+    assert mock.open_body_count() == 0
+}
+
+test "ApiAuth.wipe and ApiClient.wipe erase credentials so subsequent calls omit Authorization" {
+    let basic = ApiAuth.basic("admin", "SUPER_SECRET_PASS_444")
+    ApiAuth.wipe(mut basic)
+    assert basic is .None
+
+    let bearer = ApiAuth.bearer("SUPER_SECRET_TOKEN_555")
+    ApiAuth.wipe(mut bearer)
+    assert bearer is .None
+
+    let ok_json = std.bytes.of_str(r#"{"id":"u:1","name":"Bob"}"#)
+    let mock = MockHttp.new([
+        .Reply { status: 200, headers: [], body: ok_json.clone() },
+        .Reply { status: 200, headers: [], body: ok_json },
+    ])
+    defer MockHttp.close(move mock)
+
+    let client = ApiClient.new(
+        make_test_config(ApiAuth.bearer("tok-before-wipe")),
+        make_test_endpoints()?,
+    )?
+    provide { MockHttpClient(mock.handle()) } {
+        let _ = client.get<ApiUserOutput>("/users")?
+        client.wipe()
+        let _ = client.get<ApiUserOutput>("/users")?
+    }
+
+    let reqs = mock.requests()
+    assert reqs.len() == 2
+    assert reqs[0].headers.get("Authorization") == .Some("Bearer tok-before-wipe")
+    assert reqs[1].headers.get("Authorization") == .None
+}
+
+test "ApiClient route specificity, call_typed, validate=false bypass, exact max_response_bytes boundary, and full error matrix" {
+    let ep_exact = ApiEndpointSpec.new("/users/me")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.Literal(.Str("me"))) })?
+    let ep_param = ApiEndpointSpec.new("/users/:id<number>")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.Int) })?
+    let ep_rest = ApiEndpointSpec.new("/users/*rest")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.String) })?
+        .with_method(.Post, ApiMethodSpec { request: .Some(.String), response: .Some(.String) })?
+
+    let eps: Vec<ApiEndpointSpec> = [move ep_rest, move ep_param, move ep_exact]
+    let mock = MockHttp.new([
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"me\"") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("42") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"deep\"") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"posted\"") },
+        // Exact boundary: 10 bytes == max_response_bytes (10) -> OK; 11 bytes -> MalformedResponse
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"12345678\"") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"123456789\"") },
+        // validate == false allows non-matching request & response types through call_value
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("999") },
+        // Additional ClientError mappings
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users/me", kind: .Downgrade { target: "http://x" } }),
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users/me", kind: .InvalidUrl { detail: "bad" } }),
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users/me", kind: .TooManyRedirects { max: 5 } }),
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users/me", kind: .BodyRead { detail: "eof" } }),
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users/me", kind: .Dns { host: "localhost", detail: "nx" } }),
+        .Fail(.Request { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users/me", kind: .Cancelled }),
+        .Fail(.Response { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users/me", status: 200, headers: http.ClientHeaders.new(), body: [], kind: .BodyTooLarge { seen: 100, max: 10 } }),
+        .Fail(.Response { method: .Get, url: "http://127.0.0.1:8000/api/dev_ns/dev_db/users/me", status: 200, headers: http.ClientHeaders.new(), body: [], kind: .Malformed { detail: "bad" } }),
+    ])
+    defer MockHttp.close(move mock)
+
+    let client = ApiClient.new(make_test_config(), eps)?
+    let exact_cap_client = ApiClient.new(ApiClientConfig {
+        endpoint: EndpointConfig.local(8000),
+        ns: "dev_ns",
+        db: "dev_db",
+        max_response_bytes: 10,
+    }, eps)?
+    let unval_client = ApiClient.new(make_test_config(ApiAuth.none(), false), eps)?
+
+    provide { MockHttpClient(mock.handle()) } {
+        assert client.get<str>("/users/me")?.body == "me"
+        assert client.get<i64>("/users/42")?.body == 42
+        assert client.get<str>("/users/a/b/c")?.body == "deep"
+        assert client.call_typed<str, str>(.Post, "/users/a/b", .Some("hi"), [("Accept", "application/vnd.test+json")])?.body == "posted"
+
+        assert exact_cap_client.get<str>("/users/a/b")?.body == "12345678"
+        assert (try exact_cap_client.get<str>("/users/a/b")) == .Err(ApiError { kind: .MalformedResponse })
+
+        let raw_unval = unval_client.call_value(.Post, "/users/a/b", .Some(.Int(77)))?
+        assert raw_unval.body == .Int(999)
+
+        assert (try client.call_value(.Get, "/users/me")) == .Err(ApiError { kind: .Denied })
+        assert (try client.call_value(.Get, "/users/me")) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.call_value(.Get, "/users/me")) == .Err(ApiError { kind: .MalformedResponse })
+        assert (try client.call_value(.Get, "/users/me")) == .Err(ApiError { kind: .MalformedResponse })
+        assert (try client.call_value(.Get, "/users/me")) == .Err(ApiError { kind: .Unavailable })
+        assert (try client.call_value(.Get, "/users/me")) == .Err(ApiError { kind: .Unavailable })
+        assert (try client.call_value(.Get, "/users/me")) == .Err(ApiError { kind: .MalformedResponse })
+        assert (try client.call_value(.Get, "/users/me")) == .Err(ApiError { kind: .MalformedResponse })
+    }
+
+    let reqs = mock.requests()
+    assert reqs[3].headers.get("Accept") == .Some("application/vnd.test+json")
+    assert mock.open_body_count() == 0
+}
+
+test "ApiClient typed route segments validate scalar types, fall back on mismatch, and fail closed on unknown types" {
+    // Digit-leading parameter type rejected at spec construction.
+    assert (try ApiEndpointSpec.new("/items/:id<123>")) == .Err(ApiError { kind: .InvalidRequest })
+
+    let ep_num = ApiEndpointSpec.new("/users/:id<number>")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.Int) })?
+    let ep_rest = ApiEndpointSpec.new("/users/*rest")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.String) })?
+        .with_method(.Post, ApiMethodSpec { request: .Some(.String), response: .Some(.String) })?
+    let ep_int = ApiEndpointSpec.new("/typed/int/:v<int>")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.String) })?
+    let ep_float = ApiEndpointSpec.new("/typed/float/:v<float>")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.String) })?
+    let ep_bool = ApiEndpointSpec.new("/typed/bool/:v<bool>")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.String) })?
+    let ep_uuid = ApiEndpointSpec.new("/typed/uuid/:v<uuid>")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.String) })?
+    let ep_str = ApiEndpointSpec.new("/typed/str/:v<string>")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.String) })?
+    let ep_unknown = ApiEndpointSpec.new("/typed/unknown/:v<mystery>")?
+        .with_method(.Get, ApiMethodSpec { response: .Some(.String) })?
+
+    let eps: Vec<ApiEndpointSpec> = [
+        move ep_rest,
+        move ep_num,
+        move ep_int,
+        move ep_float,
+        move ep_bool,
+        move ep_uuid,
+        move ep_str,
+        move ep_unknown,
+    ]
+    let mock = MockHttp.new([
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("42") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"rest-get\"") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"rest-post\"") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"ok-int\"") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"ok-float\"") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"ok-bool\"") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"ok-uuid\"") },
+        .Reply { status: 200, headers: [], body: std.bytes.of_str("\"ok-str\"") },
+    ])
+    defer MockHttp.close(move mock)
+
+    let client = ApiClient.new(make_test_config(), eps)?
+
+    provide { MockHttpClient(mock.handle()) } {
+        // Numeric segment matches /users/:id<number>
+        assert client.get<i64>("/users/42")?.body == 42
+        // Non-numeric /users/alice falls back to /users/*rest for both GET and POST!
+        assert client.get<str>("/users/alice")?.body == "rest-get"
+        assert client.post<str, str>("/users/alice", "hello")?.body == "rest-post"
+
+        // Positive typed scalar matches
+        assert client.get<str>("/typed/int/-7")?.body == "ok-int"
+        assert client.get<str>("/typed/float/3.25")?.body == "ok-float"
+        assert client.get<str>("/typed/bool/true")?.body == "ok-bool"
+        assert client.get<str>("/typed/uuid/550e8400-e29b-41d4-a716-446655440000")?.body == "ok-uuid"
+        assert client.get<str>("/typed/str/anything")?.body == "ok-str"
+
+        // Mismatched typed scalar segments & NaN/Inf & unknown <type> fail closed with 0 extra HTTP calls
+        assert (try client.get<str>("/typed/int/3.14")) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.get<str>("/typed/int/abc")) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.get<str>("/typed/float/NaN")) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.get<str>("/typed/float/inf")) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.get<str>("/typed/float/abc")) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.get<str>("/typed/bool/yes")) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.get<str>("/typed/uuid/not-a-uuid")) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.get<str>("/typed/unknown/abc")) == .Err(ApiError { kind: .InvalidRequest })
+    }
+
+    assert mock.request_count() == 8
+    assert mock.open_body_count() == 0
+}
+
+test "ApiClient live wrappers work over loopback ClientFetch with std.sys.Host only and enforce pre-send guards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let client = ApiClient.new(ApiClientConfig {
+            endpoint: EndpointConfig.local(port),
+            ns: "dev_ns",
+            db: "dev_db",
+            auth: ApiAuth.bearer("live-tok"),
+        }, make_test_endpoints()?)?
+
+        // Pre-send guard fails without touching socket.
+        assert (try client.get_live<ApiUserOutput>("/../escape")) == .Err(ApiError { kind: .InvalidRequest })
+        assert (try client.call_value_live(.Get, "/users", .None, [("Authorization", "override")])) == .Err(ApiError { kind: .InvalidRequest })
+
+        // Serve 7 sequential loopback HTTP/1.1 requests covering all *_live methods.
+        scope {
+            let srv = fork {
+                let responses: Vec<str> = [
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"id\":\"u:1\",\"name\":\"Live\"}",
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{\"id\":\"u:2\",\"name\":\"Post\"}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"id\":\"u:2\",\"name\":\"Put\"}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"id\":\"u:2\",\"name\":\"Patch\"}",
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\n\"traced\"",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"id\":\"u:3\",\"name\":\"Typed\"}",
+                ]
+                for reply in responses {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let req_buf = std.bytes.Bytes.new()
+                    loop {
+                        let n = std.sys.Net.recv(conn, mut req_buf)?
+                        if n == 0 { break }
+                        let text = req_buf.to_str() ?? ""
+                        if text.contains("\r\n\r\n") { break }
+                    }
+                    std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())?
+                    let _ = try std.sys.Net.shutdown_write(conn)
+                }
+            }
+
+            let client_res: Result<(), ApiError> = try {
+                let r_get = client.get_live<ApiUserOutput>("/users")?
+                assert r_get.status == 200
+                assert r_get.body == ApiUserOutput { id: "u:1", name: "Live" }
+
+                let r_post = client.post_live<ApiUserInput, ApiUserOutput>("/users", ApiUserInput { name: "Post", age: 20 })?
+                assert r_post.status == 201
+                assert r_post.body == ApiUserOutput { id: "u:2", name: "Post" }
+
+                let r_put = client.put_live<ApiUserInput, ApiUserOutput>("/users", ApiUserInput { name: "Put", age: 21 })?
+                assert r_put.status == 200
+                assert r_put.body == ApiUserOutput { id: "u:2", name: "Put" }
+
+                let r_patch = client.patch_live<ApiUserInput, ApiUserOutput>("/users", ApiUserInput { name: "Patch", age: 22 })?
+                assert r_patch.status == 200
+                assert r_patch.body == ApiUserOutput { id: "u:2", name: "Patch" }
+
+                let r_del = client.delete_live<Option<str>>("/users")?
+                assert r_del.status == 204
+                assert r_del.body == .None
+
+                let r_tr = client.trace_live<str>("/users")?
+                assert r_tr.status == 200
+                assert r_tr.body == "traced"
+
+                let r_typed = client.call_typed_live<ApiUserInput, ApiUserOutput>(
+                    .Post,
+                    "/users",
+                    .Some(ApiUserInput { name: "Typed", age: 23 }),
+                )?
+                assert r_typed.status == 200
+                assert r_typed.body == ApiUserOutput { id: "u:3", name: "Typed" }
+            }
+            match move client_res {
+                .Ok(()) => {
+                    std.tasks.Task.join(move srv)?
+                },
+                .Err(err) => {
+                    std.tasks.Task.cancel(move srv)
+                    fail err
+                },
+            }
+        }
+    }
+}

@@ -2447,10 +2447,11 @@ test "Session.close_and_detach detaches healthy sessions in-place and reclaims b
         defer mid_src.close()
         scope {
             let srv_broken = fork { auth_mock_serve_one(listener, 27, state, stop) }
-            let srv_ctrl = fork { auth_mock_serve_one(listener, 99, state, stop) }
-            defer { stop.store(true, .Release); srv_broken.join_ok(); srv_ctrl.join_ok() }
+            defer { stop.store(true, .Release); srv_broken.join_ok() }
 
             let s = Session.connect(EndpointConfig.local(port))?
+            let srv_ctrl = fork { auth_mock_serve_one(listener, 99, state, stop) }
+            defer { stop.store(true, .Release); srv_ctrl.join_ok() }
             let mid_res: Result<(), DbError> = scope {
                 let killer = fork {
                     let h = mid_src.share()
@@ -2485,6 +2486,855 @@ test "Session.close_and_detach detaches healthy sessions in-place and reclaims b
             let s = Session.connect(EndpointConfig.local(port))?
             assert !Session.close_and_detach(move s, 0)
             assert state.detach_count.load(.SeqCst) == 2
+        }
+    }
+}
+
+// ============================================================================
+// Milestone 2c Task 3: Dedicated gRPC Run RPC & Arrow Fail-Closed Tests
+// ============================================================================
+
+priv struct RunMockCapture {
+    last_name: str = "",
+    last_version: str = "",
+    last_args: Vec<Value> = [],
+    last_has_session: bool = false,
+    last_has_tx: bool = false,
+    run_count: u64 = 0,
+    query_count: u64 = 0,
+}
+
+priv struct RunMockState {
+    capture: std.sync.Shared<std.sync.Mutex<RunMockCapture>>,
+    run_mode: std.sync.Atomic<u64>,
+    query_mode: std.sync.Atomic<u64>,
+    entered_run_slow: std.sync.WaitFlag,
+}
+
+priv fn run_mock_state() -> RunMockState {
+    RunMockState {
+        capture: std.sync.Shared.new_mutex(RunMockCapture {}),
+        run_mode: std.sync.Atomic.new(0u64),
+        query_mode: std.sync.Atomic.new(0u64),
+        entered_run_slow: std.sync.WaitFlag.new(),
+    }
+}
+
+priv fn run_mock_close(move st: RunMockState) {
+    let RunMockState { capture, entered_run_slow, .. } = move st
+    std.sync.Shared.release_mutex(move capture)
+    entered_run_slow.close()
+}
+
+priv fn run_mock_snapshot(st: RunMockState) -> RunMockCapture {
+    std.sync.Shared.with_mutex(st.capture) { mut c =>
+        RunMockCapture {
+            last_name: c.last_name.clone(),
+            last_version: c.last_version.clone(),
+            last_args: c.last_args.clone(),
+            last_has_session: c.last_has_session,
+            last_has_tx: c.last_has_tx,
+            run_count: c.run_count,
+            query_count: c.query_count,
+        }
+    }
+}
+
+priv fn run_mock_serve_conn(
+    move fd: std.os.Fd,
+    session_seed: u8,
+    state: RunMockState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Buffered }) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return,
+    }
+    defer socket.close()
+
+    let session_id = auth_fake_uuid(session_seed)
+    let tx_seq: u8 = 0
+    let opts = proto.Options { max_message_bytes: 4_194_304, max_unknown_bytes: 4_194_304 }
+
+    while !stop.load(.Acquire) {
+        let ev_opt: Option<http.H2Event> = try {
+            socket.next(std.sys.Clock.now() + 10_000_000u64)?
+        } catch {
+            http.FetchError.Timeout {} => continue,
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+            | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {}
+            | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => break,
+            http.H2Error { .. } => break,
+        }
+        let .Some(ev) = move ev_opt else { break }
+        let http.H2Event.Message { stream, message } = move ev else { continue }
+        let head = grpc.parse_request_headers(message.headers) catch { grpc.Status { .. } => break }
+        let path = head.path
+
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
+            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/BeginTransaction" {
+            tx_seq += 1
+            let resp = surrealdb.protocol.rpc.v1.BeginTransactionResponse {
+                transaction: .Some(surrealdb.protocol.v1.Uuid { bytes: auth_fake_uuid(200 + tx_seq) }),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.BeginTransactionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CancelTransaction" {
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.CancelTransactionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Run" {
+            let raw = auth_mock_decode(message.body)
+            let req = surrealdb.protocol.rpc.v1.RunRequest.decode(raw.view_of(), opts) catch {
+                proto.Error { .. } => {
+                    auth_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad run req"))
+                    continue
+                },
+            }
+            let decoded_args: Vec<Value> = []
+            let bad_arg = false
+            for pv in req.args {
+                match try value_from_proto(pv) {
+                    .Ok(v) => decoded_args.push(move v),
+                    .Err(_) => {
+                        bad_arg = true
+                        break
+                    },
+                }
+            }
+            if bad_arg {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad run arg"))
+                continue
+            }
+            let (has_sess, has_tx) = match req.context {
+                .Some(c) => (c.session.is_some(), c.transaction.is_some()),
+                .None => (false, false),
+            }
+            std.sync.Shared.with_mutex(state.capture) { mut c =>
+                c.last_name = req.name.clone()
+                c.last_version = req.version.clone()
+                c.last_args = move decoded_args
+                c.last_has_session = has_sess
+                c.last_has_tx = has_tx
+                c.run_count += 1
+            }
+
+            let mode = state.run_mode.load(.SeqCst)
+            if mode == 1 { break }
+            if mode == 2 {
+                auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.RunResponse.encode(.{})))
+                continue
+            }
+            if mode == 3 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("secret-run-denied"))
+                continue
+            }
+            if mode == 4 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.unavailable("lost"))
+                continue
+            }
+            if mode == 5 {
+                auth_mock_wait_slow(state.entered_run_slow, stop)
+                break
+            }
+            if mode == 6 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.aborted("conflict"))
+                continue
+            }
+            if mode == 7 {
+                let resp = surrealdb.protocol.rpc.v1.RunResponse {
+                    result: .Some(surrealdb.protocol.v1.Value { value: .None }),
+                }
+                auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.RunResponse.encode(resp)))
+                continue
+            }
+            if mode == 8 {
+                let resp = surrealdb.protocol.rpc.v1.RunResponse {
+                    result: .Some(surrealdb.protocol.v1.Value { value: .Some(.StringRecordId("user:1")) }),
+                }
+                auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.RunResponse.encode(resp)))
+                continue
+            }
+            if mode == 9 {
+                let nan = 0.0 / 0.0
+                let resp = surrealdb.protocol.rpc.v1.RunResponse {
+                    result: .Some(surrealdb.protocol.v1.Value { value: .Some(.Float64(nan)) }),
+                }
+                auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.RunResponse.encode(resp)))
+                continue
+            }
+            if mode == 10 {
+                let resp = surrealdb.protocol.rpc.v1.RunResponse {
+                    result: .Some(proto_str("not-an-int")),
+                }
+                auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.RunResponse.encode(resp)))
+                continue
+            }
+            if mode == 11 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.unknown("mystery-run-err"))
+                continue
+            }
+            let resp = surrealdb.protocol.rpc.v1.RunResponse {
+                result: .Some(proto_int(42)),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.RunResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Query" {
+            std.sync.Shared.with_mutex(state.capture) { mut c => c.query_count += 1 }
+            let qmode = state.query_mode.load(.SeqCst)
+            let begin_f = proto_begin(1)
+            let batch_f = if qmode == 1 {
+                surrealdb.protocol.rpc.v1.QueryResponse {
+                    frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+                        query_index: 0,
+                        batch_index: 0,
+                        kind: .Single,
+                        payload: .Some(.Arrow(surrealdb.protocol.rpc.v1.ArrowBatch { payload: [1, 2, 3, 4] })),
+                    })),
+                }
+            } else if qmode == 2 {
+                surrealdb.protocol.rpc.v1.QueryResponse {
+                    frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+                        query_index: 0,
+                        batch_index: 0,
+                        kind: .Batched,
+                        payload: .Some(.Arrow(surrealdb.protocol.rpc.v1.ArrowBatch { payload: [5, 6, 7] })),
+                    })),
+                }
+            } else {
+                proto_single(0, proto_int(1))
+            }
+            let end_f = proto_end(1)
+            let body: Vec<u8> = []
+            body.append_move(auth_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(begin_f)))
+            body.append_move(auth_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(batch_f)))
+            body.append_move(auth_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(end_f)))
+            auth_mock_respond_ok(mut socket, stream, move body)
+            continue
+        }
+        auth_mock_respond_status(mut socket, stream, grpc.Status.unimplemented("unknown"))
+    }
+}
+
+priv fn run_mock_serve_loop(
+    listener: std.os.Fd,
+    state: RunMockState,
+    stop: std.sync.Atomic<bool>,
+    max_conns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for i in 0..max_conns {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        run_mock_serve_conn(move fd, (i + 1).to_u8(), state, stop)
+    }
+}
+
+test "Session.run_function passes name verbatim, validates Phase.Build with 0 RPCs, and enforces cancel, active_tx, and broken guards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = run_mock_state()
+        defer run_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { run_mock_serve_loop(listener, state, stop, 1) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let s = Session.connect(EndpointConfig.local(port))?
+            defer Session.close(move s)
+
+            // 1. Verbatim name for built-in, custom fn::, and ml:: with version and lossless args.
+            let r1 = s.run_function("string::len", [.Str("hello")], false)?
+            assert r1 == .Int(42)
+            let snap1 = run_mock_snapshot(state)
+            assert snap1.run_count == 1
+            assert snap1.last_name == "string::len"
+            assert snap1.last_version == ""
+            assert snap1.last_args == [.Str("hello")]
+            assert snap1.last_has_session
+            assert !snap1.last_has_tx
+
+            let dec = decimal.Decimal.parse("12.50")?
+            let r2 = s.run_function("fn::billing::charge", [.Int(7), .Decimal(dec)], true)?
+            assert r2 == .Int(42)
+            let snap2 = run_mock_snapshot(state)
+            assert snap2.run_count == 2
+            assert snap2.last_name == "fn::billing::charge"
+            assert snap2.last_args == [.Int(7), .Decimal(dec)]
+
+            let r3 = s.run_function("ml::classifier", [.Array([.Float(1.5)])], false, "2.1.0")?
+            assert r3 == .Int(42)
+            let snap3 = run_mock_snapshot(state)
+            assert snap3.run_count == 3
+            assert snap3.last_name == "ml::classifier"
+            assert snap3.last_version == "2.1.0"
+
+            // 2. Pre-dispatch Phase.Build refusal: empty name, Unsupported, non-finite floats, invalid proto values -> 0 RPCs!
+            let build_err = DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+            let nan = 0.0 / 0.0
+            let inf = 1.0 / 0.0
+            let f32_inf = 1.0f32 / 0.0f32
+            assert (try s.run_function("", [])) == .Err(build_err)
+            assert (try s.run_function("   ", [.Int(1)])) == .Err(build_err)
+            assert (try s.run_function("fn::x", [.Unsupported { kind_tag: "raw" }])) == .Err(build_err)
+            assert (try s.run_function("fn::x", [.Array([.Unsupported { kind_tag: "nested" }])])) == .Err(build_err)
+            assert (try s.run_function("fn::x", [.Object([("k", .Unsupported { kind_tag: "obj" })])])) == .Err(build_err)
+            assert (try s.run_function("fn::x", [.Float(nan)])) == .Err(build_err)
+            assert (try s.run_function("fn::x", [.Float(inf)])) == .Err(build_err)
+            assert (try s.run_function("fn::x", [.Float(-inf)])) == .Err(build_err)
+            assert (try s.run_function("fn::x", [.F32(f32_inf)])) == .Err(build_err)
+            assert (try s.run_function("fn::x", [.Array([.Float(nan)])])) == .Err(build_err)
+            assert (try s.run_function("fn::x", [.Datetime { seconds: 0, nanos: 1_000_000_000 }])) == .Err(build_err)
+            assert (try s.run_function("fn::x", [.Uuid([1, 2, 3])])) == .Err(build_err)
+            assert run_mock_snapshot(state).run_count == 3
+            assert !s.is_broken()
+
+            // 3. Pre-cancelled token refuses with Cancelled / WriteState.None and 0 RPCs.
+            let pre_src = std.tasks.CancelSource.new()
+            defer pre_src.close()
+            pre_src.cancel()
+            assert (try s.run_function("fn::x", [], true, "", RequestOptions { cancel: .Some(pre_src.token()) })) ==
+                .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+            assert run_mock_snapshot(state).run_count == 3
+            assert !s.is_broken()
+
+            // 4. Active transaction refuses Session.run_function with 0 Run RPCs.
+            let tx = s.begin()?
+            assert (try s.run_function("string::len", [.Str("a")], false)) ==
+                .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+            assert run_mock_snapshot(state).run_count == 3
+            s.cancel(move tx)?
+            assert !s.is_broken()
+
+            // 5. Broken session refuses Session.run_function with Unavailable and 0 RPCs.
+            session_mark_broken(mut s)
+            assert (try s.run_function("string::len", [.Str("a")], false)) ==
+                .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+            assert run_mock_snapshot(state).run_count == 3
+        }
+    }
+}
+
+test "Review Focus #3 Session.run_function preserves UnknownCommit write safety on drop, timeout, cancel, and unknown errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let unknown_commit = DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+
+        // Part A: Immediate server responses and drops (7 sequential connections).
+        {
+            let state = run_mock_state()
+            defer run_mock_close(move state)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { run_mock_serve_loop(listener, state, stop, 7) }
+                defer { stop.store(true, .Release); srv.join_ok() }
+
+                // 1. Confirmed PermissionDenied & Aborted keep channel healthy and report WriteState.None even for may_write: true.
+                {
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+                    state.run_mode.store(3, .SeqCst)
+                    assert (try s.run_function("fn::mutate", [], true)) ==
+                        .Err(DbError { kind: .Denied, phase: .Query, write_state: .None })
+                    assert !s.is_broken()
+                    state.run_mode.store(6, .SeqCst)
+                    assert (try s.run_function("fn::mutate", [], true)) ==
+                        .Err(DbError { kind: .Conflict, phase: .Query, write_state: .None })
+                    assert !s.is_broken()
+                }
+
+                // 2. may_write: true + TCP drop -> UnknownCommit / WriteState.Unknown + broken.
+                {
+                    state.run_mode.store(1, .SeqCst)
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+                    assert (try s.run_function("fn::mutate", [], true)) == .Err(unknown_commit)
+                    assert s.is_broken()
+                }
+
+                // 3. may_write: true + Unavailable -> UnknownCommit / WriteState.Unknown + broken.
+                {
+                    state.run_mode.store(4, .SeqCst)
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+                    assert (try s.run_function("fn::mutate", [], true)) == .Err(unknown_commit)
+                    assert s.is_broken()
+                }
+
+                // 4. may_write: true + Unknown RPC status -> UnknownCommit / WriteState.Unknown + broken.
+                {
+                    state.run_mode.store(11, .SeqCst)
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+                    assert (try s.run_function("fn::mutate", [], true)) == .Err(unknown_commit)
+                    assert s.is_broken()
+                }
+
+                // 5. may_write: false + TCP drop -> Unavailable or InvalidResponse / WriteState.None + broken (never UnknownCommit).
+                {
+                    state.run_mode.store(1, .SeqCst)
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+                    let drop_res = try s.run_function("string::len", [.Str("a")], false)
+                    assert drop_res is .Err(e) && e.phase == .Query && e.write_state == .None &&
+                        (e.kind == .Unavailable || e.kind == .InvalidResponse)
+                    assert s.is_broken()
+                }
+
+                // 6. may_write: false + Unavailable -> Unavailable / WriteState.None + broken.
+                {
+                    state.run_mode.store(4, .SeqCst)
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+                    assert (try s.run_function("string::len", [.Str("a")], false)) ==
+                        .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+                    assert s.is_broken()
+                }
+
+                // 7. may_write: false + Unknown RPC status -> Failed / WriteState.None + broken.
+                {
+                    state.run_mode.store(11, .SeqCst)
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+                    assert (try s.run_function("string::len", [.Str("a")], false)) ==
+                        .Err(DbError { kind: .Failed, phase: .Query, write_state: .None })
+                    assert s.is_broken()
+                }
+            }
+        }
+
+        // Part B: Slow server cases (isolated per-connection scopes & fresh WaitFlags).
+        // 8. may_write: true + mid-flight DeadlineExceeded -> UnknownCommit / WriteState.Unknown + broken.
+        {
+            let state = run_mock_state()
+            defer run_mock_close(move state)
+            state.run_mode.store(5, .SeqCst)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { run_mock_serve_loop(listener, state, stop, 1) }
+                defer { stop.store(true, .Release); srv.join_ok() }
+
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                assert (try s.run_function("fn::mutate", [], true, "", RequestOptions { timeout_ms: .Some(40) })) ==
+                    .Err(unknown_commit)
+                assert s.is_broken()
+            }
+        }
+
+        // 9. may_write: true + mid-flight CancelToken -> UnknownCommit / WriteState.Unknown + broken.
+        {
+            let state = run_mock_state()
+            defer run_mock_close(move state)
+            state.run_mode.store(5, .SeqCst)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { run_mock_serve_loop(listener, state, stop, 1) }
+                defer { stop.store(true, .Release); srv.join_ok() }
+
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                let src = std.tasks.CancelSource.new()
+                defer src.close()
+                let res = scope {
+                    let killer = fork {
+                        let h = src.share()
+                        defer h.close()
+                        let _ = state.entered_run_slow.wait_timeout(1_000_000_000u64)
+                        h.cancel()
+                    }
+                    let out = try s.run_function("fn::mutate", [], true, "", RequestOptions {
+                        timeout_ms: .Some(5_000),
+                        cancel: .Some(src.token()),
+                    })
+                    killer.join_ok()
+                    out
+                }
+                assert res == .Err(unknown_commit)
+                assert s.is_broken()
+            }
+        }
+
+        // 10. may_write: false + mid-flight DeadlineExceeded -> Timeout / WriteState.None and channel stays healthy.
+        {
+            let state = run_mock_state()
+            defer run_mock_close(move state)
+            state.run_mode.store(5, .SeqCst)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { run_mock_serve_loop(listener, state, stop, 1) }
+                defer { stop.store(true, .Release); srv.join_ok() }
+
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                assert (try s.run_function("string::len", [.Str("a")], false, "", RequestOptions { timeout_ms: .Some(40) })) ==
+                    .Err(DbError { kind: .Timeout, phase: .Query, write_state: .None })
+                assert !s.is_broken()
+            }
+        }
+
+        // 11. may_write: false + mid-flight CancelToken -> Cancelled / WriteState.None + broken.
+        {
+            let state = run_mock_state()
+            defer run_mock_close(move state)
+            state.run_mode.store(5, .SeqCst)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { run_mock_serve_loop(listener, state, stop, 1) }
+                defer { stop.store(true, .Release); srv.join_ok() }
+
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                let src = std.tasks.CancelSource.new()
+                defer src.close()
+                let res = scope {
+                    let killer = fork {
+                        let h = src.share()
+                        defer h.close()
+                        let _ = state.entered_run_slow.wait_timeout(1_000_000_000u64)
+                        h.cancel()
+                    }
+                    let out = try s.run_function("string::len", [.Str("a")], false, "", RequestOptions {
+                        timeout_ms: .Some(5_000),
+                        cancel: .Some(src.token()),
+                    })
+                    killer.join_ok()
+                    out
+                }
+                assert res == .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+                assert s.is_broken()
+            }
+        }
+    }
+}
+
+test "Session.run_function_typed and Session.run_schema_fn preserve Committed on post-ack decode failures and validate schema pre-dispatch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = run_mock_state()
+        defer run_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+        let decode_committed = DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed }
+        let decode_none = DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+        let build_err = DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+
+        let write_schema = FnSchema {
+            name: "record_score",
+            params: [
+                FnParam { name: "user", type_spec: .String },
+                FnParam { name: "delta", type_spec: .Int },
+            ],
+            returns: .Int,
+            may_write: true,
+        }
+        let prefixed_pure_schema = FnSchema {
+            name: "fn::pure_calc",
+            params: [FnParam { name: "x", type_spec: .Int }],
+            returns: .Int,
+            may_write: false,
+        }
+        let any_schema = FnSchema {
+            name: "echo_any",
+            params: [FnParam { name: "x", type_spec: .Any }],
+            returns: .Any,
+            may_write: false,
+        }
+
+        scope {
+            let srv = fork { run_mock_serve_loop(listener, state, stop, 3) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            {
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+
+                // 1. Happy path typed + schema calls (bare and already-prefixed fn:: names).
+                assert s.run_function_typed<i64>("fn::answer", [], false)? == 42
+                assert s.run_schema_fn<i64>(write_schema, [.Str("ada"), .Int(10)])? == 42
+                assert run_mock_snapshot(state).last_name == "fn::record_score"
+                assert run_mock_snapshot(state).last_args == [.Str("ada"), .Int(10)]
+
+                assert s.run_schema_fn<i64>(prefixed_pure_schema, [.Int(5)])? == 42
+                assert run_mock_snapshot(state).last_name == "fn::pure_calc"
+
+                // 2. Post-ack decode failures preserve WriteState.Committed when may_write == true, .None when false.
+                let bad_modes: Vec<u64> = [2, 7, 8, 9, 10]
+                for m in bad_modes {
+                    state.run_mode.store(m, .SeqCst)
+                    assert (try s.run_function_typed<i64>("fn::mutate", [], true)) == .Err(decode_committed)
+                    assert (try s.run_function_typed<i64>("fn::pure", [], false)) == .Err(decode_none)
+                    assert (try s.run_schema_fn<i64>(write_schema, [.Str("ada"), .Int(1)])) == .Err(decode_committed)
+                    assert (try s.run_schema_fn<i64>(prefixed_pure_schema, [.Int(1)])) == .Err(decode_none)
+                    assert !s.is_broken()
+                }
+                // Unsupported (mode 8) & non-finite float (mode 9) also fail closed on untyped run_function.
+                state.run_mode.store(8, .SeqCst)
+                assert (try s.run_function("fn::mutate", [], true)) == .Err(decode_committed)
+                assert (try s.run_function("fn::pure", [], false)) == .Err(decode_none)
+                state.run_mode.store(9, .SeqCst)
+                assert (try s.run_function("fn::mutate", [], true)) == .Err(decode_committed)
+                assert (try s.run_function("fn::pure", [], false)) == .Err(decode_none)
+
+                // 3. run_schema_fn pre-dispatch validation (0 RPCs sent!) on invalid name, arity, type, Unsupported/NaN.
+                state.run_mode.store(0, .SeqCst)
+                let before = run_mock_snapshot(state).run_count
+                let empty_name_schema = FnSchema { name: "", params: [] }
+                let bare_prefix_schema = FnSchema { name: "fn::", params: [] }
+                let hostile_name_schema = FnSchema { name: "bad; DROP TABLE user", params: [] }
+                assert (try s.run_schema_fn<i64>(empty_name_schema, [])) == .Err(build_err)
+                assert (try s.run_schema_fn<i64>(bare_prefix_schema, [])) == .Err(build_err)
+                assert (try s.run_schema_fn<i64>(hostile_name_schema, [])) == .Err(build_err)
+                // Wrong arity (too few / too many)
+                assert (try s.run_schema_fn<i64>(write_schema, [.Str("ada")])) == .Err(build_err)
+                assert (try s.run_schema_fn<i64>(write_schema, [.Str("ada"), .Int(1), .Int(2)])) == .Err(build_err)
+                // Wrong TypeSpec arg
+                assert (try s.run_schema_fn<i64>(write_schema, [.Int(123), .Int(1)])) == .Err(build_err)
+                assert (try s.run_schema_fn<i64>(write_schema, [.Str("ada"), .Str("not-int")])) == .Err(build_err)
+                // Unsupported & non-finite float refused even for .Any parameter
+                let nan = 0.0 / 0.0
+                assert (try s.run_schema_fn<Value>(any_schema, [.Unsupported { kind_tag: "x" }])) == .Err(build_err)
+                assert (try s.run_schema_fn<Value>(any_schema, [.Float(nan)])) == .Err(build_err)
+                assert run_mock_snapshot(state).run_count == before
+                assert !s.is_broken()
+            }
+
+            // 4. run_schema_fn transport drop honors schema.may_write (true -> UnknownCommit, false -> Unavailable).
+            {
+                state.run_mode.store(4, .SeqCst)
+                let s_w = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s_w)
+                assert (try s_w.run_schema_fn<i64>(write_schema, [.Str("ada"), .Int(1)])) ==
+                    .Err(DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown })
+                assert s_w.is_broken()
+            }
+            {
+                state.run_mode.store(4, .SeqCst)
+                let s_r = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s_r)
+                assert (try s_r.run_schema_fn<i64>(prefixed_pure_schema, [.Int(1)])) ==
+                    .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+                assert s_r.is_broken()
+            }
+        }
+    }
+}
+
+test "Session.run_function enforces may_write floor for http::* calls even when caller passes may_write: false" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = run_mock_state()
+        defer run_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+        let unknown_commit = DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+        let decode_committed = DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed }
+        let decode_none = DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+
+        scope {
+            let srv = fork { run_mock_serve_loop(listener, state, stop, 5) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            // 1. Post-ack decode failures on http::* with may_write: false MUST preserve WriteState.Committed,
+            //    while pure fn::* and built-ins with may_write: false stay WriteState.None.
+            {
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+
+                state.run_mode.store(10, .SeqCst)
+                assert (try s.run_function_typed<i64>("http::post", [.Str("http://127.0.0.1:1/probe")], false)) ==
+                    .Err(decode_committed)
+                assert (try s.run_function_typed<i64>("HTTP::GET", [.Str("http://127.0.0.1:1/probe")], false)) ==
+                    .Err(decode_committed)
+                assert (try s.run_function_typed<i64>(" Http::Delete", [.Str("http://127.0.0.1:1/probe")], false)) ==
+                    .Err(decode_committed)
+                assert (try s.run_function_typed<i64>("fn::pure_calc", [.Int(1)], false)) == .Err(decode_none)
+                assert (try s.run_function_typed<i64>("string::len", [.Str("ok")], false)) == .Err(decode_none)
+
+                state.run_mode.store(8, .SeqCst)
+                assert (try s.run_function("http::post", [.Str("http://127.0.0.1:1/probe")], false)) ==
+                    .Err(decode_committed)
+                assert (try s.run_function("HTTP::GET", [.Str("http://127.0.0.1:1/probe")], false)) ==
+                    .Err(decode_committed)
+                assert !s.is_broken()
+            }
+
+            // 2. TCP drop on "http::post" with may_write: false -> UnknownCommit (WriteState.Unknown) + broken.
+            {
+                state.run_mode.store(1, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                assert (try s.run_function("http::post", [.Str("http://127.0.0.1:1/probe")], false)) ==
+                    .Err(unknown_commit)
+                assert s.is_broken()
+            }
+
+            // 3. Unavailable on "HTTP::GET" with may_write: false -> UnknownCommit (WriteState.Unknown) + broken.
+            {
+                state.run_mode.store(4, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                assert (try s.run_function("HTTP::GET", [.Str("http://127.0.0.1:1/probe")], false)) ==
+                    .Err(unknown_commit)
+                assert s.is_broken()
+            }
+
+            // 4. QueryExecutor.LiveSession routes "http::post" / "HTTP::GET" with may_write: false through the same floor.
+            {
+                state.run_mode.store(10, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                let live = LiveSessionHandle.new(move s)
+                defer LiveSessionHandle.close(move live)
+                provide { QueryExecutor.LiveSession(live.handle()) } {
+                    assert (try exec_run_function_typed<i64>("http::post", [.Str("http://127.0.0.1:1/probe")], false)) ==
+                        .Err(decode_committed)
+                    assert (try exec_run_function_typed<i64>("HTTP::GET", [.Str("http://127.0.0.1:1/probe")], false)) ==
+                        .Err(decode_committed)
+                    assert (try exec_run_function_typed<i64>("fn::pure_calc", [.Int(1)], false)) ==
+                        .Err(decode_none)
+
+                    state.run_mode.store(4, .SeqCst)
+                    assert (try exec_run_function("HTTP::GET", [.Str("http://127.0.0.1:1/probe")], false)) ==
+                        .Err(unknown_commit)
+                }
+            }
+
+            // 5. Pure fn::* with may_write: false still returns Unavailable (WriteState.None), unaffected by http:: floor.
+            {
+                state.run_mode.store(4, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                assert (try s.run_function("fn::pure_read", [], false)) ==
+                    .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+                assert s.is_broken()
+            }
+        }
+    }
+}
+
+test "session_query_stream fails closed with InvalidResponse at Phase.Decode on unexpected ArrowBatch frames" {
+    // 1. Direct assemble_query_report fail-closed matrix for ArrowBatch frames.
+    let arrow_frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = [
+        proto_begin(1),
+        surrealdb.protocol.rpc.v1.QueryResponse {
+            frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+                query_index: 0,
+                batch_index: 0,
+                kind: .Single,
+                payload: .Some(.Arrow(surrealdb.protocol.rpc.v1.ArrowBatch { payload: [1, 2, 3] })),
+            })),
+        },
+        proto_end(1),
+    ]
+    assert (try assemble_query_report(arrow_frames, false, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(arrow_frames, true, false, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Unknown },
+        quarantine: true,
+    })
+    assert (try assemble_query_report(arrow_frames, true, true, .None)) == .Err(StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Decode, write_state: .InOpenTransaction },
+        quarantine: true,
+    })
+
+    // 2. End-to-end loopback mock gRPC Query stream returning ArrowBatch fails closed & quarantines session.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = run_mock_state()
+        defer run_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { run_mock_serve_loop(listener, state, stop, 4) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            // Read-only query with Single ArrowBatch -> InvalidResponse / Phase.Decode / WriteState.None + broken.
+            {
+                state.query_mode.store(1, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                assert (try s.execute(Statement { sql: "SELECT 1;", writes: false })) ==
+                    .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+                assert s.is_broken()
+            }
+
+            // Read-only query with Batched ArrowBatch -> InvalidResponse / Phase.Decode / WriteState.None + broken.
+            {
+                state.query_mode.store(2, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                assert (try s.execute(Statement { sql: "SELECT 1;", writes: false })) ==
+                    .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+                assert s.is_broken()
+            }
+
+            // Non-tx writing query with ArrowBatch -> InvalidResponse / Phase.Decode / WriteState.Unknown + broken.
+            {
+                state.query_mode.store(1, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                assert (try s.execute(Statement { sql: "CREATE t:1;", writes: true })) ==
+                    .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Unknown })
+                assert s.is_broken()
+            }
+
+            // In-tx writing query with ArrowBatch -> InvalidResponse / Phase.Decode / WriteState.InOpenTransaction + broken.
+            {
+                state.query_mode.store(1, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                let tx = s.begin()?
+                let res = try s.tx_execute(tx, Statement { sql: "CREATE t:1;", writes: true })
+                assert res == .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .InOpenTransaction })
+                assert s.is_broken()
+                let _ = try s.cancel(move tx)
+            }
         }
     }
 }

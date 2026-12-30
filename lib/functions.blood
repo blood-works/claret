@@ -1,0 +1,2176 @@
+namespace claret
+
+/// Marker trait for Blood numeric types accepted by SurrealQL `math::*` and `vector::*` builders.
+pub trait Numeric {}
+
+impl Numeric for i8 {}
+impl Numeric for i16 {}
+impl Numeric for i32 {}
+impl Numeric for i64 {}
+impl Numeric for u8 {}
+impl Numeric for u16 {}
+impl Numeric for u32 {}
+impl Numeric for u64 {}
+impl Numeric for Float16 {}
+impl Numeric for f32 {}
+impl Numeric for f64 {}
+impl Numeric for decimal.Decimal {}
+impl Numeric for BigDecimal {}
+
+// ============================================================================
+// Q32 — String (`string::*`)
+// ============================================================================
+
+pub fn fn_string_len(value: Expr<str>) -> Expr<u64> {
+    query_call("string::len", [value.erase()])
+}
+
+pub fn fn_string_lowercase(value: Expr<str>) -> Expr<str> {
+    query_call("string::lowercase", [value.erase()])
+}
+
+pub fn fn_string_uppercase(value: Expr<str>) -> Expr<str> {
+    query_call("string::uppercase", [value.erase()])
+}
+
+pub fn fn_string_capitalize(value: Expr<str>) -> Expr<str> {
+    query_call("string::capitalize", [value.erase()])
+}
+
+pub fn fn_string_trim(value: Expr<str>) -> Expr<str> {
+    query_call("string::trim", [value.erase()])
+}
+
+pub fn fn_string_concat(parts: Vec<Expression>) -> Expr<str> {
+    query_call("string::concat", parts)
+}
+
+pub fn fn_string_contains(value: Expr<str>, search: Expr<str>) -> Expr<bool> {
+    query_call("string::contains", [value.erase(), search.erase()])
+}
+
+pub fn fn_string_starts_with(value: Expr<str>, prefix: Expr<str>) -> Expr<bool> {
+    query_call("string::starts_with", [value.erase(), prefix.erase()])
+}
+
+pub fn fn_string_ends_with(value: Expr<str>, suffix: Expr<str>) -> Expr<bool> {
+    query_call("string::ends_with", [value.erase(), suffix.erase()])
+}
+
+pub fn fn_string_split(value: Expr<str>, separator: Expr<str>) -> Expr<Vec<str>> {
+    query_call("string::split", [value.erase(), separator.erase()])
+}
+
+pub fn fn_string_join(separator: Expr<str>, parts: Vec<Expression>) -> Expr<str> {
+    let args: Vec<Expression> = Vec.with_capacity(parts.len() + 1)
+    args.push(separator.erase())
+    for part in parts {
+        args.push(part.clone())
+    }
+    query_call("string::join", args)
+}
+
+pub fn fn_string_replace(value: Expr<str>, search: Expr<str>, replacement: Expr<str>) -> Expr<str> {
+    query_call("string::replace", [value.erase(), search.erase(), replacement.erase()])
+}
+
+/// SurrealDB 4.x `string::slice(value, start, end)` uses an exclusive `end` index when provided.
+pub fn fn_string_slice(value: Expr<str>, start: Expr<i64>, end: Option<Expr<i64>> = .None) -> Expr<str> {
+    if end is .Some(end_expr) {
+        query_call("string::slice", [value.erase(), start.erase(), end_expr.erase()])
+    } else {
+        query_call("string::slice", [value.erase(), start.erase()])
+    }
+}
+
+pub fn fn_string_matches(value: Expr<str>, pattern: Expr<str>) -> Expr<bool> {
+    query_call("string::matches", [value.erase(), pattern.erase()])
+}
+
+pub fn fn_string_slug(value: Expr<str>) -> Expr<str> {
+    query_call("string::slug", [value.erase()])
+}
+
+pub fn fn_string_reverse(value: Expr<str>) -> Expr<str> {
+    query_call("string::reverse", [value.erase()])
+}
+
+pub fn fn_string_repeat(value: Expr<str>, count: Expr<u64>) -> Expr<str> {
+    query_call("string::repeat", [value.erase(), count.erase()])
+}
+
+pub fn fn_string_words(value: Expr<str>) -> Expr<Vec<str>> {
+    query_call("string::words", [value.erase()])
+}
+
+pub fn fn_string_distance_levenshtein(left: Expr<str>, right: Expr<str>) -> Expr<u64> {
+    query_call("string::distance::levenshtein", [left.erase(), right.erase()])
+}
+
+pub fn fn_string_similarity_fuzzy(left: Expr<str>, right: Expr<str>) -> Expr<i64> {
+    query_call("string::similarity::fuzzy", [left.erase(), right.erase()])
+}
+
+pub fn fn_string_similarity_jaro(left: Expr<str>, right: Expr<str>) -> Expr<f64> {
+    query_call("string::similarity::jaro", [left.erase(), right.erase()])
+}
+
+pub fn fn_string_is_email(value: Expr<str>) -> Expr<bool> {
+    query_call("string::is_email", [value.erase()])
+}
+
+pub fn fn_string_is_url(value: Expr<str>) -> Expr<bool> {
+    query_call("string::is_url", [value.erase()])
+}
+
+pub fn fn_string_is_uuid(value: Expr<str>) -> Expr<bool> {
+    query_call("string::is_uuid", [value.erase()])
+}
+
+pub fn fn_string_is_alphanum(value: Expr<str>) -> Expr<bool> {
+    query_call("string::is_alphanum", [value.erase()])
+}
+
+pub fn fn_string_is_numeric(value: Expr<str>) -> Expr<bool> {
+    query_call("string::is_numeric", [value.erase()])
+}
+
+pub fn fn_string_is_alpha(value: Expr<str>) -> Expr<bool> {
+    query_call("string::is_alpha", [value.erase()])
+}
+
+pub fn fn_string_is_ascii(value: Expr<str>) -> Expr<bool> {
+    query_call("string::is_ascii", [value.erase()])
+}
+
+pub fn fn_string_is_semver(value: Expr<str>) -> Expr<bool> {
+    query_call("string::is_semver", [value.erase()])
+}
+
+// ============================================================================
+// Q33 — Array (`array::*`)
+// ============================================================================
+
+pub fn fn_array_len<T>(array: Expr<Vec<T>>) -> Expr<u64> {
+    query_call("array::len", [array.erase()])
+}
+
+pub fn fn_array_first<T>(array: Expr<Vec<T>>) -> Expr<Option<T>> {
+    query_call("array::first", [array.erase()])
+}
+
+pub fn fn_array_last<T>(array: Expr<Vec<T>>) -> Expr<Option<T>> {
+    query_call("array::last", [array.erase()])
+}
+
+pub fn fn_array_at<T>(array: Expr<Vec<T>>, index: Expr<i64>) -> Expr<Option<T>> {
+    query_call("array::at", [array.erase(), index.erase()])
+}
+
+pub fn fn_array_distinct<T>(array: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::distinct", [array.erase()])
+}
+
+pub fn fn_array_flatten<T>(array: Expr<Vec<Vec<T>>>) -> Expr<Vec<T>> {
+    query_call("array::flatten", [array.erase()])
+}
+
+pub fn fn_array_group<T>(array: Expr<Vec<Vec<T>>>) -> Expr<Vec<T>> {
+    query_call("array::group", [array.erase()])
+}
+
+pub fn fn_array_sort<T>(array: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::sort", [array.erase()])
+}
+
+pub fn fn_array_sort_asc<T>(array: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::sort::asc", [array.erase()])
+}
+
+pub fn fn_array_sort_desc<T>(array: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::sort::desc", [array.erase()])
+}
+
+pub fn fn_array_reverse<T>(array: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::reverse", [array.erase()])
+}
+
+pub fn fn_array_concat<T>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::concat", [left.erase(), right.erase()])
+}
+
+pub fn fn_array_append<T>(array: Expr<Vec<T>>, value: Expr<T>) -> Expr<Vec<T>> {
+    query_call("array::append", [array.erase(), value.erase()])
+}
+
+pub fn fn_array_prepend<T>(array: Expr<Vec<T>>, value: Expr<T>) -> Expr<Vec<T>> {
+    query_call("array::prepend", [array.erase(), value.erase()])
+}
+
+pub fn fn_array_push<T>(array: Expr<Vec<T>>, value: Expr<T>) -> Expr<Vec<T>> {
+    query_call("array::push", [array.erase(), value.erase()])
+}
+
+pub fn fn_array_pop<T>(array: Expr<Vec<T>>) -> Expr<Option<T>> {
+    query_call("array::pop", [array.erase()])
+}
+
+/// SurrealDB 4.x `array::slice(array, start, end)` uses an exclusive `end` index when provided.
+pub fn fn_array_slice<T>(array: Expr<Vec<T>>, start: Expr<i64>, end: Option<Expr<i64>> = .None) -> Expr<Vec<T>> {
+    if end is .Some(end_expr) {
+        query_call("array::slice", [array.erase(), start.erase(), end_expr.erase()])
+    } else {
+        query_call("array::slice", [array.erase(), start.erase()])
+    }
+}
+
+pub fn fn_array_clump<T>(array: Expr<Vec<T>>, size: Expr<u64>) -> Expr<Vec<Vec<T>>> {
+    query_call("array::clump", [array.erase(), size.erase()])
+}
+
+pub fn fn_array_union<T>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::union", [left.erase(), right.erase()])
+}
+
+pub fn fn_array_intersect<T>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::intersect", [left.erase(), right.erase()])
+}
+
+pub fn fn_array_complement<T>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::complement", [left.erase(), right.erase()])
+}
+
+pub fn fn_array_difference<T>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("array::difference", [left.erase(), right.erase()])
+}
+
+pub fn fn_array_is_empty<T>(array: Expr<Vec<T>>) -> Expr<bool> {
+    query_call("array::is_empty", [array.erase()])
+}
+
+pub fn fn_array_all<T>(array: Expr<Vec<T>>) -> Expr<bool> {
+    query_call("array::all", [array.erase()])
+}
+
+pub fn fn_array_any<T>(array: Expr<Vec<T>>) -> Expr<bool> {
+    query_call("array::any", [array.erase()])
+}
+
+pub fn fn_array_includes<T>(array: Expr<Vec<T>>, value: Expr<T>) -> Expr<bool> {
+    query_call("array::includes", [array.erase(), value.erase()])
+}
+
+pub fn fn_array_matches<T>(array: Expr<Vec<T>>, value: Expr<T>) -> Expr<Vec<bool>> {
+    query_call("array::matches", [array.erase(), value.erase()])
+}
+
+pub fn fn_array_join<T>(array: Expr<Vec<T>>, separator: Expr<str>) -> Expr<str> {
+    query_call("array::join", [array.erase(), separator.erase()])
+}
+
+// ============================================================================
+// Q34 — Number & Math (`math::*`)
+// ============================================================================
+
+pub fn fn_math_abs<T: Numeric>(value: Expr<T>) -> Expr<T> {
+    query_call("math::abs", [value.erase()])
+}
+
+pub fn fn_math_ceil<T: Numeric>(value: Expr<T>) -> Expr<T> {
+    query_call("math::ceil", [value.erase()])
+}
+
+pub fn fn_math_floor<T: Numeric>(value: Expr<T>) -> Expr<T> {
+    query_call("math::floor", [value.erase()])
+}
+
+pub fn fn_math_round<T: Numeric>(value: Expr<T>) -> Expr<T> {
+    query_call("math::round", [value.erase()])
+}
+
+pub fn fn_math_sqrt<T: Numeric>(value: Expr<T>) -> Expr<f64> {
+    query_call("math::sqrt", [value.erase()])
+}
+
+pub fn fn_math_pow<T: Numeric>(base: Expr<T>, exp: Expr<T>) -> Expr<T> {
+    query_call("math::pow", [base.erase(), exp.erase()])
+}
+
+pub fn fn_math_fixed<T: Numeric>(value: Expr<T>, places: Expr<u64>) -> Expr<T> {
+    query_call("math::fixed", [value.erase(), places.erase()])
+}
+
+pub fn fn_math_min<T: Numeric>(values: Expr<Vec<T>>) -> Expr<T> {
+    query_call("math::min", [values.erase()])
+}
+
+pub fn fn_math_max<T: Numeric>(values: Expr<Vec<T>>) -> Expr<T> {
+    query_call("math::max", [values.erase()])
+}
+
+pub fn fn_math_sum<T: Numeric>(values: Expr<Vec<T>>) -> Expr<T> {
+    query_call("math::sum", [values.erase()])
+}
+
+pub fn fn_math_mean<T: Numeric>(values: Expr<Vec<T>>) -> Expr<f64> {
+    query_call("math::mean", [values.erase()])
+}
+
+pub fn fn_math_median<T: Numeric>(values: Expr<Vec<T>>) -> Expr<Option<f64>> {
+    query_call("math::median", [values.erase()])
+}
+
+pub fn fn_math_product<T: Numeric>(values: Expr<Vec<T>>) -> Expr<T> {
+    query_call("math::product", [values.erase()])
+}
+
+pub fn fn_math_clamp<T: Numeric>(value: Expr<T>, low: Expr<T>, high: Expr<T>) -> Expr<T> {
+    query_call("math::clamp", [value.erase(), low.erase(), high.erase()])
+}
+
+pub fn fn_math_sign<T: Numeric>(value: Expr<T>) -> Expr<T> {
+    query_call("math::sign", [value.erase()])
+}
+
+pub fn fn_math_pi() -> Expr<f64> {
+    query_expr_new(query_expression_syntax("math::pi"))
+}
+
+pub fn fn_math_e() -> Expr<f64> {
+    query_expr_new(query_expression_syntax("math::e"))
+}
+
+pub fn fn_math_inf() -> Expr<f64> {
+    query_expr_new(query_expression_syntax("math::inf"))
+}
+
+pub fn fn_math_neg_inf() -> Expr<f64> {
+    query_expr_new(query_expression_syntax("math::neg_inf"))
+}
+
+// ============================================================================
+// Q35 — Option Predicates & Logical Not
+// ============================================================================
+
+pub fn fn_option_is_none<T>(expr: Expr<Option<T>>) -> Expr<bool> {
+    query_binary(expr.erase(), "IS", query_expression_syntax("NONE"))
+}
+
+pub fn fn_option_is_some<T>(expr: Expr<Option<T>>) -> Expr<bool> {
+    query_binary(expr.erase(), "IS NOT", query_expression_syntax("NONE"))
+}
+
+pub fn fn_option_is_null<T>(expr: Expr<T>) -> Expr<bool> {
+    query_binary(expr.erase(), "IS", query_expression_syntax("NULL"))
+}
+
+pub fn fn_option_is_not_null<T>(expr: Expr<T>) -> Expr<bool> {
+    query_binary(expr.erase(), "IS NOT", query_expression_syntax("NULL"))
+}
+
+pub fn fn_option_unwrap_or<T>(expr: Expr<Option<T>>, fallback: Expr<T>) -> Expr<T> {
+    query_binary(expr.erase(), "??", fallback.erase())
+}
+
+pub fn fn_option_unwrap<T>(expr: Expr<Option<T>>) -> Expr<T> {
+    query_expr_new(expr.erase())
+}
+
+pub fn fn_not(expr: Expr<bool>) -> Expr<bool> {
+    query_call("not", [expr.erase()])
+}
+
+pub fn fn_not_any<T>(expr: Expr<T>) -> Expr<bool> {
+    query_call("not", [expr.erase()])
+}
+
+// ============================================================================
+// Q36 — Date & Time (`time::*`)
+// ============================================================================
+
+pub fn fn_time_now() -> Expr<Datetime> {
+    query_call("time::now", [])
+}
+
+pub fn fn_time_epoch() -> Expr<Datetime> {
+    query_expr_new(query_expression_syntax("time::epoch"))
+}
+
+pub fn fn_time_year(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::year", [dt.erase()])
+}
+
+pub fn fn_time_month(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::month", [dt.erase()])
+}
+
+pub fn fn_time_day(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::day", [dt.erase()])
+}
+
+pub fn fn_time_hour(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::hour", [dt.erase()])
+}
+
+pub fn fn_time_minute(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::minute", [dt.erase()])
+}
+
+pub fn fn_time_second(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::second", [dt.erase()])
+}
+
+pub fn fn_time_wday(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::wday", [dt.erase()])
+}
+
+pub fn fn_time_week(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::week", [dt.erase()])
+}
+
+pub fn fn_time_yday(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::yday", [dt.erase()])
+}
+
+pub fn fn_time_is_leap_year(dt: Expr<Datetime>) -> Expr<bool> {
+    query_call("time::is_leap_year", [dt.erase()])
+}
+
+pub fn fn_time_unix(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::unix", [dt.erase()])
+}
+
+pub fn fn_time_millis(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::millis", [dt.erase()])
+}
+
+pub fn fn_time_micros(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::micros", [dt.erase()])
+}
+
+pub fn fn_time_nano(dt: Expr<Datetime>) -> Expr<i64> {
+    query_call("time::nano", [dt.erase()])
+}
+
+pub fn fn_time_format(dt: Expr<Datetime>, fmt: Expr<str>) -> Expr<str> {
+    query_call("time::format", [dt.erase(), fmt.erase()])
+}
+
+pub fn fn_time_floor(dt: Expr<Datetime>, step: Expr<Duration>) -> Expr<Datetime> {
+    query_call("time::floor", [dt.erase(), step.erase()])
+}
+
+pub fn fn_time_ceil(dt: Expr<Datetime>, step: Expr<Duration>) -> Expr<Datetime> {
+    query_call("time::ceil", [dt.erase(), step.erase()])
+}
+
+pub fn fn_time_round(dt: Expr<Datetime>, step: Expr<Duration>) -> Expr<Datetime> {
+    query_call("time::round", [dt.erase(), step.erase()])
+}
+
+pub fn fn_time_group(dt: Expr<Datetime>, unit: Expr<str>) -> Expr<Datetime> {
+    query_call("time::group", [dt.erase(), unit.erase()])
+}
+
+pub fn fn_time_trunc(dt: Expr<Datetime>, unit: Expr<str>) -> Expr<Datetime> {
+    query_call("time::trunc", [dt.erase(), unit.erase()])
+}
+
+pub fn fn_time_timezone() -> Expr<str> {
+    query_call("time::timezone", [])
+}
+
+pub fn fn_time_from_secs(secs: Expr<i64>) -> Expr<Datetime> {
+    query_call("time::from_secs", [secs.erase()])
+}
+
+pub fn fn_time_from_millis(millis: Expr<i64>) -> Expr<Datetime> {
+    query_call("time::from_millis", [millis.erase()])
+}
+
+pub fn fn_time_from_micros(micros: Expr<i64>) -> Expr<Datetime> {
+    query_call("time::from_micros", [micros.erase()])
+}
+
+pub fn fn_time_from_nanos(nanos: Expr<i64>) -> Expr<Datetime> {
+    query_call("time::from_nanos", [nanos.erase()])
+}
+
+pub fn fn_time_from_unix(secs: Expr<i64>) -> Expr<Datetime> {
+    query_call("time::from_unix", [secs.erase()])
+}
+
+pub fn fn_time_min(times: Expr<Vec<Datetime>>) -> Expr<Option<Datetime>> {
+    query_call("time::min", [times.erase()])
+}
+
+pub fn fn_time_max(times: Expr<Vec<Datetime>>) -> Expr<Option<Datetime>> {
+    query_call("time::max", [times.erase()])
+}
+
+// ============================================================================
+// Q37 — Duration (`duration::*`)
+// ============================================================================
+
+pub fn fn_duration_nanos(d: Expr<Duration>) -> Expr<i64> {
+    query_call("duration::nanos", [d.erase()])
+}
+
+pub fn fn_duration_micros(d: Expr<Duration>) -> Expr<i64> {
+    query_call("duration::micros", [d.erase()])
+}
+
+pub fn fn_duration_millis(d: Expr<Duration>) -> Expr<i64> {
+    query_call("duration::millis", [d.erase()])
+}
+
+pub fn fn_duration_secs(d: Expr<Duration>) -> Expr<i64> {
+    query_call("duration::secs", [d.erase()])
+}
+
+pub fn fn_duration_mins(d: Expr<Duration>) -> Expr<i64> {
+    query_call("duration::mins", [d.erase()])
+}
+
+pub fn fn_duration_hours(d: Expr<Duration>) -> Expr<i64> {
+    query_call("duration::hours", [d.erase()])
+}
+
+pub fn fn_duration_days(d: Expr<Duration>) -> Expr<i64> {
+    query_call("duration::days", [d.erase()])
+}
+
+pub fn fn_duration_weeks(d: Expr<Duration>) -> Expr<i64> {
+    query_call("duration::weeks", [d.erase()])
+}
+
+pub fn fn_duration_years(d: Expr<Duration>) -> Expr<i64> {
+    query_call("duration::years", [d.erase()])
+}
+
+pub fn fn_duration_from_nanos(n: Expr<i64>) -> Expr<Duration> {
+    query_call("duration::from_nanos", [n.erase()])
+}
+
+pub fn fn_duration_from_micros(n: Expr<i64>) -> Expr<Duration> {
+    query_call("duration::from_micros", [n.erase()])
+}
+
+pub fn fn_duration_from_millis(n: Expr<i64>) -> Expr<Duration> {
+    query_call("duration::from_millis", [n.erase()])
+}
+
+pub fn fn_duration_from_secs(n: Expr<i64>) -> Expr<Duration> {
+    query_call("duration::from_secs", [n.erase()])
+}
+
+pub fn fn_duration_from_mins(n: Expr<i64>) -> Expr<Duration> {
+    query_call("duration::from_mins", [n.erase()])
+}
+
+pub fn fn_duration_from_hours(n: Expr<i64>) -> Expr<Duration> {
+    query_call("duration::from_hours", [n.erase()])
+}
+
+pub fn fn_duration_from_days(n: Expr<i64>) -> Expr<Duration> {
+    query_call("duration::from_days", [n.erase()])
+}
+
+pub fn fn_duration_from_weeks(n: Expr<i64>) -> Expr<Duration> {
+    query_call("duration::from_weeks", [n.erase()])
+}
+
+pub fn fn_duration_max() -> Expr<Duration> {
+    query_expr_new(query_expression_syntax("duration::max"))
+}
+
+// ============================================================================
+// Q38 — Bytes (`bytes::*`)
+// ============================================================================
+
+/// Strictly requires `Expr<ByteBuf>` (plain `Expr<str>` is rejected at compile time).
+pub fn fn_bytes_len(bytes: Expr<ByteBuf>) -> Expr<u64> {
+    query_call("bytes::len", [bytes.erase()])
+}
+
+// ============================================================================
+// Q39 — Encoding (`encoding::*`)
+// ============================================================================
+
+pub fn fn_encoding_base64_encode(bytes: Expr<ByteBuf>) -> Expr<str> {
+    query_call("encoding::base64::encode", [bytes.erase()])
+}
+
+pub fn fn_encoding_base64_decode(encoded: Expr<str>) -> Expr<ByteBuf> {
+    query_call("encoding::base64::decode", [encoded.erase()])
+}
+
+pub fn fn_encoding_cbor_encode<T>(value: Expr<T>) -> Expr<ByteBuf> {
+    query_call("encoding::cbor::encode", [value.erase()])
+}
+
+pub fn fn_encoding_cbor_decode(bytes: Expr<ByteBuf>) -> Expr<Value> {
+    query_call("encoding::cbor::decode", [bytes.erase()])
+}
+
+pub fn fn_encoding_json_encode<T>(value: Expr<T>) -> Expr<str> {
+    query_call("encoding::json::encode", [value.erase()])
+}
+
+pub fn fn_encoding_json_decode(json: Expr<str>) -> Expr<Value> {
+    query_call("encoding::json::decode", [json.erase()])
+}
+
+// ============================================================================
+// Q40 — Geo (`geo::*`)
+// ============================================================================
+
+pub fn fn_geo_distance(from: Expr<Point>, to: Expr<Point>) -> Expr<f64> {
+    query_call("geo::distance", [from.erase(), to.erase()])
+}
+
+pub fn fn_geo_bearing(from: Expr<Point>, to: Expr<Point>) -> Expr<f64> {
+    query_call("geo::bearing", [from.erase(), to.erase()])
+}
+
+pub fn fn_geo_area(geometry: Expr<Geometry>) -> Expr<f64> {
+    query_call("geo::area", [geometry.erase()])
+}
+
+pub fn fn_geo_centroid(geometry: Expr<Geometry>) -> Expr<Point> {
+    query_call("geo::centroid", [geometry.erase()])
+}
+
+pub fn fn_geo_hash_encode(point: Expr<Point>, accuracy: Option<Expr<u64>> = .None) -> Expr<str> {
+    if accuracy is .Some(acc) {
+        query_call("geo::hash::encode", [point.erase(), acc.erase()])
+    } else {
+        query_call("geo::hash::encode", [point.erase()])
+    }
+}
+
+pub fn fn_geo_hash_decode(hash: Expr<str>) -> Expr<Point> {
+    query_call("geo::hash::decode", [hash.erase()])
+}
+
+pub fn fn_geo_is_valid(geometry: Expr<Geometry>) -> Expr<bool> {
+    query_call("geo::is_valid", [geometry.erase()])
+}
+
+// ============================================================================
+// Q41 — Search (`search::*`)
+// ============================================================================
+
+priv const MAX_SEARCH_MATCH_REF: u64 = 255
+
+pub fn fn_search_score(reference: u64) -> Expr<f64> fails { QueryError } {
+    if reference > MAX_SEARCH_MATCH_REF {
+        fail .InvalidClause
+    }
+    query_call("search::score", [query_expression_syntax("$reference")])
+}
+
+pub fn fn_search_offsets(reference: u64) -> Expr<ValueObject> fails { QueryError } {
+    if reference > MAX_SEARCH_MATCH_REF {
+        fail .InvalidClause
+    }
+    query_call("search::offsets", [query_expression_syntax("$reference")])
+}
+
+pub fn fn_search_highlight(prefix: str, suffix: str, reference: u64) -> Expr<str> fails { QueryError } {
+    if prefix.is_empty() || suffix.is_empty() || reference > MAX_SEARCH_MATCH_REF {
+        fail .InvalidClause
+    }
+    query_call("search::highlight", [
+        param(prefix).erase(),
+        param(suffix).erase(),
+        query_expression_syntax("$reference"),
+    ])
+}
+
+pub fn fn_search_analyze(analyzer: Expr<str>, text: Expr<str>) -> Expr<Vec<str>> {
+    query_call("search::analyze", [analyzer.erase(), text.erase()])
+}
+
+// ============================================================================
+// Q42 — Vector (`vector::*`)
+// ============================================================================
+
+pub fn fn_vector_distance_cosine<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<f64> {
+    query_call("vector::distance::cosine", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_distance_euclidean<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<f64> {
+    query_call("vector::distance::euclidean", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_distance_manhattan<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<T> {
+    query_call("vector::distance::manhattan", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_distance_minkowski<T: Numeric, P: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>, order: Expr<P>) -> Expr<f64> {
+    query_call("vector::distance::minkowski", [left.erase(), right.erase(), order.erase()])
+}
+
+pub fn fn_vector_distance_chebyshev<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<T> {
+    query_call("vector::distance::chebyshev", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_distance_hamming<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<u64> {
+    query_call("vector::distance::hamming", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_distance_knn() -> Expr<f64> {
+    query_call("vector::distance::knn", [])
+}
+
+pub fn fn_vector_similarity_cosine<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<f64> {
+    query_call("vector::similarity::cosine", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_similarity_jaccard<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<f64> {
+    query_call("vector::similarity::jaccard", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_similarity_pearson<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<f64> {
+    query_call("vector::similarity::pearson", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_similarity_spearman<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<f64> {
+    query_call("vector::similarity::spearman", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_add<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("vector::add", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_subtract<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("vector::subtract", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_multiply<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("vector::multiply", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_divide<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("vector::divide", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_dot<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<T> {
+    query_call("vector::dot", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_magnitude<T: Numeric>(v: Expr<Vec<T>>) -> Expr<f64> {
+    query_call("vector::magnitude", [v.erase()])
+}
+
+pub fn fn_vector_normalize<T: Numeric>(v: Expr<Vec<T>>) -> Expr<Vec<f64>> {
+    query_call("vector::normalize", [v.erase()])
+}
+
+pub fn fn_vector_cross<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<T>> {
+    query_call("vector::cross", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_project<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<Vec<f64>> {
+    query_call("vector::project", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_scale<T: Numeric>(v: Expr<Vec<T>>, factor: Expr<T>) -> Expr<Vec<T>> {
+    query_call("vector::scale", [v.erase(), factor.erase()])
+}
+
+pub fn fn_vector_angle<T: Numeric>(left: Expr<Vec<T>>, right: Expr<Vec<T>>) -> Expr<f64> {
+    query_call("vector::angle", [left.erase(), right.erase()])
+}
+
+pub fn fn_vector_sum<T: Numeric>(vectors: Expr<Vec<Vec<T>>>) -> Expr<Option<Vec<T>>> {
+    query_call("vector::sum", [vectors.erase()])
+}
+
+// ============================================================================
+// Q43 — Object (`object::*`)
+// ============================================================================
+
+pub fn fn_object_keys(obj: Expr<ValueObject>) -> Expr<Vec<str>> {
+    query_call("object::keys", [obj.erase()])
+}
+
+pub fn fn_object_values(obj: Expr<ValueObject>) -> Expr<Vec<Value>> {
+    query_call("object::values", [obj.erase()])
+}
+
+pub fn fn_object_entries(obj: Expr<ValueObject>) -> Expr<Vec<(str, Value)>> {
+    query_call("object::entries", [obj.erase()])
+}
+
+pub fn fn_object_from_entries(entries: Expr<Vec<(str, Value)>>) -> Expr<ValueObject> {
+    query_call("object::from_entries", [entries.erase()])
+}
+
+pub fn fn_object_len(obj: Expr<ValueObject>) -> Expr<u64> {
+    query_call("object::len", [obj.erase()])
+}
+
+pub fn fn_object_is_empty(obj: Expr<ValueObject>) -> Expr<bool> {
+    query_call("object::is_empty", [obj.erase()])
+}
+
+pub fn fn_object_extend(obj: Expr<ValueObject>, other: Expr<ValueObject>) -> Expr<ValueObject> {
+    query_call("object::extend", [obj.erase(), other.erase()])
+}
+
+pub fn fn_object_remove(obj: Expr<ValueObject>, key: Expr<str>) -> Expr<ValueObject> {
+    query_call("object::remove", [obj.erase(), key.erase()])
+}
+
+pub fn fn_object_remove_keys(obj: Expr<ValueObject>, keys: Expr<Vec<str>>) -> Expr<ValueObject> {
+    query_call("object::remove", [obj.erase(), keys.erase()])
+}
+
+// ============================================================================
+// Q44 — Set (`set::*`)
+// ============================================================================
+
+pub fn fn_set_union<T>(left: Expr<ValueSet<T>>, right: Expr<ValueSet<T>>) -> Expr<ValueSet<T>> {
+    query_call("set::union", [left.erase(), right.erase()])
+}
+
+pub fn fn_set_complement<T>(left: Expr<ValueSet<T>>, right: Expr<ValueSet<T>>) -> Expr<ValueSet<T>> {
+    query_call("set::complement", [left.erase(), right.erase()])
+}
+
+pub fn fn_set_difference<T>(left: Expr<ValueSet<T>>, right: Expr<ValueSet<T>>) -> Expr<ValueSet<T>> {
+    query_call("set::difference", [left.erase(), right.erase()])
+}
+
+pub fn fn_set_intersect<T>(left: Expr<ValueSet<T>>, right: Expr<ValueSet<T>>) -> Expr<ValueSet<T>> {
+    query_call("set::intersect", [left.erase(), right.erase()])
+}
+
+pub fn fn_set_add<T>(set: Expr<ValueSet<T>>, value: Expr<T>) -> Expr<ValueSet<T>> {
+    query_call("set::add", [set.erase(), value.erase()])
+}
+
+pub fn fn_set_remove<T>(set: Expr<ValueSet<T>>, value: Expr<T>) -> Expr<ValueSet<T>> {
+    query_call("set::remove", [set.erase(), value.erase()])
+}
+
+/// Set membership predicate rendered as SurrealQL `CONTAINS` (no `set::contains` function in SurrealDB 4).
+pub fn fn_set_contains<T>(set: Expr<ValueSet<T>>, value: Expr<T>) -> Expr<bool> {
+    query_binary(set.erase(), "CONTAINS", value.erase())
+}
+
+pub fn fn_set_len<T>(set: Expr<ValueSet<T>>) -> Expr<u64> {
+    query_call("set::len", [set.erase()])
+}
+
+pub fn fn_set_is_empty<T>(set: Expr<ValueSet<T>>) -> Expr<bool> {
+    query_call("set::is_empty", [set.erase()])
+}
+
+pub fn fn_set_flatten<T>(set: Expr<ValueSet<ValueSet<T>>>) -> Expr<ValueSet<T>> {
+    query_call("set::flatten", [set.erase()])
+}
+
+pub fn fn_set_first<T>(set: Expr<ValueSet<T>>) -> Expr<Option<T>> {
+    query_call("set::first", [set.erase()])
+}
+
+pub fn fn_set_last<T>(set: Expr<ValueSet<T>>) -> Expr<Option<T>> {
+    query_call("set::last", [set.erase()])
+}
+
+pub fn fn_set_join<T>(set: Expr<ValueSet<T>>, separator: Expr<str>) -> Expr<str> {
+    query_call("set::join", [set.erase(), separator.erase()])
+}
+
+// ============================================================================
+// Q45 — Meta (`meta::*`)
+// ============================================================================
+
+pub fn fn_meta_id(record: Expr<RecordId>) -> Expr<Value> {
+    query_call("meta::id", [record.erase()])
+}
+
+pub fn fn_meta_tb(record: Expr<RecordId>) -> Expr<str> {
+    query_call("meta::tb", [record.erase()])
+}
+
+/// Alias for `fn_meta_tb`: SurrealDB 4.1.5 exposes `meta::tb` (and `record::table`),
+/// rejecting `meta::table` with a parse error.
+pub fn fn_meta_table(record: Expr<RecordId>) -> Expr<str> {
+    query_call("meta::tb", [record.erase()])
+}
+
+// ============================================================================
+// Q46 — Parse (`parse::*`)
+// ============================================================================
+
+pub fn fn_parse_email_host(email: Expr<str>) -> Expr<Option<str>> {
+    query_call("parse::email::host", [email.erase()])
+}
+
+pub fn fn_parse_email_user(email: Expr<str>) -> Expr<Option<str>> {
+    query_call("parse::email::user", [email.erase()])
+}
+
+pub fn fn_parse_url_domain(url: Expr<str>) -> Expr<Option<str>> {
+    query_call("parse::url::domain", [url.erase()])
+}
+
+pub fn fn_parse_url_fragment(url: Expr<str>) -> Expr<Option<str>> {
+    query_call("parse::url::fragment", [url.erase()])
+}
+
+pub fn fn_parse_url_host(url: Expr<str>) -> Expr<Option<str>> {
+    query_call("parse::url::host", [url.erase()])
+}
+
+pub fn fn_parse_url_path(url: Expr<str>) -> Expr<Option<str>> {
+    query_call("parse::url::path", [url.erase()])
+}
+
+pub fn fn_parse_url_port(url: Expr<str>) -> Expr<Option<i64>> {
+    query_call("parse::url::port", [url.erase()])
+}
+
+pub fn fn_parse_url_query(url: Expr<str>) -> Expr<Option<str>> {
+    query_call("parse::url::query", [url.erase()])
+}
+
+pub fn fn_parse_url_scheme(url: Expr<str>) -> Expr<Option<str>> {
+    query_call("parse::url::scheme", [url.erase()])
+}
+
+// ============================================================================
+// Q47 — Type Conversions & Predicates (`type::*`)
+// ============================================================================
+
+pub fn fn_type_string<T>(value: Expr<T>) -> Expr<str> {
+    query_call("type::string", [value.erase()])
+}
+
+pub fn fn_type_bool<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::bool", [value.erase()])
+}
+
+pub fn fn_type_int<T>(value: Expr<T>) -> Expr<i64> {
+    query_call("type::int", [value.erase()])
+}
+
+pub fn fn_type_float<T>(value: Expr<T>) -> Expr<f64> {
+    query_call("type::float", [value.erase()])
+}
+
+pub fn fn_type_decimal<T>(value: Expr<T>) -> Expr<decimal.Decimal> {
+    query_call("type::decimal", [value.erase()])
+}
+
+pub fn fn_type_number<T>(value: Expr<T>) -> Expr<Value> {
+    query_call("type::number", [value.erase()])
+}
+
+pub fn fn_type_datetime<T>(value: Expr<T>) -> Expr<Datetime> {
+    query_call("type::datetime", [value.erase()])
+}
+
+pub fn fn_type_duration<T>(value: Expr<T>) -> Expr<Duration> {
+    query_call("type::duration", [value.erase()])
+}
+
+pub fn fn_type_bytes<T>(value: Expr<T>) -> Expr<ByteBuf> {
+    query_call("type::bytes", [value.erase()])
+}
+
+pub fn fn_type_uuid<T>(value: Expr<T>) -> Expr<Uuid> {
+    query_call("type::uuid", [value.erase()])
+}
+
+pub fn fn_type_record(value: Expr<str>) -> Expr<RecordId> {
+    query_call("type::record", [value.erase()])
+}
+
+pub fn fn_type_record_key<K>(table: Expr<str>, key: Expr<K>) -> Expr<RecordId> {
+    query_call("type::record", [table.erase(), key.erase()])
+}
+
+pub fn fn_type_point<T>(value: Expr<T>) -> Expr<Point> {
+    query_call("type::point", [value.erase()])
+}
+
+pub fn fn_type_geometry<T>(value: Expr<T>) -> Expr<Geometry> {
+    query_call("type::geometry", [value.erase()])
+}
+
+pub fn fn_type_array<T>(value: Expr<T>) -> Expr<Vec<Value>> {
+    query_call("type::array", [value.erase()])
+}
+
+pub fn fn_type_set<T>(value: Expr<T>) -> Expr<ValueSet<Value>> {
+    query_call("type::set", [value.erase()])
+}
+
+pub fn fn_type_of<T>(value: Expr<T>) -> Expr<str> {
+    query_call("type::of", [value.erase()])
+}
+
+pub fn fn_type_table(value: Expr<str>) -> Expr<TableName> {
+    query_call("type::table", [value.erase()])
+}
+
+pub fn fn_type_is_string<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_string", [value.erase()])
+}
+
+pub fn fn_type_is_int<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_int", [value.erase()])
+}
+
+pub fn fn_type_is_float<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_float", [value.erase()])
+}
+
+pub fn fn_type_is_decimal<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_decimal", [value.erase()])
+}
+
+pub fn fn_type_is_number<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_number", [value.erase()])
+}
+
+pub fn fn_type_is_bool<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_bool", [value.erase()])
+}
+
+pub fn fn_type_is_array<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_array", [value.erase()])
+}
+
+pub fn fn_type_is_set<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_set", [value.erase()])
+}
+
+pub fn fn_type_is_object<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_object", [value.erase()])
+}
+
+pub fn fn_type_is_record<T>(value: Expr<T>, table: Option<Expr<str>> = .None) -> Expr<bool> {
+    if table is .Some(tbl) {
+        query_call("type::is_record", [value.erase(), tbl.erase()])
+    } else {
+        query_call("type::is_record", [value.erase()])
+    }
+}
+
+pub fn fn_type_is_none<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_none", [value.erase()])
+}
+
+pub fn fn_type_is_null<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_null", [value.erase()])
+}
+
+pub fn fn_type_is_datetime<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_datetime", [value.erase()])
+}
+
+pub fn fn_type_is_duration<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_duration", [value.erase()])
+}
+
+pub fn fn_type_is_bytes<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_bytes", [value.erase()])
+}
+
+pub fn fn_type_is_uuid<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_uuid", [value.erase()])
+}
+
+pub fn fn_type_is_geometry<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_geometry", [value.erase()])
+}
+
+pub fn fn_type_is_point<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_point", [value.erase()])
+}
+
+pub fn fn_type_is_range<T>(value: Expr<T>) -> Expr<bool> {
+    query_call("type::is_range", [value.erase()])
+}
+
+// ============================================================================
+// Q48 — Value (`value::*`)
+// ============================================================================
+
+pub fn fn_value_diff<T, U>(from: Expr<T>, to: Expr<U>) -> Expr<Vec<ValueObject>> {
+    query_call("value::diff", [from.erase(), to.erase()])
+}
+
+pub fn fn_value_patch<T>(target: Expr<T>, patches: Expr<Vec<PatchOp>>) -> Expr<Value> {
+    query_call("value::patch", [target.erase(), patches.erase()])
+}
+
+pub fn fn_value_patch_raw<T>(target: Expr<T>, patches: Expr<Vec<ValueObject>>) -> Expr<Value> {
+    query_call("value::patch", [target.erase(), patches.erase()])
+}
+
+// ============================================================================
+// Q49 — Random (`rand::*`)
+// ============================================================================
+
+pub fn fn_rand() -> Expr<f64> {
+    query_call("rand", [])
+}
+
+pub fn fn_rand_bool() -> Expr<bool> {
+    query_call("rand::bool", [])
+}
+
+pub fn fn_rand_float() -> Expr<f64> {
+    query_call("rand::float", [])
+}
+
+pub fn fn_rand_float_between(min: f64, max: f64) -> Expr<f64> fails { QueryError } {
+    if !std.f64.is_finite(min) || !std.f64.is_finite(max) || min > max {
+        fail .InvalidClause
+    }
+    query_call("rand::float", [param(min).erase(), param(max).erase()])
+}
+
+pub fn fn_rand_int() -> Expr<i64> {
+    query_call("rand::int", [])
+}
+
+pub fn fn_rand_int_between(min: i64, max: i64) -> Expr<i64> fails { QueryError } {
+    if min > max {
+        fail .InvalidClause
+    }
+    query_call("rand::int", [param(min).erase(), param(max).erase()])
+}
+
+pub fn fn_rand_string() -> Expr<str> {
+    query_call("rand::string", [])
+}
+
+pub fn fn_rand_string_len(len: u64) -> Expr<str> {
+    query_call("rand::string", [param(len).erase()])
+}
+
+pub fn fn_rand_string_between(min: u64, max: u64) -> Expr<str> fails { QueryError } {
+    if min > max {
+        fail .InvalidClause
+    }
+    query_call("rand::string", [param(min).erase(), param(max).erase()])
+}
+
+pub fn fn_rand_uuid() -> Expr<Uuid> {
+    query_call("rand::uuid", [])
+}
+
+pub fn fn_rand_uuid_v4() -> Expr<Uuid> {
+    query_call("rand::uuid::v4", [])
+}
+
+pub fn fn_rand_uuid_v7() -> Expr<Uuid> {
+    query_call("rand::uuid::v7", [])
+}
+
+pub fn fn_rand_ulid() -> Expr<str> {
+    query_call("rand::ulid", [])
+}
+
+pub fn fn_rand_enum<T>(choices: [Expr<T>]) -> Expr<T> fails { QueryError } {
+    if choices.is_empty() {
+        fail .InvalidClause
+    }
+    let args: Vec<Expression> = Vec.with_capacity(choices.len())
+    for choice in choices {
+        args.push(choice.erase())
+    }
+    query_call("rand::enum", args)
+}
+
+pub fn fn_rand_time() -> Expr<Datetime> {
+    query_call("rand::time", [])
+}
+
+pub fn fn_rand_time_between(min: Datetime, max: Datetime) -> Expr<Datetime> fails { QueryError } {
+    if min.nanos >= 1_000_000_000 || max.nanos >= 1_000_000_000 {
+        fail .InvalidClause
+    }
+    if min.seconds > max.seconds || (min.seconds == max.seconds && min.nanos > max.nanos) {
+        fail .InvalidClause
+    }
+    query_call("rand::time", [param(min).erase(), param(max).erase()])
+}
+
+pub fn fn_rand_duration_between(min: Duration, max: Duration) -> Expr<Duration> fails { QueryError } {
+    if min.seconds < 0 || max.seconds < 0 || min.nanos >= 1_000_000_000 || max.nanos >= 1_000_000_000 {
+        fail .InvalidClause
+    }
+    if min.seconds > max.seconds || (min.seconds == max.seconds && min.nanos > max.nanos) {
+        fail .InvalidClause
+    }
+    query_call("rand::duration", [param(min).erase(), param(max).erase()])
+}
+
+// ============================================================================
+// Q50 — Session (`session::*`)
+// ============================================================================
+
+pub fn fn_session_db() -> Expr<Option<str>> {
+    query_call("session::db", [])
+}
+
+pub fn fn_session_ns() -> Expr<Option<str>> {
+    query_call("session::ns", [])
+}
+
+pub fn fn_session_id() -> Expr<Uuid> {
+    query_call("session::id", [])
+}
+
+pub fn fn_session_ip() -> Expr<Option<str>> {
+    query_call("session::ip", [])
+}
+
+pub fn fn_session_origin() -> Expr<Option<str>> {
+    query_call("session::origin", [])
+}
+
+pub fn fn_session_ac() -> Expr<Option<str>> {
+    query_call("session::ac", [])
+}
+
+pub fn fn_session_rd() -> Expr<Option<RecordId>> {
+    query_call("session::rd", [])
+}
+
+pub fn fn_session_token() -> Expr<Option<ValueObject>> {
+    query_call("session::token", [])
+}
+
+// ============================================================================
+// Q51 — Sleep (`sleep`)
+// ============================================================================
+
+/// Rejects negative durations and out-of-range nanos before dispatch.
+pub fn fn_sleep(duration: Duration) -> Expr<Option<Value>> fails { QueryError } {
+    if duration.seconds < 0 || duration.nanos >= 1_000_000_000 {
+        fail .InvalidClause
+    }
+    query_call("sleep", [param(duration).erase()])
+}
+
+pub fn fn_sleep_expr(duration: Expr<Duration>) -> Expr<Option<Value>> fails { QueryError } {
+    let erased = duration.erase()
+    if query_expr_single_binding(erased) is .Some(.Duration { seconds, nanos }) {
+        if seconds < 0 || nanos >= 1_000_000_000 {
+            fail .InvalidClause
+        }
+    }
+    query_call("sleep", [erased])
+}
+
+// ============================================================================
+// Q52 — HTTP (`http::*`, ALL `may_write = true`)
+// ============================================================================
+
+pub fn fn_http_head(url: Expr<str>, headers: Option<Expr<ValueObject>> = .None) -> Expr<Option<Value>> {
+    if headers is .Some(h) {
+        query_call_writing("http::head", [url.erase(), h.erase()])
+    } else {
+        query_call_writing("http::head", [url.erase()])
+    }
+}
+
+pub fn fn_http_get(url: Expr<str>, headers: Option<Expr<ValueObject>> = .None) -> Expr<Value> {
+    if headers is .Some(h) {
+        query_call_writing("http::get", [url.erase(), h.erase()])
+    } else {
+        query_call_writing("http::get", [url.erase()])
+    }
+}
+
+pub fn fn_http_put<B>(url: Expr<str>, body: Expr<B>, headers: Option<Expr<ValueObject>> = .None) -> Expr<Value> {
+    if headers is .Some(h) {
+        query_call_writing("http::put", [url.erase(), body.erase(), h.erase()])
+    } else {
+        query_call_writing("http::put", [url.erase(), body.erase()])
+    }
+}
+
+pub fn fn_http_post<B>(url: Expr<str>, body: Expr<B>, headers: Option<Expr<ValueObject>> = .None) -> Expr<Value> {
+    if headers is .Some(h) {
+        query_call_writing("http::post", [url.erase(), body.erase(), h.erase()])
+    } else {
+        query_call_writing("http::post", [url.erase(), body.erase()])
+    }
+}
+
+pub fn fn_http_patch<B>(url: Expr<str>, body: Expr<B>, headers: Option<Expr<ValueObject>> = .None) -> Expr<Value> {
+    if headers is .Some(h) {
+        query_call_writing("http::patch", [url.erase(), body.erase(), h.erase()])
+    } else {
+        query_call_writing("http::patch", [url.erase(), body.erase()])
+    }
+}
+
+pub fn fn_http_delete(url: Expr<str>, headers: Option<Expr<ValueObject>> = .None) -> Expr<Value> {
+    if headers is .Some(h) {
+        query_call_writing("http::delete", [url.erase(), h.erase()])
+    } else {
+        query_call_writing("http::delete", [url.erase()])
+    }
+}
+
+// ============================================================================
+// Q53 — Crypto (`crypto::*`)
+// ============================================================================
+
+pub fn fn_crypto_md5(value: Expr<str>) -> Expr<str> {
+    query_call("crypto::md5", [value.erase()])
+}
+
+pub fn fn_crypto_sha1(value: Expr<str>) -> Expr<str> {
+    query_call("crypto::sha1", [value.erase()])
+}
+
+pub fn fn_crypto_sha256(value: Expr<str>) -> Expr<str> {
+    query_call("crypto::sha256", [value.erase()])
+}
+
+pub fn fn_crypto_sha512(value: Expr<str>) -> Expr<str> {
+    query_call("crypto::sha512", [value.erase()])
+}
+
+pub fn fn_crypto_blake3(value: Expr<str>) -> Expr<str> {
+    query_call("crypto::blake3", [value.erase()])
+}
+
+pub fn fn_crypto_joaat(value: Expr<str>) -> Expr<i64> {
+    query_call("crypto::joaat", [value.erase()])
+}
+
+pub fn fn_crypto_argon2_generate(password: Expr<str>) -> Expr<str> {
+    query_call("crypto::argon2::generate", [password.erase()])
+}
+
+pub fn fn_crypto_argon2_compare(hash: Expr<str>, password: Expr<str>) -> Expr<bool> {
+    query_call("crypto::argon2::compare", [hash.erase(), password.erase()])
+}
+
+pub fn fn_crypto_bcrypt_generate(password: Expr<str>) -> Expr<str> {
+    query_call("crypto::bcrypt::generate", [password.erase()])
+}
+
+pub fn fn_crypto_bcrypt_compare(hash: Expr<str>, password: Expr<str>) -> Expr<bool> {
+    query_call("crypto::bcrypt::compare", [hash.erase(), password.erase()])
+}
+
+pub fn fn_crypto_pbkdf2_generate(password: Expr<str>) -> Expr<str> {
+    query_call("crypto::pbkdf2::generate", [password.erase()])
+}
+
+pub fn fn_crypto_pbkdf2_compare(hash: Expr<str>, password: Expr<str>) -> Expr<bool> {
+    query_call("crypto::pbkdf2::compare", [hash.erase(), password.erase()])
+}
+
+pub fn fn_crypto_scrypt_generate(password: Expr<str>) -> Expr<str> {
+    query_call("crypto::scrypt::generate", [password.erase()])
+}
+
+pub fn fn_crypto_scrypt_compare(hash: Expr<str>, password: Expr<str>) -> Expr<bool> {
+    query_call("crypto::scrypt::compare", [hash.erase(), password.erase()])
+}
+
+// ============================================================================
+// Q54 — Record (`record::*`, strictly requiring `Expr<RecordId>`)
+// ============================================================================
+
+/// Strictly requires `Expr<RecordId>` (plain `Expr<str>` is rejected at compile time).
+pub fn fn_record_exists(record: Expr<RecordId>) -> Expr<bool> {
+    query_call("record::exists", [record.erase()])
+}
+
+pub fn fn_record_id(record: Expr<RecordId>) -> Expr<Value> {
+    query_call("record::id", [record.erase()])
+}
+
+pub fn fn_record_is_edge(record: Expr<RecordId>) -> Expr<bool> {
+    query_call("record::is_edge", [record.erase()])
+}
+
+pub fn fn_record_table(record: Expr<RecordId>) -> Expr<str> {
+    query_call("record::table", [record.erase()])
+}
+
+pub fn fn_record_tb(record: Expr<RecordId>) -> Expr<str> {
+    query_call("record::tb", [record.erase()])
+}
+
+// ============================================================================
+// K43 — Built-In SurrealQL Function Signature Registry & Pre-Dispatch Validator
+// ============================================================================
+
+@derive(Eq)
+pub struct FunctionSignature {
+    name: str,
+    min_args: u64,
+    max_args: Option<u64>,
+    arg_types: Vec<TypeSpec>,
+    variadic_type: Option<TypeSpec> = .None,
+    return_type: TypeSpec,
+    may_write: bool = false,
+}
+
+priv fn fn_ts_array(move item: TypeSpec) -> TypeSpec {
+    .Array { item: Box.new(move item), max: .None }
+}
+
+priv fn fn_ts_set(move item: TypeSpec) -> TypeSpec {
+    .Set { item: Box.new(move item), max: .None }
+}
+
+priv fn fn_ts_opt(move item: TypeSpec) -> TypeSpec {
+    .Option(Box.new(move item))
+}
+
+priv fn fn_ts_obj() -> TypeSpec {
+    .Object { fields: [], flexible: true }
+}
+
+priv fn fn_ts_rec() -> TypeSpec {
+    .Record([])
+}
+
+priv fn fn_ts_point() -> TypeSpec {
+    .Geometry(.Some(.Point))
+}
+
+priv fn fn_ts_geo() -> TypeSpec {
+    .Geometry(.None)
+}
+
+priv fn fn_ts_vec_num() -> TypeSpec {
+    fn_ts_array(.Number)
+}
+
+priv fn fn_ts_float_or_decimal() -> TypeSpec {
+    .Union([.Float, .Decimal])
+}
+
+priv fn fn_sig_fixed(name: str, move arg_types: Vec<TypeSpec>, move return_type: TypeSpec) -> FunctionSignature {
+    let n = arg_types.len()
+    FunctionSignature {
+        name: name.clone(),
+        min_args: n,
+        max_args: .Some(n),
+        arg_types: move arg_types,
+        variadic_type: .None,
+        return_type: move return_type,
+        may_write: false,
+    }
+}
+
+priv fn fn_sig_opt(name: str, min_args: u64, move arg_types: Vec<TypeSpec>, move return_type: TypeSpec) -> FunctionSignature {
+    let mx = arg_types.len()
+    FunctionSignature {
+        name: name.clone(),
+        min_args,
+        max_args: .Some(mx),
+        arg_types: move arg_types,
+        variadic_type: .None,
+        return_type: move return_type,
+        may_write: false,
+    }
+}
+
+priv fn fn_sig_var(
+    name: str,
+    min_args: u64,
+    move arg_types: Vec<TypeSpec>,
+    move variadic_type: TypeSpec,
+    move return_type: TypeSpec,
+) -> FunctionSignature {
+    FunctionSignature {
+        name: name.clone(),
+        min_args,
+        max_args: .None,
+        arg_types: move arg_types,
+        variadic_type: .Some(move variadic_type),
+        return_type: move return_type,
+        may_write: false,
+    }
+}
+
+priv fn fn_sig_http(name: str, min_args: u64, move arg_types: Vec<TypeSpec>, move return_type: TypeSpec) -> FunctionSignature {
+    let mx = arg_types.len()
+    FunctionSignature {
+        name: name.clone(),
+        min_args,
+        max_args: .Some(mx),
+        arg_types: move arg_types,
+        variadic_type: .None,
+        return_type: move return_type,
+        may_write: true,
+    }
+}
+
+pub fn builtin_function_signatures() -> Vec<FunctionSignature> {
+    let out: Vec<FunctionSignature> = []
+
+    // Q32 string::*
+    out.push(fn_sig_fixed("string::len", [.String], .Int))
+    out.push(fn_sig_fixed("string::lowercase", [.String], .String))
+    out.push(fn_sig_fixed("string::uppercase", [.String], .String))
+    out.push(fn_sig_fixed("string::capitalize", [.String], .String))
+    out.push(fn_sig_fixed("string::trim", [.String], .String))
+    out.push(fn_sig_var("string::concat", 0, [], .Any, .String))
+    out.push(fn_sig_fixed("string::contains", [.String, .String], .Bool))
+    out.push(fn_sig_fixed("string::starts_with", [.String, .String], .Bool))
+    out.push(fn_sig_fixed("string::ends_with", [.String, .String], .Bool))
+    out.push(fn_sig_fixed("string::split", [.String, .String], fn_ts_array(.String)))
+    out.push(fn_sig_var("string::join", 1, [.String], .Any, .String))
+    out.push(fn_sig_fixed("string::replace", [.String, .Any, .String], .String))
+    out.push(fn_sig_opt("string::slice", 1, [.String, .Int, .Int], .String))
+    out.push(fn_sig_fixed("string::matches", [.String, .Any], .Bool))
+    out.push(fn_sig_fixed("string::slug", [.String], .String))
+    out.push(fn_sig_fixed("string::reverse", [.String], .String))
+    out.push(fn_sig_fixed("string::repeat", [.String, .U64], .String))
+    out.push(fn_sig_fixed("string::words", [.String], fn_ts_array(.String)))
+    out.push(fn_sig_fixed("string::distance::levenshtein", [.String, .String], .Int))
+    out.push(fn_sig_fixed("string::similarity::fuzzy", [.String, .String], .Int))
+    out.push(fn_sig_fixed("string::similarity::jaro", [.String, .String], .Float))
+    out.push(fn_sig_fixed("string::is_email", [.String], .Bool))
+    out.push(fn_sig_fixed("string::is_url", [.String], .Bool))
+    out.push(fn_sig_fixed("string::is_uuid", [.String], .Bool))
+    out.push(fn_sig_fixed("string::is_alphanum", [.String], .Bool))
+    out.push(fn_sig_fixed("string::is_numeric", [.String], .Bool))
+    out.push(fn_sig_fixed("string::is_alpha", [.String], .Bool))
+    out.push(fn_sig_fixed("string::is_ascii", [.String], .Bool))
+    out.push(fn_sig_fixed("string::is_semver", [.String], .Bool))
+
+    // Q33 array::*
+    out.push(fn_sig_fixed("array::len", [fn_ts_array(.Any)], .Int))
+    out.push(fn_sig_fixed("array::first", [fn_ts_array(.Any)], fn_ts_opt(.Any)))
+    out.push(fn_sig_fixed("array::last", [fn_ts_array(.Any)], fn_ts_opt(.Any)))
+    out.push(fn_sig_fixed("array::at", [fn_ts_array(.Any), .Int], fn_ts_opt(.Any)))
+    out.push(fn_sig_fixed("array::distinct", [fn_ts_array(.Any)], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::flatten", [fn_ts_array(.Any)], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::group", [fn_ts_array(.Any)], fn_ts_array(.Any)))
+    out.push(fn_sig_opt("array::sort", 1, [fn_ts_array(.Any), .Any], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::sort::asc", [fn_ts_array(.Any)], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::sort::desc", [fn_ts_array(.Any)], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::reverse", [fn_ts_array(.Any)], fn_ts_array(.Any)))
+    out.push(fn_sig_var("array::concat", 0, [], fn_ts_array(.Any), fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::append", [fn_ts_array(.Any), .Any], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::prepend", [fn_ts_array(.Any), .Any], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::push", [fn_ts_array(.Any), .Any], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::pop", [fn_ts_array(.Any)], fn_ts_opt(.Any)))
+    out.push(fn_sig_opt("array::slice", 1, [fn_ts_array(.Any), .Int, .Int], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::clump", [fn_ts_array(.Any), .U64], fn_ts_array(fn_ts_array(.Any))))
+    out.push(fn_sig_fixed("array::union", [fn_ts_array(.Any), fn_ts_array(.Any)], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::intersect", [fn_ts_array(.Any), fn_ts_array(.Any)], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::complement", [fn_ts_array(.Any), fn_ts_array(.Any)], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::difference", [fn_ts_array(.Any), fn_ts_array(.Any)], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("array::is_empty", [fn_ts_array(.Any)], .Bool))
+    out.push(fn_sig_opt("array::all", 1, [fn_ts_array(.Any), .Any], .Bool))
+    out.push(fn_sig_opt("array::any", 1, [fn_ts_array(.Any), .Any], .Bool))
+    out.push(fn_sig_opt("array::includes", 1, [fn_ts_array(.Any), .Any], .Bool))
+    out.push(fn_sig_fixed("array::matches", [fn_ts_array(.Any), .Any], fn_ts_array(.Bool)))
+    out.push(fn_sig_fixed("array::join", [fn_ts_array(.Any), .String], .String))
+
+    // Q34 math::*
+    out.push(fn_sig_fixed("math::abs", [.Number], .Number))
+    out.push(fn_sig_fixed("math::ceil", [.Number], .Number))
+    out.push(fn_sig_fixed("math::floor", [.Number], .Number))
+    out.push(fn_sig_fixed("math::round", [.Number], .Number))
+    out.push(fn_sig_fixed("math::sqrt", [.Number], fn_ts_float_or_decimal()))
+    out.push(fn_sig_fixed("math::pow", [.Number, .Number], .Number))
+    out.push(fn_sig_fixed("math::fixed", [.Number, .U64], .Number))
+    out.push(fn_sig_fixed("math::min", [fn_ts_vec_num()], .Number))
+    out.push(fn_sig_fixed("math::max", [fn_ts_vec_num()], .Number))
+    out.push(fn_sig_fixed("math::sum", [fn_ts_vec_num()], .Number))
+    out.push(fn_sig_fixed("math::mean", [fn_ts_vec_num()], fn_ts_float_or_decimal()))
+    out.push(fn_sig_fixed("math::median", [fn_ts_vec_num()], fn_ts_opt(.Number)))
+    out.push(fn_sig_fixed("math::product", [fn_ts_vec_num()], .Number))
+    out.push(fn_sig_fixed("math::clamp", [.Number, .Number, .Number], .Number))
+    out.push(fn_sig_fixed("math::sign", [.Number], .Number))
+
+    // Q35 not + count
+    out.push(fn_sig_fixed("not", [.Any], .Bool))
+    out.push(fn_sig_opt("count", 0, [.Any], .Int))
+
+    // Q36 time::*
+    out.push(fn_sig_fixed("time::now", [], .Datetime))
+    out.push(fn_sig_opt("time::year", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::month", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::day", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::hour", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::minute", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::second", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::wday", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::week", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::yday", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::is_leap_year", 0, [.Datetime], .Bool))
+    out.push(fn_sig_opt("time::unix", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::millis", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::micros", 0, [.Datetime], .Int))
+    out.push(fn_sig_opt("time::nano", 0, [.Datetime], .Int))
+    out.push(fn_sig_fixed("time::format", [.Datetime, .String], .String))
+    out.push(fn_sig_fixed("time::floor", [.Datetime, .Duration], .Datetime))
+    out.push(fn_sig_fixed("time::ceil", [.Datetime, .Duration], .Datetime))
+    out.push(fn_sig_fixed("time::round", [.Datetime, .Duration], .Datetime))
+    out.push(fn_sig_fixed("time::group", [.Datetime, .String], .Datetime))
+    out.push(fn_sig_fixed("time::trunc", [.Datetime, .String], .Datetime))
+    out.push(fn_sig_fixed("time::timezone", [], .String))
+    out.push(fn_sig_fixed("time::from_secs", [.Int], .Datetime))
+    out.push(fn_sig_fixed("time::from_millis", [.Int], .Datetime))
+    out.push(fn_sig_fixed("time::from_micros", [.Int], .Datetime))
+    out.push(fn_sig_fixed("time::from_nanos", [.Int], .Datetime))
+    out.push(fn_sig_fixed("time::from_unix", [.Int], .Datetime))
+    out.push(fn_sig_fixed("time::min", [fn_ts_array(.Datetime)], fn_ts_opt(.Datetime)))
+    out.push(fn_sig_fixed("time::max", [fn_ts_array(.Datetime)], fn_ts_opt(.Datetime)))
+
+    // Q37 duration::*
+    out.push(fn_sig_fixed("duration::nanos", [.Duration], .Int))
+    out.push(fn_sig_fixed("duration::micros", [.Duration], .Int))
+    out.push(fn_sig_fixed("duration::millis", [.Duration], .Int))
+    out.push(fn_sig_fixed("duration::secs", [.Duration], .Int))
+    out.push(fn_sig_fixed("duration::mins", [.Duration], .Int))
+    out.push(fn_sig_fixed("duration::hours", [.Duration], .Int))
+    out.push(fn_sig_fixed("duration::days", [.Duration], .Int))
+    out.push(fn_sig_fixed("duration::weeks", [.Duration], .Int))
+    out.push(fn_sig_fixed("duration::years", [.Duration], .Int))
+    out.push(fn_sig_fixed("duration::from_nanos", [.Int], .Duration))
+    out.push(fn_sig_fixed("duration::from_micros", [.Int], .Duration))
+    out.push(fn_sig_fixed("duration::from_millis", [.Int], .Duration))
+    out.push(fn_sig_fixed("duration::from_secs", [.Int], .Duration))
+    out.push(fn_sig_fixed("duration::from_mins", [.Int], .Duration))
+    out.push(fn_sig_fixed("duration::from_hours", [.Int], .Duration))
+    out.push(fn_sig_fixed("duration::from_days", [.Int], .Duration))
+    out.push(fn_sig_fixed("duration::from_weeks", [.Int], .Duration))
+
+    // Q38 bytes::*
+    out.push(fn_sig_fixed("bytes::len", [.Bytes], .Int))
+
+    // Q39 encoding::*
+    out.push(fn_sig_opt("encoding::base64::encode", 1, [.Bytes, .Bool], .String))
+    out.push(fn_sig_fixed("encoding::base64::decode", [.String], .Bytes))
+    out.push(fn_sig_fixed("encoding::cbor::encode", [.Any], .Bytes))
+    out.push(fn_sig_fixed("encoding::cbor::decode", [.Bytes], .Any))
+    out.push(fn_sig_fixed("encoding::json::encode", [.Any], .String))
+    out.push(fn_sig_fixed("encoding::json::decode", [.String], .Any))
+
+    // Q40 geo::*
+    out.push(fn_sig_fixed("geo::distance", [fn_ts_point(), fn_ts_point()], .Float))
+    out.push(fn_sig_fixed("geo::bearing", [fn_ts_point(), fn_ts_point()], .Float))
+    out.push(fn_sig_fixed("geo::area", [fn_ts_geo()], .Float))
+    out.push(fn_sig_fixed("geo::centroid", [fn_ts_geo()], fn_ts_point()))
+    out.push(fn_sig_opt("geo::hash::encode", 1, [fn_ts_point(), .U64], .String))
+    out.push(fn_sig_fixed("geo::hash::decode", [.String], fn_ts_point()))
+    out.push(fn_sig_fixed("geo::is_valid", [fn_ts_geo()], .Bool))
+
+    // Q41 search::*
+    out.push(fn_sig_fixed("search::score", [.U8], .Float))
+    out.push(fn_sig_fixed("search::offsets", [.U8], fn_ts_obj()))
+    out.push(fn_sig_fixed("search::highlight", [.String, .String, .U8], .String))
+    out.push(fn_sig_fixed("search::analyze", [.String, .String], fn_ts_array(.String)))
+
+    // Q42 vector::*
+    out.push(fn_sig_fixed("vector::distance::cosine", [fn_ts_vec_num(), fn_ts_vec_num()], fn_ts_float_or_decimal()))
+    out.push(fn_sig_fixed("vector::distance::euclidean", [fn_ts_vec_num(), fn_ts_vec_num()], .Float))
+    out.push(fn_sig_fixed("vector::distance::manhattan", [fn_ts_vec_num(), fn_ts_vec_num()], .Number))
+    out.push(fn_sig_fixed("vector::distance::minkowski", [fn_ts_vec_num(), fn_ts_vec_num(), .Number], .Float))
+    out.push(fn_sig_fixed("vector::distance::chebyshev", [fn_ts_vec_num(), fn_ts_vec_num()], .Number))
+    out.push(fn_sig_fixed("vector::distance::hamming", [fn_ts_vec_num(), fn_ts_vec_num()], .Int))
+    out.push(fn_sig_fixed("vector::distance::knn", [], .Float))
+    out.push(fn_sig_fixed("vector::similarity::cosine", [fn_ts_vec_num(), fn_ts_vec_num()], fn_ts_float_or_decimal()))
+    out.push(fn_sig_fixed("vector::similarity::jaccard", [fn_ts_vec_num(), fn_ts_vec_num()], .Float))
+    out.push(fn_sig_fixed("vector::similarity::pearson", [fn_ts_vec_num(), fn_ts_vec_num()], .Float))
+    out.push(fn_sig_fixed("vector::similarity::spearman", [fn_ts_vec_num(), fn_ts_vec_num()], .Float))
+    out.push(fn_sig_fixed("vector::add", [fn_ts_vec_num(), fn_ts_vec_num()], fn_ts_vec_num()))
+    out.push(fn_sig_fixed("vector::subtract", [fn_ts_vec_num(), fn_ts_vec_num()], fn_ts_vec_num()))
+    out.push(fn_sig_fixed("vector::multiply", [fn_ts_vec_num(), fn_ts_vec_num()], fn_ts_vec_num()))
+    out.push(fn_sig_fixed("vector::divide", [fn_ts_vec_num(), fn_ts_vec_num()], fn_ts_vec_num()))
+    out.push(fn_sig_fixed("vector::dot", [fn_ts_vec_num(), fn_ts_vec_num()], .Number))
+    out.push(fn_sig_fixed("vector::magnitude", [fn_ts_vec_num()], .Float))
+    out.push(fn_sig_fixed("vector::normalize", [fn_ts_vec_num()], fn_ts_vec_num()))
+    out.push(fn_sig_fixed("vector::cross", [fn_ts_vec_num(), fn_ts_vec_num()], fn_ts_vec_num()))
+    out.push(fn_sig_fixed("vector::project", [fn_ts_vec_num(), fn_ts_vec_num()], fn_ts_vec_num()))
+    out.push(fn_sig_fixed("vector::scale", [fn_ts_vec_num(), .Number], fn_ts_vec_num()))
+    out.push(fn_sig_fixed("vector::angle", [fn_ts_vec_num(), fn_ts_vec_num()], .Float))
+    out.push(fn_sig_fixed("vector::sum", [fn_ts_array(fn_ts_vec_num())], fn_ts_opt(fn_ts_vec_num())))
+
+    // Q43 object::*
+    out.push(fn_sig_fixed("object::keys", [fn_ts_obj()], fn_ts_array(.String)))
+    out.push(fn_sig_fixed("object::values", [fn_ts_obj()], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("object::entries", [fn_ts_obj()], fn_ts_array(fn_ts_array(.Any))))
+    out.push(fn_sig_fixed("object::from_entries", [fn_ts_array(.Any)], fn_ts_obj()))
+    out.push(fn_sig_fixed("object::len", [fn_ts_obj()], .Int))
+    out.push(fn_sig_fixed("object::is_empty", [fn_ts_obj()], .Bool))
+    out.push(fn_sig_fixed("object::extend", [fn_ts_obj(), fn_ts_obj()], fn_ts_obj()))
+    out.push(fn_sig_fixed("object::remove", [fn_ts_obj(), .Union([.String, fn_ts_array(.String)])], fn_ts_obj()))
+
+    // Q44 set::*
+    out.push(fn_sig_fixed("set::union", [fn_ts_set(.Any), fn_ts_set(.Any)], fn_ts_set(.Any)))
+    out.push(fn_sig_fixed("set::complement", [fn_ts_set(.Any), fn_ts_set(.Any)], fn_ts_set(.Any)))
+    out.push(fn_sig_fixed("set::difference", [fn_ts_set(.Any), fn_ts_set(.Any)], fn_ts_set(.Any)))
+    out.push(fn_sig_fixed("set::intersect", [fn_ts_set(.Any), fn_ts_set(.Any)], fn_ts_set(.Any)))
+    out.push(fn_sig_fixed("set::add", [fn_ts_set(.Any), .Any], fn_ts_set(.Any)))
+    out.push(fn_sig_fixed("set::remove", [fn_ts_set(.Any), .Any], fn_ts_set(.Any)))
+    out.push(fn_sig_fixed("set::len", [fn_ts_set(.Any)], .Int))
+    out.push(fn_sig_fixed("set::is_empty", [fn_ts_set(.Any)], .Bool))
+    out.push(fn_sig_fixed("set::flatten", [fn_ts_set(.Any)], fn_ts_set(.Any)))
+    out.push(fn_sig_fixed("set::first", [fn_ts_set(.Any)], fn_ts_opt(.Any)))
+    out.push(fn_sig_fixed("set::last", [fn_ts_set(.Any)], fn_ts_opt(.Any)))
+    out.push(fn_sig_fixed("set::join", [fn_ts_set(.Any), .String], .String))
+
+    // Q45 meta::* (SurrealDB 4.1.5 exposes meta::id and meta::tb; meta::table is a parse error)
+    out.push(fn_sig_fixed("meta::id", [fn_ts_rec()], .Any))
+    out.push(fn_sig_fixed("meta::tb", [fn_ts_rec()], .String))
+
+    // Q46 parse::*
+    out.push(fn_sig_fixed("parse::email::host", [.String], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("parse::email::user", [.String], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("parse::url::domain", [.String], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("parse::url::fragment", [.String], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("parse::url::host", [.String], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("parse::url::path", [.String], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("parse::url::port", [.String], fn_ts_opt(.Int)))
+    out.push(fn_sig_fixed("parse::url::query", [.String], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("parse::url::scheme", [.String], fn_ts_opt(.String)))
+
+    // Q47 type::*
+    out.push(fn_sig_fixed("type::string", [.Any], .String))
+    out.push(fn_sig_fixed("type::bool", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::int", [.Any], .Int))
+    out.push(fn_sig_fixed("type::float", [.Any], .Float))
+    out.push(fn_sig_fixed("type::decimal", [.Any], .Decimal))
+    out.push(fn_sig_fixed("type::number", [.Any], .Number))
+    out.push(fn_sig_fixed("type::datetime", [.Any], .Datetime))
+    out.push(fn_sig_fixed("type::duration", [.Any], .Duration))
+    out.push(fn_sig_fixed("type::bytes", [.Any], .Bytes))
+    out.push(fn_sig_fixed("type::uuid", [.Any], .Uuid))
+    out.push(fn_sig_opt("type::record", 1, [.Any, .Any], fn_ts_rec()))
+    out.push(fn_sig_fixed("type::point", [.Any], fn_ts_point()))
+    out.push(fn_sig_fixed("type::geometry", [.Any], fn_ts_geo()))
+    out.push(fn_sig_fixed("type::array", [.Any], fn_ts_array(.Any)))
+    out.push(fn_sig_fixed("type::set", [.Any], fn_ts_set(.Any)))
+    out.push(fn_sig_fixed("type::of", [.Any], .String))
+    out.push(fn_sig_fixed("type::table", [.Any], .Any))
+    out.push(fn_sig_fixed("type::is_string", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_int", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_float", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_decimal", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_number", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_bool", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_array", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_set", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_object", [.Any], .Bool))
+    out.push(fn_sig_opt("type::is_record", 1, [.Any, .String], .Bool))
+    out.push(fn_sig_fixed("type::is_none", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_null", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_datetime", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_duration", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_bytes", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_uuid", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_geometry", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_point", [.Any], .Bool))
+    out.push(fn_sig_fixed("type::is_range", [.Any], .Bool))
+
+    // Q48 value::*
+    out.push(fn_sig_fixed("value::diff", [.Any, .Any], fn_ts_array(fn_ts_obj())))
+    out.push(fn_sig_fixed("value::patch", [.Any, fn_ts_array(fn_ts_obj())], .Any))
+
+    // Q49 rand::*
+    out.push(fn_sig_fixed("rand", [], .Float))
+    out.push(fn_sig_fixed("rand::bool", [], .Bool))
+    out.push(fn_sig_opt("rand::float", 0, [.Number, .Number], .Float))
+    out.push(fn_sig_opt("rand::int", 0, [.Int, .Int], .Int))
+    out.push(fn_sig_opt("rand::string", 0, [.U64, .U64], .String))
+    out.push(fn_sig_opt("rand::uuid", 0, [.Datetime], .Uuid))
+    out.push(fn_sig_fixed("rand::uuid::v4", [], .Uuid))
+    out.push(fn_sig_opt("rand::uuid::v7", 0, [.Datetime], .Uuid))
+    out.push(fn_sig_opt("rand::ulid", 0, [.Datetime], .String))
+    out.push(fn_sig_var("rand::enum", 1, [.Any], .Any, .Any))
+    out.push(fn_sig_opt("rand::time", 0, [.Datetime, .Datetime], .Datetime))
+    out.push(fn_sig_fixed("rand::duration", [.Duration, .Duration], .Duration))
+
+    // Q50 session::*
+    out.push(fn_sig_fixed("session::db", [], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("session::ns", [], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("session::id", [], .Uuid))
+    out.push(fn_sig_fixed("session::ip", [], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("session::origin", [], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("session::ac", [], fn_ts_opt(.String)))
+    out.push(fn_sig_fixed("session::rd", [], fn_ts_opt(fn_ts_rec())))
+    out.push(fn_sig_fixed("session::token", [], fn_ts_opt(fn_ts_obj())))
+
+    // Q51 sleep
+    out.push(fn_sig_fixed("sleep", [.Duration], .None))
+
+    // Q52 http::* (ALL may_write = true)
+    out.push(fn_sig_http("http::head", 1, [.String, fn_ts_obj()], .None))
+    out.push(fn_sig_http("http::get", 1, [.String, fn_ts_obj()], .Any))
+    out.push(fn_sig_http("http::put", 1, [.String, .Any, fn_ts_obj()], .Any))
+    out.push(fn_sig_http("http::post", 1, [.String, .Any, fn_ts_obj()], .Any))
+    out.push(fn_sig_http("http::patch", 1, [.String, .Any, fn_ts_obj()], .Any))
+    out.push(fn_sig_http("http::delete", 1, [.String, fn_ts_obj()], .Any))
+
+    // Q53 crypto::*
+    out.push(fn_sig_fixed("crypto::md5", [.String], .String))
+    out.push(fn_sig_fixed("crypto::sha1", [.String], .String))
+    out.push(fn_sig_fixed("crypto::sha256", [.String], .String))
+    out.push(fn_sig_fixed("crypto::sha512", [.String], .String))
+    out.push(fn_sig_fixed("crypto::blake3", [.String], .String))
+    out.push(fn_sig_fixed("crypto::joaat", [.String], .Int))
+    out.push(fn_sig_fixed("crypto::argon2::generate", [.String], .String))
+    out.push(fn_sig_fixed("crypto::argon2::compare", [.String, .String], .Bool))
+    out.push(fn_sig_fixed("crypto::bcrypt::generate", [.String], .String))
+    out.push(fn_sig_fixed("crypto::bcrypt::compare", [.String, .String], .Bool))
+    out.push(fn_sig_fixed("crypto::pbkdf2::generate", [.String], .String))
+    out.push(fn_sig_fixed("crypto::pbkdf2::compare", [.String, .String], .Bool))
+    out.push(fn_sig_fixed("crypto::scrypt::generate", [.String], .String))
+    out.push(fn_sig_fixed("crypto::scrypt::compare", [.String, .String], .Bool))
+
+    // Q54 record::*
+    out.push(fn_sig_fixed("record::exists", [fn_ts_rec()], .Bool))
+    out.push(fn_sig_fixed("record::id", [fn_ts_rec()], .Any))
+    out.push(fn_sig_fixed("record::is_edge", [fn_ts_rec()], .Bool))
+    out.push(fn_sig_fixed("record::table", [fn_ts_rec()], .String))
+    out.push(fn_sig_fixed("record::tb", [fn_ts_rec()], .String))
+
+    out
+}
+
+pub fn lookup_builtin_signature(name: str) -> Option<FunctionSignature> {
+    for sig in move builtin_function_signatures() {
+        if sig.name == name {
+            return .Some(move sig)
+        }
+    }
+    .None
+}
+
+priv fn fn_arity_expected(sig: FunctionSignature) -> str {
+    if sig.max_args is .Some(mx) {
+        if mx == sig.min_args {
+            "${sig.min_args} arguments"
+        } else {
+            "${sig.min_args}..${mx} arguments"
+        }
+    } else {
+        "at least ${sig.min_args} arguments"
+    }
+}
+
+priv fn fn_value_as_f64(v: Value) -> Option<f64> {
+    match v {
+        .I8(n) => .Some(n.to_f64()),
+        .I16(n) => .Some(n.to_f64()),
+        .I32(n) => .Some(n.to_f64()),
+        .Int(n) => .Some(n.to_f64()),
+        .U8(n) => .Some(n.to_f64()),
+        .U16(n) => .Some(n.to_f64()),
+        .U32(n) => .Some(n.to_f64()),
+        .Uint(u) => .Some(u.to_f64()),
+        .F16(h) => if h.is_finite() { .Some(h.to_f64()) } else { .None },
+        .F32(x) => if std.f32.is_finite(x) { .Some(x.to_f64()) } else { .None },
+        .Float(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+        .Decimal(d) => match try std.num.parse_f64(d.to_str()) {
+            .Ok(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+            .Err(_) => .None,
+        },
+        .BigDecimal(b) => match try std.num.parse_f64(b.as_str()) {
+            .Ok(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn fn_validate_domain_rules(sig: FunctionSignature, args: Vec<Value>, mut issues: Vec<ValidationIssue>) {
+    match sig.name {
+        "sleep" => {
+            if args.len() == 1 {
+                if args[0] is .Duration { seconds, nanos } {
+                    if seconds < 0 {
+                        issues.push(ValidationIssue {
+                            path: "arg[0]",
+                            kind: .OutOfRange,
+                            expected: "non-negative duration",
+                        })
+                    }
+                    if nanos >= 1_000_000_000 {
+                        issues.push(ValidationIssue {
+                            path: "arg[0]",
+                            kind: .OutOfRange,
+                            expected: "duration nanos < 1_000_000_000",
+                        })
+                    }
+                }
+            }
+        },
+        "search::highlight" => {
+            if args.len() == 3 {
+                if args[0] is .Str(p) {
+                    if p.is_empty() {
+                        issues.push(ValidationIssue {
+                            path: "arg[0]",
+                            kind: .OutOfRange,
+                            expected: "non-empty highlight prefix",
+                        })
+                    }
+                }
+                if args[1] is .Str(s) {
+                    if s.is_empty() {
+                        issues.push(ValidationIssue {
+                            path: "arg[1]",
+                            kind: .OutOfRange,
+                            expected: "non-empty highlight suffix",
+                        })
+                    }
+                }
+            }
+        },
+        "rand::int" => {
+            if args.len() == 2 {
+                if (try value_to_i64_checked(args[0])) is .Ok(lo) {
+                    if (try value_to_i64_checked(args[1])) is .Ok(hi) {
+                        if lo > hi {
+                            issues.push(ValidationIssue {
+                                path: "(args)",
+                                kind: .OutOfRange,
+                                expected: "min <= max",
+                            })
+                        }
+                    }
+                }
+            }
+        },
+        "rand::float" => {
+            if args.len() == 2 {
+                let lo_opt = fn_value_as_f64(args[0])
+                let hi_opt = fn_value_as_f64(args[1])
+                if lo_opt.is_none() {
+                    issues.push(ValidationIssue {
+                        path: "arg[0]",
+                        kind: .OutOfRange,
+                        expected: "finite float",
+                    })
+                }
+                if hi_opt.is_none() {
+                    issues.push(ValidationIssue {
+                        path: "arg[1]",
+                        kind: .OutOfRange,
+                        expected: "finite float",
+                    })
+                }
+                if lo_opt is .Some(lo) {
+                    if hi_opt is .Some(hi) {
+                        if lo > hi {
+                            issues.push(ValidationIssue {
+                                path: "(args)",
+                                kind: .OutOfRange,
+                                expected: "min <= max",
+                            })
+                        }
+                    }
+                }
+            }
+        },
+        "rand::string" => {
+            if args.len() == 2 {
+                if (try value_to_u64_checked(args[0])) is .Ok(lo) {
+                    if (try value_to_u64_checked(args[1])) is .Ok(hi) {
+                        if lo > hi {
+                            issues.push(ValidationIssue {
+                                path: "(args)",
+                                kind: .OutOfRange,
+                                expected: "min <= max",
+                            })
+                        }
+                    }
+                }
+            }
+        },
+        "rand::time" => {
+            if args.len() == 2 {
+                if args[0] is .Datetime { seconds: s0, nanos: n0 } {
+                    if args[1] is .Datetime { seconds: s1, nanos: n1 } {
+                        if n0 >= 1_000_000_000 {
+                            issues.push(ValidationIssue {
+                                path: "arg[0]",
+                                kind: .OutOfRange,
+                                expected: "datetime nanos < 1_000_000_000",
+                            })
+                        }
+                        if n1 >= 1_000_000_000 {
+                            issues.push(ValidationIssue {
+                                path: "arg[1]",
+                                kind: .OutOfRange,
+                                expected: "datetime nanos < 1_000_000_000",
+                            })
+                        }
+                        if n0 < 1_000_000_000 && n1 < 1_000_000_000 && (s0 > s1 || (s0 == s1 && n0 > n1)) {
+                            issues.push(ValidationIssue {
+                                path: "(args)",
+                                kind: .OutOfRange,
+                                expected: "min <= max",
+                            })
+                        }
+                    }
+                }
+            }
+        },
+        "rand::duration" => {
+            if args.len() == 2 {
+                if args[0] is .Duration { seconds: s0, nanos: n0 } {
+                    if args[1] is .Duration { seconds: s1, nanos: n1 } {
+                        if s0 < 0 {
+                            issues.push(ValidationIssue {
+                                path: "arg[0]",
+                                kind: .OutOfRange,
+                                expected: "non-negative duration",
+                            })
+                        }
+                        if n0 >= 1_000_000_000 {
+                            issues.push(ValidationIssue {
+                                path: "arg[0]",
+                                kind: .OutOfRange,
+                                expected: "duration nanos < 1_000_000_000",
+                            })
+                        }
+                        if s1 < 0 {
+                            issues.push(ValidationIssue {
+                                path: "arg[1]",
+                                kind: .OutOfRange,
+                                expected: "non-negative duration",
+                            })
+                        }
+                        if n1 >= 1_000_000_000 {
+                            issues.push(ValidationIssue {
+                                path: "arg[1]",
+                                kind: .OutOfRange,
+                                expected: "duration nanos < 1_000_000_000",
+                            })
+                        }
+                        if s0 >= 0 && s1 >= 0 && n0 < 1_000_000_000 && n1 < 1_000_000_000
+                            && (s0 > s1 || (s0 == s1 && n0 > n1)) {
+                            issues.push(ValidationIssue {
+                                path: "(args)",
+                                kind: .OutOfRange,
+                                expected: "min <= max",
+                            })
+                        }
+                    }
+                }
+            }
+        },
+        "geo::hash::encode" => {
+            if args.len() == 2 {
+                if (try value_to_u64_checked(args[1])) is .Ok(acc) {
+                    if acc == 0 || acc > 12 {
+                        issues.push(ValidationIssue {
+                            path: "arg[1]",
+                            kind: .OutOfRange,
+                            expected: "geohash accuracy 1..=12",
+                        })
+                    }
+                }
+            }
+        },
+        "array::clump" => {
+            if args.len() == 2 {
+                if (try value_to_u64_checked(args[1])) is .Ok(sz) {
+                    if sz == 0 {
+                        issues.push(ValidationIssue {
+                            path: "arg[1]",
+                            kind: .OutOfRange,
+                            expected: "clump size >= 1",
+                        })
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Strictly validates a SurrealQL built-in function call against the `K43` signature table.
+/// All returned `ValidationError`s are strictly redacted (zero raw argument values or secrets).
+pub fn validate_builtin_call(name: str, args: Vec<Value>) -> Result<TypeSpec, ValidationError> {
+    let .Some(sig) = lookup_builtin_signature(name) else {
+        return .Err(ValidationError {
+            subject: "(unknown builtin)",
+            issues: [ValidationIssue {
+                path: "(function)",
+                kind: .UnsupportedValue,
+                expected: "registered builtin function",
+            }],
+        })
+    }
+
+    let argc = args.len()
+    let pair_only = sig.name == "rand::int" || sig.name == "rand::float" || sig.name == "rand::time"
+    if pair_only && argc == 1 {
+        return .Err(ValidationError {
+            subject: sig.name,
+            issues: [ValidationIssue {
+                path: "(args)",
+                kind: .InvalidArity,
+                expected: "0 or 2 arguments",
+            }],
+        })
+    }
+    if argc < sig.min_args {
+        return .Err(ValidationError {
+            subject: sig.name.clone(),
+            issues: [ValidationIssue {
+                path: "(args)",
+                kind: .InvalidArity,
+                expected: fn_arity_expected(sig),
+            }],
+        })
+    }
+    if sig.max_args is .Some(mx) {
+        if argc > mx {
+            return .Err(ValidationError {
+                subject: sig.name.clone(),
+                issues: [ValidationIssue {
+                    path: "(args)",
+                    kind: .InvalidArity,
+                    expected: fn_arity_expected(sig),
+                }],
+            })
+        }
+    }
+
+    let issues: Vec<ValidationIssue> = []
+    for i in 0..argc {
+        let expected_spec = if i < sig.arg_types.len() {
+            sig.arg_types[i].clone()
+        } else if sig.variadic_type is .Some(vspec) {
+            vspec.clone()
+        } else {
+            TypeSpec.Any
+        }
+        let arg_issues = validate_value(expected_spec, args[i], "arg[$i]")
+        for iss in move arg_issues {
+            issues.push(move iss)
+        }
+    }
+    if issues.is_empty() {
+        fn_validate_domain_rules(sig, args, mut issues)
+    }
+    if !issues.is_empty() {
+        return .Err(ValidationError {
+            subject: sig.name,
+            issues: move issues,
+        })
+    }
+    .Ok(sig.return_type)
+}

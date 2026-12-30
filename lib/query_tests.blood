@@ -893,3 +893,406 @@ test "lossless param, PatchOp, and *_value write helpers avoid JSON round-trips"
     let ins = insert_value(Table.named("items")?, .Array([payload.clone()])).build()?
     assert ins.vars.get("q0")? == .Array([payload])
 }
+
+test "extended Q12 comparison, containment, geometry, truthy, elvis, arithmetic, and nullability operators" {
+    let score = field<i64>("score")?
+    let count_col = field<i64>("count")?
+    let label = field<str>("label")?
+    let fallback_col = field<str>("fallback")?
+    let scores = field<Vec<i64>>("scores")?
+    let tags = field<Vec<str>>("tags")?
+    let loc = field<Point>("loc")?
+    let zone = field<Geometry>("zone")?
+    let other_zone = field<Geometry>("other_zone")?
+    let opt = field<Option<str>>("nick")?
+
+    let poly = Geometry.Polygon(GeoPolygon {
+        exterior: [
+            Point.new(0.0, 0.0)?,
+            Point.new(10.0, 0.0)?,
+            Point.new(10.0, 10.0)?,
+            Point.new(0.0, 10.0)?,
+            Point.new(0.0, 0.0)?,
+        ],
+        interiors: [],
+    })
+    let hostile = "x'); DELETE people; --"
+
+    // Exact equality (==), any_eq (?=), all_eq (*=)
+    let eq_stmt = select("people")?
+        .where(label.exact_eq(hostile))
+        .where(label.exact_eq_expr(fallback_col))
+        .where(tags.any_eq("admin"))
+        .where(scores.any_eq_expr(score))
+        .where(tags.all_eq("ok"))
+        .where(scores.all_eq_expr(count_col))
+        .build()?
+    assert !eq_stmt.writes
+    assert eq_stmt.sql == "SELECT * FROM `people` WHERE ((((((`label` == $$q0) AND (`label` == `fallback`)) AND (`tags` ?= $$q1)) AND (`scores` ?= `score`)) AND (`tags` *= $$q2)) AND (`scores` *= `count`))"
+    assert eq_stmt.vars.get("q0")? == .Str(hostile)
+    assert eq_stmt.vars.get("q1")? == .Str("admin")
+    assert eq_stmt.vars.get("q2")? == .Str("ok")
+
+    // Membership & containment negations: NOT IN, CONTAINSNOT, CONTAINSNONE
+    let empty_tags: Vec<str> = []
+    let cont_stmt = select("people")?
+        .where(label.not_one_of(["banned", "suspended"]))
+        .where(label.not_one_of(empty_tags.clone()))
+        .where(tags.contains_not("blocked"))
+        .where(tags.contains_none(["spam", "bot"]))
+        .where(tags.contains_none(empty_tags))
+        .build()?
+    assert !cont_stmt.writes
+    assert cont_stmt.sql == "SELECT * FROM `people` WHERE (((((`label` NOT IN $$q0) AND (`label` NOT IN $$q1)) AND (`tags` CONTAINSNOT $$q2)) AND (`tags` CONTAINSNONE $$q3)) AND (`tags` CONTAINSNONE $$q4))"
+    assert cont_stmt.vars.get("q0")? == .Array([.Str("banned"), .Str("suspended")])
+    assert cont_stmt.vars.get("q1")? == .Array([])
+    assert cont_stmt.vars.get("q2")? == .Str("blocked")
+    assert cont_stmt.vars.get("q3")? == .Array([.Str("spam"), .Str("bot")])
+    assert cont_stmt.vars.get("q4")? == .Array([])
+
+    // INSIDE / NOTINSIDE / ALLINSIDE / ANYINSIDE / NONEINSIDE / OUTSIDE / INTERSECTS
+    // Supports BOTH geometry-inside-polygon AND scalar/array-inside-array!
+    let allowed_scores: Vec<i64> = [10, 20, 30]
+    let allowed_tags: Vec<str> = ["a", "b", "c"]
+    let geo_stmt = select("places")?
+        .where(loc.inside(poly.clone()))
+        .where(score.inside(allowed_scores))
+        .where(loc.inside_expr(zone))
+        .where(loc.not_inside(poly.clone()))
+        .where(score.not_inside_expr(scores))
+        .where(tags.all_inside(allowed_tags.clone()))
+        .where(tags.all_inside_expr(tags))
+        .where(tags.any_inside(allowed_tags.clone()))
+        .where(tags.any_inside_expr(tags))
+        .where(tags.none_inside(allowed_tags))
+        .where(tags.none_inside_expr(tags))
+        .where(loc.outside(poly.clone()))
+        .where(loc.outside_expr(zone))
+        .where(zone.intersects(poly.clone()))
+        .where(zone.intersects_expr(other_zone))
+        .build()?
+    assert !geo_stmt.writes
+    assert geo_stmt.sql.contains("(`loc` INSIDE $$q0)")
+    assert geo_stmt.sql.contains("(`score` INSIDE $$q1)")
+    assert geo_stmt.sql.contains("(`loc` INSIDE `zone`)")
+    assert geo_stmt.sql.contains("(`loc` NOTINSIDE $$q2)")
+    assert geo_stmt.sql.contains("(`score` NOTINSIDE `scores`)")
+    assert geo_stmt.sql.contains("(`tags` ALLINSIDE $$q3)")
+    assert geo_stmt.sql.contains("(`tags` ALLINSIDE `tags`)")
+    assert geo_stmt.sql.contains("(`tags` ANYINSIDE $$q4)")
+    assert geo_stmt.sql.contains("(`tags` ANYINSIDE `tags`)")
+    assert geo_stmt.sql.contains("(`tags` NONEINSIDE $$q5)")
+    assert geo_stmt.sql.contains("(`tags` NONEINSIDE `tags`)")
+    assert geo_stmt.sql.contains("(`loc` OUTSIDE $$q6)")
+    assert geo_stmt.sql.contains("(`loc` OUTSIDE `zone`)")
+    assert geo_stmt.sql.contains("(`zone` INTERSECTS $$q7)")
+    assert geo_stmt.sql.contains("(`zone` INTERSECTS `other_zone`)")
+    assert geo_stmt.vars.len() == 8
+    assert geo_stmt.vars.get("q0")? == .Geometry(poly.clone())
+    assert geo_stmt.vars.get("q1")? == .Array([.Int(10), .Int(20), .Int(30)])
+    assert geo_stmt.vars.get("q7")? == .Geometry(poly)
+
+    // truthy (!!), elvis (?:), divide (/), modulo (%), is_some (!= NONE), is_not_null (!= NULL)
+    let misc_stmt = select("people")?
+        .where(and(label.truthy(), and(opt.is_some(), opt.is_not_null())))
+        .project([
+            label.elvis("anon").as_field("display")?,
+            label.elvis_expr(fallback_col).as_field("display_col")?,
+            score.divide(2).as_field("half")?,
+            score.divide_expr(count_col).as_field("ratio")?,
+            score.modulo(5).as_field("rem")?,
+            score.modulo_expr(count_col).as_field("rem_col")?,
+        ])
+        .build()?
+    assert !misc_stmt.writes
+    assert misc_stmt.sql == "SELECT (`label` ?: $$q0) AS `display`, (`label` ?: `fallback`) AS `display_col`, (`score` / $$q1) AS `half`, (`score` / `count`) AS `ratio`, (`score` % $$q2) AS `rem`, (`score` % `count`) AS `rem_col` FROM `people` WHERE (!!(`label`) AND ((`nick` != NONE) AND (`nick` != NULL)))"
+    assert misc_stmt.vars.len() == 3
+    assert misc_stmt.vars.get("q0")? == .Str("anon")
+    assert misc_stmt.vars.get("q1")? == .Int(2)
+    assert misc_stmt.vars.get("q2")? == .Int(5)
+
+    // Write-effect propagation through truthy, elvis_expr, divide_expr, modulo_expr
+    assert evaluate(custom<str>("side", [])?.truthy()).writes
+    assert evaluate(label.elvis_expr(custom<str>("side", [])?)).writes
+    assert evaluate(score.divide_expr(custom<i64>("side", [])?)).writes
+    assert evaluate(score.modulo_expr(custom<i64>("side", [])?)).writes
+}
+
+test "and_all and or_any handle empty identities, singletons, folds, and write effects" {
+    let score = field<i64>("score")?
+    let name = field<str>("name")?
+
+    // Empty lists render boolean identities without dangling operators
+    let empty_and = select("people")?.where(and_all([])).build()?
+    assert !empty_and.writes
+    assert empty_and.sql == "SELECT * FROM `people` WHERE true"
+    assert empty_and.vars.is_empty()
+
+    let empty_or = select("people")?.where(or_any([])).build()?
+    assert !empty_or.writes
+    assert empty_or.sql == "SELECT * FROM `people` WHERE false"
+    assert empty_or.vars.is_empty()
+
+    // Singletons return the predicate unchanged
+    let single_and = select("people")?.where(and_all([score.gt(5)])).build()?
+    assert !single_and.writes
+    assert single_and.sql == "SELECT * FROM `people` WHERE (`score` > $$q0)"
+    assert single_and.vars.get("q0")? == .Int(5)
+
+    let single_or = select("people")?.where(or_any([score.gt(5)])).build()?
+    assert !single_or.writes
+    assert single_or.sql == "SELECT * FROM `people` WHERE (`score` > $$q0)"
+    assert single_or.vars.get("q0")? == .Int(5)
+
+    // Multiple predicates fold left with AND / OR
+    let multi_and = select("people")?
+        .where(and_all([score.gt(0), score.lt(100), name.eq("Ada")]))
+        .build()?
+    assert !multi_and.writes
+    assert multi_and.sql == "SELECT * FROM `people` WHERE (((`score` > $$q0) AND (`score` < $$q1)) AND (`name` = $$q2))"
+    assert multi_and.vars.len() == 3
+
+    let multi_or = select("people")?
+        .where(or_any([score.lt(0), score.gt(100), name.eq("Ada")]))
+        .build()?
+    assert !multi_or.writes
+    assert multi_or.sql == "SELECT * FROM `people` WHERE (((`score` < $$q0) OR (`score` > $$q1)) OR (`name` = $$q2))"
+    assert multi_or.vars.len() == 3
+
+    // Write propagation across singletons and multi-element folds
+    assert evaluate(and_all([custom<bool>("touch", [])?])).writes
+    assert evaluate(and_all([score.gt(0), custom<bool>("touch", [])?])).writes
+    assert evaluate(or_any([score.gt(0), custom<bool>("touch", [])?])).writes
+}
+
+test "ObjectFilter covers all FilterOp variants, nested combinators, hostile paths, and depth guard" {
+    let dec = decimal.Decimal.parse_exact("19.95")?
+    let u = Uuid.parse("01234567-89ab-cdef-fedc-ba9876543210")?
+    let hostile_val = "'; DROP TABLE people; --"
+
+    // Structural Eq on FilterOp and ObjectFilter
+    let f_a = ObjectFilter.and_all([
+        ObjectFilter.eq("name.first", "Ada"),
+        ObjectFilter.not(ObjectFilter.lt("score", 10i64)),
+    ])
+    let f_b = ObjectFilter.And([
+        ObjectFilter.Field { path: "name.first", op: .Eq(.Str("Ada")) },
+        ObjectFilter.Not(Box.new(ObjectFilter.Field { path: "score", op: .Lt(.Int(10)) })),
+    ])
+    assert f_a == f_b
+    assert f_a != ObjectFilter.eq("name.first", "Grace")
+
+    // Empty and singleton combinator identities
+    assert evaluate(ObjectFilter.and_all([]).to_predicate()?).sql == "RETURN true"
+    assert evaluate(ObjectFilter.or_any([]).to_predicate()?).sql == "RETURN false"
+    assert evaluate(ObjectFilter.not(ObjectFilter.and_all([])).to_predicate()?).sql == "RETURN !(true)"
+    let empty_in = evaluate(ObjectFilter.in_list<str>("role", []).to_predicate()?)
+    assert empty_in.sql == "RETURN (`role` IN $$q0)"
+    assert empty_in.vars.get("q0")? == .Array([])
+    let single = evaluate(ObjectFilter.and_all([ObjectFilter.eq("score", 7i64)]).to_predicate()?)
+    assert single.sql == "RETURN (`score` = $$q0)"
+    assert single.vars.get("q0")? == .Int(7)
+
+    // Exercise every FilterOp constructor + dotted path + lossless types + hostile value
+    let empty_strs: Vec<str> = []
+    let all_ops = ObjectFilter.and_all([
+        ObjectFilter.eq("name.first", hostile_val),
+        ObjectFilter.ne("price", dec),
+        ObjectFilter.gt("author.age", 21i64),
+        ObjectFilter.gte("score", 10i64),
+        ObjectFilter.lt("score", 100i64),
+        ObjectFilter.lte("score", 99i64),
+        ObjectFilter.in_list("role", ["admin", "editor"]),
+        ObjectFilter.not_in_list("status", empty_strs),
+        ObjectFilter.contains("tags", "rust"),
+        ObjectFilter.contains_not("tags", "deprecated"),
+        ObjectFilter.contains_all("tags", ["a", "b"]),
+        ObjectFilter.contains_any("tags", ["x", "y"]),
+        ObjectFilter.contains_none("tags", ["z"]),
+        ObjectFilter.between("score", 1i64, 50i64),
+        ObjectFilter.is_none("deleted_at"),
+        ObjectFilter.is_null("archived_at"),
+        ObjectFilter.fuzzy("bio", "compiler"),
+        ObjectFilter.or_any([
+            ObjectFilter.eq("external_id", u.clone()),
+            ObjectFilter.not(ObjectFilter.eq("active", false)),
+        ]),
+    ])
+    let stmt = select("people")?.where_object(all_ops)?.build()?
+    assert !stmt.writes
+    assert stmt.sql.contains("(`name`.`first` = $$q0)")
+    assert stmt.sql.contains("(`price` != $$q1)")
+    assert stmt.sql.contains("(`author`.`age` > $$q2)")
+    assert stmt.sql.contains("(`score` >= $$q3)")
+    assert stmt.sql.contains("(`score` < $$q4)")
+    assert stmt.sql.contains("(`score` <= $$q5)")
+    assert stmt.sql.contains("(`role` IN $$q6)")
+    assert stmt.sql.contains("(`status` NOT IN $$q7)")
+    assert stmt.sql.contains("(`tags` CONTAINS $$q8)")
+    assert stmt.sql.contains("(`tags` CONTAINSNOT $$q9)")
+    assert stmt.sql.contains("(`tags` CONTAINSALL $$q10)")
+    assert stmt.sql.contains("(`tags` CONTAINSANY $$q11)")
+    assert stmt.sql.contains("(`tags` CONTAINSNONE $$q12)")
+    assert stmt.sql.contains("((`score` >= $$q13) AND (`score` <= $$q14))")
+    assert stmt.sql.contains("(`deleted_at` = NONE)")
+    assert stmt.sql.contains("(`archived_at` = NULL)")
+    assert stmt.sql.contains("(IF type::is_string(`bio`) { (string::similarity::fuzzy(`bio`, $$q15) > 0) } ELSE { false })")
+    assert !stmt.sql.contains(" ~ ")
+    assert stmt.sql.contains("((`external_id` = $$q16) OR !((`active` = $$q17)))")
+    assert !stmt.sql.contains("DROP TABLE")
+    assert stmt.vars.len() == 18
+    assert stmt.vars.get("q0")? == .Str(hostile_val)
+    assert stmt.vars.get("q1")? == .Decimal(dec)
+    assert stmt.vars.get("q7")? == .Array([])
+    assert stmt.vars.get("q13")? == .Int(1)
+    assert stmt.vars.get("q14")? == .Int(50)
+    assert stmt.vars.get("q15")? == .Str("compiler")
+    assert stmt.vars.get("q16")? == .Uuid(u.as_bytes().to_vec())
+    assert stmt.vars.get("q17")? == .Bool(false)
+
+    // Regression (SurrealDB 4.1.5): Expr.fuzzy emits string::similarity::fuzzy(...) > 0 (not legacy `~`) and preserves may_write.
+    let fuzzy_stmt = select("people")?.where(field<str>("name")?.fuzzy("ada")).build()?
+    assert !fuzzy_stmt.writes
+    assert fuzzy_stmt.sql == "SELECT * FROM `people` WHERE (string::similarity::fuzzy(`name`, $$q0) > 0)"
+    assert fuzzy_stmt.vars.get("q0")? == .Str("ada")
+    assert evaluate(trusted_expression<str>("fn::pick_name()").fuzzy("ada")).writes
+
+    // Hostile or malformed field paths are rejected before SQL assembly
+    assert (try ObjectFilter.eq("", "x").to_predicate()) is .Err(.InvalidIdentifier)
+    assert (try ObjectFilter.eq("a..b", "x").to_predicate()) is .Err(.InvalidIdentifier)
+    assert (try ObjectFilter.eq("name; DROP TABLE people", "x").to_predicate()) is .Err(.InvalidIdentifier)
+    assert (try ObjectFilter.eq("`name`", "x").to_predicate()) is .Err(.InvalidIdentifier)
+    assert (try ObjectFilter.eq("1bad", "x").to_predicate()) is .Err(.InvalidIdentifier)
+    assert (try ObjectFilter.and_all([
+        ObjectFilter.eq("ok", 1i64),
+        ObjectFilter.or_any([ObjectFilter.not(ObjectFilter.is_none("bad path"))]),
+    ]).to_predicate()) is .Err(.InvalidIdentifier)
+
+    // Recursion depth guard (max 64 nested combinators; 65th fails InvalidClause)
+    let deep_ok = ObjectFilter.eq("ok", true)
+    for _ in 0..64 {
+        deep_ok = ObjectFilter.not(deep_ok)
+    }
+    let ok_pred = deep_ok.to_predicate()?
+    assert !evaluate(ok_pred).writes
+
+    let deep_too_far = ObjectFilter.not(deep_ok)
+    assert (try deep_too_far.to_predicate()) is .Err(.InvalidClause)
+}
+
+test "Select.where_object and Write.where_object compose immutably and enforce write rules" {
+    let base_sel = select("people")?
+    let chained_sel = base_sel
+        .where(field<str>("tenant")?.eq("acme"))
+        .where_object(ObjectFilter.gte("score", 5i64))?
+        .where_object(ObjectFilter.or_any([
+            ObjectFilter.eq("role", "lead"),
+            ObjectFilter.is_null("archived_at"),
+        ]))?
+    let sel_stmt = chained_sel.build()?
+    assert !sel_stmt.writes
+    assert sel_stmt.sql == "SELECT * FROM `people` WHERE (((`tenant` = $$q0) AND (`score` >= $$q1)) AND ((`role` = $$q2) OR (`archived_at` = NULL)))"
+    assert sel_stmt.vars.get("q0")? == .Str("acme")
+    assert sel_stmt.vars.get("q1")? == .Int(5)
+    assert sel_stmt.vars.get("q2")? == .Str("lead")
+    assert base_sel.build()?.sql == "SELECT * FROM `people`"
+
+    assert (try base_sel.where_object(ObjectFilter.eq("bad;path", 1i64))) is .Err(.InvalidIdentifier)
+
+    // Table-wide UPDATE and DELETE are guarded by where_object
+    let tbl = table_target("people")?
+    let upd = update(tbl)
+        .set([set_field<i64>("score", 42)?])
+        .where_object(ObjectFilter.eq("email", "ada@example.com"))?
+        .build()?
+    assert upd.writes
+    assert upd.sql == "UPDATE `people` SET `score` = $$q0 WHERE (`email` = $$q1)"
+    assert upd.vars.get("q0")? == .Int(42)
+    assert upd.vars.get("q1")? == .Str("ada@example.com")
+
+    let del = delete(tbl)
+        .where_object(ObjectFilter.and_all([
+            ObjectFilter.eq("tenant", "acme"),
+            ObjectFilter.lt("score", 0i64),
+        ]))?
+        .build()?
+    assert del.writes
+    assert del.sql == "DELETE `people` WHERE ((`tenant` = $$q0) AND (`score` < $$q1))"
+    assert del.vars.get("q0")? == .Str("acme")
+    assert del.vars.get("q1")? == .Int(0)
+
+    let ups = upsert(tbl)
+        .set([set_field<i64>("score", 10)?])
+        .where_object(ObjectFilter.eq("email", "ada@example.com"))?
+        .build()?
+    assert ups.writes
+    assert ups.sql == "UPSERT `people` SET `score` = $$q0 WHERE (`email` = $$q1)"
+
+    // Write.where_object preserves immutability, rejects bad paths, and respects CREATE WHERE ban
+    let target = record("people", "ada")?
+    let base_upd = update(target).set([set_field<i64>("score", 1)?])
+    let guarded_upd = base_upd
+        .where(field<str>("tenant")?.eq("a"))
+        .where_object(ObjectFilter.ne("status", "locked"))?
+        .build()?
+    assert guarded_upd.sql == "UPDATE type::record($$q0, $$q1) SET `score` = $$q2 WHERE ((`tenant` = $$q3) AND (`status` != $$q4))"
+    assert base_upd.build()?.sql == "UPDATE type::record($$q0, $$q1) SET `score` = $$q2"
+    assert (try base_upd.where_object(ObjectFilter.eq("bad..path", 1i64))) is .Err(.InvalidIdentifier)
+    assert (try create(target).where_object(ObjectFilter.eq("score", 1i64))?.build()) is .Err(.InvalidClause)
+}
+
+test "Select rejects empty clause lists for group_by, split, fetch, omit, and with_index" {
+    let base = select("people")?
+    assert (try base.group_by([])) is .Err(.InvalidClause)
+    assert (try base.split([])) is .Err(.InvalidClause)
+    assert (try base.fetch([])) is .Err(.InvalidClause)
+    assert (try base.omit([])) is .Err(.InvalidClause)
+    assert (try base.with_index([])) is .Err(.InvalidClause)
+
+    // Malformed identifiers in non-empty lists still fail InvalidIdentifier
+    assert (try base.group_by(["bad path"])) is .Err(.InvalidIdentifier)
+    assert (try base.split(["a..b"])) is .Err(.InvalidIdentifier)
+    assert (try base.fetch(["x; DROP"])) is .Err(.InvalidIdentifier)
+    assert (try base.omit([""])) is .Err(.InvalidIdentifier)
+    assert (try base.with_index(["idx.bad"])) is .Err(.InvalidIdentifier)
+}
+
+test "package-internal expression helpers validate names and propagate bindings and write effects" {
+    let bound_expr = query_expr_new<i64>(query_expr_binding(.Int(42)))
+    let bound_stmt = evaluate(bound_expr)
+    assert !bound_stmt.writes
+    assert bound_stmt.sql == "RETURN $$q0"
+    assert bound_stmt.vars.get("q0")? == .Int(42)
+
+    let writing_wrapped = query_expr_new<str>(custom<str>("bump", [])?.erase())
+    let writing_stmt = evaluate(writing_wrapped)
+    assert writing_stmt.writes
+    assert writing_stmt.sql == "RETURN fn::bump()"
+
+    let pure_call = query_call_checked<str>("string::trim", [param(" hi ").erase()], false)?
+    let pure_call_stmt = evaluate(pure_call)
+    assert !pure_call_stmt.writes
+    assert pure_call_stmt.sql == "RETURN string::trim($$q0)"
+    assert pure_call_stmt.vars.get("q0")? == .Str(" hi ")
+
+    let http_call = query_call_checked<str>("http::get", [param("http://127.0.0.1").erase()], true)?
+    let http_stmt = evaluate(http_call)
+    assert http_stmt.writes
+    assert http_stmt.sql == "RETURN http::get($$q0)"
+    assert http_stmt.vars.get("q0")? == .Str("http://127.0.0.1")
+
+    // Wrapping a writing argument propagates may_write even when outer call is read-only
+    let inner_write = query_call_checked<str>("fn::side", [], true)?
+    let wrapped = query_call_checked<u64>("string::len", [inner_write.erase()], false)?
+    let wrapped_stmt = evaluate(wrapped)
+    assert wrapped_stmt.writes
+    assert wrapped_stmt.sql == "RETURN string::len(fn::side())"
+
+    // Hostile or malformed function names are rejected before SQL assembly
+    assert (try query_call_checked<str>("", [], false)) is .Err(.InvalidIdentifier)
+    assert (try query_call_checked<str>("string::len()", [], false)) is .Err(.InvalidIdentifier)
+    assert (try query_call_checked<str>("string::len; DROP TABLE people", [], false)) is .Err(.InvalidIdentifier)
+    assert (try query_call_checked<str>("string::", [], false)) is .Err(.InvalidIdentifier)
+    assert (try query_call_checked<str>("::len", [], false)) is .Err(.InvalidIdentifier)
+    assert (try query_call_checked<str>("1bad::fn", [], false)) is .Err(.InvalidIdentifier)
+}

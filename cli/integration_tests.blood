@@ -3377,3 +3377,1423 @@ test "live SurrealDB K44 verify_drift, verify_statements_live, and QueryExecutor
     }
 }
 
+// ============================================================================
+// Milestone 2c Live SurrealDB 4.1.5 Integration Matrix
+// (Q12–Q17, Q19, Q31–Q54, K43, gRPC Run RPC, and Server Capabilities)
+// ============================================================================
+
+priv fn assert_approx_f64(actual: f64, expected: f64, tol: f64) needs { std.r#test.Asserts } {
+    let diff = if actual >= expected { actual - expected } else { expected - actual }
+    assert diff <= tol
+}
+
+priv fn record_id_keys_in_order(ids: Vec<claret.RecordId>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(ids.len())
+    for rid in ids {
+        match rid.key() {
+            .Str(s) => out.push(s),
+            .Int(n) => out.push("$n"),
+            _ => out.push("?"),
+        }
+    }
+    out
+}
+
+priv fn record_id_keys_sorted(ids: Vec<claret.RecordId>) -> Vec<str> {
+    let out = record_id_keys_in_order(ids)
+    out.sort()
+    out
+}
+
+priv fn m2c_names_from_rows(rows: Vec<claret.Value>) -> Vec<str> fails { claret.DecodeError } {
+    let out: Vec<str> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let r = claret.ObjectReader.from_value(row)?
+        out.push(r.require<str>("name")?)
+    }
+    out
+}
+
+priv fn m2c_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn m2c_find_header_ci(headers: Vec<(str, str)>, wanted: str) -> Option<str> {
+    let target = m2c_ascii_lower(wanted)
+    for pair in headers {
+        if m2c_ascii_lower(pair.0) == target {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+@derive(Eq)
+priv struct M2cApiMessage {
+    message: str,
+}
+
+impl claret.ToValue for M2cApiMessage {
+    fn to_value(x: M2cApiMessage) -> claret.Value {
+        .Object([("message", .Str(x.message.clone()))])
+    }
+}
+
+impl claret.FromValue for M2cApiMessage {
+    fn from_value(v: claret.Value) -> M2cApiMessage fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        M2cApiMessage { message: r.require<str>("message")? }
+    }
+}
+
+@derive(Eq)
+priv struct M2cApiItem {
+    name: str,
+    count: i64,
+}
+
+impl claret.ToValue for M2cApiItem {
+    fn to_value(x: M2cApiItem) -> claret.Value {
+        .Object([("count", .Int(x.count)), ("name", .Str(x.name.clone()))])
+    }
+}
+
+impl claret.FromValue for M2cApiItem {
+    fn from_value(v: claret.Value) -> M2cApiItem fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        M2cApiItem {
+            name: r.require<str>("name")?,
+            count: r.require<i64>("count")?,
+        }
+    }
+}
+
+test "live SurrealDB Q12 Q13 Q14 Q15 Q16 Q17 extended SELECT filters, sorting, grouping, SPLIT, FETCH, subqueries, index hints, EXPLAIN, and TIMEOUT" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2c_q12_q17")? else { return }
+        defer live_fixture_close(move f)
+
+        // Setup tables, indexes, and fictional seed rows
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                DEFINE TABLE team SCHEMALESS;
+                DEFINE TABLE member SCHEMALESS;
+                DEFINE TABLE empty_grp SCHEMALESS;
+                DEFINE INDEX idx_member_score ON TABLE member FIELDS score;
+                DEFINE INDEX idx_member_dept ON TABLE member FIELDS dept;
+
+                CREATE team:eng SET name = 'Engineering';
+                CREATE team:ops SET name = 'Operations';
+
+                CREATE member:ada SET name = 'Ada', dept = 'eng', score = 90, tags = ['blood', 'db'], note = 'lead', bio = NULL, team = team:eng, peers = [team:eng, team:ops], loc = (0.5, 0.5);
+                CREATE member:bob SET name = 'Bob', dept = 'eng', score = 80, tags = ['db', 'ops'], bio = 'engineer', team = team:eng, peers = [team:eng], loc = (5.0, 5.0);
+                CREATE member:cara SET name = 'Cara', dept = 'ops', score = 90, tags = ['ops', 'infra'], note = 'oncall', bio = 'sre', team = team:ops, peers = [team:ops], loc = (0.2, 0.8);
+                CREATE member:dan SET name = 'Dan', dept = 'ops', score = 70, tags = ['infra'], bio = NULL, loc = (9.0, 9.0);
+            """,
+            writes: true,
+        })?
+
+        let name_f = claret.field<str>("name")?
+        let dept_f = claret.field<str>("dept")?
+        let score_f = claret.field<i64>("score")?
+        let tags_f = claret.field<Vec<str>>("tags")?
+        let note_f = claret.field<Option<str>>("note")?
+        let bio_f = claret.field<Option<str>>("bio")?
+        let loc_f = claret.field<claret.Point>("loc")?
+
+        // Q12: Extended Expr operators
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.param(7i64).exact_eq(7i64)))?
+        assert !f.actor.fetch_value<bool>(claret.evaluate(claret.param(7i64).exact_eq(8i64)))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.param<Vec<i64>>([1, 2, 3]).any_eq(2i64)))?
+        assert !f.actor.fetch_value<bool>(claret.evaluate(claret.param<Vec<i64>>([1, 2, 3]).all_eq(2i64)))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.param<Vec<i64>>([2, 2]).all_eq(2i64)))?
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.param(20i64).divide(4i64)))? == 5
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.param(23i64).modulo(5i64)))? == 3
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.param("hi").truthy()))?
+        assert !f.actor.fetch_value<bool>(claret.evaluate(claret.param("").truthy()))?
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.param("").elvis("fallback")))? == "fallback"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.param("ok").elvis("fallback")))? == "ok"
+
+        // Membership & containment operators on stored rows
+        let q_not_in = claret.select("member")?
+            .project([name_f.erase()])
+            .where(dept_f.not_one_of(["eng"]))
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_not_in)?)? == ["Cara", "Dan"]
+
+        let q_cnot = claret.select("member")?
+            .project([name_f.erase()])
+            .where(tags_f.contains_not("ops"))
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_cnot)?)? == ["Ada", "Dan"]
+
+        let q_cnone = claret.select("member")?
+            .project([name_f.erase()])
+            .where(tags_f.contains_none(["blood", "infra"]))
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_cnone)?)? == ["Bob"]
+
+        // is_some / is_none / is_null / is_not_null + and_all / or_any
+        let q_some = claret.select("member")?
+            .project([name_f.erase()])
+            .where(claret.and_all([note_f.is_some(), bio_f.is_not_null()]))
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_some)?)? == ["Cara"]
+
+        let q_null = claret.select("member")?
+            .project([name_f.erase()])
+            .where(bio_f.is_null())
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_null)?)? == ["Ada", "Dan"]
+
+        let q_or_empty = claret.select("member")?.where(claret.or_any([])).build()?
+        assert f.actor.fetch_value<Vec<claret.Value>>(q_or_empty)?.is_empty()
+
+        // Geometry operators: INSIDE, NOTINSIDE, OUTSIDE, INTERSECTS, ALLINSIDE, ANYINSIDE, NONEINSIDE
+        let unit_box = claret.Geometry.Polygon(claret.GeoPolygon {
+            exterior: [
+                claret.Point.new(0.0, 0.0)?,
+                claret.Point.new(1.0, 0.0)?,
+                claret.Point.new(1.0, 1.0)?,
+                claret.Point.new(0.0, 1.0)?,
+                claret.Point.new(0.0, 0.0)?,
+            ],
+            interiors: [],
+        })
+        let q_inside = claret.select("member")?
+            .project([name_f.erase()])
+            .where(loc_f.inside(unit_box.clone()))
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_inside)?)? == ["Ada", "Cara"]
+
+        let q_outside = claret.select("member")?
+            .project([name_f.erase()])
+            .where(loc_f.outside(unit_box.clone()))
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_outside)?)? == ["Bob", "Dan"]
+
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.param(claret.Point.new(5.0, 5.0)?).not_inside(unit_box.clone())))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.param(unit_box.clone()).intersects(unit_box.clone())))?
+        let sup_arr: Vec<i64> = [1, 2, 3]
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.param<Vec<i64>>([1, 2]).all_inside(sup_arr.clone())))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.param<Vec<i64>>([2, 9]).any_inside(sup_arr.clone())))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.param<Vec<i64>>([8, 9]).none_inside(sup_arr)))?
+
+        // Q12: Structured ObjectFilter via Select.where_object and Write.where_object
+        let obj_filter = claret.ObjectFilter.and_all([
+            claret.ObjectFilter.between("score", 80i64, 95i64),
+            claret.ObjectFilter.or_any([
+                claret.ObjectFilter.contains_all("tags", ["blood", "db"]),
+                claret.ObjectFilter.contains_any("tags", ["infra"]),
+            ]),
+            claret.ObjectFilter.not(claret.ObjectFilter.is_none("note")),
+            claret.ObjectFilter.in_list("dept", ["eng", "ops"]),
+            claret.ObjectFilter.not_in_list("name", ["Dan"]),
+        ])
+        let q_obj = claret.select("member")?
+            .project([name_f.erase()])
+            .where_object(obj_filter)?
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_obj)?)? == ["Ada", "Cara"]
+
+        let q_obj_fuzzy = claret.select("member")?
+            .project([name_f.erase()])
+            .where_object(claret.ObjectFilter.and_all([
+                claret.ObjectFilter.fuzzy("name", "bob"),
+                claret.ObjectFilter.contains_not("tags", "blood"),
+                claret.ObjectFilter.contains_none("tags", ["infra"]),
+                claret.ObjectFilter.gt("score", 70i64),
+                claret.ObjectFilter.lt("score", 90i64),
+            ]))?
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_obj_fuzzy)?)? == ["Bob"]
+
+        // ObjectFilter.fuzzy safely short-circuits on NULL (`bio`), NONE/absent (`note`), and non-string (`score`) rows
+        let q_fuzzy_null = claret.select("member")?
+            .project([name_f.erase()])
+            .where_object(claret.ObjectFilter.fuzzy("bio", "engineer"))?
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_fuzzy_null)?)? == ["Bob"]
+
+        let q_fuzzy_none = claret.select("member")?
+            .project([name_f.erase()])
+            .where_object(claret.ObjectFilter.fuzzy("note", "lead"))?
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.actor.fetch_value<Vec<claret.Value>>(q_fuzzy_none)?)? == ["Ada"]
+
+        let q_fuzzy_non_str = claret.select("member")?
+            .project([name_f.erase()])
+            .where_object(claret.ObjectFilter.fuzzy("score", "90"))?
+            .build()?
+        assert f.actor.fetch_value<Vec<claret.Value>>(q_fuzzy_non_str)?.is_empty()
+
+        // Write.where_object updates ONLY matching row; verify on independent observer
+        let upd_st = claret.update(claret.table_target("member")?)
+            .set([claret.assign("score", .Add, claret.param(5i64))?])
+            .where_object(claret.ObjectFilter.and_all([
+                claret.ObjectFilter.eq("name", "Dan"),
+                claret.ObjectFilter.is_null("bio"),
+            ]))?
+            .build()?
+        let _ = f.actor.execute(upd_st)?
+        let dan_score = f.observer.fetch_value<i64>(
+            claret.select_from(claret.record("member", "dan")?).only().value(score_f).build()?,
+        )?
+        assert dan_score == 75
+        let bob_score = f.observer.fetch_value<i64>(
+            claret.select_from(claret.record("member", "bob")?).only().value(score_f).build()?,
+        )?
+        assert bob_score == 80
+
+        // Q13: Sorting with tie-breaker, LIMIT, START, RAND(), and expression ORDER BY
+        let q_sorted = claret.select("member")?
+            .project([name_f.erase(), score_f.erase()])
+            .order_by(score_f, .Desc)
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.observer.fetch_value<Vec<claret.Value>>(q_sorted)?)? == ["Ada", "Cara", "Bob", "Dan"]
+
+        let q_paged = claret.select("member")?
+            .project([name_f.erase()])
+            .order_by(score_f, .Desc)
+            .order_by(name_f, .Asc)
+            .start(1)
+            .limit(2)
+            .build()?
+        assert m2c_names_from_rows(f.observer.fetch_value<Vec<claret.Value>>(q_paged)?)? == ["Cara", "Bob"]
+
+        let q_rand = claret.select("member")?
+            .project([name_f.erase()])
+            .random_order()
+            .build()?
+        let rand_names = m2c_names_from_rows(f.observer.fetch_value<Vec<claret.Value>>(q_rand)?)?
+        rand_names.sort()
+        assert rand_names == ["Ada", "Bob", "Cara", "Dan"]
+
+        let q_expr_sort = claret.select("member")?
+            .project([name_f.erase(), score_f.multiply(-1i64).as_field("neg_score")?])
+            .order_by(claret.field<i64>("neg_score")?, .Asc)
+            .order_by(name_f, .Asc)
+            .build()?
+        let expr_sort_rows = f.observer.fetch_value<Vec<claret.Value>>(q_expr_sort)?
+        assert m2c_names_from_rows(expr_sort_rows)? == ["Ada", "Cara", "Bob", "Dan"]
+        for row in expr_sort_rows {
+            let r = claret.ObjectReader.from_value(row)?
+            assert r.keys() == ["name", "neg_score"]
+        }
+
+        // Q14: GROUP BY, GROUP ALL (non-empty + empty), SPLIT, and OMIT
+        let q_grp = claret.select("member")?
+            .project([
+                dept_f.erase(),
+                claret.count_rows().as_field("n")?,
+                claret.fn_math_sum(claret.field<Vec<i64>>("score")?).as_field("total")?,
+            ])
+            .group_by(["dept"])?
+            .order_by(dept_f, .Asc)
+            .build()?
+        let grp_rows = f.observer.fetch_value<Vec<claret.Value>>(q_grp)?
+        assert grp_rows.len() == 2
+        let g0 = claret.ObjectReader.from_value(grp_rows[0])?
+        assert g0.require<str>("dept")? == "eng"
+        assert g0.require<u64>("n")? == 2
+        assert g0.require<i64>("total")? == 170
+        let g1 = claret.ObjectReader.from_value(grp_rows[1])?
+        assert g1.require<str>("dept")? == "ops"
+        assert g1.require<u64>("n")? == 2
+        assert g1.require<i64>("total")? == 165
+
+        let q_grp_all = claret.select("member")?
+            .project([claret.count_rows().as_field("n")?, claret.count(note_f.erase()).as_field("noted")?])
+            .group_all()
+            .build()?
+        let grp_all_rows = f.observer.fetch_value<Vec<claret.Value>>(q_grp_all)?
+        assert grp_all_rows.len() == 1
+        let ga = claret.ObjectReader.from_value(grp_all_rows[0])?
+        assert ga.require<u64>("n")? == 4
+        assert ga.require<u64>("noted")? == 2
+
+        let q_empty_grp = claret.select("empty_grp")?
+            .project([claret.count_rows().as_field("n")?])
+            .group_all()
+            .build()?
+        let empty_grp_rows = f.observer.fetch_value<Vec<claret.Value>>(q_empty_grp)?
+        assert empty_grp_rows.len() == 1
+        assert claret.ObjectReader.from_value(empty_grp_rows[0])?.require<u64>("n")? == 0
+
+        let q_split = claret.select("member")?
+            .project([name_f.erase(), tags_f.erase()])
+            .where(name_f.eq("Ada"))
+            .split(["tags"])?
+            .order_by(claret.field<str>("tags")?, .Asc)
+            .build()?
+        let split_rows = f.observer.fetch_value<Vec<claret.Value>>(q_split)?
+        assert split_rows.len() == 2
+        assert claret.ObjectReader.from_value(split_rows[0])?.require<str>("tags")? == "blood"
+        assert claret.ObjectReader.from_value(split_rows[1])?.require<str>("tags")? == "db"
+
+        let q_omit = claret.select_from(claret.record("member", "ada")?)
+            .only()
+            .omit(["tags", "loc"])?
+            .build()?
+        let omit_reader = claret.ObjectReader.from_value(f.observer.fetch_value<claret.Value>(q_omit)?)?
+        assert omit_reader.require<str>("name")? == "Ada"
+        assert omit_reader.presence<claret.Value>("tags")? == .Absent
+        assert omit_reader.presence<claret.Value>("loc")? == .Absent
+
+        // Q15: FETCH linked records (single link, array of links, and absent link)
+        let q_fetch = claret.select("member")?
+            .project([name_f.erase(), claret.field<claret.Value>("team")?.erase(), claret.field<claret.Value>("peers")?.erase()])
+            .order_by(name_f, .Asc)
+            .fetch(["team", "peers"])?
+            .build()?
+        let fetch_rows = f.observer.fetch_value<Vec<claret.Value>>(q_fetch)?
+        assert fetch_rows.len() == 4
+        let ada_r = claret.ObjectReader.from_value(fetch_rows[0])?
+        let ada_team = claret.ObjectReader.from_value(ada_r.require<claret.Value>("team")?)?
+        assert ada_team.require<str>("name")? == "Engineering"
+        let ada_peers = ada_r.require<Vec<claret.Value>>("peers")?
+        assert ada_peers.len() == 2
+        assert claret.ObjectReader.from_value(ada_peers[1])?.require<str>("name")? == "Operations"
+        let dan_r = claret.ObjectReader.from_value(fetch_rows[3])?
+        assert dan_r.presence<claret.Value>("team")? == .Absent || dan_r.presence<claret.Value>("team")? == .None
+
+        // Q16: Scalar + vector subqueries in projection & select_from_expression (no binding collisions)
+        let eng_count_sub = claret.select("member")?
+            .project([claret.count_rows().as_field("n")?])
+            .where(dept_f.eq("eng"))
+            .group_all()
+            .subquery<Vec<claret.Value>>()
+        let high_names_sub = claret.select("member")?
+            .value(name_f)
+            .where(score_f.gte(90i64))
+            .order_by(name_f, .Asc)
+            .subquery<Vec<str>>()
+        let q_sub = claret.select_from(claret.record("team", "eng")?)
+            .only()
+            .project([
+                name_f.erase(),
+                eng_count_sub.as_field("eng_counts")?,
+                high_names_sub.as_field("top_names")?,
+            ])
+            .build()?
+        let sub_r = claret.ObjectReader.from_value(f.observer.fetch_value<claret.Value>(q_sub)?)?
+        assert sub_r.require<str>("name")? == "Engineering"
+        assert sub_r.require<Vec<str>>("top_names")? == ["Ada", "Cara"]
+        let eng_counts = sub_r.require<Vec<claret.Value>>("eng_counts")?
+        assert eng_counts.len() == 1
+        assert claret.ObjectReader.from_value(eng_counts[0])?.require<u64>("n")? == 2
+
+        let inner_src = claret.select("member")?
+            .project([name_f.erase(), score_f.erase()])
+            .where(score_f.gte(80i64))
+            .subquery<Vec<claret.Value>>()
+        let q_from_expr = claret.select_from_expression(inner_src)
+            .project([name_f.erase()])
+            .where(score_f.eq(90i64))
+            .order_by(name_f, .Asc)
+            .build()?
+        assert m2c_names_from_rows(f.observer.fetch_value<Vec<claret.Value>>(q_from_expr)?)? == ["Ada", "Cara"]
+
+        // Q17: WITH INDEX, WITH NOINDEX, EXPLAIN, EXPLAIN FULL, missing index error, and TIMEOUT
+        // SurrealDB 4.1.5 EXPLAIN returns a single plan tree object (SelectProject -> IndexScan / TableScan).
+        let q_idx_explain = claret.select("member")?
+            .with_index(["idx_member_score"])?
+            .where(score_f.gte(80i64))
+            .explain(false)
+            .build()?
+        let plan_brief = claret.ObjectReader.from_value(f.observer.fetch_value<claret.Value>(q_idx_explain)?)?
+        assert plan_brief.require<str>("operator")? == "SelectProject"
+        let brief_children = plan_brief.require<Vec<claret.Value>>("children")?
+        assert !brief_children.is_empty()
+        let brief_scan = claret.ObjectReader.from_value(brief_children[0])?
+        assert brief_scan.require<str>("operator")? == "IndexScan"
+        let brief_attrs = claret.ObjectReader.from_value(brief_scan.require<claret.Value>("attributes")?)?
+        assert brief_attrs.require<str>("index")? == "idx_member_score"
+
+        let q_idx_full = claret.select("member")?
+            .with_index(["idx_member_score"])?
+            .where(score_f.gte(80i64))
+            .explain(true)
+            .build()?
+        let plan_full = claret.ObjectReader.from_value(f.observer.fetch_value<claret.Value>(q_idx_full)?)?
+        assert plan_full.require<str>("operator")? == "SelectProject"
+        assert plan_full.require<u64>("total_rows")? >= 1
+        let _ = plan_full.require<claret.ValueObject>("metrics")?
+
+        let q_no_idx = claret.select("member")?
+            .with_no_index()
+            .where(score_f.gte(80i64))
+            .explain(false)
+            .build()?
+        let plan_noindex = claret.ObjectReader.from_value(f.observer.fetch_value<claret.Value>(q_no_idx)?)?
+        let noidx_children = plan_noindex.require<Vec<claret.Value>>("children")?
+        assert !noidx_children.is_empty()
+        assert claret.ObjectReader.from_value(noidx_children[0])?.require<str>("operator")? == "TableScan"
+
+        // On SurrealDB 4.1.5, WITH INDEX naming a nonexistent index falls back cleanly to a TableScan
+        // (returning valid rows without erroring or poisoning the session).
+        let q_missing_idx = claret.select("member")?
+            .with_index(["nonexistent_idx_415"])?
+            .where(score_f.gte(80i64))
+            .explain(false)
+            .build()?
+        let missing_plan = claret.ObjectReader.from_value(f.observer.fetch_value<claret.Value>(q_missing_idx)?)?
+        let missing_children = missing_plan.require<Vec<claret.Value>>("children")?
+        assert !missing_children.is_empty()
+        assert claret.ObjectReader.from_value(missing_children[0])?.require<str>("operator")? == "TableScan"
+        assert !f.observer.is_broken()
+
+        let q_timeout = claret.select_from(claret.record("team", "eng")?)
+            .project([claret.trusted_read_expression<i64>("{ SLEEP 500ms; RETURN 1; }").as_field("n")?])
+            .timeout_ms(20)
+            .build()?
+        assert !q_timeout.writes
+        assert (try f.observer.execute(q_timeout)) == .Err(claret.DbError {
+            kind: .Timeout,
+            phase: .Query,
+            write_state: .None,
+            statement_index: .Some(0),
+        })
+        assert !f.observer.is_broken()
+    }
+}
+
+test "live SurrealDB Q19 recursive graph exact depth, range, collect, inclusive, shortest path, cycles, and unreachable target" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2c_q19_recurse")? else { return }
+        defer live_fixture_close(move f)
+
+        // Graph: a->b->c->d, a->c (since=2010), a->e, cycle p->q->r->p, isolated z
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                DEFINE TABLE person SCHEMALESS;
+                DEFINE TABLE knows TYPE RELATION IN person OUT person SCHEMALESS;
+                CREATE person:a SET name = 'A';
+                CREATE person:b SET name = 'B';
+                CREATE person:c SET name = 'C';
+                CREATE person:d SET name = 'D';
+                CREATE person:e SET name = 'E';
+                CREATE person:p SET name = 'P';
+                CREATE person:q SET name = 'Q';
+                CREATE person:r SET name = 'R';
+                CREATE person:z SET name = 'Z';
+                RELATE person:a->knows->person:b SET since = 2020;
+                RELATE person:b->knows->person:c SET since = 2020;
+                RELATE person:c->knows->person:d SET since = 2020;
+                RELATE person:a->knows->person:c SET since = 2010;
+                RELATE person:a->knows->person:e SET since = 2020;
+                RELATE person:p->knows->person:q SET since = 2020;
+                RELATE person:q->knows->person:r SET since = 2020;
+                RELATE person:r->knows->person:p SET since = 2020;
+            """,
+            writes: true,
+        })?
+
+        let step = claret.Traversal.begin().then(.Outgoing, "knows", "person")?
+        let people = claret.Table.named("person")?
+
+        // Pre-dispatch invalid bounds rejection
+        assert (try claret.recurse(step, 0, 2)) is .Err(.InvalidClause)
+        assert (try claret.recurse(step, 3, 2)) is .Err(.InvalidClause)
+        assert (try claret.recurse(step, 1, 257)) is .Err(.InvalidClause)
+
+        // Exact depths from person:a
+        let q_exact = claret.select_from(claret.record("person", "a")?)
+            .only()
+            .project([
+                claret.recurse(step, 2, 2)?.as_field("two")?,
+                claret.recurse(step, 3, 3)?.as_field("three")?,
+                claret.recurse(step, 5, 5)?.as_field("five")?,
+            ])
+            .build()?
+        let exact_r = claret.ObjectReader.from_value(f.observer.fetch_value<claret.Value>(q_exact)?)?
+        assert record_id_keys_sorted(exact_r.require<Vec<claret.RecordId>>("two")?) == ["c", "d"]
+        assert record_id_keys_sorted(exact_r.require<Vec<claret.RecordId>>("three")?) == ["d"]
+        assert exact_r.require<Vec<claret.RecordId>>("five")?.is_empty()
+
+        // Depth ranges from person:a
+        let q_range = claret.select_from(claret.record("person", "a")?)
+            .only()
+            .project([
+                claret.recurse(step, 1, 3)?.as_field("r13")?,
+                claret.recurse(step, 2, 3)?.as_field("r23")?,
+                claret.recurse(step, 1, 2)?.as_field("r12")?,
+                claret.recurse(step, 5, 6)?.as_field("r56")?,
+            ])
+            .build()?
+        let range_r = claret.ObjectReader.from_value(f.observer.fetch_value<claret.Value>(q_range)?)?
+        assert record_id_keys_sorted(range_r.require<Vec<claret.RecordId>>("r13")?) == ["d"]
+        assert record_id_keys_sorted(range_r.require<Vec<claret.RecordId>>("r23")?) == ["d"]
+        assert record_id_keys_sorted(range_r.require<Vec<claret.RecordId>>("r12")?) == ["c", "d"]
+        assert range_r.require<Vec<claret.RecordId>>("r56")?.is_empty()
+
+        // Collect (non-inclusive and inclusive) + discriminating edge-filtered collect
+        let recent_step = claret.Traversal.begin()
+            .edge_where(.Outgoing, "knows", claret.field<i64>("since")?.gte(2015i64))?
+            .edge(.Outgoing, "person")?
+        let q_collect = claret.select_from(claret.record("person", "a")?)
+            .only()
+            .project([
+                claret.collect(step, 5, false)?.as_field("all")?,
+                claret.collect(step, 1, false)?.as_field("one_hop")?,
+                claret.collect(step, 1, true)?.as_field("with_self")?,
+                claret.collect(recent_step, 5, false)?.as_field("recent")?,
+                claret.collect(recent_step, 1, false)?.as_field("recent_one_hop")?,
+            ])
+            .build()?
+        let col_r = claret.ObjectReader.from_value(f.observer.fetch_value<claret.Value>(q_collect)?)?
+        assert record_id_keys_sorted(col_r.require<Vec<claret.RecordId>>("all")?) == ["b", "c", "d", "e"]
+        assert record_id_keys_sorted(col_r.require<Vec<claret.RecordId>>("one_hop")?) == ["b", "c", "e"]
+        assert record_id_keys_sorted(col_r.require<Vec<claret.RecordId>>("with_self")?) == ["a", "b", "c", "e"]
+        assert record_id_keys_sorted(col_r.require<Vec<claret.RecordId>>("recent")?) == ["b", "c", "d", "e"]
+        // Filtering a->c (since=2010) removes `c` from 1-hop results compared to unfiltered `one_hop`
+        assert record_id_keys_sorted(col_r.require<Vec<claret.RecordId>>("recent_one_hop")?) == ["b", "e"]
+
+        // Cycle termination on p -> q -> r -> p
+        let q_cycle = claret.select_from(claret.record("person", "p")?)
+            .only()
+            .value(claret.collect(step, 8, false)?)
+            .build()?
+        let cyc_ids = f.observer.fetch_value<Vec<claret.RecordId>>(q_cycle)?
+        assert record_id_keys_sorted(cyc_ids) == ["p", "q", "r"]
+
+        // Shortest path (exclusive, inclusive, edge-filtered detour, and unreachable target)
+        let target_d = claret.RecordId.text(people, "d")
+        let target_z = claret.RecordId.text(people, "z")
+        let q_short = claret.select_from(claret.record("person", "a")?)
+            .only()
+            .project([
+                claret.shortest(step, target_d, false)?.as_field("path")?,
+                claret.shortest(step, target_d, true)?.as_field("incl")?,
+                claret.shortest(recent_step, target_d, false)?.as_field("recent_path")?,
+                claret.shortest(step, target_z, false)?.as_field("unreachable")?,
+            ])
+            .build()?
+        let short_r = claret.ObjectReader.from_value(f.observer.fetch_value<claret.Value>(q_short)?)?
+        assert record_id_keys_in_order(short_r.require<Vec<claret.RecordId>>("path")?) == ["c", "d"]
+        assert record_id_keys_in_order(short_r.require<Vec<claret.RecordId>>("incl")?) == ["a", "c", "d"]
+        // Filtering out the 2010 shortcut a->c forces the shortest path through b -> c -> d
+        assert record_id_keys_in_order(short_r.require<Vec<claret.RecordId>>("recent_path")?) == ["b", "c", "d"]
+        assert short_r.optional<Vec<claret.RecordId>>("unreachable")?.is_none()
+    }
+}
+
+test "live SurrealDB Q32-Q44 string, array, math, option, time, duration, bytes, encoding, geo, search highlight/score, vector KNN, object, and set functions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2c_q32_q44")? else { return }
+        defer live_fixture_close(move f)
+
+        // Q32: string::*
+        assert f.actor.fetch_value<u64>(claret.evaluate(claret.fn_string_len(claret.param("Zoë"))))? == 3
+        assert f.actor.fetch_value<u64>(claret.evaluate(claret.fn_string_len(claret.param(""))))? == 0
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_lowercase(claret.param("Zoë"))))? == "zoë"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_uppercase(claret.param("Zoë"))))? == "ZOË"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_capitalize(claret.param("hello world"))))? == "Hello World"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_trim(claret.param("  claret \n"))))? == "claret"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_concat([claret.param("a").erase(), claret.param("-").erase(), claret.param("b").erase()])))? == "a-b"
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_contains(claret.param("claret"), claret.param("lar"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_starts_with(claret.param("claret"), claret.param("cla"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_ends_with(claret.param("claret"), claret.param("ret"))))?
+        assert f.actor.fetch_value<Vec<str>>(claret.evaluate(claret.fn_string_split(claret.param("a,b,c"), claret.param(","))))? == ["a", "b", "c"]
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_join(claret.param("-"), [claret.param("a").erase(), claret.param("b").erase()])))? == "a-b"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_replace(claret.param("foo bar"), claret.param("bar"), claret.param("baz"))))? == "foo baz"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_slice(claret.param("claret"), claret.param(1i64), .Some(claret.param(4i64)))))? == "lar"
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_matches(claret.param("abc123"), claret.param("^[a-z]+[0-9]+$"))))?
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_slug(claret.param("Hello World!"))))? == "hello-world"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_reverse(claret.param("abc"))))? == "cba"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_string_repeat(claret.param("ab"), claret.param(3u64))))? == "ababab"
+        assert f.actor.fetch_value<Vec<str>>(claret.evaluate(claret.fn_string_words(claret.param("one two three"))))? == ["one", "two", "three"]
+        assert f.actor.fetch_value<u64>(claret.evaluate(claret.fn_string_distance_levenshtein(claret.param("kitten"), claret.param("sitting"))))? == 3
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_string_similarity_fuzzy(claret.param("claret"), claret.param("claret"))))? > 0
+        assert f.actor.fetch_value<f64>(claret.evaluate(claret.fn_string_similarity_jaro(claret.param("claret"), claret.param("claret"))))? == 1.0
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_is_email(claret.param("ada@example.invalid"))))?
+        assert !f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_is_email(claret.param("not-email"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_is_url(claret.param("https://example.invalid"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_is_uuid(claret.param("01234567-89ab-cdef-0123-456789abcdef"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_is_alphanum(claret.param("abc123"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_is_numeric(claret.param("12345"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_is_alpha(claret.param("abc"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_is_ascii(claret.param("abc"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_string_is_semver(claret.param("4.1.5"))))?
+
+        // Q33: array::*
+        let nums_a = claret.param<Vec<i64>>([3, 1, 2, 1])
+        let nums_b = claret.param<Vec<i64>>([2, 4])
+        let empty_i64 = claret.param<Vec<i64>>([])
+        assert f.actor.fetch_value<u64>(claret.evaluate(claret.fn_array_len(nums_a)))? == 4
+        assert f.actor.fetch_value<Option<i64>>(claret.evaluate(claret.fn_array_first(nums_a)))? == .Some(3)
+        assert f.actor.fetch_value<Option<i64>>(claret.evaluate(claret.fn_array_last(nums_a)))? == .Some(1)
+        assert f.actor.fetch_value<Option<i64>>(claret.evaluate(claret.fn_array_at(nums_a, claret.param(2i64))))? == .Some(2)
+        assert f.actor.fetch_value<Option<i64>>(claret.evaluate(claret.fn_array_at(nums_a, claret.param(99i64))))?.is_none()
+        assert f.actor.fetch_value<Option<i64>>(claret.evaluate(claret.fn_array_first(empty_i64)))?.is_none()
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_distinct(nums_a)))? == [3, 1, 2]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_flatten(claret.param<Vec<Vec<i64>>>([[1, 2], [3]]))))? == [1, 2, 3]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_group(claret.param<Vec<Vec<i64>>>([[1, 2], [2, 3]]))))? == [1, 2, 3]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_sort_asc(nums_a)))? == [1, 1, 2, 3]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_sort_desc(nums_a)))? == [3, 2, 1, 1]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_reverse(nums_b)))? == [4, 2]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_concat(nums_b, claret.param<Vec<i64>>([5]))))? == [2, 4, 5]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_append(nums_b, claret.param(6i64))))? == [2, 4, 6]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_prepend(nums_b, claret.param(1i64))))? == [1, 2, 4]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_push(nums_b, claret.param(7i64))))? == [2, 4, 7]
+        assert f.actor.fetch_value<Option<i64>>(claret.evaluate(claret.fn_array_pop(nums_b)))? == .Some(4)
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_slice(nums_a, claret.param(1i64), .Some(claret.param(3i64)))))? == [1, 2]
+        assert f.actor.fetch_value<Vec<Vec<i64>>>(claret.evaluate(claret.fn_array_clump(nums_a, claret.param(2u64))))? == [[3, 1], [2, 1]]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_union(claret.param<Vec<i64>>([1, 2]), nums_b)))? == [1, 2, 4]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_intersect(claret.param<Vec<i64>>([1, 2]), nums_b)))? == [2]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_complement(claret.param<Vec<i64>>([1, 2]), nums_b)))? == [1]
+        assert f.actor.fetch_value<Vec<i64>>(claret.evaluate(claret.fn_array_difference(claret.param<Vec<i64>>([1, 2]), nums_b)))? == [1, 4]
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_array_is_empty(empty_i64)))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_array_all(claret.param<Vec<bool>>([true, true]))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_array_any(claret.param<Vec<bool>>([false, true]))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_array_includes(nums_b, claret.param(4i64))))?
+        assert f.actor.fetch_value<Vec<bool>>(claret.evaluate(claret.fn_array_matches(nums_b, claret.param(2i64))))? == [true, false]
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_array_join(claret.param<Vec<str>>(["a", "b"]), claret.param(":"))))? == "a:b"
+
+        // Q34: math::*
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_math_abs(claret.param(-7i64))))? == 7
+        assert f.actor.fetch_value<f64>(claret.evaluate(claret.fn_math_ceil(claret.param(1.2f64))))? == 2.0
+        assert f.actor.fetch_value<f64>(claret.evaluate(claret.fn_math_floor(claret.param(1.8f64))))? == 1.0
+        assert f.actor.fetch_value<f64>(claret.evaluate(claret.fn_math_round(claret.param(1.6f64))))? == 2.0
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_math_sqrt(claret.param(9.0f64))))?, 3.0, 1e-9)
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_math_pow(claret.param(2i64), claret.param(5i64))))? == 32
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_math_fixed(claret.param(3.14159f64), claret.param(2u64))))?, 3.14, 1e-9)
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_math_min(claret.param<Vec<i64>>([-5, 2, 8]))))? == -5
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_math_max(claret.param<Vec<i64>>([-5, 2, 8]))))? == 8
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_math_sum(claret.param<Vec<i64>>([-5, 2, 8]))))? == 5
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_math_mean(claret.param<Vec<f64>>([2.0, 4.0, 6.0]))))?, 4.0, 1e-9)
+        assert f.actor.fetch_value<Option<f64>>(claret.evaluate(claret.fn_math_median(claret.param<Vec<f64>>([1.0, 9.0, 3.0]))))? == .Some(3.0)
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_math_product(claret.param<Vec<i64>>([2, 3, -4]))))? == -24
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_math_clamp(claret.param(15i64), claret.param(0i64), claret.param(10i64))))? == 10
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_math_sign(claret.param(-42i64))))? == -1
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_math_pi()))?, 3.141592653589793, 1e-12)
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_math_e()))?, 2.718281828459045, 1e-12)
+
+        // Q35: option predicates & not
+        let none_opt = claret.param_value<Option<i64>>(.None)
+        let null_opt = claret.param_value<Option<i64>>(.Null)
+        let zero_opt = claret.param<Option<i64>>(.Some(0i64))
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_option_is_none(none_opt)))?
+        assert !f.actor.fetch_value<bool>(claret.evaluate(claret.fn_option_is_none(null_opt)))?
+        assert !f.actor.fetch_value<bool>(claret.evaluate(claret.fn_option_is_none(zero_opt)))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_option_is_some(zero_opt)))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_option_is_null(null_opt)))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_option_is_not_null(zero_opt)))?
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_option_unwrap_or(none_opt, claret.param(99i64))))? == 99
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_option_unwrap_or(zero_opt, claret.param(99i64))))? == 0
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_not(claret.param(false))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_not_any(claret.param(0i64))))?
+
+        // Q36: time::*
+        let y2024_end = claret.Datetime.parse_rfc3339("2024-12-31T23:59:59Z")?
+        let y2025_start = claret.Datetime.parse_rfc3339("2025-01-01T00:00:00Z")?
+        let dt_e = claret.param(y2024_end)
+        let now_dt = f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_now()))?
+        assert now_dt.seconds > 1_700_000_000i64
+        let epoch_dt = f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_epoch()))?
+        assert epoch_dt.seconds == 0 && epoch_dt.nanos == 0
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_year(dt_e)))? == 2024
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_month(dt_e)))? == 12
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_day(dt_e)))? == 31
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_hour(dt_e)))? == 23
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_minute(dt_e)))? == 59
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_second(dt_e)))? == 59
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_wday(dt_e)))? == 2
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_week(dt_e)))? >= 1
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_yday(dt_e)))? == 366
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_time_is_leap_year(dt_e)))?
+        assert !f.actor.fetch_value<bool>(claret.evaluate(claret.fn_time_is_leap_year(claret.param(y2025_start))))?
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_unix(dt_e)))? == y2024_end.seconds
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_millis(dt_e)))? == y2024_end.seconds * 1_000i64
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_micros(dt_e)))? == y2024_end.seconds * 1_000_000i64
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_time_nano(dt_e)))? == y2024_end.seconds * 1_000_000_000i64
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_time_format(dt_e, claret.param("%Y-%m-%d"))))? == "2024-12-31"
+        let one_hour = claret.Duration.new(3600, 0)?
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_floor(dt_e, claret.param(one_hour))))?
+            == claret.Datetime.parse_rfc3339("2024-12-31T23:00:00Z")?
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_ceil(dt_e, claret.param(one_hour))))?
+            == y2025_start
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_round(dt_e, claret.param(one_hour))))?
+            == y2025_start
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_group(dt_e, claret.param("day"))))?
+            == claret.Datetime.parse_rfc3339("2024-12-31T00:00:00Z")?
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_trunc(dt_e, claret.param("month"))))?
+            == claret.Datetime.parse_rfc3339("2024-12-01T00:00:00Z")?
+        assert !f.actor.fetch_value<str>(claret.evaluate(claret.fn_time_timezone()))?.is_empty()
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_from_secs(claret.param(100i64))))?.seconds == 100
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_from_millis(claret.param(2_000i64))))?.seconds == 2
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_from_micros(claret.param(3_000_000i64))))?.seconds == 3
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_from_nanos(claret.param(4_000_000_000i64))))?.seconds == 4
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_time_from_unix(claret.param(100i64))))?.seconds == 100
+        assert f.actor.fetch_value<Option<claret.Datetime>>(claret.evaluate(claret.fn_time_min(claret.param<Vec<claret.Datetime>>([y2025_start, y2024_end]))))? == .Some(y2024_end)
+        assert f.actor.fetch_value<Option<claret.Datetime>>(claret.evaluate(claret.fn_time_max(claret.param<Vec<claret.Datetime>>([y2025_start, y2024_end]))))? == .Some(y2025_start)
+
+        // Q37: duration::*
+        let d_two_hours = claret.Duration.new(7200, 0)?
+        let d_zero = claret.Duration.new(0, 0)?
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_secs(claret.param(d_zero))))? == 0
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_secs(claret.param(d_two_hours))))? == 7200
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_mins(claret.param(d_two_hours))))? == 120
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_hours(claret.param(d_two_hours))))? == 2
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_millis(claret.param(claret.Duration.new(1, 500_000_000)?))))? == 1500
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_micros(claret.param(claret.Duration.new(0, 2_000_000)?))))? == 2000
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_nanos(claret.param(claret.Duration.new(0, 500)?))))? == 500
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_days(claret.param(claret.Duration.new(172_800, 0)?))))? == 2
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_weeks(claret.param(claret.Duration.new(604_800, 0)?))))? == 1
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_years(claret.param(claret.Duration.new(31_536_000, 0)?))))? == 1
+        assert f.actor.fetch_value<claret.Duration>(claret.evaluate(claret.fn_duration_from_nanos(claret.param(500i64))))? == claret.Duration.new(0, 500)?
+        assert f.actor.fetch_value<claret.Duration>(claret.evaluate(claret.fn_duration_from_micros(claret.param(5i64))))? == claret.Duration.new(0, 5_000)?
+        assert f.actor.fetch_value<claret.Duration>(claret.evaluate(claret.fn_duration_from_millis(claret.param(250i64))))? == claret.Duration.new(0, 250_000_000)?
+        assert f.actor.fetch_value<claret.Duration>(claret.evaluate(claret.fn_duration_from_secs(claret.param(30i64))))? == claret.Duration.new(30, 0)?
+        assert f.actor.fetch_value<claret.Duration>(claret.evaluate(claret.fn_duration_from_mins(claret.param(2i64))))? == claret.Duration.new(120, 0)?
+        assert f.actor.fetch_value<claret.Duration>(claret.evaluate(claret.fn_duration_from_hours(claret.param(1i64))))? == claret.Duration.new(3600, 0)?
+        assert f.actor.fetch_value<claret.Duration>(claret.evaluate(claret.fn_duration_from_days(claret.param(1i64))))? == claret.Duration.new(86_400, 0)?
+        assert f.actor.fetch_value<claret.Duration>(claret.evaluate(claret.fn_duration_from_weeks(claret.param(1i64))))? == claret.Duration.new(604_800, 0)?
+        // SurrealDB 4.1.5 evaluates duration::max server-side (~584B years, u64::MAX s), which exceeds
+        // Protobuf Duration.seconds (signed int64); server-side reduction succeeds while raw wire return fails cleanly.
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_duration_years(claret.fn_duration_max())))? == 584_942_417_355
+        let raw_dmax = try f.actor.execute(claret.evaluate(claret.fn_duration_max()))
+        assert raw_dmax is .Err(e) && e.phase == .Query && e.write_state == .None
+        assert !f.actor.is_broken()
+
+        // Q38: bytes::* with NUL byte
+        let bin = claret.ByteBuf { bytes: [0x00u8, 0x01u8, 0x00u8, 0xffu8] }
+        assert f.actor.fetch_value<u64>(claret.evaluate(claret.fn_bytes_len(claret.param(bin.clone()))))? == 4
+        let bad_bytes = try f.actor.execute(claret.evaluate(claret.call<u64>("bytes::len", [claret.param("plain-text").erase()])?))
+        assert bad_bytes is .Err(e) && e.phase == .Query && e.write_state == .None
+        assert !f.actor.is_broken()
+
+        // Q39: encoding::*
+        let b64 = f.actor.fetch_value<str>(claret.evaluate(claret.fn_encoding_base64_encode(claret.param(bin.clone()))))?
+        assert f.actor.fetch_value<claret.ByteBuf>(claret.evaluate(claret.fn_encoding_base64_decode(claret.param(b64))))? == bin
+        let bad_b64 = try f.actor.execute(claret.evaluate(claret.fn_encoding_base64_decode(claret.param("!!!not-base64!!!"))))
+        assert bad_b64 is .Err(e) && e.phase == .Query && e.write_state == .None
+        let cbor_bytes = f.actor.fetch_value<claret.ByteBuf>(claret.evaluate(claret.fn_encoding_cbor_encode(claret.param("cbor-ok"))))?
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_encoding_cbor_decode(claret.param(cbor_bytes))))? == "cbor-ok"
+        let json_str = f.actor.fetch_value<str>(claret.evaluate(claret.fn_encoding_json_encode(claret.param(42i64))))?
+        assert json_str == "42"
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_encoding_json_decode(claret.param(json_str))))? == 42
+        let bad_json = try f.actor.execute(claret.evaluate(claret.fn_encoding_json_decode(claret.param("{bad"))))
+        assert bad_json is .Err(e) && e.phase == .Query && e.write_state == .None
+
+        // Q40: geo::*
+        let p_origin = claret.Point.new(0.0, 0.0)?
+        let p_east = claret.Point.new(1.0, 0.0)?
+        let dist_m = f.actor.fetch_value<f64>(claret.evaluate(claret.fn_geo_distance(claret.param(p_origin), claret.param(p_east))))?
+        assert dist_m > 110_000.0 && dist_m < 112_000.0
+        let bearing = f.actor.fetch_value<f64>(claret.evaluate(claret.fn_geo_bearing(claret.param(p_origin), claret.param(p_east))))?
+        assert_approx_f64(bearing, 90.0, 1.0)
+        let poly = claret.Geometry.Polygon(claret.GeoPolygon {
+            exterior: [
+                claret.Point.new(0.0, 0.0)?,
+                claret.Point.new(1.0, 0.0)?,
+                claret.Point.new(1.0, 1.0)?,
+                claret.Point.new(0.0, 1.0)?,
+                claret.Point.new(0.0, 0.0)?,
+            ],
+            interiors: [],
+        })
+        assert f.actor.fetch_value<f64>(claret.evaluate(claret.fn_geo_area(claret.param(poly.clone()))))? > 0.0
+        let centroid = f.actor.fetch_value<claret.Point>(claret.evaluate(claret.fn_geo_centroid(claret.param(poly.clone()))))?
+        assert_approx_f64(centroid.x, 0.5, 0.05)
+        assert_approx_f64(centroid.y, 0.5, 0.05)
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_geo_is_valid(claret.param(poly))))?
+        let ghash = f.actor.fetch_value<str>(claret.evaluate(claret.fn_geo_hash_encode(claret.param(p_east), .Some(claret.param(6u64)))))?
+        assert ghash.len() == 6
+        let gdecoded = f.actor.fetch_value<claret.Point>(claret.evaluate(claret.fn_geo_hash_decode(claret.param(ghash))))?
+        assert_approx_f64(gdecoded.x, 1.0, 0.05)
+        assert (try claret.point(200.0, 0.0)) is .Err(.InvalidClause)
+
+        // Q41: search::* (corpus, score, highlight, offsets, analyze, and no-match)
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                DEFINE ANALYZER ft_az TOKENIZERS class FILTERS lowercase;
+                DEFINE TABLE article SCHEMALESS;
+                DEFINE INDEX idx_article_body ON TABLE article FIELDS body FULLTEXT ANALYZER ft_az BM25 HIGHLIGHTS;
+                CREATE article:a1 SET slug = 'a1', body = 'Native Blood client for SurrealDB battery tests';
+                CREATE article:a2 SET slug = 'a2', body = 'Battery capacity and battery safety report';
+                CREATE article:a3 SET slug = 'a3', body = 'Unrelated gardening notes';
+            """,
+            writes: true,
+        })?
+        let body_f = claret.field<str>("body")?
+        let slug_f = claret.field<str>("slug")?
+        let q_search = claret.select("article")?
+            .project([
+                slug_f.erase(),
+                claret.fn_search_score(1)?.as_field("score")?,
+                claret.fn_search_highlight("<b>", "</b>", 1)?.as_field("hl")?,
+                claret.fn_search_offsets(1)?.as_field("offs")?,
+            ])
+            .where(body_f.matches(1, "battery"))
+            .order_by(claret.field<f64>("score")?, .Desc)
+            .build()?
+        let search_rows = f.observer.fetch_value<Vec<claret.Value>>(q_search)?
+        assert search_rows.len() == 2
+        let sr0 = claret.ObjectReader.from_value(search_rows[0])?
+        assert sr0.require<f64>("score")? > 0.0
+        assert sr0.require<str>("hl")?.contains("<b>")
+        let _ = sr0.require<claret.ValueObject>("offs")?
+
+        let q_nomatch = claret.select("article")?
+            .project([slug_f.erase()])
+            .where(body_f.matches(1, "nonexistenttokenxyz"))
+            .build()?
+        assert f.observer.fetch_value<Vec<claret.Value>>(q_nomatch)?.is_empty()
+        assert f.observer.fetch_value<Vec<str>>(claret.evaluate(claret.fn_search_analyze(claret.param("ft_az"), claret.param("Hello World"))))?
+            == ["hello", "world"]
+
+        // Q42: vector::* and live HNSW KNN ranking
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                DEFINE TABLE vdoc SCHEMALESS;
+                DEFINE INDEX idx_vdoc_emb ON TABLE vdoc FIELDS emb HNSW DIMENSION 3 DIST EUCLIDEAN;
+                CREATE vdoc:a SET title = 'alpha', emb = [1.0, 0.0, 0.0];
+                CREATE vdoc:b SET title = 'beta', emb = [0.0, 1.0, 0.0];
+                CREATE vdoc:c SET title = 'gamma', emb = [1.0, 1.0, 0.0];
+                CREATE vdoc:d SET title = 'epsilon', emb = [0.9, 0.1, 0.0];
+            """,
+            writes: true,
+        })?
+        let emb_f = claret.field<Vec<f64>>("emb")?
+        let title_f = claret.field<str>("title")?
+        let q_knn = claret.select("vdoc")?
+            .project([title_f.erase(), claret.fn_vector_distance_knn().as_field("dist")?])
+            .where(emb_f.knn(3, .Some(40), [1.0, 0.0, 0.0])?)
+            .order_by(claret.field<f64>("dist")?, .Asc)
+            .build()?
+        let knn_rows = f.observer.fetch_value<Vec<claret.Value>>(q_knn)?
+        assert knn_rows.len() == 3
+        let knn_titles: Vec<str> = []
+        for row in knn_rows {
+            knn_titles.push(claret.ObjectReader.from_value(row)?.require<str>("title")?)
+        }
+        assert knn_titles == ["alpha", "epsilon", "gamma"]
+
+        let va = claret.param<Vec<f64>>([1.0, 2.0, 3.0])
+        let vb = claret.param<Vec<f64>>([4.0, 5.0, 6.0])
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_distance_euclidean(claret.param<Vec<f64>>([0.0, 0.0]), claret.param<Vec<f64>>([3.0, 4.0]))))?, 5.0, 1e-9)
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_distance_cosine(claret.param<Vec<f64>>([1.0, 0.0]), claret.param<Vec<f64>>([1.0, 0.0]))))?, 0.0, 1e-9)
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_distance_manhattan(claret.param<Vec<f64>>([0.0, 0.0]), claret.param<Vec<f64>>([3.0, 4.0]))))?, 7.0, 1e-9)
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_distance_minkowski(claret.param<Vec<f64>>([0.0, 0.0]), claret.param<Vec<f64>>([3.0, 4.0]), claret.param(2.0f64))))?, 5.0, 1e-9)
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_distance_chebyshev(claret.param<Vec<f64>>([0.0, 0.0]), claret.param<Vec<f64>>([3.0, 4.0]))))?, 4.0, 1e-9)
+        assert f.actor.fetch_value<u64>(claret.evaluate(claret.fn_vector_distance_hamming(claret.param<Vec<i64>>([1, 0, 1]), claret.param<Vec<i64>>([1, 1, 0]))))? == 2
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_similarity_cosine(claret.param<Vec<f64>>([1.0, 0.0]), claret.param<Vec<f64>>([1.0, 0.0]))))?, 1.0, 1e-9)
+        assert f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_similarity_jaccard(claret.param<Vec<i64>>([1, 2]), claret.param<Vec<i64>>([2, 3]))))? > 0.0
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_similarity_pearson(va, vb)))?, 1.0, 1e-9)
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_similarity_spearman(va, vb)))?, 1.0, 1e-9)
+        assert f.actor.fetch_value<Vec<f64>>(claret.evaluate(claret.fn_vector_add(va, vb)))? == [5.0, 7.0, 9.0]
+        assert f.actor.fetch_value<Vec<f64>>(claret.evaluate(claret.fn_vector_subtract(vb, va)))? == [3.0, 3.0, 3.0]
+        assert f.actor.fetch_value<Vec<f64>>(claret.evaluate(claret.fn_vector_multiply(va, vb)))? == [4.0, 10.0, 18.0]
+        assert f.actor.fetch_value<Vec<f64>>(claret.evaluate(claret.fn_vector_divide(claret.param<Vec<f64>>([8.0, 9.0]), claret.param<Vec<f64>>([2.0, 3.0]))))? == [4.0, 3.0]
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_dot(va, vb)))?, 32.0, 1e-9)
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_magnitude(claret.param<Vec<f64>>([3.0, 4.0]))))?, 5.0, 1e-9)
+        assert f.actor.fetch_value<Vec<f64>>(claret.evaluate(claret.fn_vector_normalize(claret.param<Vec<f64>>([3.0, 4.0]))))? == [0.6, 0.8]
+        assert f.actor.fetch_value<Vec<f64>>(claret.evaluate(claret.fn_vector_cross(claret.param<Vec<f64>>([1.0, 0.0, 0.0]), claret.param<Vec<f64>>([0.0, 1.0, 0.0]))))? == [0.0, 0.0, 1.0]
+        assert f.actor.fetch_value<Vec<f64>>(claret.evaluate(claret.fn_vector_project(claret.param<Vec<f64>>([2.0, 3.0]), claret.param<Vec<f64>>([1.0, 0.0]))))? == [2.0, 0.0]
+        assert f.actor.fetch_value<Vec<f64>>(claret.evaluate(claret.fn_vector_scale(claret.param<Vec<f64>>([1.0, 2.0]), claret.param(3.0f64))))? == [3.0, 6.0]
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_vector_angle(claret.param<Vec<f64>>([1.0, 0.0]), claret.param<Vec<f64>>([0.0, 1.0]))))?, 1.5707963267948966, 1e-9)
+        assert f.actor.fetch_value<Option<Vec<f64>>>(claret.evaluate(claret.fn_vector_sum(claret.param<Vec<Vec<f64>>>([[1.0, 2.0], [3.0, 4.0]]))))? == .Some([4.0, 6.0])
+        // Mismatched vector dimensions fail cleanly on server
+        let bad_vec = try f.actor.execute(claret.evaluate(claret.fn_vector_dot(claret.param<Vec<f64>>([1.0, 2.0]), claret.param<Vec<f64>>([1.0]))))
+        assert bad_vec is .Err(e) && e.phase == .Query && e.write_state == .None
+        assert (try emb_f.knn(0, .None, [1.0, 0.0, 0.0])) is .Err(.InvalidClause)
+        assert (try emb_f.knn(1, .Some(0), [1.0, 0.0, 0.0])) is .Err(.InvalidClause)
+
+        // Q43: object::*
+        let obj1 = claret.ValueObject.new().with_typed("a", 1i64).with_typed("b", 2i64)
+        let obj2 = claret.ValueObject.new().with_typed("c", 3i64)
+        assert f.actor.fetch_value<Vec<str>>(claret.evaluate(claret.fn_object_keys(claret.param(obj1.clone()))))? == ["a", "b"]
+        assert f.actor.fetch_value<Vec<claret.Value>>(claret.evaluate(claret.fn_object_values(claret.param(obj1.clone()))))? == [.Int(1), .Int(2)]
+        let entries = f.actor.fetch_value<Vec<(str, claret.Value)>>(claret.evaluate(claret.fn_object_entries(claret.param(obj1.clone()))))?
+        assert f.actor.fetch_value<claret.ValueObject>(claret.evaluate(claret.fn_object_from_entries(claret.param(entries))))? == obj1
+        assert f.actor.fetch_value<u64>(claret.evaluate(claret.fn_object_len(claret.param(obj1.clone()))))? == 2
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_object_is_empty(claret.param(claret.ValueObject.new()))))?
+        let extended = f.actor.fetch_value<claret.ValueObject>(claret.evaluate(claret.fn_object_extend(claret.param(obj1.clone()), claret.param(obj2))))?
+        assert extended.get("c") == .Some(.Int(3))
+        let removed1 = f.actor.fetch_value<claret.ValueObject>(claret.evaluate(claret.fn_object_remove(claret.param(extended.clone()), claret.param("b"))))?
+        assert removed1.get("b").is_none()
+        let removed2 = f.actor.fetch_value<claret.ValueObject>(claret.evaluate(claret.fn_object_remove_keys(claret.param(extended), claret.param<Vec<str>>(["a", "b"]))))?
+        assert removed2 == claret.ValueObject.new().with_typed("c", 3i64)
+
+        // Q44: set::*
+        let set_a = claret.ValueSet<str> { items: ["a", "b"] }
+        let set_b = claret.ValueSet<str> { items: ["b", "c"] }
+        let set_empty = claret.ValueSet<str> { items: [] }
+        assert f.actor.fetch_value<claret.ValueSet<str>>(claret.evaluate(claret.fn_set_union(claret.param(set_a.clone()), claret.param(set_b.clone()))))?
+            == claret.ValueSet<str> { items: ["a", "b", "c"] }
+        assert f.actor.fetch_value<claret.ValueSet<str>>(claret.evaluate(claret.fn_set_intersect(claret.param(set_a.clone()), claret.param(set_b.clone()))))?
+            == claret.ValueSet<str> { items: ["b"] }
+        assert f.actor.fetch_value<claret.ValueSet<str>>(claret.evaluate(claret.fn_set_complement(claret.param(set_a.clone()), claret.param(set_b.clone()))))?
+            == claret.ValueSet<str> { items: ["a"] }
+        assert f.actor.fetch_value<claret.ValueSet<str>>(claret.evaluate(claret.fn_set_difference(claret.param(set_a.clone()), claret.param(set_b.clone()))))?
+            == claret.ValueSet<str> { items: ["a", "c"] }
+        assert f.actor.fetch_value<claret.ValueSet<str>>(claret.evaluate(claret.fn_set_add(claret.param(set_a.clone()), claret.param("z"))))?
+            == claret.ValueSet<str> { items: ["a", "b", "z"] }
+        assert f.actor.fetch_value<claret.ValueSet<str>>(claret.evaluate(claret.fn_set_remove(claret.param(set_a.clone()), claret.param("a"))))?
+            == claret.ValueSet<str> { items: ["b"] }
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_set_contains(claret.param(set_a.clone()), claret.param("a"))))?
+        assert f.actor.fetch_value<u64>(claret.evaluate(claret.fn_set_len(claret.param(set_a.clone()))))? == 2
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_set_is_empty(claret.param(set_empty))))?
+        let nested_set = claret.ValueSet<claret.ValueSet<str>> { items: [set_a.clone(), set_b.clone()] }
+        assert f.actor.fetch_value<claret.ValueSet<str>>(claret.evaluate(claret.fn_set_flatten(claret.param(nested_set))))?
+            == claret.ValueSet<str> { items: ["a", "b", "c"] }
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_set_first(claret.param(set_a.clone()))))? == .Some("a")
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_set_last(claret.param(set_a.clone()))))? == .Some("b")
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_set_join(claret.param(set_a), claret.param(","))))? == "a,b"
+    }
+}
+
+test "live SurrealDB Q45-Q54 K43 meta, parse, type, value diff/patch, rand, session, bounded sleep + deadline, http egress denial, crypto, record functions, and gRPC Run RPC" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2c_q45_q54_run")? else { return }
+        defer live_fixture_close(move f)
+
+        // Live capabilities inspection (recording CAPABILITY_COLUMNAR_RESULTS status on 4.1.5)
+        let caps = f.actor.capabilities()?
+        assert caps.server_version == "surrealdb-4.1.5"
+        assert caps.capabilities.contains("SESSIONS")
+        assert caps.capabilities.contains("TRANSACTIONS")
+        assert caps.capabilities.contains("LIVE_QUERIES")
+        assert caps.capabilities.contains("REFRESH_TOKENS")
+        assert caps.capabilities.contains("EXPORT_EXCLUDE_TABLES")
+        assert !caps.capabilities.contains("CAPABILITY_COLUMNAR_RESULTS")
+        assert !caps.capabilities.contains("COLUMNAR_RESULTS")
+        assert caps.denied_methods.is_empty()
+
+        // Seed records & edges for meta::*, record::*, and Run RPC
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                DEFINE TABLE item SCHEMALESS;
+                DEFINE TABLE links TYPE RELATION IN item OUT item SCHEMALESS;
+                DEFINE TABLE run_log SCHEMALESS;
+                CREATE item:present SET title = 'Present';
+                RELATE item:present->links:e1->item:present;
+            """,
+            writes: true,
+        })?
+
+        let rid_present = claret.RecordId.new("item", .Str("present"))?
+        let rid_missing = claret.RecordId.new("item", .Str("missing"))?
+        let rid_edge = claret.RecordId.new("links", .Str("e1"))?
+
+        // Q45: meta::* (fn_meta_table aliases SurrealDB 4.1.5's meta::tb; raw meta::table is rejected)
+        assert f.actor.fetch_value<claret.Value>(claret.evaluate(claret.fn_meta_id(claret.param(rid_present.clone()))))? == .Str("present")
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_meta_tb(claret.param(rid_present.clone()))))? == "item"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_meta_table(claret.param(rid_present.clone()))))? == "item"
+        let raw_meta_table = try f.actor.execute(claret.evaluate(claret.call<str>("meta::table", [claret.param(rid_present.clone()).erase()])?))
+        assert raw_meta_table is .Err(e) && e.kind == .InvalidInput && e.phase == .Query && e.write_state == .None
+        assert claret.lookup_builtin_signature("meta::table").is_none()
+        let bad_meta = try f.actor.execute(claret.evaluate(claret.call<claret.Value>("meta::id", [claret.param("not-a-record").erase()])?))
+        assert bad_meta is .Err(e) && e.phase == .Query && e.write_state == .None
+
+        // Q46: parse::*
+        let email = claret.param("ada@example.invalid")
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_parse_email_user(email)))? == .Some("ada")
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_parse_email_host(email)))? == .Some("example.invalid")
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_parse_email_host(claret.param("not-an-email"))))?.is_none()
+
+        let url = claret.param("https://docs.example.invalid:8443/v1/items?sort=asc#top")
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_parse_url_scheme(url)))? == .Some("https")
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_parse_url_host(url)))? == .Some("docs.example.invalid")
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_parse_url_domain(url)))? == .Some("docs.example.invalid")
+        assert f.actor.fetch_value<Option<i64>>(claret.evaluate(claret.fn_parse_url_port(url)))? == .Some(8443)
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_parse_url_path(url)))? == .Some("/v1/items")
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_parse_url_query(url)))? == .Some("sort=asc")
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_parse_url_fragment(url)))? == .Some("top")
+        let bad_url = try f.actor.execute(claret.evaluate(claret.fn_parse_url_host(claret.param("://invalid"))))
+        assert bad_url.is_err() || bad_url == .Ok([claret.Value.None])
+
+        // Q47: type::*
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_type_string(claret.param(42i64))))? == "42"
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_bool(claret.param("true"))))?
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.fn_type_int(claret.param("42"))))? == 42
+        assert_approx_f64(f.actor.fetch_value<f64>(claret.evaluate(claret.fn_type_float(claret.param("3.5"))))?, 3.5, 1e-9)
+        assert f.actor.fetch_value<decimal.Decimal>(claret.evaluate(claret.fn_type_decimal(claret.param("12.50"))))?
+            == decimal.Decimal.parse_exact("12.50")?
+        assert f.actor.fetch_value<claret.Value>(claret.evaluate(claret.fn_type_number(claret.param("9"))))? == .Int(9)
+        assert f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_type_datetime(claret.param("2025-01-01T00:00:00Z"))))?
+            == claret.Datetime.parse_rfc3339("2025-01-01T00:00:00Z")?
+        assert f.actor.fetch_value<claret.Duration>(claret.evaluate(claret.fn_type_duration(claret.param("5s"))))?
+            == claret.Duration.new(5, 0)?
+        assert f.actor.fetch_value<claret.ByteBuf>(claret.evaluate(claret.fn_type_bytes(claret.param("ab"))))?
+            == claret.ByteBuf { bytes: [97u8, 98u8] }
+        let sample_uuid = claret.Uuid.parse("01234567-89ab-cdef-0123-456789abcdef")?
+        assert f.actor.fetch_value<claret.Uuid>(claret.evaluate(claret.fn_type_uuid(claret.param("01234567-89ab-cdef-0123-456789abcdef"))))?
+            == sample_uuid
+        assert f.actor.fetch_value<claret.RecordId>(claret.evaluate(claret.fn_type_record(claret.param("item:present"))))? == rid_present
+        assert f.actor.fetch_value<claret.RecordId>(claret.evaluate(claret.fn_type_record_key(claret.param("item"), claret.param("present"))))? == rid_present
+        assert f.actor.fetch_value<claret.Point>(claret.evaluate(claret.fn_type_point(claret.param<Vec<f64>>([1.0, 2.0]))))? == claret.Point.new(1.0, 2.0)?
+        assert f.actor.fetch_value<claret.Geometry>(claret.evaluate(claret.fn_type_geometry(claret.param(claret.Point.new(1.0, 2.0)?))))?
+            == claret.Geometry.Point(claret.Point.new(1.0, 2.0)?)
+        assert f.actor.fetch_value<Vec<claret.Value>>(claret.evaluate(claret.fn_type_array(claret.param<Vec<i64>>([1, 2]))))? == [.Int(1), .Int(2)]
+        assert f.actor.fetch_value<claret.ValueSet<claret.Value>>(claret.evaluate(claret.fn_type_set(claret.param<Vec<i64>>([1, 1, 2]))))?
+            == claret.ValueSet<claret.Value> { items: [.Int(1), .Int(2)] }
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_type_of(claret.param("hi"))))? == "string"
+        assert f.actor.fetch_value<claret.TableName>(claret.evaluate(claret.fn_type_table(claret.param("item"))))? == claret.TableName { name: "item" }
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_string(claret.param("x"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_int(claret.param(1i64))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_float(claret.param(1.5f64))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_decimal(claret.param(decimal.Decimal.parse_exact("1.5")?))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_number(claret.param(1i64))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_bool(claret.param(true))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_array(claret.param<Vec<i64>>([1]))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_set(claret.param(claret.ValueSet<i64> { items: [1] }))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_object(claret.param(claret.ValueObject.new()))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_record(claret.param(rid_present.clone()), .Some(claret.param("item")))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_none(claret.param_value<claret.Value>(.None))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_null(claret.param_value<claret.Value>(.Null))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_datetime(claret.param(claret.Datetime.new(0, 0)?))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_duration(claret.param(claret.Duration.new(1, 0)?))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_bytes(claret.param(claret.ByteBuf { bytes: [1u8] }))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_uuid(claret.param(sample_uuid))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_geometry(claret.param(claret.Point.new(0.0, 0.0)?))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_point(claret.param(claret.Point.new(0.0, 0.0)?))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_type_is_range(claret.param(claret.ValueRange {
+            start: Box.new(.Inclusive(.Int(1))),
+            end: Box.new(.Exclusive(.Int(5))),
+        }))))?
+        let bad_cast = try f.actor.execute(claret.evaluate(claret.fn_type_int(claret.param("not-int"))))
+        assert bad_cast is .Err(e) && e.phase == .Query && e.write_state == .None
+
+        // Q48: value::diff + value::patch round-trip & malformed patch error
+        let v_from = claret.ValueObject.new().with_typed("a", 1i64).with_typed("b", "old")
+        let v_to = claret.ValueObject.new().with_typed("a", 2i64).with_typed("c", "new")
+        let diff_ops = f.actor.fetch_value<Vec<claret.ValueObject>>(
+            claret.evaluate(claret.fn_value_diff(claret.param(v_from.clone()), claret.param(v_to.clone()))),
+        )?
+        assert !diff_ops.is_empty()
+        let patched_raw = f.actor.fetch_value<claret.ValueObject>(
+            claret.evaluate(claret.fn_value_patch_raw(claret.param(v_from.clone()), claret.param(diff_ops))),
+        )?
+        assert patched_raw == v_to
+        let patched_typed = f.actor.fetch_value<claret.ValueObject>(
+            claret.evaluate(claret.fn_value_patch(
+                claret.param(v_from.clone()),
+                claret.param<Vec<claret.PatchOp>>([
+                    claret.PatchOp.replace("/a", .Int(9)),
+                    claret.PatchOp.add("/d", .Bool(true)),
+                ]),
+            )),
+        )?
+        assert patched_typed.get("a") == .Some(.Int(9))
+        assert patched_typed.get("d") == .Some(.Bool(true))
+        let bad_patch = try f.actor.execute(claret.evaluate(claret.fn_value_patch(
+            claret.param(v_from),
+            claret.param<Vec<claret.PatchOp>>([claret.PatchOp { op: "invalid_op", path: "/a", value: .Some(.Int(1)) }]),
+        )))
+        assert bad_patch is .Err(e) && e.phase == .Query && e.write_state == .None
+
+        // Q49: rand::* shape, range, membership, and pre-dispatch bounds
+        let r01 = f.actor.fetch_value<f64>(claret.evaluate(claret.fn_rand()))?
+        assert r01 >= 0.0 && r01 <= 1.0
+        let _ = f.actor.fetch_value<bool>(claret.evaluate(claret.fn_rand_bool()))?
+        let rf = f.actor.fetch_value<f64>(claret.evaluate(claret.fn_rand_float_between(10.0, 20.0)?))?
+        assert rf >= 10.0 && rf <= 20.0
+        let ri = f.actor.fetch_value<i64>(claret.evaluate(claret.fn_rand_int_between(5, 10)?))?
+        assert ri >= 5 && ri <= 10
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_rand_string_len(12u64)))?.len() == 12
+        let rs_range = f.actor.fetch_value<str>(claret.evaluate(claret.fn_rand_string_between(4u64, 8u64)?))?
+        assert rs_range.len() >= 4 && rs_range.len() <= 8
+        let _ = f.actor.fetch_value<claret.Uuid>(claret.evaluate(claret.fn_rand_uuid_v4()))?
+        let _ = f.actor.fetch_value<claret.Uuid>(claret.evaluate(claret.fn_rand_uuid_v7()))?
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_rand_ulid()))?.len() == 26
+        let r_choice = f.actor.fetch_value<str>(claret.evaluate(claret.fn_rand_enum([
+            claret.param("red"),
+            claret.param("green"),
+            claret.param("blue"),
+        ])?))?
+        assert r_choice == "red" || r_choice == "green" || r_choice == "blue"
+        let dt_lo = claret.Datetime.new(1_700_000_000, 0)?
+        let dt_hi = claret.Datetime.new(1_700_000_100, 0)?
+        let rt = f.actor.fetch_value<claret.Datetime>(claret.evaluate(claret.fn_rand_time_between(dt_lo, dt_hi)?))?
+        assert rt.seconds >= dt_lo.seconds && rt.seconds <= dt_hi.seconds
+        let dur_lo = claret.Duration.new(1, 0)?
+        let dur_hi = claret.Duration.new(5, 0)?
+        let rdur = f.actor.fetch_value<claret.Duration>(claret.evaluate(claret.fn_rand_duration_between(dur_lo, dur_hi)?))?
+        assert rdur.seconds >= 1 && rdur.seconds <= 5
+        assert (try claret.fn_rand_enum<str>([])) is .Err(.InvalidClause)
+        assert (try claret.fn_rand_int_between(10, 5)) is .Err(.InvalidClause)
+
+        // Q50: session::* across two isolated sessions (never logging tokens)
+        let tenant = live_fixture_open_tenant(f, "m2c_q50_tenant")?
+        defer claret.Session.close(move tenant)
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_session_ns()))? == .Some(f.ns.clone())
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_session_db()))? == .Some(f.db.clone())
+        let sid_a = f.actor.fetch_value<claret.Uuid>(claret.evaluate(claret.fn_session_id()))?
+        let sid_b = tenant.fetch_value<claret.Uuid>(claret.evaluate(claret.fn_session_id()))?
+        assert sid_a != sid_b
+        assert tenant.fetch_value<Option<str>>(claret.evaluate(claret.fn_session_db()))? != .Some(f.db.clone())
+        assert f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_session_ac()))?.is_none()
+        assert f.actor.fetch_value<Option<claret.RecordId>>(claret.evaluate(claret.fn_session_rd()))?.is_none()
+        let _ = f.actor.fetch_value<Option<claret.ValueObject>>(claret.evaluate(claret.fn_session_token()))?
+        let _ = f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_session_ip()))?
+        let _ = f.actor.fetch_value<Option<str>>(claret.evaluate(claret.fn_session_origin()))?
+
+        // Q51: sleep bounded delay + earlier client deadline with clean session recovery
+        let t_sleep0 = std.sys.Clock.now()
+        let sleep_st = claret.evaluate(claret.fn_sleep(claret.Duration.new(0, 35_000_000)?)?)
+        assert !sleep_st.writes
+        let _ = f.actor.execute(sleep_st)?
+        assert std.sys.Clock.now() - t_sleep0 >= 25_000_000u64
+
+        let t_dl0 = std.sys.Clock.now()
+        let long_sleep = claret.evaluate(claret.fn_sleep(claret.Duration.new(2, 0)?)?)
+        let dl_res = try f.actor.execute(long_sleep, claret.RequestOptions { timeout_ms: .Some(60) })
+        assert dl_res == .Err(claret.DbError { kind: .Timeout, phase: .Query, write_state: .None })
+        assert std.sys.Clock.now() - t_dl0 < 1_500_000_000u64
+        assert !f.actor.is_broken()
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.param(7i64)))? == 7
+
+        // Q52: http::* writes flag + live --deny-net egress denial
+        let http_st = claret.evaluate(claret.fn_http_get(claret.param("https://example.invalid")))
+        assert http_st.writes
+        assert claret.evaluate(claret.fn_http_post(claret.param("https://example.invalid"), claret.param("x"))).writes
+        assert (try f.actor.execute(http_st)) == .Err(claret.DbError {
+            kind: .Denied,
+            phase: .Query,
+            write_state: .None,
+            statement_index: .Some(0),
+        })
+        assert !f.actor.is_broken()
+
+        // Q53: crypto::* cross-checked against Blood std.crypto / std.hash
+        let msg = "claret-m2c-vector"
+        let msg_bytes = std.bytes.of_str(msg)
+        let expected_sha256 = std.enc.hex_str(std.crypto.sha256(msg_bytes.view_of()))
+        let expected_sha512 = std.enc.hex_str(std.crypto.sha512(msg_bytes.view_of()))
+        let expected_blake3 = std.enc.hex_str(std.hash.blake3(msg_bytes.view_of()))
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_crypto_sha256(claret.param(msg))))? == expected_sha256
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_crypto_sha512(claret.param(msg))))? == expected_sha512
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_crypto_blake3(claret.param(msg))))? == expected_blake3
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_crypto_md5(claret.param("abc"))))? == "900150983cd24fb0d6963f7d28e17f72"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_crypto_sha1(claret.param("abc"))))? == "a9993e364706816aba3e25717850c26c9cd0d89d"
+        let _ = f.actor.fetch_value<i64>(claret.evaluate(claret.fn_crypto_joaat(claret.param("abc"))))?
+        let a2_hash = f.actor.fetch_value<str>(claret.evaluate(claret.fn_crypto_argon2_generate(claret.param("fictional-pw"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_crypto_argon2_compare(claret.param(a2_hash.clone()), claret.param("fictional-pw"))))?
+        assert !f.actor.fetch_value<bool>(claret.evaluate(claret.fn_crypto_argon2_compare(claret.param(a2_hash), claret.param("wrong-pw"))))?
+        let bc_hash = f.actor.fetch_value<str>(claret.evaluate(claret.fn_crypto_bcrypt_generate(claret.param("fictional-pw"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_crypto_bcrypt_compare(claret.param(bc_hash), claret.param("fictional-pw"))))?
+        let pb_hash = f.actor.fetch_value<str>(claret.evaluate(claret.fn_crypto_pbkdf2_generate(claret.param("fictional-pw"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_crypto_pbkdf2_compare(claret.param(pb_hash), claret.param("fictional-pw"))))?
+        let sc_hash = f.actor.fetch_value<str>(claret.evaluate(claret.fn_crypto_scrypt_generate(claret.param("fictional-pw"))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_crypto_scrypt_compare(claret.param(sc_hash), claret.param("fictional-pw"))))?
+        let bad_crypto = try f.actor.execute(claret.evaluate(claret.call<str>("crypto::sha256", [claret.param(123i64).erase()])?))
+        assert bad_crypto is .Err(e) && e.phase == .Query && e.write_state == .None
+
+        // Q54: record::* present, missing, edge detection, and plain-string rejection
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_record_exists(claret.param(rid_present.clone()))))?
+        assert !f.actor.fetch_value<bool>(claret.evaluate(claret.fn_record_exists(claret.param(rid_missing))))?
+        assert f.actor.fetch_value<claret.Value>(claret.evaluate(claret.fn_record_id(claret.param(rid_present.clone()))))? == .Str("present")
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_record_table(claret.param(rid_present.clone()))))? == "item"
+        assert f.actor.fetch_value<str>(claret.evaluate(claret.fn_record_tb(claret.param(rid_present.clone()))))? == "item"
+        assert !f.actor.fetch_value<bool>(claret.evaluate(claret.fn_record_is_edge(claret.param(rid_present.clone()))))?
+        assert f.actor.fetch_value<bool>(claret.evaluate(claret.fn_record_is_edge(claret.param(rid_edge))))?
+        let bad_rec = try f.actor.execute(claret.evaluate(claret.call<bool>("record::exists", [claret.param("item:present").erase()])?))
+        assert bad_rec is .Err(e) && e.phase == .Query && e.write_state == .None
+
+        // Live gRPC Run RPC: built-in functions, user-defined pure + writing fn::*, QueryExecutor, and decode-after-write
+        assert f.actor.run_function("string::uppercase", [.Str("claret")], false)? == .Str("CLARET")
+        assert f.actor.run_function_typed<i64>("math::sum", [.Array([.Int(10), .Int(20), .Int(12)])], false)? == 42
+
+        let pure_fn = claret.FnSchema {
+            name: "m2c_triple",
+            params: [claret.FnParam { name: "n", type_spec: .Int }],
+            returns: .Int,
+            may_write: false,
+            body: .Some(r"RETURN $n * 3;"),
+        }
+        let write_fn = claret.FnSchema {
+            name: "m2c_log_run",
+            params: [claret.FnParam { name: "tag", type_spec: .String }],
+            returns: .Int,
+            body: .Some(r"CREATE run_log SET tag = $tag; RETURN 1;"),
+        }
+        let pure_def = pure_fn.to_definition()?
+        let write_def = write_fn.to_definition()?
+        let _ = f.actor.execute(claret.Statement { sql: "${pure_def.statement}; ${write_def.statement};", writes: true })?
+
+        assert f.actor.run_schema_fn<i64>(pure_fn.clone(), [.Int(14)])? == 42
+        assert f.actor.run_schema_fn<i64>(write_fn.clone(), [.Str("via-run-rpc")])? == 1
+        assert count_table_rows(mut f.observer, "run_log")? == 1
+
+        // Decode-after-write on Run RPC preserves WriteState.Committed and observer sees committed row
+        let bad_run_decode = try f.actor.run_function_typed<str>("fn::m2c_log_run", [.Str("decode-fail")], true)
+        assert bad_run_decode == .Err(claret.DbError {
+            kind: .InvalidResponse,
+            phase: .Decode,
+            write_state: .Committed,
+        })
+        assert count_table_rows(mut f.observer, "run_log")? == 2
+
+        // QueryExecutor.LiveSession run_function / exec_run_schema_fn
+        let exec_s = live_fixture_fresh_observer(f)?
+        let exec_h = claret.LiveSessionHandle.new(move exec_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move exec_h)) } {
+            assert claret.exec_run_function_typed<str>("string::uppercase", [.Str("exec")], false)? == "EXEC"
+            assert claret.exec_run_schema_fn<i64>(pure_fn, [.Int(7)])? == 21
+            assert claret.exec_run_schema_fn<i64>(write_fn, [.Str("via-exec")])? == 1
+        }
+        assert count_table_rows(mut f.observer, "run_log")? == 3
+
+        // K43: validate_builtin_call verified against live Run RPC return values
+        let k43_cases: Vec<(str, Vec<claret.Value>)> = [
+            ("string::uppercase", [.Str("claret")]),
+            ("math::sum", [.Array([.Int(1), .Int(2), .Int(3)])]),
+            ("array::len", [.Array([.Str("a"), .Str("b")])]),
+            ("bytes::len", [.Bytes([0u8, 1u8])]),
+            ("record::table", [.RecordId(rid_present)]),
+            ("crypto::sha256", [.Str("abc")]),
+            ("type::is_int", [.Int(7)]),
+            ("object::len", [.Object([("k", .Int(1))])]),
+            ("set::len", [.Set([.Str("x"), .Str("y")])]),
+            ("parse::email::host", [.Str("ada@example.invalid")]),
+            ("value::diff", [.Object([("a", .Int(1))]), .Object([("a", .Int(2))])]),
+        ]
+        for pair in k43_cases {
+            let ret_spec = claret.validate_builtin_call(pair.0, pair.1)?
+            let live_val = f.actor.run_function(pair.0, pair.1, false)?
+            let _ = claret.safe_parse_value(ret_spec, live_val)?
+        }
+    }
+}
+
+test "live SurrealDB Q31 DEFINE API and loopback ApiClient GET/POST/PUT/DELETE, non-2xx status, and pre-send validation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2c_q31_api")? else { return }
+        defer live_fixture_close(move f)
+
+        // Define live SurrealDB 4.1.5 API routes using schema_api (with --deny-net intact!).
+        // SurrealDB 4.1.5 requires HTTP API response `body` to be string, bytes, or NONE.
+        let get_def = claret.schema_api(
+            "/greeting",
+            [.Get],
+            r"LET $probe = $request.headers['x-claret-probe']; RETURN { status: 200, headers: { 'Content-Type': 'application/json', 'X-Claret-Echo': $probe }, body: encoding::json::encode({ message: string::concat('probe:', $probe) }) };",
+            .Some(.Full),
+        )?
+        let items_def = claret.schema_api(
+            "/items",
+            [.Post, .Put, .Patch, .Delete],
+            r"LET $m = string::uppercase($request.method); IF $m == 'DELETE' { RETURN { status: 200, headers: { 'Content-Type': 'application/json' }, body: encoding::json::encode({ message: 'deleted' }) }; }; LET $in = IF type::is_object($request.body) { $request.body } ELSE { encoding::json::decode(type::string($request.body)) }; IF $m == 'PUT' { RETURN { status: 200, headers: { 'Content-Type': 'application/json' }, body: encoding::json::encode({ name: $in.name, count: $in.count + 1 }) }; }; IF $m == 'PATCH' { RETURN { status: 200, headers: { 'Content-Type': 'application/json' }, body: encoding::json::encode({ name: $in.name, count: $in.count + 10 }) }; }; RETURN { status: 200, headers: { 'Content-Type': 'application/json' }, body: encoding::json::encode($in) };",
+            .Some(.Full),
+        )?
+        let not_found_def = claret.schema_api(
+            "/missing",
+            [.Get],
+            r"RETURN { status: 404, headers: { 'Content-Type': 'application/json' }, body: encoding::json::encode({ message: 'nope' }) };",
+            .Some(.Full),
+        )?
+        let bad_json_def = claret.schema_api(
+            "/malformed",
+            [.Get],
+            r"RETURN { status: 200, headers: { 'Content-Type': 'text/plain' }, body: 'not-valid-json' };",
+            .Some(.Full),
+        )?
+        let wrong_shape_def = claret.schema_api(
+            "/wrong_shape",
+            [.Get],
+            r"RETURN { status: 200, headers: { 'Content-Type': 'application/json' }, body: encoding::json::encode({ message: 12345 }) };",
+            .Some(.Full),
+        )?
+
+        let _ = f.actor.execute(claret.Statement {
+            sql: "${get_def.statement}; ${items_def.statement}; ${not_found_def.statement}; ${bad_json_def.statement}; ${wrong_shape_def.statement};",
+            writes: true,
+        })?
+
+        let msg_spec = claret.TypeSpec.object([("message", .String)])?
+        let item_spec = claret.TypeSpec.object([("name", .String), ("count", .Int)])?
+
+        let ep_greeting = claret.ApiEndpointSpec.new("/greeting")?
+            .with_method(.Get, claret.ApiMethodSpec { response: .Some(msg_spec.clone()) })?
+        let ep_items = claret.ApiEndpointSpec.new("/items")?
+            .with_method(.Post, claret.ApiMethodSpec { request: .Some(item_spec.clone()), response: .Some(item_spec.clone()) })?
+            .with_method(.Put, claret.ApiMethodSpec { request: .Some(item_spec.clone()), response: .Some(item_spec.clone()) })?
+            .with_method(.Patch, claret.ApiMethodSpec { request: .Some(item_spec.clone()), response: .Some(item_spec) })?
+            .with_method(.Delete, claret.ApiMethodSpec { response: .Some(msg_spec.clone()) })?
+        let ep_missing = claret.ApiEndpointSpec.new("/missing")?
+            .with_method(.Get, claret.ApiMethodSpec { response: .Some(msg_spec.clone()) })?
+        let ep_malformed = claret.ApiEndpointSpec.new("/malformed")?
+            .with_method(.Get, claret.ApiMethodSpec { response: .Some(msg_spec.clone()) })?
+        let ep_wrong_shape = claret.ApiEndpointSpec.new("/wrong_shape")?
+            .with_method(.Get, claret.ApiMethodSpec { response: .Some(msg_spec) })?
+
+        let client = claret.ApiClient.new(
+            claret.ApiClientConfig {
+                endpoint: live_fixture_endpoint(f),
+                ns: f.ns.clone(),
+                db: f.db.clone(),
+                auth: claret.ApiAuth.basic(f.user, f.password),
+            },
+            [ep_greeting, ep_items, ep_missing, ep_malformed, ep_wrong_shape],
+        )?
+        defer claret.ApiClient.wipe(mut client)
+
+        // Pre-send validation refusal before any HTTP call
+        let bad_req = try client.call_value_live(.Post, "/items", .Some(.Object([("name", .Int(99)), ("count", .Str("bad"))])))
+        assert bad_req is .Err(claret.ApiError { kind: .Validation(_) })
+        let bad_path = try client.call_value_live(.Get, "/../secret", .None)
+        assert bad_path == .Err(claret.ApiError { kind: .InvalidRequest })
+        let bad_method = try client.call_value_live(.Patch, "/greeting", .None)
+        assert bad_method == .Err(claret.ApiError { kind: .InvalidRequest })
+        let bad_header = try client.get_live<M2cApiMessage>("/greeting", [("Authorization", "Bearer forged")])
+        assert bad_header == .Err(claret.ApiError { kind: .InvalidRequest })
+
+        // Live loopback GET / POST / PUT / PATCH / DELETE round-trips directly against SurrealDB 4.1.5 /api
+        let get_resp = client.get_live<M2cApiMessage>("/greeting", [("X-Claret-Probe", "ok-415")])?
+        assert get_resp.status == 200
+        assert get_resp.body == M2cApiMessage { message: "probe:ok-415" }
+        let .Some(ct_hdr) = m2c_find_header_ci(get_resp.headers, "content-type") else {
+            assert false
+            return
+        }
+        assert ct_hdr.contains("application/json")
+        assert m2c_find_header_ci(get_resp.headers, "x-claret-echo") == .Some("ok-415")
+
+        let post_resp = client.post_live<M2cApiItem, M2cApiItem>("/items", M2cApiItem { name: "widget", count: 5 })?
+        assert post_resp.status == 200
+        assert post_resp.body == M2cApiItem { name: "widget", count: 5 }
+
+        let put_resp = client.put_live<M2cApiItem, M2cApiItem>("/items", M2cApiItem { name: "widget", count: 5 })?
+        assert put_resp.status == 200
+        assert put_resp.body == M2cApiItem { name: "widget", count: 6 }
+
+        let patch_resp = client.patch_live<M2cApiItem, M2cApiItem>("/items", M2cApiItem { name: "widget", count: 5 })?
+        assert patch_resp.status == 200
+        assert patch_resp.body == M2cApiItem { name: "widget", count: 15 }
+
+        let del_resp = client.delete_live<M2cApiMessage>("/items")?
+        assert del_resp.status == 200
+        assert del_resp.body == M2cApiMessage { message: "deleted" }
+
+        // Live non-2xx HTTP status refusal (never parsed as success)
+        let nf_resp = try client.get_live<M2cApiMessage>("/missing")
+        assert nf_resp == .Err(claret.ApiError { kind: .HttpStatus { status: 404 } })
+
+        // Live malformed JSON response body -> redacted MalformedResponse
+        let malformed_resp = try client.get_live<M2cApiMessage>("/malformed")
+        assert malformed_resp == .Err(claret.ApiError { kind: .MalformedResponse })
+
+        // Live schema-mismatched response body -> redacted Validation error
+        let wrong_shape_resp = try client.get_live<M2cApiMessage>("/wrong_shape")
+        assert wrong_shape_resp is .Err(claret.ApiError { kind: .Validation(_) })
+    }
+}
+
+

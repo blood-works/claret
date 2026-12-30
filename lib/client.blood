@@ -509,6 +509,20 @@ priv fn stream_protocol_failure(writes: bool, in_transaction: bool) -> StreamFai
     }
 }
 
+priv fn stream_arrow_failure(writes: bool, in_transaction: bool) -> StreamFailure {
+    let ws: WriteState = if !writes {
+        .None
+    } else if in_transaction {
+        .InOpenTransaction
+    } else {
+        .Unknown
+    }
+    StreamFailure {
+        error: DbError { kind: .InvalidResponse, phase: .Decode, write_state: ws },
+        quarantine: true,
+    }
+}
+
 priv struct SlotState {
     finished: bool = false,
     failed: Option<(ErrorKind, bool)> = .None,
@@ -553,6 +567,9 @@ priv fn assemble_query_report(
                 statement_count = count
             },
             .Some(.Batch(batch)) => {
+                if batch.payload is .Some(.Arrow(_)) {
+                    fail stream_arrow_failure(writes, in_transaction)
+                }
                 if !seen_begin || seen_end {
                     fail stream_protocol_failure(writes, in_transaction)
                 }
@@ -579,7 +596,7 @@ priv fn assemble_query_report(
                 let decoded: Vec<Value> = []
                 match batch.payload {
                     .None => (),
-                    .Some(.Arrow(_)) => fail stream_protocol_failure(writes, in_transaction),
+                    .Some(.Arrow(_)) => fail stream_arrow_failure(writes, in_transaction),
                     .Some(.Values(vb)) => {
                         for pv in vb.values {
                             let v = value_from_proto(pv) catch {
@@ -997,6 +1014,7 @@ priv enum UnaryRpc {
     RefreshTokens(surrealdb.protocol.rpc.v1.RefreshTokensRequest)
     RevokeTokens(surrealdb.protocol.rpc.v1.RevokeTokensRequest)
     Invalidate(surrealdb.protocol.rpc.v1.InvalidateRequest)
+    Run(surrealdb.protocol.rpc.v1.RunRequest)
 }
 
 priv enum UnaryResp {
@@ -1013,6 +1031,7 @@ priv enum UnaryResp {
     RefreshTokens(surrealdb.protocol.rpc.v1.RefreshTokensResponse)
     RevokeTokens(surrealdb.protocol.rpc.v1.RevokeTokensResponse)
     Invalidate(surrealdb.protocol.rpc.v1.InvalidateResponse)
+    Run(surrealdb.protocol.rpc.v1.RunResponse)
 }
 
 priv fn session_unary_send(
@@ -1036,6 +1055,7 @@ priv fn session_unary_send(
         .RefreshTokens(r) => .RefreshTokens(client.refresh_tokens_with(r, move call_opts)?),
         .RevokeTokens(r) => .RevokeTokens(client.revoke_tokens_with(r, move call_opts)?),
         .Invalidate(r) => .Invalidate(client.invalidate_with(r, move call_opts)?),
+        .Run(r) => .Run(client.run_with(r, move call_opts)?),
     }
 }
 
@@ -2083,7 +2103,8 @@ priv fn session_query_stream(
     let vars = statement_to_variables(st) catch {
         _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
     }
-    if s.broken {
+    if s.broken || s.client.channel.failure().is_some() {
+        s.broken = true
         fail DbError { kind: .Unavailable, phase: .Query, write_state: .None }
     }
     if sql_mutates_session_scope(st.sql) {
@@ -2260,6 +2281,146 @@ pub fn Session.batch(
     fails { DbError } {
     let report = s.batch_run(statements, options)?
     report.into_values()?
+}
+
+priv fn validate_run_args(
+    name: str,
+    args: Vec<Value>,
+) -> Vec<surrealdb.protocol.v1.Value> fails { DbError } {
+    if name.trim().is_empty() {
+        fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+    }
+    let out: Vec<surrealdb.protocol.v1.Value> = Vec.with_capacity(args.len())
+    for arg in args {
+        if Value.contains_unsupported(arg) || Value.contains_non_finite_float(arg) {
+            fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+        }
+        let pv = value_to_proto(arg) catch {
+            _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+        }
+        out.push(move pv)
+    }
+    out
+}
+
+priv fn effective_run_may_write(name: str, may_write: bool) -> bool {
+    may_write || starts_with_ascii_ci(name.trim(), "http::")
+}
+
+priv fn decode_run_function_result<R: FromValue>(val: Value, may_write: bool) -> R fails { DbError } {
+    let ws: WriteState = if may_write { .Committed } else { .None }
+    if Value.contains_unsupported(val) || Value.contains_non_finite_float(val) {
+        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: ws }
+    }
+    Value.decode_value<R>(val) catch {
+        DecodeError { .. } => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: ws },
+    }
+}
+
+priv fn prepare_schema_fn_call(schema: FnSchema, args: Vec<Value>) -> str fails { DbError } {
+    let bare = orm_strip_fn_prefix(schema.name)
+    if !orm_valid_fn_bare_name(bare) {
+        fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+    }
+    if args.len() != schema.params.len() {
+        fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+    }
+    for i in 0..args.len() {
+        if Value.contains_unsupported(args[i]) || Value.contains_non_finite_float(args[i]) {
+            fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+        }
+        let arg_issues = validate_value(schema.params[i].type_spec, args[i], "arg[$i]")
+        if !arg_issues.is_empty() {
+            fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+        }
+    }
+    "fn::$bare"
+}
+
+/// Invokes SurrealDB's dedicated gRPC `Run` RPC, passing `name` verbatim to the server.
+/// Refuses empty `name` or `Unsupported`/non-finite `Value` arguments at `Phase.Build` (0 RPCs).
+/// Always enforces `may_write = true` for `http::*` calls (ASCII case-insensitive), even if
+/// callers pass `may_write: false`. Preserves `UnknownCommit` (`WriteState.Unknown`) on ambiguous
+/// post-dispatch failure when writes may occur, and `WriteState.Committed` on post-ack decode failures.
+pub fn Session.run_function(
+    mut s: Session,
+    name: str,
+    args: Vec<Value>,
+    may_write: bool = true,
+    version: str = "",
+    options: RequestOptions = RequestOptions {},
+) -> Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Query)?
+    check_no_active_tx(s.active_tx, .Query)?
+    let proto_args = validate_run_args(name, args)?
+    if s.broken || s.client.channel.failure().is_some() {
+        s.broken = true
+        fail DbError { kind: .Unavailable, phase: .Query, write_state: .None }
+    }
+    let effective_may_write = effective_run_may_write(name, may_write)
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.RunRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        name: name.clone(),
+        version: version.clone(),
+        args: move proto_args,
+    }
+    let raw_resp = session_unary_cancel_watch(mut s.client, .Run(req), timeout_ms, options) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Query, effective_may_write, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+    let post_ack_ws: WriteState = if effective_may_write { .Committed } else { .None }
+    let UnaryResp.Run(resp) = move raw_resp else {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: post_ack_ws }
+    }
+    let .Some(proto_val) = resp.result else {
+        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: post_ack_ws }
+    }
+    let val = value_from_proto(proto_val) catch {
+        _ => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: post_ack_ws },
+    }
+    if Value.contains_unsupported(val) || Value.contains_non_finite_float(val) {
+        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: post_ack_ws }
+    }
+    val
+}
+
+/// Typed wrapper over `Session.run_function` decoding the result via `FromValue`.
+/// Enforces `may_write = true` for `http::*` calls (ASCII case-insensitive) and preserves
+/// `WriteState.Committed` on post-ack decode failures when writes may occur.
+pub fn Session.run_function_typed<R: FromValue>(
+    mut s: Session,
+    name: str,
+    args: Vec<Value>,
+    may_write: bool = true,
+    version: str = "",
+    options: RequestOptions = RequestOptions {},
+) -> R
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let effective_may_write = effective_run_may_write(name, may_write)
+    let val = s.run_function(name, args, effective_may_write, version, options)?
+    decode_run_function_result<R>(val, effective_may_write)?
+}
+
+/// Validates `schema.name`, argument arity, and per-arg `TypeSpec`s pre-dispatch (0 RPCs),
+/// then invokes `Session.run_function_typed<R>` with `"fn::<bare>"` and `schema.may_write`.
+pub fn Session.run_schema_fn<R: FromValue>(
+    mut s: Session,
+    schema: FnSchema,
+    args: Vec<Value>,
+    options: RequestOptions = RequestOptions {},
+) -> R
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let full_name = prepare_schema_fn_call(schema, args)?
+    s.run_function_typed<R>(full_name, args, schema.may_write, "", options)?
 }
 
 priv fn compute_backoff_ms(policy: RetryPolicy, attempt: u64) -> u64 {

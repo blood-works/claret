@@ -1176,4 +1176,247 @@ test "verify_drift_exec redacts unrecognized live server strings and rejects mal
     }
 }
 
+test "Review Focus #3 QueryExecutor.Fake run_function, exec_run_function_typed, exec_run_schema_fn, and write safety" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let write_schema = FnSchema {
+        name: "record_hit",
+        params: [FnParam { name: "key", type_spec: .String }, FnParam { name: "n", type_spec: .Int }],
+        returns: .Int,
+        may_write: true,
+    }
+    let pure_schema = FnSchema {
+        name: "fn::pure_double",
+        params: [FnParam { name: "n", type_spec: .Int }],
+        returns: .Int,
+        may_write: false,
+    }
+
+    let build_err = DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+    let unknown_commit = DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+    let decode_committed = DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed }
+    let decode_none = DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        // 1. Pre-dispatch Phase.Build refusal records 0 calls on FakeExecutor.
+        assert (try exec_run_function("", [], false)) == .Err(build_err)
+        assert (try exec_run_function("   ", [.Int(1)], true)) == .Err(build_err)
+        assert (try exec_run_function("fn::x", [.Unsupported { kind_tag: "u" }])) == .Err(build_err)
+        assert (try exec_run_function("fn::x", [.Float(nan)])) == .Err(build_err)
+        assert (try exec_run_function("fn::x", [.Float(inf)])) == .Err(build_err)
+        assert (try exec_run_schema_fn<i64>(FnSchema { name: "", params: [] }, [])) == .Err(build_err)
+        assert (try exec_run_schema_fn<i64>(write_schema, [.Str("k")])) == .Err(build_err)
+        assert (try exec_run_schema_fn<i64>(write_schema, [.Str("k"), .Str("bad")])) == .Err(build_err)
+        assert fake.call_count() == 0
+
+        // 2. Unscripted run_function fails loudly.
+        assert (try exec_run_function("string::len", [.Str("hi")], false)) ==
+            .Err(DbError { kind: .InvalidResponse, phase: .Query, write_state: .None })
+        assert fake.call_count() == 1
+        fake.clear_calls()
+
+        // 3. Scripted happy paths (verbatim name, version, args, and FnSchema bare/prefixed names).
+        fake.push_run_reply(.Ok([.Int(5)]))
+        fake.push_run_reply(.Ok([.Int(99)]))
+        fake.push_run_reply(.Ok([.Int(14)]))
+        assert fake.pending_replies() == 3
+
+        assert exec_run_function("string::len", [.Str("hello")], false, "1.0")? == .Int(5)
+        assert exec_run_schema_fn<i64>(write_schema, [.Str("k1"), .Int(3)])? == 99
+        assert exec_run_schema_fn<i64>(pure_schema, [.Int(7)])? == 14
+        assert fake.pending_replies() == 0
+
+        let calls = fake.calls()
+        assert calls.len() == 3
+        assert calls[0].kind == .RunFunction
+        assert calls[0].sql == "string::len"
+        assert calls[0].args == [.Str("hello")]
+        assert calls[0].version == "1.0"
+        assert !calls[0].writes
+        assert calls[0].tx_id == .None
+
+        assert calls[1].kind == .RunFunction
+        assert calls[1].sql == "fn::record_hit"
+        assert calls[1].args == [.Str("k1"), .Int(3)]
+        assert calls[1].writes
+
+        assert calls[2].kind == .RunFunction
+        assert calls[2].sql == "fn::pure_double"
+        assert calls[2].args == [.Int(7)]
+        assert !calls[2].writes
+
+        // 4. Write-safety matrix: Disconnect / Timeout / Cancelled -> UnknownCommit on may_write: true vs specific kind/None on false.
+        fake.push_run_reply(.Disconnect)
+        assert (try exec_run_function("fn::w", [], true)) == .Err(unknown_commit)
+        fake.push_run_reply(.Timeout)
+        assert (try exec_run_function("fn::w", [], true)) == .Err(unknown_commit)
+        fake.push_run_reply(.Cancelled)
+        assert (try exec_run_function("fn::w", [], true)) == .Err(unknown_commit)
+        fake.push_run_reply(.Disconnect)
+        assert (try exec_run_schema_fn<i64>(write_schema, [.Str("k"), .Int(1)])) == .Err(unknown_commit)
+
+        fake.push_run_reply(.Disconnect)
+        assert (try exec_run_function("fn::r", [], false)) ==
+            .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+        fake.push_run_reply(.Timeout)
+        assert (try exec_run_function("fn::r", [], false)) ==
+            .Err(DbError { kind: .Timeout, phase: .Query, write_state: .None })
+        fake.push_run_reply(.Cancelled)
+        assert (try exec_run_function("fn::r", [], false)) ==
+            .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+        fake.push_run_reply(.Disconnect)
+        assert (try exec_run_schema_fn<i64>(pure_schema, [.Int(1)])) ==
+            .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+
+        // 5. Confirmed rejections stay WriteState.None even on may_write: true.
+        fake.push_run_reply(.Denied)
+        assert (try exec_run_function("fn::w", [], true)) ==
+            .Err(DbError { kind: .Denied, phase: .Query, write_state: .None })
+        fake.push_run_reply(.Conflict)
+        assert (try exec_run_function("fn::w", [], true)) ==
+            .Err(DbError { kind: .Conflict, phase: .Query, write_state: .None })
+
+        // 6. Post-ack decode failures preserve Committed (may_write: true) vs None (may_write: false).
+        fake.push_run_reply(.Ok([.Str("not-int")]))
+        assert (try exec_run_function_typed<i64>("fn::w", [], true)) == .Err(decode_committed)
+        fake.push_run_reply(.Ok([.Str("not-int")]))
+        assert (try exec_run_function_typed<i64>("fn::r", [], false)) == .Err(decode_none)
+        fake.push_run_reply(.Ok([.Unsupported { kind_tag: "x" }]))
+        assert (try exec_run_function("fn::w", [], true)) == .Err(decode_committed)
+        fake.push_run_reply(.Ok([.Float(nan)]))
+        assert (try exec_run_function("fn::r", [], false)) == .Err(decode_none)
+        fake.push_run_reply(.Ok([]))
+        assert (try exec_run_function("fn::w", [], true)) == .Err(decode_committed)
+        fake.push_run_reply(.Ok([.Str("wrong")]))
+        assert (try exec_run_schema_fn<i64>(write_schema, [.Str("k"), .Int(1)])) == .Err(decode_committed)
+        fake.push_run_reply(.Ok([.Str("wrong")]))
+        assert (try exec_run_schema_fn<i64>(pure_schema, [.Int(1)])) == .Err(decode_none)
+
+        // 7. Active transaction refuses exec_run_function with 0 RunFunction calls recorded.
+        let before_tx = fake.call_count()
+        let tx = exec_begin()?
+        assert (try exec_run_function("string::len", [.Str("a")], false)) ==
+            .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+        exec_cancel(move tx)?
+        // Only TxBegin + TxCancel were added, no RunFunction.
+        assert fake.call_count() == before_tx + 2
+    }
+}
+
+test "QueryExecutor.LiveSession routes exec_run_function and refuses during active tx" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = run_mock_state()
+        defer run_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { run_mock_serve_loop(listener, state, stop, 1) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let session = Session.connect(EndpointConfig.local(port))?
+            let live = LiveSessionHandle.new(move session)
+            defer LiveSessionHandle.close(move live)
+
+            let pure_schema = FnSchema {
+                name: "live_fn",
+                params: [FnParam { name: "x", type_spec: .Int }],
+                returns: .Int,
+                may_write: false,
+            }
+
+            provide { QueryExecutor.LiveSession(live.handle()) } {
+                assert exec_run_function("string::len", [.Str("abc")], false)? == .Int(42)
+                assert run_mock_snapshot(state).last_name == "string::len"
+                assert exec_run_schema_fn<i64>(pure_schema, [.Int(9)])? == 42
+                assert run_mock_snapshot(state).last_name == "fn::live_fn"
+                assert run_mock_snapshot(state).run_count == 2
+
+                let tx = exec_begin()?
+                assert (try exec_run_function("string::len", [.Str("abc")], false)) ==
+                    .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+                assert run_mock_snapshot(state).run_count == 2
+                exec_cancel(move tx)?
+            }
+        }
+    }
+}
+
+test "QueryExecutor.Fake enforces may_write floor for http::* calls even when caller passes may_write: false" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let unknown_commit = DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+    let decode_committed = DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed }
+    let decode_none = DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        // 1. Happy calls record FakeCall.writes == true for http::* (case-insensitive, trimmed),
+        //    while pure fn::* and built-ins with may_write: false stay writes == false.
+        fake.push_run_reply(.Ok([.Int(1)]))
+        fake.push_run_reply(.Ok([.Int(2)]))
+        fake.push_run_reply(.Ok([.Int(3)]))
+        fake.push_run_reply(.Ok([.Int(4)]))
+        fake.push_run_reply(.Ok([.Int(5)]))
+
+        assert exec_run_function("http::post", [.Str("http://127.0.0.1:1/probe")], false)? == .Int(1)
+        assert exec_run_function("HTTP::GET", [.Str("http://127.0.0.1:1/probe")], false)? == .Int(2)
+        assert QueryExecutor.run_function(" Http::Patch", [], false, "", RequestOptions {})? == .Int(3)
+        assert exec_run_function("fn::pure_calc", [.Int(1)], false)? == .Int(4)
+        assert exec_run_function("string::len", [.Str("ok")], false)? == .Int(5)
+
+        let calls = fake.calls()
+        assert calls.len() == 5
+        assert calls[0].sql == "http::post" && calls[0].writes
+        assert calls[1].sql == "HTTP::GET" && calls[1].writes
+        assert calls[2].sql == " Http::Patch" && calls[2].writes
+        assert calls[3].sql == "fn::pure_calc" && !calls[3].writes
+        assert calls[4].sql == "string::len" && !calls[4].writes
+
+        // 2. Ambiguous failures on http::* with may_write: false -> UnknownCommit (WriteState.Unknown).
+        fake.push_run_reply(.Disconnect)
+        assert (try exec_run_function("http::post", [.Str("http://127.0.0.1:1/probe")], false)) ==
+            .Err(unknown_commit)
+        fake.push_run_reply(.Disconnect)
+        assert (try exec_run_function("HTTP::GET", [.Str("http://127.0.0.1:1/probe")], false)) ==
+            .Err(unknown_commit)
+        fake.push_run_reply(.Timeout)
+        assert (try QueryExecutor.run_function("HTTP::GET", [], false, "", RequestOptions {})) ==
+            .Err(unknown_commit)
+        fake.push_run_reply(.Cancelled)
+        assert (try exec_run_function("http::post", [], false)) == .Err(unknown_commit)
+
+        // Pure fn::* with may_write: false still yields Unavailable (WriteState.None).
+        fake.push_run_reply(.Disconnect)
+        assert (try exec_run_function("fn::pure_calc", [.Int(1)], false)) ==
+            .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+
+        // 3. Post-ack decode failures on http::* with may_write: false -> WriteState.Committed.
+        fake.push_run_reply(.Ok([.Str("not-an-int")]))
+        assert (try exec_run_function_typed<i64>("http::post", [.Str("http://127.0.0.1:1/probe")], false)) ==
+            .Err(decode_committed)
+        fake.push_run_reply(.Ok([.Str("not-an-int")]))
+        assert (try exec_run_function_typed<i64>("HTTP::GET", [.Str("http://127.0.0.1:1/probe")], false)) ==
+            .Err(decode_committed)
+        fake.push_run_reply(.Ok([.Unsupported { kind_tag: "raw" }]))
+        assert (try exec_run_function("HTTP::GET", [.Str("http://127.0.0.1:1/probe")], false)) ==
+            .Err(decode_committed)
+
+        // Pure fn::* and built-ins with may_write: false keep WriteState.None on decode failures.
+        fake.push_run_reply(.Ok([.Str("not-an-int")]))
+        assert (try exec_run_function_typed<i64>("fn::pure_calc", [.Int(1)], false)) == .Err(decode_none)
+        fake.push_run_reply(.Ok([.Str("not-an-int")]))
+        assert (try exec_run_function_typed<i64>("string::len", [.Str("ok")], false)) == .Err(decode_none)
+    }
+}
+
 

@@ -137,6 +137,30 @@ pub fn Expr.eq<T: ToValue>(left: Expr<T>, value: T) -> Expr<bool> {
     left.eq_expr(param(value))
 }
 
+pub fn Expr.exact_eq_expr<T>(left: Expr<T>, right: Expr<T>) -> Expr<bool> {
+    query_binary(left.expression, "==", right.expression)
+}
+
+pub fn Expr.exact_eq<T: ToValue>(left: Expr<T>, value: T) -> Expr<bool> {
+    left.exact_eq_expr(param(value))
+}
+
+pub fn Expr.any_eq_expr<T, U>(left: Expr<T>, right: Expr<U>) -> Expr<bool> {
+    query_binary(left.expression, "?=", right.expression)
+}
+
+pub fn Expr.any_eq<T, U: ToValue>(left: Expr<T>, value: U) -> Expr<bool> {
+    left.any_eq_expr(param(value))
+}
+
+pub fn Expr.all_eq_expr<T, U>(left: Expr<T>, right: Expr<U>) -> Expr<bool> {
+    query_binary(left.expression, "*=", right.expression)
+}
+
+pub fn Expr.all_eq<T, U: ToValue>(left: Expr<T>, value: U) -> Expr<bool> {
+    left.all_eq_expr(param(value))
+}
+
 pub fn Expr.ne<T: ToValue>(left: Expr<T>, value: T) -> Expr<bool> {
     query_binary(left.expression, "!=", param(value).expression)
 }
@@ -161,8 +185,16 @@ pub fn Expr.one_of<T: ToValue>(left: Expr<T>, values: Vec<T>) -> Expr<bool> {
     query_binary(left.expression, "IN", param(values).expression)
 }
 
+pub fn Expr.not_one_of<T: ToValue>(left: Expr<T>, values: Vec<T>) -> Expr<bool> {
+    query_binary(left.expression, "NOT IN", param(values).expression)
+}
+
 pub fn Expr.contains_item<T: ToValue>(array: Expr<Vec<T>>, value: T) -> Expr<bool> {
     query_binary(array.expression, "CONTAINS", param(value).expression)
+}
+
+pub fn Expr.contains_not<T: ToValue>(array: Expr<Vec<T>>, value: T) -> Expr<bool> {
+    query_binary(array.expression, "CONTAINSNOT", param(value).expression)
 }
 
 pub fn Expr.contains_all<T: ToValue>(array: Expr<Vec<T>>, values: Vec<T>) -> Expr<bool> {
@@ -173,12 +205,87 @@ pub fn Expr.contains_any<T: ToValue>(array: Expr<Vec<T>>, values: Vec<T>) -> Exp
     query_binary(array.expression, "CONTAINSANY", param(values).expression)
 }
 
+pub fn Expr.contains_none<T: ToValue>(array: Expr<Vec<T>>, values: Vec<T>) -> Expr<bool> {
+    query_binary(array.expression, "CONTAINSNONE", param(values).expression)
+}
+
+pub fn Expr.inside_expr<T, U>(left: Expr<T>, right: Expr<U>) -> Expr<bool> {
+    query_binary(left.expression, "INSIDE", right.expression)
+}
+
+pub fn Expr.inside<T, U: ToValue>(left: Expr<T>, right: U) -> Expr<bool> {
+    left.inside_expr(param(right))
+}
+
+pub fn Expr.not_inside_expr<T, U>(left: Expr<T>, right: Expr<U>) -> Expr<bool> {
+    query_binary(left.expression, "NOTINSIDE", right.expression)
+}
+
+pub fn Expr.not_inside<T, U: ToValue>(left: Expr<T>, right: U) -> Expr<bool> {
+    left.not_inside_expr(param(right))
+}
+
+pub fn Expr.all_inside_expr<T, U>(left: Expr<T>, right: Expr<U>) -> Expr<bool> {
+    query_binary(left.expression, "ALLINSIDE", right.expression)
+}
+
+pub fn Expr.all_inside<T, U: ToValue>(left: Expr<T>, right: U) -> Expr<bool> {
+    left.all_inside_expr(param(right))
+}
+
+pub fn Expr.any_inside_expr<T, U>(left: Expr<T>, right: Expr<U>) -> Expr<bool> {
+    query_binary(left.expression, "ANYINSIDE", right.expression)
+}
+
+pub fn Expr.any_inside<T, U: ToValue>(left: Expr<T>, right: U) -> Expr<bool> {
+    left.any_inside_expr(param(right))
+}
+
+pub fn Expr.none_inside_expr<T, U>(left: Expr<T>, right: Expr<U>) -> Expr<bool> {
+    query_binary(left.expression, "NONEINSIDE", right.expression)
+}
+
+pub fn Expr.none_inside<T, U: ToValue>(left: Expr<T>, right: U) -> Expr<bool> {
+    left.none_inside_expr(param(right))
+}
+
+pub fn Expr.outside_expr<T, U>(left: Expr<T>, right: Expr<U>) -> Expr<bool> {
+    query_binary(left.expression, "OUTSIDE", right.expression)
+}
+
+pub fn Expr.outside<T, U: ToValue>(left: Expr<T>, right: U) -> Expr<bool> {
+    left.outside_expr(param(right))
+}
+
+pub fn Expr.intersects_expr<T, U>(left: Expr<T>, right: Expr<U>) -> Expr<bool> {
+    query_binary(left.expression, "INTERSECTS", right.expression)
+}
+
+pub fn Expr.intersects<T, U: ToValue>(left: Expr<T>, right: U) -> Expr<bool> {
+    left.intersects_expr(param(right))
+}
+
 pub fn Expr.is_none<T>(expr: Expr<T>) -> Expr<bool> {
     query_binary(expr.expression, "=", Expression.syntax("NONE"))
 }
 
 pub fn Expr.is_null<T>(expr: Expr<T>) -> Expr<bool> {
     query_binary(expr.expression, "=", Expression.syntax("NULL"))
+}
+
+pub fn Expr.is_some<T>(expr: Expr<T>) -> Expr<bool> {
+    query_binary(expr.expression, "!=", Expression.syntax("NONE"))
+}
+
+pub fn Expr.is_not_null<T>(expr: Expr<T>) -> Expr<bool> {
+    query_binary(expr.expression, "!=", Expression.syntax("NULL"))
+}
+
+pub fn Expr.truthy<T>(expr: Expr<T>) -> Expr<bool> {
+    let expression = Expression.syntax("!!(")
+    expression.append(expr.expression)
+    expression.push_sql(")")
+    Expr { expression }
 }
 
 pub fn and(left: Expr<bool>, right: Expr<bool>) -> Expr<bool> {
@@ -189,6 +296,28 @@ pub fn or(left: Expr<bool>, right: Expr<bool>) -> Expr<bool> {
     query_binary(left.expression, "OR", right.expression)
 }
 
+pub fn and_all(predicates: Vec<Expr<bool>>) -> Expr<bool> {
+    if predicates.is_empty() {
+        return Expr { expression: Expression.syntax("true") }
+    }
+    let acc = predicates[0].clone()
+    for i in 1..predicates.len() {
+        acc = and(acc, predicates[i])
+    }
+    acc
+}
+
+pub fn or_any(predicates: Vec<Expr<bool>>) -> Expr<bool> {
+    if predicates.is_empty() {
+        return Expr { expression: Expression.syntax("false") }
+    }
+    let acc = predicates[0].clone()
+    for i in 1..predicates.len() {
+        acc = or(acc, predicates[i])
+    }
+    acc
+}
+
 pub fn negate(predicate: Expr<bool>) -> Expr<bool> {
     let expression = Expression.syntax("!(")
     expression.append(predicate.expression)
@@ -196,12 +325,203 @@ pub fn negate(predicate: Expr<bool>) -> Expr<bool> {
     Expr { expression }
 }
 
+priv const MAX_OBJECT_FILTER_DEPTH: u64 = 64
+
+/// Field-level predicate operator for `ObjectFilter`. All values are bound separately via `Value`.
+@derive(Eq)
+pub enum FilterOp {
+    Eq(Value)
+    Ne(Value)
+    Gt(Value)
+    Gte(Value)
+    Lt(Value)
+    Lte(Value)
+    In(Vec<Value>)
+    NotIn(Vec<Value>)
+    Contains(Value)
+    ContainsNot(Value)
+    ContainsAll(Vec<Value>)
+    ContainsAny(Vec<Value>)
+    ContainsNone(Vec<Value>)
+    Between { low: Value, high: Value }
+    IsNone
+    IsNull
+    Fuzzy(str)
+}
+
+/// Structured, lossless filter AST that compiles to a bound `Expr<bool>` predicate.
+@derive(Eq)
+pub enum ObjectFilter {
+    Field { path: str, op: FilterOp }
+    And(Vec<ObjectFilter>)
+    Or(Vec<ObjectFilter>)
+    Not(Box<ObjectFilter>)
+}
+
+priv fn query_values_from<T: ToValue>(values: [T]) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(values.len())
+    for item in values {
+        out.push(T.to_value(item))
+    }
+    out
+}
+
+pub fn ObjectFilter.eq<T: ToValue>(path: str, value: T) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .Eq(T.to_value(value)) }
+}
+
+pub fn ObjectFilter.ne<T: ToValue>(path: str, value: T) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .Ne(T.to_value(value)) }
+}
+
+pub fn ObjectFilter.gt<T: ToValue>(path: str, value: T) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .Gt(T.to_value(value)) }
+}
+
+pub fn ObjectFilter.gte<T: ToValue>(path: str, value: T) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .Gte(T.to_value(value)) }
+}
+
+pub fn ObjectFilter.lt<T: ToValue>(path: str, value: T) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .Lt(T.to_value(value)) }
+}
+
+pub fn ObjectFilter.lte<T: ToValue>(path: str, value: T) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .Lte(T.to_value(value)) }
+}
+
+pub fn ObjectFilter.in_list<T: ToValue>(path: str, values: [T]) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .In(query_values_from(values)) }
+}
+
+pub fn ObjectFilter.not_in_list<T: ToValue>(path: str, values: [T]) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .NotIn(query_values_from(values)) }
+}
+
+pub fn ObjectFilter.contains<T: ToValue>(path: str, value: T) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .Contains(T.to_value(value)) }
+}
+
+pub fn ObjectFilter.contains_not<T: ToValue>(path: str, value: T) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .ContainsNot(T.to_value(value)) }
+}
+
+pub fn ObjectFilter.contains_all<T: ToValue>(path: str, values: [T]) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .ContainsAll(query_values_from(values)) }
+}
+
+pub fn ObjectFilter.contains_any<T: ToValue>(path: str, values: [T]) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .ContainsAny(query_values_from(values)) }
+}
+
+pub fn ObjectFilter.contains_none<T: ToValue>(path: str, values: [T]) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .ContainsNone(query_values_from(values)) }
+}
+
+pub fn ObjectFilter.between<T: ToValue>(path: str, low: T, high: T) -> ObjectFilter {
+    ObjectFilter.Field {
+        path: path.clone(),
+        op: .Between { low: T.to_value(low), high: T.to_value(high) },
+    }
+}
+
+pub fn ObjectFilter.is_none(path: str) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .IsNone }
+}
+
+pub fn ObjectFilter.is_null(path: str) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .IsNull }
+}
+
+pub fn ObjectFilter.fuzzy(path: str, value: str) -> ObjectFilter {
+    ObjectFilter.Field { path: path.clone(), op: .Fuzzy(value.clone()) }
+}
+
+pub fn ObjectFilter.and_all(filters: Vec<ObjectFilter>) -> ObjectFilter {
+    ObjectFilter.And(filters.clone())
+}
+
+pub fn ObjectFilter.or_any(filters: Vec<ObjectFilter>) -> ObjectFilter {
+    ObjectFilter.Or(filters.clone())
+}
+
+pub fn ObjectFilter.not(filter: ObjectFilter) -> ObjectFilter {
+    ObjectFilter.Not(Box.new(filter.clone()))
+}
+
+priv fn object_filter_to_predicate(f: ObjectFilter, depth: u64) -> Expr<bool> fails { QueryError } {
+    if depth > MAX_OBJECT_FILTER_DEPTH {
+        fail .InvalidClause
+    }
+    match f {
+        .Field { path, op } => {
+            let col = Expression.syntax(query_path(path)?)
+            match op {
+                .Eq(v) => query_binary(col, "=", Expression.binding(v)),
+                .Ne(v) => query_binary(col, "!=", Expression.binding(v)),
+                .Gt(v) => query_binary(col, ">", Expression.binding(v)),
+                .Gte(v) => query_binary(col, ">=", Expression.binding(v)),
+                .Lt(v) => query_binary(col, "<", Expression.binding(v)),
+                .Lte(v) => query_binary(col, "<=", Expression.binding(v)),
+                .In(vs) => query_binary(col, "IN", Expression.binding(.Array(vs.clone()))),
+                .NotIn(vs) => query_binary(col, "NOT IN", Expression.binding(.Array(vs.clone()))),
+                .Contains(v) => query_binary(col, "CONTAINS", Expression.binding(v)),
+                .ContainsNot(v) => query_binary(col, "CONTAINSNOT", Expression.binding(v)),
+                .ContainsAll(vs) => query_binary(col, "CONTAINSALL", Expression.binding(.Array(vs.clone()))),
+                .ContainsAny(vs) => query_binary(col, "CONTAINSANY", Expression.binding(.Array(vs.clone()))),
+                .ContainsNone(vs) => query_binary(col, "CONTAINSNONE", Expression.binding(.Array(vs.clone()))),
+                .Between { low, high } => and(
+                    query_binary(col.clone(), ">=", Expression.binding(low)),
+                    query_binary(col, "<=", Expression.binding(high)),
+                ),
+                .IsNone => query_binary(col, "=", Expression.syntax("NONE")),
+                .IsNull => query_binary(col, "=", Expression.syntax("NULL")),
+                .Fuzzy(s) => {
+                    let expr = Expression.syntax("(IF type::is_string(")
+                    expr.append(col)
+                    expr.push_sql(") { (string::similarity::fuzzy(")
+                    expr.append(col)
+                    expr.push_sql(", ")
+                    expr.append(Expression.binding(.Str(s.clone())))
+                    expr.push_sql(") > 0) } ELSE { false })")
+                    Expr { expression: expr }
+                },
+            }
+        }
+        .And(filters) => {
+            let preds: Vec<Expr<bool>> = Vec.with_capacity(filters.len())
+            for item in filters {
+                preds.push(object_filter_to_predicate(item, depth + 1)?)
+            }
+            and_all(preds)
+        }
+        .Or(filters) => {
+            let preds: Vec<Expr<bool>> = Vec.with_capacity(filters.len())
+            for item in filters {
+                preds.push(object_filter_to_predicate(item, depth + 1)?)
+            }
+            or_any(preds)
+        }
+        .Not(inner) => negate(object_filter_to_predicate(inner.view(), depth + 1)?),
+    }
+}
+
+pub fn ObjectFilter.to_predicate(f: ObjectFilter) -> Expr<bool> fails { QueryError } {
+    object_filter_to_predicate(f, 0)?
+}
+
 pub fn Expr.between<T: ToValue>(expr: Expr<T>, low: T, high: T) -> Expr<bool> {
     and(expr.gte(low), expr.lte(high))
 }
 
+/// Fuzzy string match predicate compiled for SurrealDB 4.x (`(string::similarity::fuzzy(expr, value) > 0)`;
+/// SurrealDB 4 removed the legacy `~` operator).
 pub fn Expr.fuzzy(expr: Expr<str>, value: str) -> Expr<bool> {
-    query_binary(expr.expression, "~", param(value).expression)
+    query_binary(
+        query_call<i64>("string::similarity::fuzzy", [expr.erase(), param(value).erase()]).expression,
+        ">",
+        Expression.syntax("0"),
+    )
 }
 
 /// Full-text comparison uses the matching index and a numeric match reference.
@@ -241,16 +561,7 @@ priv fn query_is_writing_call(name: str) -> bool {
 /// Call a named SurrealQL function. The caller chooses its result type.
 /// Names are checked and all values still go through param() / param_value().
 pub fn call<T>(name: str, args: Vec<Expression>) -> Expr<T> fails { QueryError } {
-    for part in name.split("::") {
-        let _ = query_identifier(part)?
-    }
-    let result = query_call<T>(name, args)
-    if query_is_writing_call(name) {
-        let expression = result.expression
-        expression.may_write = true
-        return Expr { expression }
-    }
-    result
+    query_call_checked<T>(name, args, query_is_writing_call(name))?
 }
 
 /// Call a custom SurrealQL function defined as fn::<name>.
@@ -581,6 +892,10 @@ pub fn Select.where(q: Select, predicate: Expr<bool>) -> Select {
     Select { predicate: .Some(next), ..q.clone() }
 }
 
+pub fn Select.where_object(q: Select, filter: ObjectFilter) -> Select fails { QueryError } {
+    q.where(filter.to_predicate()?)
+}
+
 pub fn Select.order_by<T>(q: Select, key: Expr<T>, sort: Sort) -> Select {
     let item = key.erase()
     item.push_sql(if sort is .Desc { " DESC" } else { " ASC" })
@@ -594,6 +909,7 @@ pub fn Select.random_order(q: Select) -> Select {
 }
 
 priv fn query_paths(paths: Vec<str>) -> Vec<str> fails { QueryError } {
+    if paths.is_empty() { fail .InvalidClause }
     let result: Vec<str> = []
     for path in paths {
         result.push(query_path(path)?)
@@ -622,6 +938,7 @@ pub fn Select.omit(q: Select, keys: Vec<str>) -> Select fails { QueryError } {
 }
 
 pub fn Select.with_index(q: Select, indexes: Vec<str>) -> Select fails { QueryError } {
+    if indexes.is_empty() { fail .InvalidClause }
     let checked: Vec<str> = []
     for index in indexes { checked.push(query_identifier(index)?) }
     Select { indexes: checked, no_index: false, ..q.clone() }
@@ -992,6 +1309,10 @@ pub fn Write.where(q: Write, predicate: Expr<bool>) -> Write {
     Write { predicate: .Some(next), ..q.clone() }
 }
 
+pub fn Write.where_object(q: Write, filter: ObjectFilter) -> Write fails { QueryError } {
+    q.where(filter.to_predicate()?)
+}
+
 pub fn Write.returning(q: Write, output: ReturnMode) -> Write {
     Write { output: .Some(.Mode(output)), ..q.clone() }
 }
@@ -1297,6 +1618,14 @@ pub fn Expr.coalesce<T: ToValue>(expr: Expr<Option<T>>, fallback: T) -> Expr<T> 
     query_binary(expr.expression, "??", param(fallback).expression)
 }
 
+pub fn Expr.elvis_expr<T>(expr: Expr<T>, fallback: Expr<T>) -> Expr<T> {
+    query_binary(expr.expression, "?:", fallback.expression)
+}
+
+pub fn Expr.elvis<T: ToValue>(expr: Expr<T>, fallback: T) -> Expr<T> {
+    expr.elvis_expr(param(fallback))
+}
+
 pub fn Expr.unwrap<T>(expr: Expr<Option<T>>) -> Expr<T> {
     Expr { expression: expr.erase() }
 }
@@ -1311,6 +1640,22 @@ pub fn Expr.subtract<T: ToValue>(expr: Expr<T>, by: T) -> Expr<T> {
 
 pub fn Expr.multiply<T: ToValue>(expr: Expr<T>, by: T) -> Expr<T> {
     query_binary(expr.expression, "*", param(by).expression)
+}
+
+pub fn Expr.divide_expr<T>(expr: Expr<T>, by: Expr<T>) -> Expr<T> {
+    query_binary(expr.expression, "/", by.expression)
+}
+
+pub fn Expr.divide<T: ToValue>(expr: Expr<T>, by: T) -> Expr<T> {
+    expr.divide_expr(param(by))
+}
+
+pub fn Expr.modulo_expr<T>(expr: Expr<T>, by: Expr<T>) -> Expr<T> {
+    query_binary(expr.expression, "%", by.expression)
+}
+
+pub fn Expr.modulo<T: ToValue>(expr: Expr<T>, by: T) -> Expr<T> {
+    expr.modulo_expr(param(by))
 }
 
 pub fn datetime(iso8601: str) -> Expr<Datetime> {
@@ -1441,17 +1786,36 @@ priv fn query_expr_binding(value: Value) -> Expression {
     Expression.binding(value)
 }
 
-priv fn query_fn_call_expr<R>(name: str, args: Vec<Expression>, may_write: bool) -> Expr<R> fails { QueryError } {
+priv fn query_expression_syntax(sql: str) -> Expression {
+    Expression.syntax(sql)
+}
+
+priv fn query_expr_new<T>(expression: Expression) -> Expr<T> {
+    Expr { expression: expression.clone() }
+}
+
+priv fn query_call_writing<T>(name: str, args: Vec<Expression>) -> Expr<T> {
+    let result = query_call<T>(name, args)
+    let expression = result.expression
+    expression.may_write = true
+    Expr { expression }
+}
+
+priv fn query_call_checked<T>(name: str, args: Vec<Expression>, may_write: bool) -> Expr<T> fails { QueryError } {
     for part in name.split("::") {
         let _ = query_identifier(part)?
     }
-    let result = query_call<R>(name, args)
+    let result = query_call<T>(name, args)
     if may_write {
         let expression = result.expression
         expression.may_write = true
         return Expr { expression }
     }
     result
+}
+
+priv fn query_fn_call_expr<R>(name: str, args: Vec<Expression>, may_write: bool) -> Expr<R> fails { QueryError } {
+    query_call_checked<R>(name, args, may_write)?
 }
 
 priv fn query_insert_table_name(q: Insert) -> str {

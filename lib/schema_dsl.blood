@@ -670,6 +670,87 @@ pub fn schema_config_api(options: ApiConfigOptions = ApiConfigOptions {}) -> Sch
     schema_one_definition("DEFINE CONFIG API$perms")?
 }
 
+priv fn schema_check_api_body(body: str) -> str fails { SchemaError } {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        fail .Syntax { offset: 0, message: "API handler body cannot be empty" }
+    }
+    let tokens = schema_lex(trimmed)?
+    if tokens.is_empty() {
+        fail .Syntax { offset: 0, message: "API handler body cannot be empty" }
+    }
+    let stack: Vec<str> = []
+    for i in 0..tokens.len() {
+        if schema_review_sensitive_at(tokens, i) {
+            fail .Unsupported { message: "sensitive ACCESS or USER statements are not allowed in API handler body" }
+        }
+        schema_balanced(mut stack, tokens[i])?
+    }
+    if !stack.is_empty() {
+        fail .Syntax { offset: trimmed.len(), message: "unterminated delimiter in API handler body" }
+    }
+    trimmed[tokens[0].start..tokens[tokens.len() - 1].end].clone()
+}
+
+priv fn schema_api_permissions(permissions: SchemaPermissions) -> str fails { SchemaError } {
+    match permissions {
+        .None => " PERMISSIONS NONE",
+        .Full => " PERMISSIONS FULL",
+        .Rules(rules) => {
+            let clean = schema_check_single_expr(rules)?
+            let tokens = schema_lex(clean)?
+            let stack: Vec<str> = []
+            for i in 0..tokens.len() {
+                if schema_review_sensitive_at(tokens, i) {
+                    fail .Unsupported { message: "sensitive ACCESS or USER statements are not allowed in API permissions" }
+                }
+                if stack.is_empty() && tokens[i].kind == .Word {
+                    let upper = schema_upper(tokens[i].text)
+                    if upper == "THEN" || upper == "FOR" || upper == "MIDDLEWARE" || upper == "COMMENT" {
+                        fail .Syntax { offset: tokens[i].start, message: "unexpected clause keyword in API permissions" }
+                    }
+                }
+                schema_balanced(mut stack, tokens[i])?
+            }
+            " PERMISSIONS $clean"
+        },
+    }
+}
+
+pub fn schema_api(
+    path: str,
+    methods: Vec<HttpMethod>,
+    body: str,
+    permissions: Option<SchemaPermissions> = .None,
+    comment: Option<str> = .None,
+) -> SchemaDefinition fails { SchemaError } {
+    if api_validate_route_path_offset(path) is .Err((offset, message)) {
+        fail .Syntax { offset, message }
+    }
+    if methods.is_empty() {
+        fail .Unsupported { message: "API endpoint requires at least one HTTP method" }
+    }
+    let seen: Vec<HttpMethod> = []
+    let method_names: Vec<str> = Vec.with_capacity(methods.len())
+    for m in methods {
+        if seen.contains(m) {
+            fail .Duplicate { kind: "API_METHOD", name: api_method_surql(m), scope: path.clone() }
+        }
+        seen.push(m)
+        method_names.push(api_method_surql(m))
+    }
+    let clean_body = schema_check_api_body(body)?
+    let sql = "DEFINE API ${std.json.encode(path)} FOR ${std.text.join(method_names, ", ")}"
+    if permissions is .Some(perms) {
+        sql.push(schema_api_permissions(perms)?)
+    }
+    sql.push(" THEN { $clean_body }")
+    if comment is .Some(c) {
+        sql.push(" COMMENT ${std.json.encode(c)}")
+    }
+    schema_one_definition(sql)?
+}
+
 @derive(Copy, Eq)
 pub enum BearerTarget {
     User

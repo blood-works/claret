@@ -1527,3 +1527,86 @@ test "round 1 regressions: trailing line comments cannot erase DDL clauses, empt
         functions: .Include(["fn::"]),
     })) is .Err
 }
+
+test "schema_api emits valid SurrealDB 4.x DEFINE API DDL and rejects invalid paths, duplicate methods, and smuggling" {
+    let basic = schema_api("/users", [.Get, .Post], "RETURN { status: 200, body: [] };")?
+    assert basic.kind == "API"
+    assert basic.name == "/users"
+    assert basic.statement == "DEFINE API \"/users\" FOR get, post THEN { RETURN { status: 200, body: [] }; }"
+
+    let full = schema_api(
+        "/greet/:name",
+        [.Get],
+        r"RETURN { status: 200, body: fn::greet($request.params.name) }; -- trailing note",
+        .Some(.Rules(r"WHERE $auth != NONE -- perm note")),
+        .Some("greet \"quoted\"; endpoint"),
+    )?
+    assert full.kind == "API"
+    assert full.name == "/greet/:name"
+    assert full.statement == "DEFINE API \"/greet/:name\" FOR get PERMISSIONS WHERE $$auth != NONE THEN { RETURN { status: 200, body: fn::greet($$request.params.name) }; } COMMENT \"greet \\\"quoted\\\"; endpoint\""
+    assert !full.statement.contains("--")
+
+    // Round-trip through schema_parse, schema_snapshot, and schema_review_snapshot.
+    let parsed = schema_parse(full.statement)?
+    assert parsed.definitions.len() == 1
+    assert parsed.definitions[0].kind == "API"
+    let snap = schema_snapshot(full.statement)?
+    assert snap.len() == 1
+    assert snap[0].define.starts_with("DEFINE API OVERWRITE \"/greet/:name\"")
+    assert snap[0].remove == "REMOVE API \"/greet/:name\""
+    let rev = schema_review_snapshot(full.statement)?
+    assert rev.entities.len() == 1
+
+    // Valid dynamic typed, wildcard remainder, root, and all 6 HTTP methods.
+    let typed = schema_api("/items/:id<number>", [.Get, .Put, .Patch, .Delete, .Trace], "RETURN { status: 200 };", .Some(.Full))?
+    assert typed.statement == "DEFINE API \"/items/:id<number>\" FOR get, put, patch, delete, trace PERMISSIONS FULL THEN { RETURN { status: 200 }; }"
+    let rest = schema_api("/files/*rest", [.Get], "RETURN { status: 200 };", .Some(.None))?
+    assert rest.statement == "DEFINE API \"/files/*rest\" FOR get PERMISSIONS NONE THEN { RETURN { status: 200 }; }"
+    let root_ep = schema_api("/", [.Get], "RETURN { status: 200 };")?
+    assert root_ep.name == "/"
+
+    // Empty or duplicate methods rejected.
+    assert (try schema_api("/users", [], "RETURN { status: 200 };")) is .Err
+    assert (try schema_api("/users", [.Get, .Post, .Get], "RETURN { status: 200 };")) is .Err
+
+    // Invalid paths rejected.
+    let bad_paths: Vec<str> = [
+        "",
+        "users",
+        "/users/..",
+        "/../admin",
+        "/users/.",
+        "//users",
+        "/users//id",
+        "/users/",
+        "/users?a=1",
+        "/users#frag",
+        "/users\\admin",
+        "/users/%2e%2e",
+        "/users/%2E",
+        "/users\r\n",
+        "/users\0",
+        "/users space",
+        "/users\"",
+        "/users'",
+        "/users`x",
+        "/users;x",
+        "/files/*rest/more",
+        "/items/:",
+        "/items/:123",
+        "/items/:id<123>",
+    ]
+    for p in bad_paths {
+        assert (try schema_api(p, [.Get], "RETURN { status: 200 };")) is .Err
+    }
+
+    // Empty body and statement smuggling in body or permissions rejected.
+    assert (try schema_api("/users", [.Get], "")) is .Err
+    assert (try schema_api("/users", [.Get], "   -- only comment")) is .Err
+    assert (try schema_api("/users", [.Get], "RETURN { status: 200 }; }; DEFINE USER evil ON DATABASE PASSWORD 'p' ROLES OWNER; DEFINE API \"/z\" FOR get THEN { RETURN 1")) is .Err
+    assert (try schema_api("/users", [.Get], "RETURN { status: 200;")) is .Err
+    assert (try schema_api("/users", [.Get], "DEFINE USER evil ON DATABASE PASSWORD 'p' ROLES OWNER; RETURN { status: 200 };")) is .Err
+    assert (try schema_api("/users", [.Get], "ALTER ACCESS evil ON DATABASE TYPE BEARER; RETURN { status: 200 };")) is .Err
+    assert (try schema_api("/users", [.Get], "RETURN { status: 200 };", .Some(.Rules("FULL; DEFINE USER evil ON DATABASE PASSWORD 'p'")))) is .Err
+    assert (try schema_api("/users", [.Get], "RETURN { status: 200 };", .Some(.Rules("FULL THEN { RETURN 1 }")))) is .Err
+}
