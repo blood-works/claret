@@ -4796,4 +4796,1250 @@ test "live SurrealDB Q31 DEFINE API and loopback ApiClient GET/POST/PUT/DELETE, 
     }
 }
 
+// ============================================================================
+// Milestone 3 Live SurrealDB 4.1.5 Migration & Persistence Matrix
+// ============================================================================
+
+priv struct M3Barrier {
+    ready: std.sync.Atomic<u64>,
+    go_flag: std.sync.WaitFlag,
+}
+
+priv fn m3_release_barrier(move b: std.sync.Shared<M3Barrier>) {
+    std.sync.Shared.release_with(move b) { move st =>
+        st.go_flag.close()
+    }
+}
+
+priv layer M3BeginTxBarrier(
+    move barrier: std.sync.Shared<M3Barrier>,
+): claret.QueryExecutor
+    needs { claret.QueryExecutor } {
+    defer m3_release_barrier(move barrier)
+
+    fn run_statement(statement: claret.Statement, options: claret.RequestOptions) -> claret.ExecutionReport fails { claret.DbError } {
+        claret.QueryExecutor.run_statement(statement, options)?
+    }
+
+    fn run_batch(statements: Vec<claret.Statement>, options: claret.RequestOptions) -> claret.ExecutionReport fails { claret.DbError } {
+        claret.QueryExecutor.run_batch(statements, options)?
+    }
+
+    fn run_function(name: str, args: Vec<claret.Value>, may_write: bool, version: str, options: claret.RequestOptions) -> claret.Value fails { claret.DbError } {
+        claret.QueryExecutor.run_function(name, args, may_write, version, options)?
+    }
+
+    fn begin_tx(options: claret.RequestOptions) -> u64 fails { claret.DbError } {
+        std.sync.Shared.with(barrier) { b =>
+            if b.ready.fetch_add(1, .SeqCst) == 1 {
+                b.go_flag.notify_all()
+            } else {
+                let _ = b.go_flag.wait_timeout(2_000_000_000u64)
+            }
+        }
+        claret.QueryExecutor.begin_tx(options)?
+    }
+
+    fn tx_run_statement(tx_id: u64, statement: claret.Statement, options: claret.RequestOptions) -> claret.ExecutionReport fails { claret.DbError } {
+        claret.QueryExecutor.tx_run_statement(tx_id, statement, options)?
+    }
+
+    fn commit_tx(tx_id: u64, options: claret.RequestOptions) fails { claret.DbError } {
+        claret.QueryExecutor.commit_tx(tx_id, options)?
+    }
+
+    fn cancel_tx(tx_id: u64, options: claret.RequestOptions) fails { claret.DbError } {
+        claret.QueryExecutor.cancel_tx(tx_id, options)?
+    }
+}
+
+priv fn m3_find_entity(entities: Vec<claret.SchemaEntity>, key: str) -> Option<claret.SchemaEntity> {
+    for ent in entities {
+        if ent.key == key {
+            return .Some(ent.clone())
+        }
+    }
+    .None
+}
+
+priv fn m3_info_db_tables(mut s: claret.Session) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError } {
+    let vals = s.execute(claret.Statement { sql: "INFO FOR DB;", writes: false })?
+    if vals.len() != 1 {
+        fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    }
+    let out: Vec<str> = []
+    if value_obj_field(vals[0], "tables") is .Some(.Object(pairs)) {
+        for pair in pairs {
+            out.push(pair.0.clone())
+        }
+    }
+    out
+}
+
+priv fn m3_info_table_indexes(mut s: claret.Session, table: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError } {
+    let vals = s.execute(claret.Statement { sql: "INFO FOR TABLE `$table`;", writes: false })?
+    if vals.len() != 1 {
+        fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    }
+    let out: Vec<str> = []
+    if value_obj_field(vals[0], "indexes") is .Some(.Object(pairs)) {
+        for pair in pairs {
+            out.push(pair.0.clone())
+        }
+    }
+    out
+}
+
+priv fn m3_open_fixed_db(cfg: LiveEnv, db_name: str) -> LiveFixture
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { claret.DbError } {
+    let actor = claret.connect_local(.{
+        port: cfg.port,
+        ns: cfg.ns.clone(),
+        db: db_name.clone(),
+        user: cfg.user.clone(),
+        password: cfg.password.clone(),
+    })?
+    errdefer claret.Session.close(move actor)
+    let observer = claret.connect_local(.{
+        port: cfg.port,
+        ns: cfg.ns.clone(),
+        db: db_name.clone(),
+        user: cfg.user.clone(),
+        password: cfg.password.clone(),
+    })?
+    LiveFixture {
+        port: cfg.port,
+        ns: cfg.ns.clone(),
+        db: db_name.clone(),
+        user: cfg.user.clone(),
+        password: cfg.password.clone(),
+        actor: move actor,
+        observer: move observer,
+    }
+}
+
+priv fn m3_open_persistent_fixture() -> Option<(LiveFixture, str)>
+    needs { std.r#test.Asserts, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { claret.DbError } {
+    if !live_fixture_is_enabled() {
+        std.r#test.skip("requires an explicit disposable SurrealDB fixture")
+        return .None
+    }
+    let cfg = live_env_parse(LiveEnvRaw {
+        port: env("SURREALDB_PORT")?,
+        ns: env("SURREALDB_NAMESPACE")?,
+        db: env("SURREALDB_NAME")?,
+        user: env("SURREALDB_USER")?,
+        password: env("SURREALDB_PASSWORD")?,
+    })?
+    let phase = std.sys.Env.var("CLARET_PERSISTENT_PHASE") ?? "all"
+    if phase == "1" || phase == "2" || phase == "3" {
+        let fix = m3_open_fixed_db(cfg, cfg.base_db)?
+        return .Some((move fix, phase))
+    }
+    let fix = live_fixture_open_with_env(cfg, "m3_t6_persist")?
+    .Some((move fix, "all"))
+}
+
+priv fn m3_persist_phase1(f: LiveFixture)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks, std.r#test.Asserts }
+    fails { claret.DbError, claret.SchemaError, claret.RolloutError, claret.MigrationError, claret.QueryError } {
+    let base_sql = """
+        DEFINE TABLE vault TYPE NORMAL SCHEMAFULL;
+        DEFINE FIELD label ON TABLE vault TYPE string;
+    """
+    let expanded_sql = """
+        DEFINE TABLE vault TYPE NORMAL SCHEMAFULL;
+        DEFINE FIELD label ON TABLE vault TYPE string;
+        DEFINE FIELD note ON TABLE vault TYPE option<string>;
+    """
+    let base_cat = claret.schema_snapshot(base_sql)?
+    let expanded_cat = claret.schema_snapshot(expanded_sql)?
+    let manifest = claret.build_durable_manifest(
+        claret.plan_rollout("001_expand_vault", base_cat, expanded_cat, false)?,
+    )?
+
+    let s = live_fixture_fresh_observer(f)?
+    let h = claret.LiveSessionHandle.new(move s)
+    provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h)) } {
+        let setup_res = claret.migrate_setup("default")?
+        assert setup_res == claret.SetupResult { applied_ddl: true, recovered_index: false, revision: 0 }
+
+        let _ = claret.exec_values(claret.Statement {
+            sql: "$base_sql CREATE vault:v1 SET label = 'pre-restart';",
+            writes: true,
+        })?
+        let base_rev = claret.migrate_baseline("default", base_cat)?
+        assert base_rev == 1
+
+        let (seed_rev, seeded) = claret.migrate_seed(
+            "default",
+            "seed_persist_01",
+            "UPSERT vault:seeded SET label = 'from-seed';",
+        )?
+        assert seed_rev == 2
+        assert seeded
+
+        let (start_rev, started) = claret.migrate_start("default", manifest)?
+        assert start_rev == 3
+        assert started
+
+        let _ = claret.exec_values(claret.Statement {
+            sql: "CREATE vault:v2 SET label = 'post-start', note = 'active-rollout';",
+            writes: true,
+        })?
+    }
+
+    let obs = live_fixture_fresh_observer(f)?
+    let obs_h = claret.LiveSessionHandle.new(move obs)
+    provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move obs_h)) } {
+        let st = claret.migrate_status("default")?
+        assert st.exists
+        assert st.revision == 3
+        assert st.active_id == .Some("001_expand_vault")
+        assert st.seeds_count == 1
+        assert st.history_count == 0
+    }
+    let obs_count = live_fixture_fresh_observer(f)?
+    defer claret.Session.close(move obs_count)
+    assert count_table_rows(mut obs_count, "vault")? == 3
+}
+
+priv fn m3_persist_phase2(f: LiveFixture)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks, std.r#test.Asserts }
+    fails { claret.DbError, claret.MigrationError, claret.IntrospectError, claret.QueryError } {
+    let obs = live_fixture_fresh_observer(f)?
+    let obs_h = claret.LiveSessionHandle.new(move obs)
+    provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move obs_h)) } {
+        let st = claret.migrate_status("default")?
+        assert st.exists
+        assert st.revision == 3
+        assert st.active_id == .Some("001_expand_vault")
+        assert st.seeds_count == 1
+        assert st.history_count == 0
+
+        let cat = claret.introspect_database()?
+        assert m3_find_entity(cat.entities, "TABLE:0::vault").is_some()
+        assert m3_find_entity(cat.entities, "FIELD:5:vault:label").is_some()
+        assert m3_find_entity(cat.entities, "FIELD:5:vault:note").is_some()
+
+        let (done_rev, completed) = claret.migrate_complete("default", "001_expand_vault", false)?
+        assert done_rev == 4
+        assert completed
+
+        let st_after = claret.migrate_status("default")?
+        assert st_after.exists
+        assert st_after.revision == 4
+        assert st_after.active_id.is_none()
+        assert st_after.seeds_count == 1
+        assert st_after.history == [("001_expand_vault", claret.RolloutStatus.Completed)]
+    }
+
+    let check_s = live_fixture_fresh_observer(f)?
+    defer claret.Session.close(move check_s)
+    assert count_table_rows(mut check_s, "vault")? == 3
+    let r1 = check_s.execute(claret.select_from(claret.record("vault", "v1")?).only().build()?)?
+    assert value_obj_field(r1[0], "label") == .Some(.Str("pre-restart"))
+    let r_seed = check_s.execute(claret.select_from(claret.record("vault", "seeded")?).only().build()?)?
+    assert value_obj_field(r_seed[0], "label") == .Some(.Str("from-seed"))
+    let r2 = check_s.execute(claret.select_from(claret.record("vault", "v2")?).only().build()?)?
+    assert value_obj_field(r2[0], "label") == .Some(.Str("post-start"))
+    assert value_obj_field(r2[0], "note") == .Some(.Str("active-rollout"))
+}
+
+priv fn m3_persist_phase3(f: LiveFixture)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks, std.r#test.Asserts }
+    fails { claret.DbError, claret.MigrationError, claret.QueryError } {
+    let obs = live_fixture_fresh_observer(f)?
+    let obs_h = claret.LiveSessionHandle.new(move obs)
+    provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move obs_h)) } {
+        let st = claret.migrate_status("default")?
+        assert st.exists
+        assert st.revision == 4
+        assert st.active_id.is_none()
+        assert st.seeds_count == 1
+        assert st.history == [("001_expand_vault", claret.RolloutStatus.Completed)]
+
+        // Terminal rollout rollback remains refused after second restart.
+        let rb_err = try claret.migrate_rollback("default", "001_expand_vault", true)
+        assert rb_err == .Err(claret.MigrationError { kind: .TerminalRollout, write_state: .None })
+    }
+
+    let check_s = live_fixture_fresh_observer(f)?
+    defer claret.Session.close(move check_s)
+    assert count_table_rows(mut check_s, "vault")? == 3
+    let r2 = check_s.execute(claret.select_from(claret.record("vault", "v2")?).only().build()?)?
+    assert value_obj_field(r2[0], "note") == .Some(.Str("active-rollout"))
+}
+
+test "live SurrealDB M01 M02 M03 K15 K16 INFO introspection, canonical equivalence, secret redaction, and partial-visibility refusal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m3_t1_introspect")? else { return }
+        defer live_fixture_close(move f)
+
+        let synthetic_jwt_key = "fictional_m3_hs512_secret_0001"
+        let synthetic_viewer_pw = "fictional_m3_viewer_pw_0002"
+        let synthetic_rec_pw = "fictional_m3_rec_pw_0003"
+
+        let ddl_analyzer = "DEFINE ANALYZER az_m3 TOKENIZERS class FILTERS lowercase"
+        let ddl_param = r"DEFINE PARAM $p_m3 VALUE 7"
+        let ddl_seq = "DEFINE SEQUENCE seq_m3 START 10"
+        let ddl_fn = r"DEFINE FUNCTION fn::m3_double($x: int) -> int { RETURN $x * 2; }"
+        let ddl_api = "DEFINE API '/m3_ping' FOR get THEN { RETURN { status: 200, body: 'ok' }; }"
+        let ddl_table = "DEFINE TABLE widget TYPE NORMAL SCHEMAFULL"
+        let ddl_audit = "DEFINE TABLE audit_log TYPE NORMAL SCHEMALESS"
+        let ddl_f_name = "DEFINE FIELD name ON TABLE widget TYPE option<string>"
+        let ddl_f_items = "DEFINE FIELD items ON TABLE widget TYPE array<object>"
+        let ddl_f_sku = "DEFINE FIELD items[*].sku ON TABLE widget TYPE string"
+        let ddl_idx = "DEFINE INDEX idx_widget_name ON TABLE widget FIELDS name UNIQUE"
+        let ddl_evt = r"DEFINE EVENT ev_widget ON TABLE widget WHEN $event = 'CREATE' THEN (CREATE audit_log SET ref = $after.id)"
+
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                $ddl_analyzer;
+                $ddl_param;
+                $ddl_seq;
+                $ddl_fn;
+                $ddl_api;
+                DEFINE ACCESS jwt_m3 ON DATABASE TYPE JWT ALGORITHM HS512 KEY '$synthetic_jwt_key';
+                DEFINE USER viewer_m3 ON DATABASE PASSWORD '$synthetic_viewer_pw' ROLES VIEWER;
+                DEFINE ACCESS rec_m3 ON DATABASE TYPE RECORD
+                    SIGNUP ( CREATE rec_member SET email = $$email, pass = crypto::argon2::generate($$password) )
+                    SIGNIN ( SELECT * FROM rec_member WHERE email = $$email AND crypto::argon2::compare(pass, $$password) );
+                $ddl_table;
+                $ddl_audit;
+                $ddl_f_name;
+                $ddl_f_items;
+                $ddl_f_sku;
+                $ddl_idx;
+                $ddl_evt;
+            """,
+            writes: true,
+        })?
+
+        // 1. Live INFO introspection, auto-field filtering, secret redaction, and canonical equivalence
+        let obs_s = live_fixture_fresh_observer(f)?
+        let obs_h = claret.LiveSessionHandle.new(move obs_s)
+        let observed = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move obs_h)) } {
+            claret.introspect_database()?
+        }
+
+        assert observed.compatibility == .Some(4)
+        assert vec_str_contains(observed.redacted_accesses, "jwt_m3")
+        // Unauthored SurrealDB auto-field `items.*` is excluded while explicit `items.*.sku` is preserved.
+        assert m3_find_entity(observed.entities, "FIELD:6:widget:items.*").is_none()
+        assert m3_find_entity(observed.entities, "FIELD:6:widget:items.*.sku").is_some()
+
+        // Zero secret leakage anywhere in ObservedCatalog.
+        for ent in observed.entities {
+            assert !ent.key.contains(synthetic_jwt_key)
+            assert !ent.define.contains(synthetic_jwt_key)
+            assert !ent.remove.contains(synthetic_jwt_key)
+            assert !ent.define.contains(synthetic_viewer_pw)
+            assert !ent.define.contains(synthetic_rec_pw)
+        }
+
+        // Canonical equivalence against real SurrealDB 4.1.5 INFO output across every entity kind.
+        let equiv_checks: Vec<(str, str)> = [
+            ("ANALYZER:0::az_m3", ddl_analyzer),
+            ("PARAM:0::p_m3", ddl_param),
+            ("SEQUENCE:0::seq_m3", ddl_seq),
+            ("FUNCTION:0::fn::m3_double", ddl_fn),
+            ("API:0::/m3_ping", ddl_api),
+            ("TABLE:0::widget", ddl_table),
+            ("TABLE:0::audit_log", ddl_audit),
+            ("FIELD:6:widget:name", ddl_f_name),
+            ("FIELD:6:widget:items", ddl_f_items),
+            ("FIELD:6:widget:items.*.sku", ddl_f_sku),
+            ("INDEX:6:widget:idx_widget_name", ddl_idx),
+            ("EVENT:6:widget:ev_widget", ddl_evt),
+        ]
+        for pair in equiv_checks {
+            let .Some(obs_ent) = m3_find_entity(observed.entities, pair.0) else {
+                assert false
+                return
+            }
+            assert claret.equivalent_ddl(pair.1, obs_ent.define)?
+        }
+
+        // 2. Live 4.1.5 probes for MODEL / MODULE / EXTENSION (fail cleanly, session stays healthy)
+        let model_res = try f.actor.execute(claret.Statement { sql: "DEFINE MODEL ml::demo<1.0.0> COMMENT 'probe';", writes: true })
+        assert model_res is .Err(e) && e.phase == .Query && e.write_state == .None
+        let module_res = try f.actor.execute(claret.Statement { sql: "DEFINE MODULE mod::demo AS f\"demo\";", writes: true })
+        assert module_res is .Err(e) && e.phase == .Query && e.write_state == .None
+        let ext_res = try f.actor.execute(claret.Statement { sql: "DEFINE EXTENSION ext::demo;", writes: true })
+        assert ext_res is .Err(e) && e.phase == .Query && e.write_state == .None
+        assert !f.actor.is_broken()
+        assert f.actor.fetch_value<i64>(claret.evaluate(claret.param(7i64)))? == 7
+
+        // 3. Database VIEWER actor vs Record-scoped non-owner actor (K16 fail-closed refusal)
+        // On SurrealDB 4.1.5, DB ROLES VIEWER may read INFO FOR DB (with redacted secrets),
+        // while a TYPE RECORD actor is denied IAM View on the DB catalog -> IntrospectErrorKind.Denied.
+        let viewer_auth = claret.AuthSpec.database_user(f.ns, f.db, "viewer_m3", synthetic_viewer_pw)
+        let viewer_s = claret.connect_with(live_fixture_endpoint(f), .Some(viewer_auth), live_fixture_scope(f))?
+        let viewer_h = claret.LiveSessionHandle.new(move viewer_s)
+        let viewer_cat = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move viewer_h)) } {
+            claret.introspect_database()?
+        }
+        assert vec_str_contains(viewer_cat.redacted_accesses, "jwt_m3")
+        for ent in viewer_cat.entities {
+            assert !ent.define.contains(synthetic_jwt_key)
+            assert !ent.define.contains(synthetic_viewer_pw)
+        }
+
+        let rec_s = claret.Session.connect(live_fixture_endpoint(f))?
+        let rec_signup = try rec_s.signup(f.ns, f.db, "rec_m3", record_vars_email_pw("m3_user@example.invalid", synthetic_rec_pw))
+        if rec_signup is .Err(e) {
+            claret.Session.close(move rec_s)
+            fail e
+        }
+        let rec_h = claret.LiveSessionHandle.new(move rec_s)
+        let rec_introspect = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move rec_h)) } {
+            try claret.introspect_database()
+        }
+        assert rec_introspect is .Err(claret.IntrospectError { kind }) && (kind == .Denied || kind == .Unobservable)
+    }
+}
+
+test "live SurrealDB K07 K08 K10 M05 M06 setup index recovery, opt-in sync pruning, drift detection, and atomic seed rollback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m3_t2_setup_sync_seed")? else { return }
+        defer live_fixture_close(move f)
+
+        let v1_cat = claret.schema_snapshot("""
+            DEFINE TABLE alpha TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD name ON TABLE alpha TYPE string;
+            DEFINE TABLE beta TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD code ON TABLE beta TYPE int;
+        """)?
+        let v2_only_alpha = claret.schema_snapshot("""
+            DEFINE TABLE alpha TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD name ON TABLE alpha TYPE string;
+        """)?
+        let v3_alpha_extra = claret.schema_snapshot("""
+            DEFINE TABLE alpha TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD name ON TABLE alpha TYPE string;
+            DEFINE FIELD note ON TABLE alpha TYPE option<string>;
+        """)?
+
+        let s = live_fixture_fresh_observer(f)?
+        let h = claret.LiveSessionHandle.new(move s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h)) } {
+            // 1. Setup applies DDL on first call, 0-DDL no-op on second call.
+            let r1 = claret.migrate_setup("default")?
+            assert r1 == claret.SetupResult { applied_ddl: true, recovered_index: false, revision: 0 }
+            let r2 = claret.migrate_setup("default")?
+            assert r2 == claret.SetupResult { applied_ddl: false, recovered_index: false, revision: 0 }
+
+            // Create an unmanaged user table with live rows.
+            let _ = claret.exec_values(claret.Statement {
+                sql: "DEFINE TABLE unmanaged_notes TYPE NORMAL SCHEMALESS; CREATE unmanaged_notes:keep SET note = 'untouched';",
+                writes: true,
+            })?
+
+            // 2. Sync v1 -> applies alpha + beta while keeping unmanaged_notes intact.
+            let (rev1, applied1) = claret.migrate_sync(
+                "default",
+                v1_cat,
+                claret.SyncOptions { allow_modified: true, prune: false },
+            )?
+            assert rev1 == 1
+            assert applied1 > 0
+
+            // Repeat sync is a 0-DDL no-op.
+            let (rev1_noop, applied_noop) = claret.migrate_sync(
+                "default",
+                v1_cat,
+                claret.SyncOptions { allow_modified: true, prune: false },
+            )?
+            assert rev1_noop == 1
+            assert applied_noop == 0
+
+            // 3. Opt-in pruning: prune=false preserves omitted managed table `beta` and unmanaged table.
+            let (rev_noprune, applied_noprune) = claret.migrate_sync(
+                "default",
+                v2_only_alpha,
+                claret.SyncOptions { allow_modified: true, prune: false },
+            )?
+            assert rev_noprune == 1
+            assert applied_noprune == 0
+            assert vec_str_contains(m3_info_db_tables(mut f.observer)?, "beta")
+            assert vec_str_contains(m3_info_db_tables(mut f.observer)?, "unmanaged_notes")
+
+            // prune=true without confirm_destructive refuses UnconfirmedDestructive (0 writes).
+            let unconfirmed = try claret.migrate_sync(
+                "default",
+                v2_only_alpha,
+                claret.SyncOptions { allow_modified: true, prune: true },
+                false,
+            )
+            assert unconfirmed == .Err(claret.MigrationError { kind: .UnconfirmedDestructive, write_state: .None })
+            assert vec_str_contains(m3_info_db_tables(mut f.observer)?, "beta")
+
+            // prune=true + confirm_destructive=true drops `beta` while keeping `alpha` and `unmanaged_notes` intact.
+            let (rev2, applied2) = claret.migrate_sync(
+                "default",
+                v2_only_alpha,
+                claret.SyncOptions { allow_modified: true, prune: true },
+                true,
+            )?
+            assert rev2 == 2
+            assert applied2 > 0
+            let tables_after_prune = m3_info_db_tables(mut f.observer)?
+            assert vec_str_contains(tables_after_prune, "alpha")
+            assert !vec_str_contains(tables_after_prune, "beta")
+            assert vec_str_contains(tables_after_prune, "unmanaged_notes")
+            assert count_table_rows(mut f.observer, "unmanaged_notes")? == 1
+
+            // 4. Drop `_claret_rollout_scope_idx` live and verify `migrate_setup` recovers it preserving revision/history.
+            let _ = f.observer.execute(claret.Statement {
+                sql: "REMOVE INDEX _claret_rollout_scope_idx ON TABLE _claret_rollout;",
+                writes: true,
+            })?
+            assert !vec_str_contains(m3_info_table_indexes(mut f.observer, "_claret_rollout")?, "_claret_rollout_scope_idx")
+            let rec = claret.migrate_setup("default")?
+            assert rec == claret.SetupResult { applied_ddl: true, recovered_index: true, revision: 2 }
+            assert vec_str_contains(m3_info_table_indexes(mut f.observer, "_claret_rollout")?, "_claret_rollout_scope_idx")
+            assert claret.migrate_status("default")?.revision == 2
+
+            // 5. Out-of-band DDL drift is detected and refused before any sync write.
+            let _ = f.observer.execute(claret.Statement {
+                sql: "DEFINE FIELD rogue_col ON TABLE alpha TYPE string;",
+                writes: true,
+            })?
+            let drift_res = try claret.migrate_sync(
+                "default",
+                v3_alpha_extra,
+                claret.SyncOptions { allow_modified: true, prune: false },
+            )
+            assert drift_res == .Err(claret.MigrationError { kind: .DriftDetected, write_state: .None })
+            let _ = f.observer.execute(claret.Statement {
+                sql: "REMOVE FIELD rogue_col ON TABLE alpha;",
+                writes: true,
+            })?
+
+            // 6. Seed idempotency, force re-run, and atomic rollback on failure.
+            let (rev3, ran1) = claret.migrate_seed("default", "seed_alpha_01", "UPSERT alpha:s1 SET name = 'Ada';")?
+            assert rev3 == 3
+            assert ran1
+            assert count_table_rows(mut f.observer, "alpha")? == 1
+
+            let (rev3_repeat, ran_repeat) = claret.migrate_seed("default", "seed_alpha_01", "UPSERT alpha:s1 SET name = 'Ada';")?
+            assert rev3_repeat == 3
+            assert !ran_repeat
+
+            let (rev4, ran_force) = claret.migrate_seed("default", "seed_alpha_01", "UPSERT alpha:s1 SET name = 'Ada Lovelace';", true)?
+            assert rev4 == 4
+            assert ran_force
+
+            // Failing seed script: first CREATE would insert `alpha:partial`, second violates SCHEMAFULL string type.
+            let bad_seed = try claret.migrate_seed(
+                "default",
+                "seed_alpha_bad",
+                "CREATE alpha:partial SET name = 'rollback_me'; CREATE alpha:bad SET name = 12345;",
+            )
+            assert bad_seed is .Err(claret.MigrationError { kind, write_state: .None }) && kind != .UnknownCommit
+            let st_after_seed = claret.migrate_status("default")?
+            assert st_after_seed.revision == 4
+            assert st_after_seed.seeds_count == 1
+            assert count_table_rows(mut f.observer, "alpha")? == 1
+            let partial_check = f.observer.execute(claret.select_from(claret.record("alpha", "partial")?).build()?)?
+            assert partial_check == [claret.Value.Array([])]
+        }
+    }
+}
+
+test "live SurrealDB M07 M08 K18 K22 K23 K24 K25 K26 K27 K30 baseline, rollout lifecycle, two-writer CAS race, tampered manifest, lost-commit reconciliation, and repair" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m3_t3_lifecycle")? else { return }
+        defer live_fixture_close(move f)
+
+        // 1. Read-only migrate_status on a completely fresh DB creates ZERO tables.
+        let s_ro = live_fixture_fresh_observer(f)?
+        let h_ro = claret.LiveSessionHandle.new(move s_ro)
+        let st0 = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h_ro)) } {
+            claret.migrate_status("default")?
+        }
+        assert !st0.exists
+        assert st0.revision == 0
+        assert st0.active_id.is_none()
+        assert st0.history_count == 0
+        assert st0.seeds_count == 0
+        assert m3_info_db_tables(mut f.observer)?.is_empty()
+
+        let base_cat = claret.schema_snapshot("""
+            DEFINE TABLE orders TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD amount ON TABLE orders TYPE int;
+        """)?
+        let wrong_base = claret.schema_snapshot("""
+            DEFINE TABLE orders TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD wrong_col ON TABLE orders TYPE string;
+        """)?
+        let race_cat_a = claret.schema_snapshot("""
+            DEFINE TABLE orders TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD amount ON TABLE orders TYPE int;
+            DEFINE FIELD tag_a ON TABLE orders TYPE option<string>;
+        """)?
+        let race_cat_b = claret.schema_snapshot("""
+            DEFINE TABLE orders TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD amount ON TABLE orders TYPE int;
+            DEFINE FIELD tag_b ON TABLE orders TYPE option<string>;
+        """)?
+        let cat_memo = claret.schema_snapshot("""
+            DEFINE TABLE orders TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD amount ON TABLE orders TYPE int;
+            DEFINE FIELD memo ON TABLE orders TYPE option<string>;
+        """)?
+        let cat_ghost = claret.schema_snapshot("""
+            DEFINE TABLE orders TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD amount ON TABLE orders TYPE int;
+            DEFINE FIELD memo ON TABLE orders TYPE option<string>;
+            DEFINE FIELD ghost ON TABLE orders TYPE option<string>;
+        """)?
+        let cat_status = claret.schema_snapshot("""
+            DEFINE TABLE orders TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD amount ON TABLE orders TYPE int;
+            DEFINE FIELD memo ON TABLE orders TYPE option<string>;
+            DEFINE FIELD status ON TABLE orders TYPE option<string>;
+        """)?
+        let cat_drop_memo = claret.schema_snapshot("""
+            DEFINE TABLE orders TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD amount ON TABLE orders TYPE int;
+            DEFINE FIELD status ON TABLE orders TYPE option<string>;
+        """)?
+        let cat_label = claret.schema_snapshot("""
+            DEFINE TABLE orders TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD amount ON TABLE orders TYPE int;
+            DEFINE FIELD status ON TABLE orders TYPE option<string>;
+            DEFINE FIELD label ON TABLE orders TYPE option<string>;
+        """)?
+        let cat_abandon = claret.schema_snapshot("""
+            DEFINE TABLE orders TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD amount ON TABLE orders TYPE int;
+            DEFINE FIELD status ON TABLE orders TYPE option<string>;
+            DEFINE FIELD label ON TABLE orders TYPE option<string>;
+            DEFINE FIELD temp_flag ON TABLE orders TYPE option<bool>;
+        """)?
+
+        let m_race_a = claret.build_durable_manifest(claret.plan_rollout("001_race_a", base_cat, race_cat_a, false)?)?
+        let m_race_b = claret.build_durable_manifest(claret.plan_rollout("001_race_b", base_cat, race_cat_b, false)?)?
+        let m_relay_after = claret.build_durable_manifest(claret.plan_rollout("002_relay_after", base_cat, cat_memo, false)?)?
+        let m_relay_before = claret.build_durable_manifest(claret.plan_rollout("003_relay_before", cat_memo, cat_ghost, false)?)?
+        let m_up1 = claret.build_durable_manifest(claret.plan_rollout("004_add_status", cat_memo, cat_status, false)?)?
+        let m_up2 = claret.build_durable_manifest(claret.plan_rollout("005_drop_memo", cat_status, cat_drop_memo, false)?)?
+        let m_abandon = claret.build_durable_manifest(claret.plan_rollout("007_abandon", cat_label, cat_abandon, false)?)?
+
+        // 2. Setup, base schema, baseline drift rejection & success, tampered manifest refusal.
+        let s_main = live_fixture_fresh_observer(f)?
+        let h_main = claret.LiveSessionHandle.new(move s_main)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h_main)) } {
+            let setup_res = claret.migrate_setup("default")?
+            assert setup_res == claret.SetupResult { applied_ddl: true, recovered_index: false, revision: 0 }
+
+            let _ = f.actor.execute(claret.Statement {
+                sql: "DEFINE TABLE orders TYPE NORMAL SCHEMAFULL; DEFINE FIELD amount ON TABLE orders TYPE int;",
+                writes: true,
+            })?
+            let bad_base = try claret.migrate_baseline("default", wrong_base)
+            assert bad_base == .Err(claret.MigrationError { kind: .DriftDetected, write_state: .None })
+            assert claret.migrate_baseline("default", base_cat)? == 1
+
+            let tampered = claret.DurableManifest {
+                plan: m_race_a.plan.clone(),
+                forward_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+                reverse_sha256: m_race_a.reverse_sha256.clone(),
+                manifest_sha256: m_race_a.manifest_sha256.clone(),
+            }
+            assert (try claret.migrate_start("default", tampered))
+                == .Err(claret.MigrationError { kind: .TamperedManifest, write_state: .None })
+        }
+
+        // 3. Real concurrent two-writer CAS race on the SAME database and revision (rev 1).
+        // Synchronize inside `begin_tx` (after both sessions complete pre-tx `migrate_read_stored`
+        // and `introspect_database` on rev 1) so both deterministically race in `migrate_exec_atomic_cas`.
+        let r_port = f.port
+        let r_ns = f.ns.clone()
+        let r_db = f.db.clone()
+        let r_user = f.user.clone()
+        let r_pw = f.password.clone()
+        let barrier = std.sync.Shared.new(M3Barrier {
+            ready: std.sync.Atomic.new(0u64),
+            go_flag: std.sync.WaitFlag.new(),
+        })
+        defer m3_release_barrier(move barrier)
+        let (res_a, res_b): (Result<(u64, bool), claret.MigrationError>, Result<(u64, bool), claret.MigrationError>) = scope {
+            let fa = fork {
+                let sa_res = try claret.connect_local(.{
+                    port: r_port, ns: r_ns.clone(), db: r_db.clone(), user: r_user.clone(), password: r_pw.clone(),
+                })
+                match move sa_res {
+                    .Ok(sa) => {
+                        let ha = claret.LiveSessionHandle.new(move sa)
+                        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move ha)) } {
+                            provide { M3BeginTxBarrier(barrier.share()) } {
+                                try claret.migrate_start("default", m_race_a)
+                            }
+                        }
+                    },
+                    .Err(_) => Result<(u64, bool), claret.MigrationError>.Err(claret.MigrationError { kind: .Unavailable }),
+                }
+            }
+            let fb = fork {
+                let sb_res = try claret.connect_local(.{
+                    port: r_port, ns: r_ns.clone(), db: r_db.clone(), user: r_user.clone(), password: r_pw.clone(),
+                })
+                match move sb_res {
+                    .Ok(sb) => {
+                        let hb = claret.LiveSessionHandle.new(move sb)
+                        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move hb)) } {
+                            provide { M3BeginTxBarrier(barrier.share()) } {
+                                try claret.migrate_start("default", m_race_b)
+                            }
+                        }
+                    },
+                    .Err(_) => Result<(u64, bool), claret.MigrationError>.Err(claret.MigrationError { kind: .Unavailable }),
+                }
+            }
+            let ra = std.tasks.Task.join_ok(move fa)
+            let rb = std.tasks.Task.join_ok(move fb)
+            (ra, rb)
+        }
+        assert std.sync.Shared.with(barrier) { b => b.ready.load(.SeqCst) } == 2
+        let a_won = res_a == .Ok((2u64, true))
+        let b_won = res_b == .Ok((2u64, true))
+        assert (a_won && !b_won) || (!a_won && b_won)
+        let loser_err = if a_won { res_b.err() } else { res_a.err() }
+        assert loser_err == .Some(claret.MigrationError { kind: .RevisionConflict, write_state: .None })
+        let winner_id = if a_won { "001_race_a" } else { "001_race_b" }
+        let winner_field = if a_won { "FIELD:6:orders:tag_a" } else { "FIELD:6:orders:tag_b" }
+        let loser_field = if a_won { "FIELD:6:orders:tag_b" } else { "FIELD:6:orders:tag_a" }
+        let winner_manifest = if a_won { m_race_a.clone() } else { m_race_b.clone() }
+        let loser_manifest = if a_won { m_race_b.clone() } else { m_race_a.clone() }
+
+        // Active rollout guards: only winner's DDL exists, idempotent repeat, ActiveRolloutExists, TamperedManifest, and rollback.
+        let s_rb = live_fixture_fresh_observer(f)?
+        let h_rb = claret.LiveSessionHandle.new(move s_rb)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h_rb)) } {
+            let after_race = claret.introspect_database()?
+            assert m3_find_entity(after_race.entities, winner_field).is_some()
+            assert m3_find_entity(after_race.entities, loser_field).is_none()
+
+            assert claret.migrate_start("default", winner_manifest)? == (2u64, false)
+            assert (try claret.migrate_start("default", loser_manifest))
+                == .Err(claret.MigrationError { kind: .ActiveRolloutExists, write_state: .None })
+            let conflicting_same_id = claret.build_durable_manifest(
+                claret.plan_rollout(winner_id, base_cat, cat_memo, false)?,
+            )?
+            assert (try claret.migrate_start("default", conflicting_same_id))
+                == .Err(claret.MigrationError { kind: .TamperedManifest, write_state: .None })
+
+            assert (try claret.migrate_rollback("default", winner_id, false))
+                == .Err(claret.MigrationError { kind: .UnconfirmedDestructive, write_state: .None })
+            let (rb_rev, rolled_back) = claret.migrate_rollback("default", winner_id, true)?
+            assert rb_rev == 3
+            assert rolled_back
+
+            // Observer confirms winning field was removed cleanly on rollback.
+            let after_rb = claret.introspect_database()?
+            assert m3_find_entity(after_rb.entities, "FIELD:6:orders:tag_a").is_none()
+            assert m3_find_entity(after_rb.entities, "FIELD:6:orders:tag_b").is_none()
+        }
+
+        // 4. Lost CommitTransaction reply AFTER forward -> UnknownCommit -> fresh observer reconciles Committed.
+        let (relay_after_res, relay_after_stats) = run_with_grpc_relay(f.port, .DropAfterCommitForward) { proxy_port =>
+            let ps = live_fixture_connect_port(f, proxy_port)?
+            let ph = claret.LiveSessionHandle.new(move ps)
+            provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move ph)) } {
+                try claret.migrate_start("default", m_relay_after)
+            }
+        }?
+        assert relay_after_res == .Err(claret.MigrationError { kind: .UnknownCommit, write_state: .Unknown })
+        assert relay_after_stats == RelayStats { commit_attempts: 1, cancel_attempts: 0, upstream_commit_ok: true }
+
+        let obs_after = live_fixture_fresh_observer(f)?
+        let obs_after_h = claret.LiveSessionHandle.new(move obs_after)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move obs_after_h)) } {
+            let rec_committed = claret.migrate_reconcile_unknown(
+                "default",
+                3,
+                .Some("002_relay_after"),
+                .Some(cat_memo),
+            )?
+            assert rec_committed == .Committed { revision: 4 }
+
+            // Complete active rollout and verify terminal rollback refusal.
+            let (comp_rev, comp_did) = claret.migrate_complete("default", "002_relay_after", false)?
+            assert comp_rev == 5
+            assert comp_did
+            assert (try claret.migrate_rollback("default", "002_relay_after", true))
+                == .Err(claret.MigrationError { kind: .TerminalRollout, write_state: .None })
+        }
+
+        // 5. Lost CommitTransaction reply BEFORE forward -> UnknownCommit -> fresh observer reconciles NotApplied.
+        let (relay_before_res, relay_before_stats) = run_with_grpc_relay(f.port, .DropBeforeCommitForward) { proxy_port =>
+            let ps = live_fixture_connect_port(f, proxy_port)?
+            let ph = claret.LiveSessionHandle.new(move ps)
+            provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move ph)) } {
+                try claret.migrate_start("default", m_relay_before)
+            }
+        }?
+        assert relay_before_res == .Err(claret.MigrationError { kind: .UnknownCommit, write_state: .Unknown })
+        assert relay_before_stats == RelayStats { commit_attempts: 1, cancel_attempts: 0, upstream_commit_ok: false }
+
+        let s_rest = live_fixture_fresh_observer(f)?
+        let h_rest = claret.LiveSessionHandle.new(move s_rest)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h_rest)) } {
+            let rec_not_applied = claret.migrate_reconcile_unknown(
+                "default",
+                5,
+                .Some("003_relay_before"),
+                .Some(cat_ghost),
+            )?
+            assert rec_not_applied == .NotApplied { revision: 5 }
+            let cat_check = claret.introspect_database()?
+            assert m3_find_entity(cat_check.entities, "FIELD:6:orders:ghost").is_none()
+
+            // 6. migrate_up dry_run (0 writes) + multi-manifest chain execution.
+            let chain: Vec<claret.DurableManifest> = [m_up1, m_up2]
+            let dry = claret.migrate_up(
+                "default",
+                chain,
+                claret.UpOptions { dry_run: true, complete_latest: true, confirm_destructive: true },
+            )?
+            assert dry.planned_ids == ["004_add_status", "005_drop_memo"]
+            assert dry.started_ids.is_empty()
+            assert dry.completed_ids.is_empty()
+            assert dry.revision == 5
+
+            let up_rep = claret.migrate_up(
+                "default",
+                chain,
+                claret.UpOptions { complete_latest: false, confirm_destructive: false },
+            )?
+            assert up_rep.started_ids == ["004_add_status", "005_drop_memo"]
+            assert up_rep.completed_ids == ["004_add_status"]
+            assert up_rep.active_id == .Some("005_drop_memo")
+            assert up_rep.revision == 8
+
+            // 7. migrate_repair refuses DriftDetected before manual DDL, succeeds after manual contraction.
+            assert (try claret.migrate_repair("default", "005_drop_memo", .Completed))
+                == .Err(claret.MigrationError { kind: .DriftDetected, write_state: .None })
+            let _ = f.observer.execute(claret.Statement {
+                sql: "REMOVE FIELD memo ON TABLE orders;",
+                writes: true,
+            })?
+            let rep_rev = claret.migrate_repair("default", "005_drop_memo", .Completed)?
+            assert rep_rev == 9
+            let st_rep = claret.migrate_status("default", .Some("005_drop_memo"))?
+            assert st_rep.active_id.is_none()
+            assert st_rep.history == [("005_drop_memo", claret.RolloutStatus.Completed)]
+
+            // 8. migrate_run_programmatic: AssertSql failure rolls back atomically; passing spec commits.
+            let fail_prog = claret.ProgrammaticRolloutSpec {
+                id: "006_prog_fail",
+                before: cat_drop_memo.clone(),
+                after: cat_label.clone(),
+                steps: [
+                    .ApplySchema(cat_label.clone()),
+                    .RunSql { sql: "CREATE orders:fail_row SET amount = 10, status = 'bad', label = 'nope';" },
+                    .AssertSql { sql: "RETURN (SELECT VALUE label FROM ONLY orders:fail_row);", expected: .Str("expected_mismatch") },
+                ],
+            }
+            assert (try claret.migrate_run_programmatic("default", fail_prog))
+                == .Err(claret.MigrationError { kind: .AssertionFailed, write_state: .None })
+            assert claret.migrate_status("default")?.revision == 9
+            assert count_table_rows(mut f.observer, "orders")? == 0
+
+            let ok_prog = claret.ProgrammaticRolloutSpec {
+                id: "006_prog_ok",
+                before: cat_drop_memo.clone(),
+                after: cat_label.clone(),
+                steps: [
+                    .ApplySchema(cat_label.clone()),
+                    .RunSql { sql: "CREATE orders:p1 SET amount = 50, status = 'open', label = 'verified';" },
+                    .AssertSql { sql: "RETURN (SELECT VALUE label FROM ONLY orders:p1);", expected: .Str("verified") },
+                ],
+            }
+            let reports = claret.migrate_run_programmatic("default", ok_prog)?
+            assert reports.len() == 3
+            assert claret.migrate_status("default")?.revision == 10
+            assert count_table_rows(mut f.observer, "orders")? == 1
+
+            // 9. migrate_abandon_active: refuses unconfirmed, abandons active metadata-only when confirmed.
+            let (ab_start_rev, ab_started) = claret.migrate_start("default", m_abandon)?
+            assert ab_start_rev == 11
+            assert ab_started
+            assert (try claret.migrate_abandon_active("default", "007_abandon", false))
+                == .Err(claret.MigrationError { kind: .UnconfirmedDestructive, write_state: .None })
+            let ab_rev = claret.migrate_abandon_active("default", "007_abandon", true)?
+            assert ab_rev == 12
+            let st_ab = claret.migrate_status("default", .Some("007_abandon"))?
+            assert st_ab.active_id.is_none()
+            assert st_ab.history == [("007_abandon", claret.RolloutStatus.RolledBack)]
+        }
+    }
+}
+
+test "live SurrealDB M04 K23 K29 row migration, safe rename, index rebuild, and native gRPC export_surql import_surql backup restore" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m3_t4_migrate_export")? else { return }
+        defer live_fixture_close(move f)
+
+        let before_sql = """
+            DEFINE TABLE accounts TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD handle ON TABLE accounts TYPE string;
+            DEFINE FIELD tier_text ON TABLE accounts TYPE string;
+            DEFINE INDEX idx_accounts_handle ON TABLE accounts FIELDS handle UNIQUE;
+            DEFINE INDEX idx_accounts_tier ON TABLE accounts FIELDS tier_text;
+        """
+        let after_mig_sql = """
+            DEFINE TABLE accounts TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD handle ON TABLE accounts TYPE string;
+            DEFINE FIELD tier_text ON TABLE accounts TYPE int MIGRATE EXISTING ROWS AS tier_to_int USING <int>$$value FALLBACK 0;
+            DEFINE INDEX idx_accounts_handle ON TABLE accounts FIELDS handle UNIQUE;
+            DEFINE INDEX idx_accounts_tier ON TABLE accounts FIELDS tier_text;
+        """
+        let after_mig_clean_sql = """
+            DEFINE TABLE accounts TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD handle ON TABLE accounts TYPE string;
+            DEFINE FIELD tier_text ON TABLE accounts TYPE int;
+            DEFINE INDEX idx_accounts_handle ON TABLE accounts FIELDS handle UNIQUE;
+            DEFINE INDEX idx_accounts_tier ON TABLE accounts FIELDS tier_text;
+        """
+        let after_rename_sql = """
+            DEFINE TABLE accounts TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD username ON TABLE accounts TYPE string MIGRATE EXISTING ROWS AS init_username USING $$value FALLBACK '';
+            DEFINE FIELD tier_text ON TABLE accounts TYPE int;
+            DEFINE INDEX idx_accounts_username ON TABLE accounts FIELDS username UNIQUE;
+            DEFINE INDEX idx_accounts_tier ON TABLE accounts FIELDS tier_text;
+        """
+
+        // Create initial schema + rows + unmanaged table.
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                $before_sql
+                DEFINE TABLE scratch_notes TYPE NORMAL SCHEMALESS;
+                CREATE accounts:u1 SET handle = 'ada', tier_text = '10';
+                CREATE accounts:u2 SET handle = 'grace', tier_text = '25';
+                CREATE accounts:u3 SET handle = 'bad', tier_text = 'not_a_number';
+                CREATE scratch_notes:n1 SET body = 'keep-me';
+            """,
+            writes: true,
+        })?
+
+        // 1. Live MIGRATE EXISTING ROWS + index pre-drop + rebuild + migrate_await_table (K29)
+        let cat_before = claret.schema_snapshot(before_sql)?
+        let cat_after_mig = claret.schema_snapshot(after_mig_sql)?
+        let mig_diff = claret.diff_catalogs(
+            cat_before,
+            cat_after_mig,
+            claret.DiffOptions { allow_modified: true, remove_missing: false },
+        )?
+        assert mig_diff.steps.len() == 3
+        assert mig_diff.steps[0].kind == .Remove
+        assert mig_diff.steps[0].key == "INDEX:8:accounts:idx_accounts_tier"
+        assert mig_diff.steps[1].kind == .MigrateRows
+        assert mig_diff.steps[1].migration_name == .Some("tier_to_int")
+        assert mig_diff.steps[1].requires_index_rebuild == ["INDEX:8:accounts:idx_accounts_tier"]
+        assert mig_diff.steps[2].kind == .Create
+        assert mig_diff.steps[2].key == "INDEX:8:accounts:idx_accounts_tier"
+
+        for step in mig_diff.steps {
+            let _ = f.actor.execute(claret.Statement { sql: "${step.up_sql};", writes: true })?
+        }
+
+        let await_s = live_fixture_fresh_observer(f)?
+        let await_h = claret.LiveSessionHandle.new(move await_s)
+        let prog = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move await_h)) } {
+            claret.migrate_await_table("accounts", "tier_to_int", 60, 25)?
+        }
+        assert prog.finished
+        assert prog.name == "tier_to_int"
+        assert prog.field == "tier_text"
+
+        // Confirm ledger entry prevents re-running tier_to_int once applied.
+        let .Some(tier_clause) = claret.schema_extract_field_migration(cat_after_mig[2].define)? else {
+            assert false
+            return
+        }
+        let tier_ledger: Vec<claret.MigrationLedgerEntry> = [claret.MigrationLedgerEntry {
+            table: "accounts",
+            name: "tier_to_int",
+            clause_hash: claret.migration_clause_hash(tier_clause),
+        }]
+        let cat_mid = claret.schema_snapshot(after_mig_clean_sql)?
+        assert claret.diff_catalogs(cat_mid, cat_after_mig, claret.DiffOptions {}, tier_ledger)?.steps.is_empty()
+
+        let m_u1 = f.observer.execute(claret.select_from(claret.record("accounts", "u1")?).only().build()?)?
+        let m_u2 = f.observer.execute(claret.select_from(claret.record("accounts", "u2")?).only().build()?)?
+        let m_u3 = f.observer.execute(claret.select_from(claret.record("accounts", "u3")?).only().build()?)?
+        assert value_obj_field(m_u1[0], "tier_text") == .Some(.Int(10))
+        assert value_obj_field(m_u2[0], "tier_text") == .Some(.Int(25))
+        assert value_obj_field(m_u3[0], "tier_text") == .Some(.Int(0))
+        assert vec_str_contains(m3_info_table_indexes(mut f.observer, "accounts")?, "idx_accounts_tier")
+
+        // 2. Unconfirmed rename detection + confirmed safe rename + index pre-drop/rebuild (M04, K23)
+        let cat_renamed = claret.schema_snapshot(after_rename_sql)?
+        let proposal_diff = claret.diff_catalogs(
+            cat_mid,
+            cat_renamed,
+            claret.DiffOptions { allow_modified: true, remove_missing: true },
+        )?
+        assert proposal_diff.unconfirmed_renames.len() == 1
+        assert proposal_diff.unconfirmed_renames[0].from_field == "handle"
+        assert proposal_diff.unconfirmed_renames[0].to_field == "username"
+
+        let rename_diff = claret.diff_catalogs(
+            cat_mid,
+            cat_renamed,
+            claret.DiffOptions {
+                allow_modified: true,
+                remove_missing: true,
+                renames: [claret.RenameHint {
+                    table: "accounts",
+                    from_field: "handle",
+                    to_field: "username",
+                    confirmed: true,
+                }],
+            },
+        )?
+        let saw_pre_drop = false
+        let saw_rename = false
+        let saw_new_idx = false
+        for step in rename_diff.steps {
+            if step.kind == .Remove && step.key == "INDEX:8:accounts:idx_accounts_handle" {
+                saw_pre_drop = true
+            }
+            if step.kind == .Rename && step.key == "FIELD:8:accounts:username" {
+                saw_rename = true
+                assert step.migration_name == .Some("init_username")
+                assert step.up_sql.contains("UPDATE `accounts` SET `username` = `handle` WHERE `handle` != NONE")
+            }
+            if step.kind == .Create && step.key == "INDEX:8:accounts:idx_accounts_username" {
+                saw_new_idx = true
+            }
+            let _ = f.actor.execute(claret.Statement { sql: "${step.up_sql};", writes: true })?
+        }
+        assert saw_pre_drop && saw_rename && saw_new_idx
+
+        let r_u1 = f.observer.execute(claret.select_from(claret.record("accounts", "u1")?).only().build()?)?
+        let r_u2 = f.observer.execute(claret.select_from(claret.record("accounts", "u2")?).only().build()?)?
+        let r_u3 = f.observer.execute(claret.select_from(claret.record("accounts", "u3")?).only().build()?)?
+        assert value_obj_field(r_u1[0], "username") == .Some(.Str("ada"))
+        assert value_obj_field(r_u1[0], "handle").is_none()
+        assert value_obj_field(r_u2[0], "username") == .Some(.Str("grace"))
+        assert value_obj_field(r_u3[0], "username") == .Some(.Str("bad"))
+
+        // Rebuilt unique index on `username` enforces uniqueness live.
+        let dup_err = try f.actor.execute(claret.Statement {
+            sql: "CREATE accounts:dup SET username = 'ada', tier_text = 99;",
+            writes: true,
+        })
+        assert dup_err is .Err(e) && e.phase == .Query && e.write_state == .None
+
+        // 3. Native gRPC export_surql + max_bytes cap + import_surql restore into second fresh DB (M04)
+        let exported = f.actor.export_surql(claret.ExportOptions {})?
+        assert !exported.is_empty()
+        assert exported.contains("accounts")
+        assert exported.contains("scratch_notes")
+
+        // Tiny max_bytes fails cleanly at Decode with WriteState.None.
+        let cap_s = live_fixture_fresh_observer(f)?
+        defer claret.Session.close(move cap_s)
+        let cap_err = try cap_s.export_surql(claret.ExportOptions { max_bytes: 16 })
+        assert cap_err == .Err(claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+
+        // Restore into a second isolated DB and verify via independent observer.
+        let restore_suffix = live_fixture_random_hex(4)?
+        let restore_db = live_fixture_case_db("m3_t4_restore", restore_suffix)?
+        let restore_cfg = LiveEnv {
+            port: f.port,
+            ns: f.ns.clone(),
+            base_db: restore_db.clone(),
+            user: f.user.clone(),
+            password: f.password.clone(),
+        }
+        let rf = m3_open_fixed_db(restore_cfg, restore_db)?
+        defer live_fixture_close(move rf)
+
+        rf.actor.import_surql(exported)?
+
+        let rest_u1 = rf.observer.execute(claret.select_from(claret.record("accounts", "u1")?).only().build()?)?
+        let rest_u2 = rf.observer.execute(claret.select_from(claret.record("accounts", "u2")?).only().build()?)?
+        let rest_u3 = rf.observer.execute(claret.select_from(claret.record("accounts", "u3")?).only().build()?)?
+        assert value_obj_field(rest_u1[0], "username") == .Some(.Str("ada"))
+        assert value_obj_field(rest_u1[0], "tier_text") == .Some(.Int(10))
+        assert value_obj_field(rest_u2[0], "username") == .Some(.Str("grace"))
+        assert value_obj_field(rest_u2[0], "tier_text") == .Some(.Int(25))
+        assert value_obj_field(rest_u3[0], "username") == .Some(.Str("bad"))
+        assert value_obj_field(rest_u3[0], "tier_text") == .Some(.Int(0))
+        let rest_note = rf.observer.execute(claret.select_from(claret.record("scratch_notes", "n1")?).only().build()?)?
+        assert value_obj_field(rest_note[0], "body") == .Some(.Str("keep-me"))
+        assert vec_str_contains(m3_info_table_indexes(mut rf.observer, "accounts")?, "idx_accounts_username")
+        assert vec_str_contains(m3_info_table_indexes(mut rf.observer, "accounts")?, "idx_accounts_tier")
+    }
+}
+
+test "live SurrealDB M03 M07 read-only Surqlize _migrations and SurrealKit history inspection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m3_t5_compat")? else { return }
+        defer live_fixture_close(move f)
+
+        // 1. Empty DB: strictly read-only, returns empty and creates ZERO tables.
+        let s_empty = live_fixture_fresh_observer(f)?
+        let h_empty = claret.LiveSessionHandle.new(move s_empty)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h_empty)) } {
+            let sq_empty = claret.read_surqlize_migrations()?
+            assert sq_empty.is_empty()
+            let sk_empty = claret.read_surrealkit_history()?
+            assert sk_empty == claret.KitDbSummary { entities_count: 0, rollouts: [], seeds: [] }
+        }
+        let empty_tables = m3_info_db_tables(mut f.observer)?
+        assert !vec_str_contains(empty_tables, "_migrations")
+        assert !vec_str_contains(empty_tables, "__entity")
+        assert !vec_str_contains(empty_tables, "__rollout")
+        assert !vec_str_contains(empty_tables, "__seed")
+
+        // 2. Populate synthetic Surqlize _migrations rows (valid Unicode, tampered checksum, unrestorable access).
+        let up_valid: Vec<str> = [
+            "DEFINE TABLE café SCHEMAFULL;",
+            "DEFINE FIELD note ON café TYPE string COMMENT '🎉';",
+        ]
+        let csum_valid = claret.surqlize_fnv1a_checksum(up_valid)
+        let up_tampered: Vec<str> = ["DEFINE TABLE item SCHEMAFULL;"]
+        let up_access: Vec<str> = ["DEFINE ACCESS app_jwt ON DATABASE TYPE JWT ALGORITHM HS512 KEY 'synthetic';"]
+        let csum_access = claret.surqlize_fnv1a_checksum(up_access)
+        let unrestorable_down = claret.unrestorable_access_marker("app_jwt")
+
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                DEFINE TABLE _migrations SCHEMALESS;
+                CREATE _migrations:m01 CONTENT {
+                    appliedAt: d'2026-01-01T00:00:00Z',
+                    up: $$up1,
+                    down: ['REMOVE TABLE café;'],
+                    checksum: $$cs1
+                };
+                CREATE _migrations:m02 CONTENT {
+                    appliedAt: d'2026-01-02T00:00:00Z',
+                    up: $$up2,
+                    down: ['REMOVE TABLE item;'],
+                    checksum: '00000000'
+                };
+                CREATE _migrations:m03 CONTENT {
+                    appliedAt: d'2026-01-03T00:00:00Z',
+                    up: $$up3,
+                    down: [$$down3],
+                    checksum: $$cs3
+                };
+            """,
+            writes: true,
+        }
+        .bind_value("up1", .Array([.Str(up_valid[0].clone()), .Str(up_valid[1].clone())]))
+        .bind_value("cs1", .Str(csum_valid.clone()))
+        .bind_value("up2", .Array([.Str(up_tampered[0].clone())]))
+        .bind_value("up3", .Array([.Str(up_access[0].clone())]))
+        .bind_value("down3", .Str(unrestorable_down))
+        .bind_value("cs3", .Str(csum_access.clone())))?
+
+        // 3. Populate synthetic SurrealKit __entity, __rollout, and __seed rows.
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                DEFINE TABLE __entity SCHEMALESS;
+                DEFINE TABLE __rollout SCHEMALESS;
+                DEFINE TABLE __seed SCHEMALESS;
+                CREATE __entity:e1 SET key = 'TABLE:user';
+                CREATE __entity:e2 SET key = 'FIELD:user.name';
+                CREATE __rollout:r02 CONTENT {
+                    name: 'add_bio',
+                    status: 'active',
+                    manifest_checksum: 'hash_r02',
+                    source_schema_hash: 'src_2',
+                    target_schema_hash: 'tgt_2',
+                    started_at: d'2026-02-02T00:00:00Z'
+                };
+                CREATE __rollout:r01 CONTENT {
+                    name: 'init_user',
+                    status: 'completed',
+                    manifest_checksum: 'hash_r01',
+                    source_schema_hash: 'src_1',
+                    target_schema_hash: 'src_2',
+                    started_at: d'2026-02-01T00:00:00Z'
+                };
+                CREATE __seed:s2 CONTENT { key: '02_beta', hash: 'h_beta', applied_at: d'2026-02-02T00:00:00Z' };
+                CREATE __seed:s1 CONTENT { key: '01_alpha', hash: 'h_alpha', applied_at: d'2026-02-01T00:00:00Z' };
+            """,
+            writes: true,
+        })?
+
+        let s_read = live_fixture_fresh_observer(f)?
+        let h_read = claret.LiveSessionHandle.new(move s_read)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h_read)) } {
+            let sq = claret.read_surqlize_migrations()?
+            assert sq.len() == 3
+            assert sq[0].id == "_migrations:m01"
+            assert sq[0].checksum == csum_valid
+            assert sq[0].checksum_valid
+            assert !sq[0].has_unrestorable_access
+            assert sq[1].id == "_migrations:m02"
+            assert !sq[1].checksum_valid
+            assert !sq[1].has_unrestorable_access
+            assert sq[2].id == "_migrations:m03"
+            assert sq[2].checksum == csum_access
+            assert sq[2].checksum_valid
+            assert sq[2].has_unrestorable_access
+
+            let sk = claret.read_surrealkit_history()?
+            assert sk.entities_count == 2
+            assert sk.rollouts.len() == 2
+            assert sk.rollouts[0] == claret.KitRolloutEntry {
+                id: "r01",
+                name: "init_user",
+                status: "completed",
+                manifest_checksum: "hash_r01",
+                source_schema_hash: "src_1",
+                target_schema_hash: "src_2",
+            }
+            assert sk.rollouts[1] == claret.KitRolloutEntry {
+                id: "r02",
+                name: "add_bio",
+                status: "active",
+                manifest_checksum: "hash_r02",
+                source_schema_hash: "src_2",
+                target_schema_hash: "tgt_2",
+            }
+            assert sk.seeds.len() == 2
+            assert sk.seeds[0].key == "01_alpha"
+            assert sk.seeds[0].hash == "h_alpha"
+            assert sk.seeds[1].key == "02_beta"
+            assert sk.seeds[1].hash == "h_beta"
+        }
+    }
+}
+
+test "live SurrealDB M3 persistent SurrealKV restart survival" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some((f, phase)) = m3_open_persistent_fixture()? else { return }
+        defer live_fixture_close(move f)
+
+        if phase == "1" {
+            m3_persist_phase1(f)?
+        } else if phase == "2" {
+            m3_persist_phase2(f)?
+        } else if phase == "3" {
+            m3_persist_phase3(f)?
+        } else {
+            m3_persist_phase1(f)?
+            m3_persist_phase2(f)?
+            m3_persist_phase3(f)?
+        }
+    }
+}
+
+
 

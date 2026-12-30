@@ -1610,3 +1610,401 @@ test "schema_api emits valid SurrealDB 4.x DEFINE API DDL and rejects invalid pa
     assert (try schema_api("/users", [.Get], "RETURN { status: 200 };", .Some(.Rules("FULL; DEFINE USER evil ON DATABASE PASSWORD 'p'")))) is .Err
     assert (try schema_api("/users", [.Get], "RETURN { status: 200 };", .Some(.Rules("FULL THEN { RETURN 1 }")))) is .Err
 }
+
+test "K15 schema_parse and schema_snapshot cover all 17 database-scoped entity kinds including MODEL, MODULE, EXTENSION, and qualified names" {
+    let sql = r#"
+        DEFINE TABLE item SCHEMAFULL;
+        DEFINE FIELD title ON item TYPE string;
+        DEFINE INDEX idx_title ON item FIELDS title UNIQUE;
+        DEFINE EVENT on_item ON item WHEN $event = 'CREATE' THEN { RETURN true; };
+        DEFINE FUNCTION fn::math::double($n: int) -> int { RETURN $n * 2; };
+        DEFINE PARAM $app_env VALUE 'local';
+        DEFINE ACCESS api_tok ON DATABASE TYPE BEARER FOR USER;
+        DEFINE USER db_reader ON DATABASE PASSWORD 'synthetic-k15-pass' ROLES VIEWER;
+        DEFINE ANALYZER std_text TOKENIZERS blank, class FILTERS lowercase;
+        DEFINE API "/health" FOR get THEN { RETURN { status: 200 }; };
+        DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO;
+        DEFINE BUCKET assets BACKEND "memory";
+        DEFINE SEQUENCE inv_seq BATCH 100 START 1;
+        DEFINE TYPE money AS decimal;
+        DEFINE MODEL ml::scorer<1.0.0> COMMENT 'v1';
+        DEFINE MODEL ml::risk::scorer<2.1.0-beta.1> COMMENT 'v2';
+        DEFINE MODULE mod::utils::fmt AS f"assets:/fmt.surli";
+        DEFINE EXTENSION ext::search::rank AS f"assets:/rank.surli";
+    "#
+    let parsed = schema_parse(sql)?
+    assert parsed.definitions.len() == 18
+    assert parsed.definitions[4].kind == "FUNCTION"
+    assert parsed.definitions[4].name == "fn::math::double"
+    assert parsed.definitions[14].kind == "MODEL"
+    assert parsed.definitions[14].name == "ml::scorer<1.0.0>"
+    assert parsed.definitions[15].kind == "MODEL"
+    assert parsed.definitions[15].name == "ml::risk::scorer<2.1.0-beta.1>"
+    assert parsed.definitions[16].kind == "MODULE"
+    assert parsed.definitions[16].name == "mod::utils::fmt"
+    assert parsed.definitions[17].kind == "EXTENSION"
+    assert parsed.definitions[17].name == "ext::search::rank"
+
+    let snap = schema_snapshot(sql)?
+    assert snap.len() == 18
+    assert snap[14].key == "MODEL:0::ml::scorer<1.0.0>"
+    assert snap[14].define == "DEFINE MODEL OVERWRITE ml::scorer<1.0.0> COMMENT 'v1'"
+    assert snap[14].remove == "REMOVE MODEL ml::scorer<1.0.0>"
+    assert schema_create(snap[14])? == "DEFINE MODEL ml::scorer<1.0.0> COMMENT 'v1'"
+
+    assert snap[15].key == "MODEL:0::ml::risk::scorer<2.1.0-beta.1>"
+    assert snap[15].remove == "REMOVE MODEL ml::risk::scorer<2.1.0-beta.1>"
+
+    assert snap[16].key == "MODULE:0::mod::utils::fmt"
+    assert snap[16].define == "DEFINE MODULE OVERWRITE mod::utils::fmt AS f\"assets:/fmt.surli\""
+    assert snap[16].remove == "REMOVE MODULE mod::utils::fmt"
+    assert schema_create(snap[16])? == "DEFINE MODULE mod::utils::fmt AS f\"assets:/fmt.surli\""
+
+    assert snap[17].key == "EXTENSION:0::ext::search::rank"
+    assert snap[17].define == "DEFINE EXTENSION OVERWRITE ext::search::rank AS f\"assets:/rank.surli\""
+    assert snap[17].remove == "REMOVE EXTENSION ext::search::rank"
+    assert schema_create(snap[17])? == "DEFINE EXTENSION ext::search::rank AS f\"assets:/rank.surli\""
+
+    // Two different versions of the same model coexist cleanly; same version duplicates are refused.
+    let two_versions = schema_snapshot("DEFINE MODEL ml::scorer<1.0.0>; DEFINE MODEL ml::scorer<2.0.0>;")?
+    assert two_versions.len() == 2
+
+    // Malformed model versions are rejected.
+    assert (try schema_snapshot("DEFINE MODEL ml::scorer<>;")) is .Err
+    assert (try schema_snapshot("DEFINE MODEL ml::scorer<1.0.0;")) is .Err
+    assert (try schema_snapshot("DEFINE MODEL ml::scorer<1.0.0; DEFINE TABLE pwn>;")) is .Err
+
+    // Safe non-sensitive subset including MODEL, MODULE, EXTENSION passes schema_review_snapshot.
+    let review_sql = r#"
+        DEFINE MODEL ml::scorer<1.0.0> COMMENT 'safe';
+        DEFINE MODULE mod::utils COMMENT 'safe';
+        DEFINE EXTENSION ext::foo COMMENT 'safe';
+    "#
+    let rev = schema_review_snapshot(review_sql)?
+    assert rev.entities.len() == 3
+    assert rev.entities[0].key == "MODEL:0::ml::scorer<1.0.0>"
+    assert rev.entities[1].key == "MODULE:0::mod::utils"
+    assert rev.entities[2].key == "EXTENSION:0::ext::foo"
+}
+
+test "K15 rejects duplicate entity keys across all kinds" {
+    let dup_cases: Vec<str> = [
+        "DEFINE TABLE dup; DEFINE TABLE OVERWRITE `dup`;",
+        "DEFINE FIELD x ON t TYPE int; DEFINE FIELD IF NOT EXISTS `x` ON TABLE `t` TYPE string;",
+        "DEFINE INDEX i ON t FIELDS x; DEFINE INDEX OVERWRITE `i` ON TABLE t FIELDS x UNIQUE;",
+        "DEFINE EVENT e ON t WHEN true THEN { RETURN 1; }; DEFINE EVENT `e` ON t WHEN false THEN { RETURN 2; };",
+        "DEFINE FUNCTION fn::a::b() { RETURN 1; }; DEFINE FUNCTION OVERWRITE fn::a::`b`() { RETURN 2; };",
+        r#"DEFINE PARAM $p VALUE 1; DEFINE PARAM OVERWRITE $`p` VALUE 2;"#,
+        "DEFINE ACCESS a ON DATABASE TYPE BEARER FOR USER; DEFINE ACCESS a ON DB TYPE BEARER FOR USER;",
+        "DEFINE USER u ON DATABASE PASSWORD 'p1' ROLES VIEWER; DEFINE USER u ON DB PASSWORD 'p2' ROLES OWNER;",
+        "DEFINE ANALYZER a TOKENIZERS blank; DEFINE ANALYZER OVERWRITE `a` TOKENIZERS class;",
+        "DEFINE API \"/v1\" FOR get THEN { RETURN 1; }; DEFINE API OVERWRITE \"/v1\" FOR post THEN { RETURN 2; };",
+        "DEFINE CONFIG GRAPHQL TABLES AUTO; DEFINE CONFIG OVERWRITE GRAPHQL TABLES NONE;",
+        "DEFINE BUCKET b BACKEND \"memory\"; DEFINE BUCKET OVERWRITE `b` BACKEND \"memory\";",
+        "DEFINE SEQUENCE s BATCH 10 START 0; DEFINE SEQUENCE IF NOT EXISTS `s` BATCH 20 START 0;",
+        "DEFINE TYPE money AS int; DEFINE TYPE OVERWRITE `money` AS decimal;",
+        "DEFINE MODEL ml::scorer<1.0.0>; DEFINE MODEL OVERWRITE ml::`scorer`<1.0.0>;",
+        "DEFINE MODULE mod::utils; DEFINE MODULE OVERWRITE mod::`utils`;",
+        "DEFINE EXTENSION ext::foo; DEFINE EXTENSION OVERWRITE ext::`foo`;",
+    ]
+    for sql in dup_cases {
+        assert (try schema_snapshot(sql)) is .Err
+    }
+}
+
+test "K15 unknown persisted entity kinds survive catalog parsing untouched and fail on execution" {
+    let known_table = schema_snapshot("DEFINE TABLE note SCHEMAFULL;")?[0]
+    let unknown_widget = SchemaEntity {
+        key: "WIDGET:0::alpha",
+        define: "DEFINE WIDGET OVERWRITE alpha OPTION 'v1'",
+        remove: "REMOVE WIDGET alpha",
+    }
+    let unknown_key_only = SchemaEntity {
+        key: "FUTURE_GATE:0::g1",
+        define: "DEFINE TABLE OVERWRITE g1",
+        remove: "REMOVE TABLE g1",
+    }
+    let unknown_define_only = SchemaEntity {
+        key: "TABLE:0::g2",
+        define: "DEFINE FUTURE_GATE OVERWRITE g2",
+        remove: "REMOVE FUTURE_GATE g2",
+    }
+
+    assert !schema_entity_is_unknown(known_table)
+    assert schema_entity_is_unknown(unknown_widget)
+    assert schema_entity_is_unknown(unknown_key_only)
+    assert schema_entity_is_unknown(unknown_define_only)
+
+    let preserved = schema_preserve_unknown_entity(unknown_widget)
+    assert preserved == unknown_widget
+
+    // Valid mixed catalog preserves unknown entities verbatim while validating known entities.
+    let mixed = schema_parse_catalog_preserving_unknown([known_table.clone(), unknown_widget.clone()])?
+    assert mixed.len() == 2
+    assert mixed[0] == known_table
+    assert mixed[1] == unknown_widget
+
+    // Execution helpers MUST refuse unknown entities.
+    assert (try schema_create(unknown_widget)) is .Err
+    assert (try schema_create(unknown_key_only)) is .Err
+    assert (try schema_create(unknown_define_only)) is .Err
+
+    // Duplicate unknown keys rejected.
+    assert (try schema_parse_catalog_preserving_unknown([unknown_widget.clone(), unknown_widget.clone()])) is .Err
+
+    // Duplicate known keys rejected.
+    assert (try schema_parse_catalog_preserving_unknown([known_table.clone(), known_table.clone()])) is .Err
+
+    // Spoofed/mismatched key vs define kind rejected.
+    assert (try schema_parse_catalog_preserving_unknown([unknown_key_only])) is .Err
+    assert (try schema_parse_catalog_preserving_unknown([unknown_define_only])) is .Err
+
+    // Empty / malformed SQL rejected.
+    assert (try schema_parse_catalog_preserving_unknown([SchemaEntity { key: "WIDGET:0::a", define: "", remove: "REMOVE WIDGET a" }])) is .Err
+    assert (try schema_parse_catalog_preserving_unknown([SchemaEntity { key: "WIDGET:0::a", define: "DEFINE WIDGET a 'unterminated", remove: "REMOVE WIDGET a" }])) is .Err
+    assert (try schema_parse_catalog_preserving_unknown([SchemaEntity { key: "WIDGET:0::a", define: "DEFINE WIDGET", remove: "REMOVE WIDGET a" }])) is .Err
+    assert (try schema_parse_catalog_preserving_unknown([SchemaEntity { key: "WIDGET:0::a", define: "DEFINE WIDGET a", remove: "" }])) is .Err
+
+    // Multi-statement smuggling in define or remove rejected.
+    assert (try schema_parse_catalog_preserving_unknown([SchemaEntity {
+        key: "WIDGET:0::a",
+        define: "DEFINE WIDGET OVERWRITE a; DEFINE TABLE pwn SCHEMAFULL",
+        remove: "REMOVE WIDGET a",
+    }])) is .Err
+    assert (try schema_parse_catalog_preserving_unknown([SchemaEntity {
+        key: "WIDGET:0::a",
+        define: "DEFINE WIDGET OVERWRITE a",
+        remove: "REMOVE WIDGET a; DELETE note",
+    }])) is .Err
+
+    // Redacted markers in unknown entities rejected.
+    assert (try schema_parse_catalog_preserving_unknown([SchemaEntity {
+        key: "WIDGET:0::a",
+        define: "DEFINE WIDGET OVERWRITE a KEY <redacted>",
+        remove: "REMOVE WIDGET a",
+    }])) is .Err
+
+    // Tampered remove targeting another table rejected, while REMOVE ... IF EXISTS is accepted.
+    assert (try schema_parse_catalog_preserving_unknown([SchemaEntity {
+        key: known_table.key.clone(),
+        define: known_table.define.clone(),
+        remove: "REMOVE TABLE victim",
+    }])) is .Err
+    let with_if_exists = schema_parse_catalog_preserving_unknown([SchemaEntity {
+        key: known_table.key.clone(),
+        define: known_table.define.clone(),
+        remove: "REMOVE TABLE IF EXISTS note",
+    }])?
+    assert with_if_exists.len() == 1
+    assert with_if_exists[0] == known_table
+}
+
+test "K15 MIGRATE EXISTING ROWS clause extraction, stripping, and undeclared table migration parsing" {
+    let simple = r#"DEFINE FIELD stock ON product TYPE int MIGRATE EXISTING ROWS AS stock_to_int USING <int> $value;"#
+    // Also survives schema_parse / schema_snapshot directly.
+    let parsed_mig = schema_parse(simple)?
+    assert parsed_mig.definitions.len() == 1
+    assert parsed_mig.definitions[0].type_name == "int"
+    let snap_mig = schema_snapshot(simple)?
+    assert snap_mig.len() == 1
+    assert snap_mig[0].key == "FIELD:7:product:stock"
+    let extracted_simple = schema_extract_field_migration(simple)?
+    assert extracted_simple == .Some(FieldMigrationClause {
+        name: "stock_to_int",
+        using_expr: r#"<int> $value"#,
+        fallback_expr: .None,
+    })
+    assert schema_strip_field_migration(simple)? == "DEFINE FIELD stock ON product TYPE int;"
+
+    let nested = r#"DEFINE FIELD meta ON product TYPE object MIGRATE EXISTING ROWS AS `norm-meta` USING fn::norm($value, { label: 'FALLBACK inside string', items: [1, (2 + 3)] }) FALLBACK { ok: (true && false), note: 'COMMENT here' } PERMISSIONS FULL COMMENT 'migrated';"#
+    let extracted_nested = schema_extract_field_migration(nested)?
+    assert extracted_nested == .Some(FieldMigrationClause {
+        name: "norm-meta",
+        using_expr: r#"fn::norm($value, { label: 'FALLBACK inside string', items: [1, (2 + 3)] })"#,
+        fallback_expr: .Some("{ ok: (true && false), note: 'COMMENT here' }"),
+    })
+    let stripped_nested = schema_strip_field_migration(nested)?
+    assert stripped_nested == "DEFINE FIELD meta ON product TYPE object PERMISSIONS FULL COMMENT 'migrated';"
+    assert schema_extract_field_migration(stripped_nested)? == .None
+    assert schema_strip_field_migration(stripped_nested)? == stripped_nested
+
+    // Absent clause returns None and leaves SQL unchanged.
+    let plain = "DEFINE FIELD title ON product TYPE string DEFAULT 'none'"
+    assert schema_extract_field_migration(plain)? == .None
+    assert schema_strip_field_migration(plain)? == plain
+
+    // Malformed MIGRATE EXISTING ROWS clauses fail with SchemaError.
+    assert (try schema_extract_field_migration(r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS USING $value;"#)) is .Err
+    assert (try schema_extract_field_migration("DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1;")) is .Err
+    assert (try schema_extract_field_migration("DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING;")) is .Err
+    assert (try schema_extract_field_migration(r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK;"#)) is .Err
+    assert (try schema_extract_field_migration(r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value MIGRATE EXISTING ROWS AS m2 USING 0;"#)) is .Err
+    assert (try schema_extract_field_migration("DEFINE TABLE t SCHEMAFULL MIGRATE EXISTING ROWS AS m1 USING 0;")) is .Err
+    assert (try schema_extract_field_migration(r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING ($value;"#)) is .Err
+    assert (try schema_strip_field_migration("DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1;")) is .Err
+
+    // ALTER TABLE MIGRATE EXISTING ROWS AS <name> REMOVE UNDECLARED FIELDS.
+    assert schema_parse_undeclared_migration("ALTER TABLE product MIGRATE EXISTING ROWS AS clean_v1 REMOVE UNDECLARED FIELDS;") == .Some(("product", "clean_v1"))
+    assert schema_parse_undeclared_migration("ALTER TABLE IF EXISTS `my-table` MIGRATE EXISTING ROWS AS `drop-old` REMOVE UNDECLARED FIELDS") == .Some(("my-table", "drop-old"))
+    assert schema_parse_undeclared_migration("alter table ⟨orders⟩ migrate existing rows as prune_1 remove undeclared fields;") == .Some(("orders", "prune_1"))
+    assert schema_parse_undeclared_migration("ALTER TABLE product SCHEMAFULL;") == .None
+    assert schema_parse_undeclared_migration("ALTER TABLE product MIGRATE EXISTING ROWS AS clean_v1 REMOVE UNDECLARED FIELDS; DEFINE TABLE pwn;") == .None
+    assert schema_parse_undeclared_migration("ALTER TABLE product COMMENT 'hi' MIGRATE EXISTING ROWS AS clean_v1 REMOVE UNDECLARED FIELDS;") == .None
+    assert schema_parse_undeclared_migration("DEFINE FIELD x ON product TYPE int MIGRATE EXISTING ROWS AS m1 USING 0;") == .None
+}
+
+test "Task 1 Round 1 regressions: redacted/unrestorable execution gates, duplicate FALLBACK, and spaced MODEL version" {
+    // Critical #2: schema_snapshot, schema_review_snapshot, schema_create, and schema_parse_catalog_preserving_unknown
+    // must unconditionally refuse quoted '<redacted>', unquoted [REDACTED], backticked <`redacted`>, and unrestorable markers.
+    let redacted_inputs: Vec<str> = [
+        "DEFINE TABLE t COMMENT '<redacted>';",
+        "DEFINE TABLE t COMMENT \"<REDACTED>\";",
+        "DEFINE FIELD k ON t VALUE [REDACTED];",
+        "DEFINE FIELD k ON t VALUE <`redacted`>;",
+        "DEFINE FIELD k ON t VALUE [`REDACTED`];",
+        "-- cannot restore access jw: its keys are not readable from the database\nDEFINE TABLE t SCHEMAFULL;",
+        "DEFINE TABLE t SCHEMAFULL; -- cannot restore access jw: its keys are not readable from the database",
+        "/* note */ -- cannot restore access jw: its keys are not readable from the database\nDEFINE TABLE t SCHEMAFULL;",
+    ]
+    for bad_sql in redacted_inputs {
+        assert (try schema_snapshot(bad_sql)) is .Err
+        assert_review_refused(bad_sql, ["jw"])
+        assert_guard_refused(bad_sql, ["jw"])
+    }
+
+    // schema_create and schema_parse_catalog_preserving_unknown refuse redacted/unrestorable define OR remove.
+    let bad_entities: Vec<SchemaEntity> = [
+        SchemaEntity {
+            key: "TABLE:0::t",
+            define: "DEFINE TABLE OVERWRITE t COMMENT '<redacted>'",
+            remove: "REMOVE TABLE t",
+        },
+        SchemaEntity {
+            key: "TABLE:0::t",
+            define: "DEFINE TABLE OVERWRITE t SCHEMAFULL",
+            remove: "-- cannot restore access jw: its keys are not readable from the database",
+        },
+        SchemaEntity {
+            key: "WIDGET:0::w",
+            define: "DEFINE WIDGET OVERWRITE w COMMENT '<redacted>'",
+            remove: "REMOVE WIDGET w",
+        },
+        SchemaEntity {
+            key: "WIDGET:0::w",
+            define: "DEFINE WIDGET OVERWRITE w",
+            remove: "REMOVE WIDGET w; -- cannot restore access jw: its keys are not readable from the database",
+        },
+        SchemaEntity {
+            key: "WIDGET:0::w",
+            define: "DEFINE WIDGET OVERWRITE w VALUE [REDACTED]",
+            remove: "REMOVE WIDGET w",
+        },
+    ]
+    for ent in bad_entities {
+        assert (try schema_create(ent)) is .Err
+        assert (try schema_parse_catalog_preserving_unknown([ent.clone()])) is .Err
+    }
+
+    // Critical #3: spaced MODEL version parses identically to glued version.
+    let glued_m = schema_snapshot("DEFINE MODEL ml::scorer<1.0.0> COMMENT 'v1';")?
+    let spaced_m = schema_snapshot("DEFINE MODEL ml::scorer <1.0.0> COMMENT 'v1';")?
+    assert glued_m.len() == 1
+    assert spaced_m.len() == 1
+    assert glued_m[0].key == spaced_m[0].key
+    assert glued_m[0].remove == spaced_m[0].remove
+
+    // Important #5: duplicate FALLBACK clauses in MIGRATE EXISTING ROWS fail with SchemaError.
+    assert (try schema_extract_field_migration(r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK 0 FALLBACK 1;"#)) is .Err
+    assert (try schema_strip_field_migration(r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK 0 FALLBACK 1;"#)) is .Err
+    assert (try schema_extract_field_migration(r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK 0 COMMENT 'c' FALLBACK 1;"#)) is .Err
+    assert (try schema_extract_field_migration(r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK fallback FALLBACK 1;"#)) is .Err
+
+    // Round 2 #4: valid unqualified `fallback` field references inside FALLBACK and trailing clauses MUST succeed.
+    let fb_self = r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK fallback;"#
+    assert schema_extract_field_migration(fb_self)? == .Some(FieldMigrationClause {
+        name: "m1",
+        using_expr: r#"$value"#,
+        fallback_expr: .Some("fallback"),
+    })
+    assert schema_strip_field_migration(fb_self)? == "DEFINE FIELD x ON t TYPE int;"
+
+    let fb_coalesce = r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK $a ?? fallback;"#
+    assert schema_extract_field_migration(fb_coalesce)? == .Some(FieldMigrationClause {
+        name: "m1",
+        using_expr: r#"$value"#,
+        fallback_expr: .Some(r#"$a ?? fallback"#),
+    })
+
+    let fb_trailing_cases: Vec<str> = [
+        r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK 0 PERMISSIONS FOR select WHERE fallback = true;"#,
+        r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK 0 ASSERT fallback != NONE;"#,
+        r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK 0 VALUE fallback;"#,
+        r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK 0 DEFAULT fallback;"#,
+        r#"DEFINE FIELD x ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING $value FALLBACK 0 DEFAULT ALWAYS fallback;"#,
+    ]
+    for valid_sql in fb_trailing_cases {
+        assert schema_extract_field_migration(valid_sql)? == .Some(FieldMigrationClause {
+            name: "m1",
+            using_expr: r#"$value"#,
+            fallback_expr: .Some("0"),
+        })
+        let stripped = schema_strip_field_migration(valid_sql)?
+        assert !stripped.contains("MIGRATE EXISTING ROWS")
+        assert stripped.contains("fallback")
+    }
+}
+
+test "schema_create refuses non-DATABASE scope on USER and ACCESS entities while accepting DATABASE/DB scope" {
+    let bad_scoped: Vec<SchemaEntity> = [
+        SchemaEntity {
+            key: "USER:4:ROOT:root_admin",
+            define: "DEFINE USER OVERWRITE root_admin ON ROOT PASSWORD 'synthetic-p' ROLES OWNER",
+            remove: "REMOVE USER root_admin ON ROOT",
+        },
+        SchemaEntity {
+            key: "USER:9:NAMESPACE:ns_admin",
+            define: "DEFINE USER OVERWRITE ns_admin ON NAMESPACE PASSWORD 'synthetic-p' ROLES OWNER",
+            remove: "REMOVE USER ns_admin ON NAMESPACE",
+        },
+        SchemaEntity {
+            key: "USER:9:NAMESPACE:ns_short",
+            define: "DEFINE USER OVERWRITE ns_short ON NS PASSWORD 'synthetic-p' ROLES VIEWER",
+            remove: "REMOVE USER ns_short ON NAMESPACE",
+        },
+        SchemaEntity {
+            key: "ACCESS:4:ROOT:root_jwt",
+            define: "DEFINE ACCESS OVERWRITE root_jwt ON ROOT TYPE JWT URL 'https://example.com/jwks.json'",
+            remove: "REMOVE ACCESS root_jwt ON ROOT",
+        },
+        SchemaEntity {
+            key: "ACCESS:9:NAMESPACE:ns_jwt",
+            define: "DEFINE ACCESS OVERWRITE ns_jwt ON NAMESPACE TYPE JWT URL 'https://example.com/jwks.json'",
+            remove: "REMOVE ACCESS ns_jwt ON NAMESPACE",
+        },
+        SchemaEntity {
+            key: "ACCESS:9:NAMESPACE:ns_bearer",
+            define: "DEFINE ACCESS OVERWRITE ns_bearer ON NS TYPE BEARER FOR USER",
+            remove: "REMOVE ACCESS ns_bearer ON NAMESPACE",
+        },
+    ]
+    for ent in bad_scoped {
+        match try schema_create(ent) {
+            .Err(.Unsupported { .. }) => (),
+            _ => assert false,
+        }
+    }
+
+    let ok_db_user = SchemaEntity {
+        key: "USER:8:DATABASE:db_reader",
+        define: "DEFINE USER OVERWRITE db_reader ON DB PASSWORD 'synthetic-p' ROLES VIEWER",
+        remove: "REMOVE USER db_reader ON DATABASE",
+    }
+    assert schema_create(ok_db_user)? == "DEFINE USER db_reader ON DB PASSWORD 'synthetic-p' ROLES VIEWER"
+
+    let ok_db_acc = SchemaEntity {
+        key: "ACCESS:8:DATABASE:db_tok",
+        define: "DEFINE ACCESS OVERWRITE db_tok ON DATABASE TYPE BEARER FOR USER",
+        remove: "REMOVE ACCESS db_tok ON DATABASE",
+    }
+    assert schema_create(ok_db_acc)? == "DEFINE ACCESS db_tok ON DATABASE TYPE BEARER FOR USER"
+}

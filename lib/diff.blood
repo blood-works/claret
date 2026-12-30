@@ -1,0 +1,1535 @@
+namespace claret
+
+@derive(Copy, Eq)
+pub enum DiffChangeKind {
+    Create
+    Modify
+    Rename
+    Remove
+    MigrateRows
+}
+
+@derive(Eq)
+pub struct RenameHint {
+    table: str,
+    from_field: str,
+    to_field: str,
+    confirmed: bool = false,
+    copy_expr: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct DiffOptions {
+    remove_missing: bool = false,
+    allow_modified: bool = true,
+    renames: Vec<RenameHint> = [],
+    db_compatibility: u64 = 4,
+}
+
+@derive(Eq)
+pub struct DiffStep {
+    kind: DiffChangeKind,
+    key: str,
+    up_sql: str,
+    down_sql: str,
+    display_sql: str,
+    reversible: bool,
+    requires_index_rebuild: Vec<str> = [],
+    migration_name: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct SchemaDiff {
+    steps: Vec<DiffStep>,
+    unconfirmed_renames: Vec<RenameHint>,
+    unrestorable_keys: Vec<str>,
+    has_destructive: bool,
+}
+
+@derive(Copy, Eq)
+pub enum DiffErrorKind {
+    InvalidSchema
+    UnapprovedModification
+    UnconfirmedRename
+    UnsafeRename
+    NameCollision
+    ReusedMigrationName
+    RedactedInput
+}
+
+/// Strictly redacted schema-diff error carrying only `kind` (zero SQL,
+/// credentials, secrets, or raw schema identifiers).
+@derive(Copy, Eq)
+pub struct DiffError {
+    kind: DiffErrorKind,
+}
+
+@derive(std.Json, Eq)
+pub struct MigrationLedgerEntry {
+    table: str,
+    name: str,
+    clause_hash: str,
+}
+
+priv struct DiffParsedEntity {
+    entity: SchemaEntity,
+    norm_key: str,
+    kind: str,
+    unknown: bool,
+    redacted_before: bool,
+    def: Option<SchemaDefinition>,
+    table_schemafull: bool,
+    stripped_define: str,
+    migration: Option<FieldMigrationClause>,
+    migration_hash: str,
+}
+
+priv struct DiffValidatedRename {
+    table: str,
+    from_field: str,
+    to_field: str,
+    from_norm_key: str,
+    to_norm_key: str,
+    copy_expr: Option<str>,
+}
+
+priv fn diff_canonicalise_expr_tokens(expr: str) -> str {
+    match try schema_lex(expr) {
+        .Ok(tokens) => {
+            let parts: Vec<str> = Vec.with_capacity(tokens.len())
+            for tok in tokens {
+                parts.push(tok.text.clone())
+            }
+            std.text.join(parts, " ")
+        },
+        .Err(_) => expr.trim(),
+    }
+}
+
+/// Computes a deterministic SHA-256 hex digest over a canonicalized
+/// `MIGRATE EXISTING ROWS` clause (`name`, `using_expr`, and optional `fallback_expr`),
+/// ignoring comments and insignificant whitespace.
+pub fn migration_clause_hash(clause: FieldMigrationClause) -> str {
+    let norm_using = diff_canonicalise_expr_tokens(clause.using_expr)
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("name:")
+    payload.push_u64(clause.name.len())
+    payload.push_str(":")
+    payload.push_str(clause.name)
+    payload.push_str("\nusing:")
+    payload.push_u64(norm_using.len())
+    payload.push_str(":")
+    payload.push_str(norm_using)
+    payload.push_str("\nfallback:")
+    match clause.fallback_expr {
+        .Some(fb) => {
+            let norm_fb = diff_canonicalise_expr_tokens(fb)
+            payload.push_str("1:")
+            payload.push_u64(norm_fb.len())
+            payload.push_str(":")
+            payload.push_str(norm_fb)
+        },
+        .None => payload.push_str("0"),
+    }
+    std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+}
+
+priv fn diff_migration_key(table: str, name: str) -> str {
+    "${table.len()}:${table}:${name}"
+}
+
+priv fn diff_kind_rank(kind: str) -> u64 {
+    match kind {
+        "ANALYZER" => 10,
+        "PARAM" => 11,
+        "SEQUENCE" => 12,
+        "CONFIG" => 13,
+        "TYPE" => 14,
+        "ACCESS" => 15,
+        "USER" => 16,
+        "BUCKET" => 17,
+        "FUNCTION" => 18,
+        "MODULE" => 19,
+        "EXTENSION" => 20,
+        "MODEL" => 21,
+        "API" => 22,
+        "TABLE" => 30,
+        "FIELD" => 40,
+        "INDEX" => 50,
+        "EVENT" => 60,
+        _ => 99,
+    }
+}
+
+priv fn diff_rank_sort_key(kind: str, entity_key: str) -> str {
+    "${diff_kind_rank(kind)}:${entity_key}"
+}
+
+priv fn diff_has_redacted_tokens(sql: str) -> bool {
+    if is_redacted_or_unrestorable_sql(sql) {
+        return true
+    }
+    match try schema_lex(sql) {
+        .Ok(tokens) => (try schema_reject_redacted_tokens(tokens)) is .Err,
+        .Err(_) => false,
+    }
+}
+
+priv fn diff_table_stmt_is_schemafull(statement: str) -> bool {
+    let tokens = schema_lex(statement) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+    }
+    let i: u64 = 2
+    if schema_kw(tokens, i, "OVERWRITE") {
+        i += 1
+    } else if schema_kw(tokens, i, "IF") && schema_kw(tokens, i + 1, "NOT") && schema_kw(tokens, i + 2, "EXISTS") {
+        i += 3
+    }
+    let parsed_name = schema_parse_name(tokens, i, false, false, false) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+    }
+    i = parsed_name.next
+    let stack: Vec<str> = []
+    while i < tokens.len() {
+        if stack.is_empty() {
+            if schema_kw(tokens, i, "AS") || schema_kw(tokens, i, "PERMISSIONS") || schema_kw(tokens, i, "COMMENT") {
+                return false
+            }
+            if schema_kw(tokens, i, "SCHEMAFULL") || schema_kw(tokens, i, "SCHEMAFUL") {
+                return true
+            }
+        }
+        schema_balanced(mut stack, tokens[i]) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn diff_field_has_value_clause(statement: str) -> bool {
+    let tokens = schema_lex(statement) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+    }
+    let i: u64 = 2
+    while i < tokens.len() && !schema_kw(tokens, i, "ON") {
+        i += 1
+    }
+    if i >= tokens.len() { return false }
+    i += 1
+    if schema_kw(tokens, i, "TABLE") {
+        i += 1
+    }
+    let tbl = schema_parse_name(tokens, i, false, false, false) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+    }
+    i = tbl.next
+    let stack: Vec<str> = []
+    while i < tokens.len() {
+        if stack.is_empty() && schema_kw(tokens, i, "VALUE") && schema_field_clause_boundary(tokens, i, tbl.next) {
+            return true
+        }
+        schema_balanced(mut stack, tokens[i]) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn diff_validate_remove_tokens(tokens: Vec<SchemaToken>, def: SchemaDefinition) -> bool {
+    if tokens.len() < 3 || !schema_kw(tokens, 0, "REMOVE") || tokens[1].kind != .Word {
+        return false
+    }
+    if schema_normalize_kind(tokens[1].text) != def.kind {
+        return false
+    }
+    let i: u64 = 2
+    if schema_kw(tokens, i, "IF") && schema_kw(tokens, i + 1, "EXISTS") {
+        i += 2
+    }
+    let is_qualified = def.kind == "FUNCTION" || def.kind == "MODULE" || def.kind == "EXTENSION" || def.kind == "MODEL"
+    let parsed_name = schema_parse_name(tokens, i, def.kind == "FIELD", is_qualified, def.kind == "PARAM") catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+    }
+    let canonical = parsed_name.canonical
+    let rendered = parsed_name.text
+    i = parsed_name.next
+    if def.kind == "MODEL" {
+        i = schema_parse_model_version(tokens, i, mut canonical, mut rendered) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+        }
+    }
+    if canonical != def.name {
+        return false
+    }
+    if schema_scope_kind(def.kind) {
+        if !schema_kw(tokens, i, "ON") { return false }
+        i += 1
+        if schema_kw(tokens, i, "TABLE") { i += 1 }
+        let tbl = schema_parse_name(tokens, i, false, false, false) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+        }
+        return tbl.canonical == def.scope && tbl.next == tokens.len()
+    }
+    if def.kind == "USER" || def.kind == "ACCESS" {
+        if !schema_kw(tokens, i, "ON") { return false }
+        i += 1
+        let .Some(scope_tok) = tokens.get_view(i) else { return false }
+        let level = schema_upper(scope_tok.text)
+        let norm_scope = match level {
+            "NS" => "NAMESPACE",
+            "DB" => "DATABASE",
+            _ => level,
+        }
+        return norm_scope == def.scope && i + 1 == tokens.len()
+    }
+    i == tokens.len()
+}
+
+priv fn diff_parse_catalog(
+    entities: Vec<SchemaEntity>,
+    allow_before_redacted: bool,
+) -> std.BTreeMap<str, DiffParsedEntity> fails { DiffError } {
+    let out: std.BTreeMap<str, DiffParsedEntity> = std.BTreeMap.new()
+    let marker_upper = schema_upper(UNRESTORABLE_ACCESS_PREFIX)
+
+    for entity in entities {
+        if entity.key.is_empty() || entity.define.is_empty() || entity.remove.is_empty() {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        if diff_has_redacted_tokens(entity.remove) {
+            fail DiffError { kind: .RedactedInput }
+        }
+        let def_is_redacted = diff_has_redacted_tokens(entity.define)
+        if def_is_redacted {
+            if !allow_before_redacted {
+                fail DiffError { kind: .RedactedInput }
+            }
+            if canon_has_unrestorable_comment(entity.define, marker_upper) {
+                fail DiffError { kind: .RedactedInput }
+            }
+        }
+
+        let .Some(key_kind) = schema_key_kind_prefix(entity.key) else {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        let def_stmts = schema_split(entity.define) catch {
+            _ => fail DiffError { kind: .InvalidSchema },
+        }
+        if def_stmts.len() != 1 {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        let rem_stmts = schema_split(entity.remove) catch {
+            _ => fail DiffError { kind: .InvalidSchema },
+        }
+        if rem_stmts.len() != 1 {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        let def_tokens = schema_lex(def_stmts[0]) catch {
+            _ => fail DiffError { kind: .InvalidSchema },
+        }
+        let rem_tokens = schema_lex(rem_stmts[0]) catch {
+            _ => fail DiffError { kind: .InvalidSchema },
+        }
+        if def_tokens.len() < 3 || !schema_kw(def_tokens, 0, "DEFINE") || def_tokens[1].kind != .Word {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        if rem_tokens.len() < 3 || !schema_kw(rem_tokens, 0, "REMOVE") || rem_tokens[1].kind != .Word {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        let def_kind = schema_normalize_kind(def_tokens[1].text)
+        let rem_kind = schema_normalize_kind(rem_tokens[1].text)
+
+        if schema_entity_is_unknown(entity) {
+            if def_is_redacted {
+                fail DiffError { kind: .RedactedInput }
+            }
+            if schema_kind(key_kind) || schema_kind(def_kind) || key_kind != def_kind || rem_kind != key_kind {
+                fail DiffError { kind: .InvalidSchema }
+            }
+            let name_at: u64 = 2
+            if schema_kw(def_tokens, name_at, "OVERWRITE") {
+                name_at += 1
+            } else if schema_kw(def_tokens, name_at, "IF") && schema_kw(def_tokens, name_at + 1, "NOT") && schema_kw(def_tokens, name_at + 2, "EXISTS") {
+                name_at += 3
+            }
+            if name_at >= def_tokens.len() {
+                fail DiffError { kind: .InvalidSchema }
+            }
+            if out.contains(entity.key) {
+                fail DiffError { kind: .InvalidSchema }
+            }
+            let norm_key = entity.key.clone()
+            let _ = out.insert(norm_key.clone(), DiffParsedEntity {
+                entity: entity.clone(),
+                norm_key,
+                kind: key_kind,
+                unknown: true,
+                redacted_before: false,
+                def: .None,
+                table_schemafull: false,
+                stripped_define: entity.define.clone(),
+                migration: .None,
+                migration_hash: "",
+            })
+            continue
+        }
+
+        if key_kind != def_kind || rem_kind != key_kind {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        let def = schema_definition(def_stmts[0]) catch {
+            _ => fail DiffError { kind: .InvalidSchema },
+        }
+        if def.kind == "NAMESPACE" || def.kind == "DATABASE" || def.kind == "SYSTEM" ||
+            ((def.kind == "USER" || def.kind == "ACCESS") && def.scope != "DATABASE") {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        if def_is_redacted && !(def.kind == "ACCESS" || def.kind == "USER") {
+            fail DiffError { kind: .RedactedInput }
+        }
+        if schema_entity_key(def) != entity.key {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        if !diff_validate_remove_tokens(rem_tokens, def) {
+            fail DiffError { kind: .InvalidSchema }
+        }
+
+        let norm_define = "DEFINE ${def.kind} OVERWRITE ${def.statement[def.name_start..def.statement.len()]}"
+        let norm_entity = SchemaEntity {
+            key: entity.key.clone(),
+            define: norm_define.clone(),
+            remove: rem_stmts[0].clone(),
+        }
+        let norm_key = if def.kind == "FIELD" {
+            entity.key.replace("[*]", ".*")
+        } else {
+            entity.key.clone()
+        }
+        if out.contains(norm_key) {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        let table_schemafull = if def.kind == "TABLE" {
+            def.schemafull || diff_table_stmt_is_schemafull(def.statement)
+        } else {
+            false
+        }
+
+        let migration: Option<FieldMigrationClause> = .None
+        let stripped_define = norm_define
+        let migration_hash = ""
+        if def.kind == "FIELD" {
+            migration = schema_extract_field_migration(norm_entity.define) catch {
+                _ => fail DiffError { kind: .InvalidSchema },
+            }
+            if migration is .Some(clause) {
+                stripped_define = schema_strip_field_migration(norm_entity.define) catch {
+                    _ => fail DiffError { kind: .InvalidSchema },
+                }
+                migration_hash = migration_clause_hash(clause)
+            }
+        }
+
+        let kind_copy = def.kind.clone()
+        let _ = out.insert(norm_key.clone(), DiffParsedEntity {
+            entity: move norm_entity,
+            norm_key,
+            kind: move kind_copy,
+            unknown: false,
+            redacted_before: def_is_redacted,
+            def: .Some(move def),
+            table_schemafull,
+            stripped_define,
+            migration,
+            migration_hash,
+        })
+    }
+    out
+}
+
+priv fn diff_validate_rename_ident(raw: str) -> str fails { DiffError } {
+    if raw.is_empty() || raw.trim().is_empty() || raw.trim() != raw {
+        fail DiffError { kind: .UnsafeRename }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32 || b == 127 || b == 59 {
+            fail DiffError { kind: .UnsafeRename }
+        }
+    }
+    let clean = if raw.starts_with("`") || raw.starts_with("⟨") {
+        let toks = schema_lex(raw) catch {
+            _ => fail DiffError { kind: .UnsafeRename },
+        }
+        if toks.len() != 1 || toks[0].kind != .Quoted || toks[0].start != 0 || toks[0].end != raw.len() {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        let unq = schema_unquote_name(toks[0].text)
+        if unq.is_empty() {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        unq
+    } else {
+        if raw.contains(".") || raw.contains("[") || raw.contains("]") || raw.contains("`") ||
+            raw.contains("⟨") || raw.contains("⟩") {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        raw.clone()
+    }
+    let _ = schema_identifier(clean) catch {
+        _ => fail DiffError { kind: .UnsafeRename },
+    }
+    clean
+}
+
+priv fn diff_is_forbidden_copy_expr_kw(word: str) -> bool {
+    match schema_upper(word) {
+        "DEFINE" | "REMOVE" | "ALTER" | "DELETE" | "CREATE" | "INSERT" | "UPSERT" | "UPDATE" |
+        "RELATE" | "KILL" | "LIVE" | "BEGIN" | "COMMIT" | "CANCEL" | "USE" | "INFO" | "REBUILD" |
+        "LET" | "THROW" | "SLEEP" | "RETURN" => true,
+        _ => false,
+    }
+}
+
+priv fn diff_is_forbidden_top_level_copy_kw(word: str) -> bool {
+    match schema_upper(word) {
+        "WHERE" | "UNSET" | "SET" | "CONTENT" | "MERGE" | "PATCH" | "TIMEOUT" | "PARALLEL" |
+        "EXPLAIN" | "ONLY" => true,
+        _ => false,
+    }
+}
+
+priv fn diff_validate_copy_expr(raw_expr: str) -> str fails { DiffError } {
+    if diff_has_redacted_tokens(raw_expr) {
+        fail DiffError { kind: .RedactedInput }
+    }
+    let checked = schema_check_single_expr(raw_expr) catch {
+        _ => fail DiffError { kind: .UnsafeRename },
+    }
+    let tokens = schema_lex(checked) catch {
+        _ => fail DiffError { kind: .UnsafeRename },
+    }
+    let stack: Vec<str> = []
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if tok.kind == .Symbol && tok.text == ";" {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        if stack.is_empty() && tok.kind == .Symbol && tok.text == "," {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        if tok.kind == .Word {
+            let prev_member = i > 0 && tokens[i - 1].kind == .Symbol &&
+                (tokens[i - 1].text == "." || tokens[i - 1].text == "::" || tokens[i - 1].text == "$")
+            let next_ns_or_key = i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol &&
+                (tokens[i + 1].text == "::" || tokens[i + 1].text == ":")
+            if !prev_member && !next_ns_or_key {
+                if diff_is_forbidden_copy_expr_kw(tok.text) ||
+                    (stack.is_empty() && diff_is_forbidden_top_level_copy_kw(tok.text)) {
+                    fail DiffError { kind: .UnsafeRename }
+                }
+            }
+        }
+        schema_balanced(mut stack, tok) catch {
+            _ => fail DiffError { kind: .UnsafeRename },
+        }
+    }
+    checked
+}
+
+priv fn diff_table_is_schemafull(
+    table: str,
+    before_map: std.BTreeMap<str, DiffParsedEntity>,
+    after_map: std.BTreeMap<str, DiffParsedEntity>,
+    remove_missing: bool,
+) -> bool {
+    let tkey = "TABLE:0::${table}"
+    let .Some(bt) = before_map.get_view(tkey) else {
+        return false
+    }
+    if !bt.table_schemafull {
+        return false
+    }
+    match after_map.get_view(tkey) {
+        .Some(at) => at.table_schemafull,
+        .None => !remove_missing,
+    }
+}
+
+priv fn diff_table_is_relation(
+    table: str,
+    before_map: std.BTreeMap<str, DiffParsedEntity>,
+    after_map: std.BTreeMap<str, DiffParsedEntity>,
+) -> bool {
+    let tkey = "TABLE:0::${table}"
+    if after_map.get_view(tkey) is .Some(at) {
+        if at.def is .Some(td) {
+            if td.relation { return true }
+        }
+    }
+    if before_map.get_view(tkey) is .Some(bt) {
+        if bt.def is .Some(td) {
+            if td.relation { return true }
+        }
+    }
+    false
+}
+
+priv fn diff_paths_meet(a: str, b: str) -> bool {
+    a == b || a.starts_with("${b}.") || b.starts_with("${a}.")
+}
+
+priv fn diff_path_root(path: str) -> str {
+    let dot = std.text.find_from(path, ".", 0) catch {
+        NotFound { .. } => return path.clone(),
+    }
+    path[0..dot].clone()
+}
+
+priv fn diff_is_this_dot_before(tokens: Vec<SchemaToken>, dot_idx: u64, where_idx: u64) -> bool {
+    if dot_idx <= where_idx + 1 { return false }
+    let this_idx = dot_idx - 1
+    let this_tok = tokens[this_idx]
+    if this_tok.kind != .Word || schema_upper(this_tok.text) != "THIS" {
+        return false
+    }
+    let head_idx = if this_idx > where_idx + 1 &&
+        tokens[this_idx - 1].kind == .Symbol && tokens[this_idx - 1].text == "$" {
+        this_idx - 1
+    } else {
+        this_idx
+    }
+    if head_idx > where_idx + 1 {
+        let before_head = tokens[head_idx - 1]
+        if before_head.kind == .Symbol && (before_head.text == "." || before_head.text == "::") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn diff_index_reads_field(idx_def: SchemaDefinition, field_name: str) -> bool {
+    let norm_field = field_name.replace("[*]", ".*")
+    for col in idx_def.index_fields {
+        let norm_col = col.replace("[*]", ".*")
+        if diff_paths_meet(norm_col, norm_field) {
+            return true
+        }
+    }
+    if idx_def.index_kind == "COUNT" {
+        let root = diff_path_root(norm_field)
+        let tokens = schema_lex(idx_def.statement) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+        }
+        let stack: Vec<str> = []
+        let where_at: Option<u64> = .None
+        for i in 0..tokens.len() {
+            if stack.is_empty() && schema_kw(tokens, i, "WHERE") {
+                where_at = .Some(i)
+                break
+            }
+            schema_balanced(mut stack, tokens[i]) catch {
+                SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+            }
+        }
+        let .Some(wi) = where_at else { return false }
+        let wstack: Vec<str> = []
+        for i in wi + 1..tokens.len() {
+            let tok = tokens[i]
+            if wstack.is_empty() && (schema_kw(tokens, i, "COMMENT") || schema_kw(tokens, i, "PERMISSIONS")) {
+                break
+            }
+            let prev_member = i > wi + 1 && tokens[i - 1].kind == .Symbol && (
+                tokens[i - 1].text == "::" ||
+                tokens[i - 1].text == "$" ||
+                (tokens[i - 1].text == "." && !diff_is_this_dot_before(tokens, i - 1, wi))
+            )
+            let next_ns_or_key = i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol &&
+                (tokens[i + 1].text == "::" || tokens[i + 1].text == ":")
+            if !prev_member && !next_ns_or_key && schema_ident_token_non_string(tok) && schema_unquote_name(tok.text) == root {
+                return true
+            }
+            schema_balanced(mut wstack, tok) catch {
+                SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+            }
+        }
+    }
+    false
+}
+
+priv fn diff_affected_before_indexes(
+    table: str,
+    field_name: str,
+    before_map: std.BTreeMap<str, DiffParsedEntity>,
+) -> Vec<(str, str)> {
+    let found: std.BTreeMap<str, str> = std.BTreeMap.new()
+    before_map.for_each { norm_key, ent =>
+        if !ent.unknown && ent.kind == "INDEX" {
+            if ent.def is .Some(idef) {
+                if idef.scope == table && diff_index_reads_field(idef, field_name) {
+                    let _ = found.insert(ent.entity.key.clone(), norm_key.clone())
+                }
+            }
+        }
+    }
+    let out: Vec<(str, str)> = []
+    found.for_each { entity_key, norm_key =>
+        out.push((entity_key.clone(), norm_key.clone()))
+    }
+    out
+}
+
+priv fn diff_normalise_type_or_any(raw_type: str) -> str {
+    let trimmed = raw_type.trim()
+    if trimmed.is_empty() {
+        return "any"
+    }
+    canon_normalise_type_str(trimmed) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => trimmed,
+    }
+}
+
+/// Returns true when `raw_type` accepts `NONE` (untyped/`any`, `none`, `option<T>`, or `none | ...`).
+priv fn diff_type_accepts_none(raw_type: str) -> bool {
+    let norm = diff_normalise_type_or_any(raw_type)
+    norm == "any" || norm == "none" || norm.starts_with("none | ")
+}
+
+/// Returns true when every value of `sub_type` is valid under `sup_type`.
+priv fn diff_type_subtype(sub_type: str, sup_type: str) -> bool {
+    let sub = diff_normalise_type_or_any(sub_type)
+    let sup = diff_normalise_type_or_any(sup_type)
+    if sub == sup || sup == "any" {
+        return true
+    }
+    if sup == "none | ${sub}" || sup == "null | ${sub}" || sup == "none | null | ${sub}" {
+        return true
+    }
+    if sup == "number" && (sub == "int" || sub == "float" || sub == "decimal") {
+        return true
+    }
+    if sup == "none | number" && (sub == "int" || sub == "float" || sub == "decimal" ||
+        sub == "none | int" || sub == "none | float" || sub == "none | decimal") {
+        return true
+    }
+    false
+}
+
+priv fn diff_schema_create_checked(entity: SchemaEntity) -> str fails { DiffError } {
+    schema_create(entity) catch {
+        _ => fail DiffError { kind: .InvalidSchema },
+    }
+}
+
+priv fn diff_equivalent_checked(left: str, right: str) -> bool fails { DiffError } {
+    equivalent_ddl(left, right) catch {
+        _ => fail DiffError { kind: .InvalidSchema },
+    }
+}
+
+priv fn diff_is_candidate_copyable_field(
+    ent: DiffParsedEntity,
+    is_relation: bool,
+) -> bool {
+    let .Some(fdef) = ent.def else { return false }
+    if fdef.name.contains(".") || fdef.name.contains("[") || fdef.name.contains("]") {
+        return false
+    }
+    if fdef.name == "id" || (is_relation && (fdef.name == "in" || fdef.name == "out")) {
+        return false
+    }
+    if fdef.computed || fdef.read_only || diff_field_has_value_clause(fdef.statement) {
+        return false
+    }
+    true
+}
+
+priv fn diff_detect_unconfirmed_renames(
+    before_map: std.BTreeMap<str, DiffParsedEntity>,
+    after_map: std.BTreeMap<str, DiffParsedEntity>,
+    renamed_from_keys: std.BTreeSet<str>,
+    renamed_to_keys: std.BTreeSet<str>,
+    remove_missing: bool,
+) -> Vec<RenameHint> {
+    let dropped_by_table: std.BTreeMap<str, Vec<(str, str)>> = std.BTreeMap.new()
+    let added_by_table: std.BTreeMap<str, Vec<(str, str)>> = std.BTreeMap.new()
+
+    before_map.for_each { norm_key, ent =>
+        if !ent.unknown && ent.kind == "FIELD" && !after_map.contains(norm_key) && !renamed_from_keys.contains(norm_key) {
+            if ent.def is .Some(fdef) {
+                let tbl = fdef.scope.clone()
+                if diff_table_is_schemafull(tbl, before_map, after_map, remove_missing) {
+                    let is_rel = diff_table_is_relation(tbl, before_map, after_map)
+                    if diff_is_candidate_copyable_field(ent, is_rel) {
+                        let list: Vec<(str, str)> = match dropped_by_table.get_view(tbl) {
+                            .Some(existing) => existing.to_owned(),
+                            .None => [],
+                        }
+                        list.push((fdef.name.clone(), fdef.type_name.clone()))
+                        let _ = dropped_by_table.insert(move tbl, move list)
+                    }
+                }
+            }
+        }
+    }
+
+    after_map.for_each { norm_key, ent =>
+        if !ent.unknown && ent.kind == "FIELD" && !before_map.contains(norm_key) && !renamed_to_keys.contains(norm_key) {
+            if ent.def is .Some(fdef) {
+                let tbl = fdef.scope.clone()
+                if dropped_by_table.contains(tbl) {
+                    let is_rel = diff_table_is_relation(tbl, before_map, after_map)
+                    if diff_is_candidate_copyable_field(ent, is_rel) {
+                        let list: Vec<(str, str)> = match added_by_table.get_view(tbl) {
+                            .Some(existing) => existing.to_owned(),
+                            .None => [],
+                        }
+                        list.push((fdef.name.clone(), fdef.type_name.clone()))
+                        let _ = added_by_table.insert(move tbl, move list)
+                    }
+                }
+            }
+        }
+    }
+
+    let proposals: Vec<RenameHint> = []
+    dropped_by_table.for_each { table, dropped =>
+        if added_by_table.get_view(table) is .Some(added) {
+            let from_matches: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+            let to_counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            for df in dropped {
+                let matched_tos: Vec<str> = []
+                for af in added {
+                    if diff_type_subtype(df.1, af.1) {
+                        matched_tos.push(af.0.clone())
+                        let prev_cnt: u64 = to_counts.get_cloned(af.0) ?? 0u64
+                        let _ = to_counts.insert(af.0.clone(), prev_cnt + 1)
+                    }
+                }
+                if !matched_tos.is_empty() {
+                    let _ = from_matches.insert(df.0.clone(), move matched_tos)
+                }
+            }
+            from_matches.for_each { from_field, tos =>
+                if tos.len() == 1 {
+                    let to_field = tos[0]
+                    if to_counts.get_cloned(to_field) == .Some(1u64) {
+                        proposals.push(RenameHint {
+                            table: table.clone(),
+                            from_field: from_field.clone(),
+                            to_field: to_field.clone(),
+                            confirmed: false,
+                            copy_expr: .None,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    proposals
+}
+
+/// Computes a dependency-ordered schema diff between `before` and `after` catalogs,
+/// honoring canonical DDL equivalence, `remove_missing` and `allow_modified` gates,
+/// safe confirmed field renames, `MIGRATE EXISTING ROWS` ledger/index guards, and
+/// secret redaction / unrestorable `ACCESS` handling.
+pub fn diff_catalogs(
+    before: Vec<SchemaEntity>,
+    after: Vec<SchemaEntity>,
+    opts: DiffOptions = DiffOptions {},
+    ledger: Vec<MigrationLedgerEntry> = [],
+) -> SchemaDiff fails { DiffError } {
+    // 1. Validate catalogs (`after` strictly rejects any redacted markers; `before` allows
+    //    observed redacted ACCESS/USER entries from live introspection).
+    let after_map = diff_parse_catalog(after, false)?
+    let before_map = diff_parse_catalog(before, true)?
+
+    // 2. Index and validate migration ledger entries.
+    let ledger_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for entry in ledger {
+        let tbl = schema_unquote_name(entry.table.trim())
+        let mname = schema_unquote_name(entry.name.trim())
+        if tbl.is_empty() || mname.is_empty() || entry.clause_hash.is_empty() {
+            fail DiffError { kind: .InvalidSchema }
+        }
+        let mkey = diff_migration_key(tbl, mname)
+        if ledger_map.get_view(mkey) is .Some(existing_hash) {
+            if existing_hash != entry.clause_hash {
+                fail DiffError { kind: .ReusedMigrationName }
+            }
+        } else {
+            let _ = ledger_map.insert(move mkey, entry.clause_hash.clone())
+        }
+    }
+
+    // 3. Guard unknown persisted entity kinds: preserve identical untouched; reject create/modify/remove.
+    let after_unknown_err = false
+    after_map.for_each { norm_key, a_ent =>
+        if a_ent.unknown {
+            match before_map.get_view(norm_key) {
+                .Some(b_ent) => {
+                    if !b_ent.unknown || b_ent.entity.define != a_ent.entity.define || b_ent.entity.remove != a_ent.entity.remove {
+                        after_unknown_err = true
+                    }
+                },
+                .None => after_unknown_err = true,
+            }
+        }
+    }
+    if after_unknown_err {
+        fail DiffError { kind: .InvalidSchema }
+    }
+    if opts.remove_missing {
+        let before_unknown_err = false
+        before_map.for_each { norm_key, b_ent =>
+            if b_ent.unknown && !after_map.contains(norm_key) {
+                before_unknown_err = true
+            }
+        }
+        if before_unknown_err {
+            fail DiffError { kind: .InvalidSchema }
+        }
+    }
+
+    // 4. Validate MIGRATE EXISTING ROWS names across `after` and `ledger`.
+    let after_mig_seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let migration_already_applied: std.BTreeSet<str> = std.BTreeSet.new()
+    let after_mig_items: Vec<(str, str, str, str)> = []
+    after_map.for_each { norm_key, a_ent =>
+        if !a_ent.unknown && a_ent.kind == "FIELD" {
+            if a_ent.migration is .Some(clause) {
+                if a_ent.def is .Some(a_def) {
+                    after_mig_items.push((norm_key.clone(), a_def.scope.clone(), clause.name.clone(), a_ent.migration_hash.clone()))
+                }
+            }
+        }
+    }
+    for item in after_mig_items {
+        let norm_key = item.0
+        let table = item.1
+        let mname = item.2
+        let mhash = item.3
+        let mkey = diff_migration_key(table, mname)
+        if !after_mig_seen.insert(mkey.clone()) {
+            fail DiffError { kind: .ReusedMigrationName }
+        }
+        if ledger_map.get_view(mkey) is .Some(recorded_hash) {
+            if recorded_hash != mhash {
+                fail DiffError { kind: .ReusedMigrationName }
+            }
+            let _ = migration_already_applied.insert(norm_key.clone())
+        }
+    }
+
+    // 5. Validate explicit RenameHints.
+    let used_from: std.BTreeSet<str> = std.BTreeSet.new()
+    let used_to: std.BTreeSet<str> = std.BTreeSet.new()
+    let validated_renames: std.BTreeMap<str, DiffValidatedRename> = std.BTreeMap.new()
+    let renamed_from_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let renamed_to_keys: std.BTreeSet<str> = std.BTreeSet.new()
+
+    for hint in opts.renames {
+        if hint.copy_expr is .Some(raw_expr) {
+            if diff_has_redacted_tokens(raw_expr) {
+                fail DiffError { kind: .RedactedInput }
+            }
+        }
+        let table_clean = diff_validate_rename_ident(hint.table)?
+        let from_clean = diff_validate_rename_ident(hint.from_field)?
+        let to_clean = diff_validate_rename_ident(hint.to_field)?
+        let is_rel = diff_table_is_relation(table_clean, before_map, after_map)
+        if from_clean == "id" || to_clean == "id" ||
+            (is_rel && (from_clean == "in" || from_clean == "out" || to_clean == "in" || to_clean == "out")) {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        if from_clean == to_clean {
+            fail DiffError { kind: .NameCollision }
+        }
+        let from_key = "FIELD:${table_clean.len()}:${table_clean}:${from_clean}"
+        let to_key = "FIELD:${table_clean.len()}:${table_clean}:${to_clean}"
+        if used_to.contains(from_key) || used_from.contains(to_key) ||
+            !used_from.insert(from_key.clone()) || !used_to.insert(to_key.clone()) {
+            fail DiffError { kind: .NameCollision }
+        }
+        if !hint.confirmed {
+            fail DiffError { kind: .UnconfirmedRename }
+        }
+        if before_map.contains(to_key) {
+            fail DiffError { kind: .NameCollision }
+        }
+        if opts.db_compatibility < 4 {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        if !diff_table_is_schemafull(table_clean, before_map, after_map, opts.remove_missing) {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        let .Some(b_field) = before_map.get_view(from_key) else {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        if after_map.contains(from_key) {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        let .Some(a_field) = after_map.get_view(to_key) else {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        let b_type = ""
+        if b_field.def is .Some(bdef) {
+            if bdef.computed {
+                fail DiffError { kind: .UnsafeRename }
+            }
+            b_type = bdef.type_name.clone()
+        }
+        let a_type = ""
+        if a_field.def is .Some(adef) {
+            if adef.computed || adef.read_only || diff_field_has_value_clause(adef.statement) {
+                fail DiffError { kind: .UnsafeRename }
+            }
+            a_type = adef.type_name.clone()
+        }
+        let dot_prefix = "${from_clean}."
+        let brk_prefix = "${from_clean}["
+        let has_child_field = false
+        before_map.for_each { _, cand =>
+            if !cand.unknown && cand.kind == "FIELD" {
+                if cand.def is .Some(cdef) {
+                    if cdef.scope == table_clean &&
+                        (cdef.name.starts_with(dot_prefix) || cdef.name.starts_with(brk_prefix)) {
+                        has_child_field = true
+                    }
+                }
+            }
+        }
+        if has_child_field {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        if hint.copy_expr.is_none() && !diff_type_subtype(b_type, a_type) {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        let clean_expr: Option<str> = match hint.copy_expr {
+            .Some(raw_expr) => .Some(diff_validate_copy_expr(raw_expr)?),
+            .None => .None,
+        }
+        let _ = renamed_from_keys.insert(from_key.clone())
+        let _ = renamed_to_keys.insert(to_key.clone())
+        let _ = validated_renames.insert(to_key.clone(), DiffValidatedRename {
+            table: move table_clean,
+            from_field: move from_clean,
+            to_field: move to_clean,
+            from_norm_key: move from_key,
+            to_norm_key: move to_key,
+            copy_expr: move clean_expr,
+        })
+    }
+
+    // 6. Identify affected indexes in `before` that must be dropped before `MigrateRows` / `Rename`,
+    //    and reject any `after` index that still references a renamed-away `from_field`.
+    let migrate_pre_drop_index_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let rename_pre_drop_index_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let pre_drop_index_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let field_rebuilds: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+
+    // Check confirmed renames first: reject `after` indexes referencing `from_field`, and pre-drop
+    // `before` indexes referencing `from_field` (only recording in `requires_index_rebuild` when
+    // `after` defines a replacement index under the same key).
+    let rename_entries: Vec<DiffValidatedRename> = []
+    validated_renames.for_each { _, vr => rename_entries.push(vr.clone()) }
+    for vr in rename_entries {
+        let after_idx_refs_removed = false
+        after_map.for_each { _, a_ent =>
+            if !a_ent.unknown && a_ent.kind == "INDEX" {
+                if a_ent.def is .Some(a_idef) {
+                    if a_idef.scope == vr.table && diff_index_reads_field(a_idef, vr.from_field) {
+                        after_idx_refs_removed = true
+                    }
+                }
+            }
+        }
+        if after_idx_refs_removed {
+            fail DiffError { kind: .UnsafeRename }
+        }
+        let affected = diff_affected_before_indexes(vr.table, vr.from_field, before_map)
+        if !affected.is_empty() {
+            let rebuild_keys: Vec<str> = Vec.with_capacity(affected.len())
+            for pair in affected {
+                let _ = rename_pre_drop_index_keys.insert(pair.1.clone())
+                let _ = pre_drop_index_keys.insert(pair.1.clone())
+                if after_map.contains(pair.1) {
+                    rebuild_keys.push(pair.0.clone())
+                }
+            }
+            if !rebuild_keys.is_empty() {
+                let _ = field_rebuilds.insert(vr.to_norm_key.clone(), move rebuild_keys)
+            }
+        }
+    }
+
+    // Check unapplied MIGRATE EXISTING ROWS fields (whose field survives, so omitted `before`
+    // indexes are recreated when `remove_missing == false` unless also pre-dropped for a rename).
+    let pending_mig_fields: Vec<(str, str, str)> = []
+    after_map.for_each { norm_key, a_ent =>
+        if !a_ent.unknown && a_ent.kind == "FIELD" && !renamed_to_keys.contains(norm_key) {
+            if a_ent.migration.is_some() && !migration_already_applied.contains(norm_key) {
+                if a_ent.def is .Some(a_def) {
+                    pending_mig_fields.push((norm_key.clone(), a_def.scope.clone(), a_def.name.clone()))
+                }
+            }
+        }
+    }
+    for pf in pending_mig_fields {
+        let norm_key = pf.0
+        if before_map.contains(norm_key) && !opts.allow_modified {
+            fail DiffError { kind: .UnapprovedModification }
+        }
+        let affected = diff_affected_before_indexes(pf.1, pf.2, before_map)
+        if !affected.is_empty() {
+            let rebuild_keys: Vec<str> = Vec.with_capacity(affected.len())
+            for pair in affected {
+                let _ = migrate_pre_drop_index_keys.insert(pair.1.clone())
+                let _ = pre_drop_index_keys.insert(pair.1.clone())
+                if after_map.contains(pair.1) || (!opts.remove_missing && !rename_pre_drop_index_keys.contains(pair.1)) {
+                    rebuild_keys.push(pair.0.clone())
+                }
+            }
+            if !rebuild_keys.is_empty() {
+                let _ = field_rebuilds.insert(norm_key.clone(), move rebuild_keys)
+            }
+        }
+    }
+
+    // 7. Partition known `after` entities into deterministic dependency-ordered buckets.
+    let pre_field_sorted: std.BTreeMap<str, str> = std.BTreeMap.new() // DB-level (10..22) + TABLE (30)
+    let field_sorted: std.BTreeMap<str, str> = std.BTreeMap.new()     // FIELD (40)
+    let index_sorted: std.BTreeMap<str, str> = std.BTreeMap.new()     // INDEX (50)
+    let event_sorted: std.BTreeMap<str, str> = std.BTreeMap.new()     // EVENT (60)
+
+    after_map.for_each { norm_key, a_ent =>
+        if !a_ent.unknown {
+            let rank = diff_kind_rank(a_ent.kind)
+            let sk = diff_rank_sort_key(a_ent.kind, a_ent.entity.key)
+            if rank < 40 {
+                let _ = pre_field_sorted.insert(move sk, norm_key.clone())
+            } else if rank == 40 {
+                let _ = field_sorted.insert(move sk, norm_key.clone())
+            } else if rank == 50 {
+                let _ = index_sorted.insert(move sk, norm_key.clone())
+            } else {
+                let _ = event_sorted.insert(move sk, norm_key.clone())
+            }
+        }
+    }
+    // Include pre-dropped MigrateRows indexes omitted from `after` when `remove_missing == false`
+    // (never recreate indexes pre-dropped for a Rename's removed `from_field`).
+    if !opts.remove_missing {
+        migrate_pre_drop_index_keys.for_each { idx_norm_key =>
+            if !after_map.contains(idx_norm_key) && !rename_pre_drop_index_keys.contains(idx_norm_key) {
+                if before_map.get_view(idx_norm_key) is .Some(b_idx) {
+                    let sk = diff_rank_sort_key(b_idx.kind, b_idx.entity.key)
+                    let _ = index_sorted.insert(move sk, idx_norm_key.clone())
+                }
+            }
+        }
+    }
+
+    let steps: Vec<DiffStep> = []
+    let unrestorable_set: std.BTreeSet<str> = std.BTreeSet.new()
+    let has_destructive = false
+
+    // 7a. DB-level entities -> TABLE.
+    let pre_field_keys: Vec<str> = []
+    pre_field_sorted.for_each { _, nk => pre_field_keys.push(nk.clone()) }
+    for norm_key in pre_field_keys {
+        let .Some(a_ent) = after_map.get_view(norm_key) else { continue }
+        match before_map.get_view(norm_key) {
+            .None => {
+                let up_sql = diff_schema_create_checked(a_ent.entity)?
+                steps.push(DiffStep {
+                    kind: .Create,
+                    key: a_ent.entity.key.clone(),
+                    display_sql: redact_ddl_secrets(up_sql),
+                    up_sql,
+                    down_sql: a_ent.entity.remove.clone(),
+                    reversible: true,
+                })
+            },
+            .Some(b_ent) => {
+                let changed = if b_ent.redacted_before {
+                    true
+                } else {
+                    !diff_equivalent_checked(b_ent.stripped_define, a_ent.stripped_define)?
+                }
+                if !changed { continue }
+                if !opts.allow_modified {
+                    fail DiffError { kind: .UnapprovedModification }
+                }
+                let up_sql = a_ent.entity.define.clone()
+                let down_sql = b_ent.entity.define.clone()
+                let reversible = true
+                if b_ent.redacted_before {
+                    let acc_name = match b_ent.def {
+                        .Some(bd) => bd.name.clone(),
+                        .None => b_ent.entity.key.clone(),
+                    }
+                    down_sql = unrestorable_access_marker(acc_name)
+                    reversible = false
+                    let _ = unrestorable_set.insert(b_ent.entity.key.clone())
+                }
+                steps.push(DiffStep {
+                    kind: .Modify,
+                    key: a_ent.entity.key.clone(),
+                    display_sql: redact_ddl_secrets(up_sql),
+                    up_sql,
+                    down_sql,
+                    reversible,
+                })
+            },
+        }
+    }
+
+    // 7b. Pre-drop affected indexes before FIELD migrations / renames.
+    let pre_drop_list: Vec<str> = []
+    pre_drop_index_keys.for_each { nk => pre_drop_list.push(nk.clone()) }
+    for idx_norm_key in pre_drop_list {
+        let .Some(b_idx) = before_map.get_view(idx_norm_key) else { continue }
+        if !after_map.contains(idx_norm_key) && opts.remove_missing {
+            has_destructive = true
+        }
+        let up_sql = b_idx.entity.remove.clone()
+        steps.push(DiffStep {
+            kind: .Remove,
+            key: b_idx.entity.key.clone(),
+            display_sql: redact_ddl_secrets(up_sql),
+            up_sql,
+            down_sql: b_idx.entity.define.clone(),
+            reversible: true,
+        })
+    }
+
+    // 7c. FIELD creations, modifications, MigrateRows, and confirmed Renames.
+    let field_keys: Vec<str> = []
+    field_sorted.for_each { _, nk => field_keys.push(nk.clone()) }
+    for norm_key in field_keys {
+        let .Some(a_ent) = after_map.get_view(norm_key) else { continue }
+
+        if validated_renames.get_view(norm_key) is .Some(vr) {
+            let .Some(b_field) = before_map.get_view(vr.from_norm_key) else {
+                fail DiffError { kind: .UnsafeRename }
+            }
+            has_destructive = true
+            let tbl_q = schema_identifier(vr.table) catch {
+                _ => fail DiffError { kind: .UnsafeRename },
+            }
+            let from_q = schema_identifier(vr.from_field) catch {
+                _ => fail DiffError { kind: .UnsafeRename },
+            }
+            let to_q = schema_identifier(vr.to_field) catch {
+                _ => fail DiffError { kind: .UnsafeRename },
+            }
+            let mig_name: Option<str> = .None
+            let define_new_entity = match a_ent.migration {
+                .Some(clause) => {
+                    if migration_already_applied.contains(norm_key) {
+                        SchemaEntity {
+                            key: a_ent.entity.key.clone(),
+                            define: a_ent.stripped_define.clone(),
+                            remove: a_ent.entity.remove.clone(),
+                        }
+                    } else {
+                        mig_name = .Some(clause.name.clone())
+                        a_ent.entity.clone()
+                    }
+                },
+                .None => a_ent.entity.clone(),
+            }
+            let define_new = diff_schema_create_checked(define_new_entity)?
+            let copy_stmt = match vr.copy_expr {
+                .Some(expr) => "UPDATE $tbl_q SET $to_q = ($expr) WHERE $from_q != NONE",
+                .None => "UPDATE $tbl_q SET $to_q = $from_q WHERE $from_q != NONE",
+            }
+            let up_sql = "$define_new;\n$copy_stmt;\nREMOVE FIELD $from_q ON TABLE $tbl_q;\nUPDATE $tbl_q UNSET $from_q"
+            let b_type = match b_field.def {
+                .Some(bd) => bd.type_name.clone(),
+                .None => "",
+            }
+            let a_type = match a_ent.def {
+                .Some(ad) => ad.type_name.clone(),
+                .None => "",
+            }
+            // At compatibility >= 4, re-adding a removed non-optional field onto a populated
+            // SCHEMAFULL table requires MIGRATE EXISTING ROWS, which diff_catalogs cannot synthesize.
+            let can_revert = diff_type_subtype(a_type, b_type) &&
+                (opts.db_compatibility < 4 || diff_type_accepts_none(b_type))
+            let down_sql = if can_revert {
+                "${b_field.stripped_define};\nUPDATE $tbl_q SET $from_q = $to_q WHERE $to_q != NONE;\nREMOVE FIELD $to_q ON TABLE $tbl_q;\nUPDATE $tbl_q UNSET $to_q"
+            } else {
+                "-- revert_migration required (rename ${vr.table}.${vr.to_field} -> ${vr.from_field}): ${b_field.stripped_define}"
+            }
+            let rebuilds: Vec<str> = match field_rebuilds.get_view(norm_key) {
+                .Some(v) => v.to_owned(),
+                .None => [],
+            }
+            steps.push(DiffStep {
+                kind: .Rename,
+                key: a_ent.entity.key.clone(),
+                display_sql: redact_ddl_secrets(up_sql),
+                up_sql,
+                down_sql,
+                reversible: can_revert,
+                requires_index_rebuild: move rebuilds,
+                migration_name: move mig_name,
+            })
+            continue
+        }
+
+        if a_ent.migration is .Some(clause) {
+            if !migration_already_applied.contains(norm_key) {
+                let rebuilds: Vec<str> = match field_rebuilds.get_view(norm_key) {
+                    .Some(v) => v.to_owned(),
+                    .None => [],
+                }
+                match before_map.get_view(norm_key) {
+                    .None => {
+                        let up_sql = diff_schema_create_checked(a_ent.entity)?
+                        steps.push(DiffStep {
+                            kind: .MigrateRows,
+                            key: a_ent.entity.key.clone(),
+                            display_sql: redact_ddl_secrets(up_sql),
+                            up_sql,
+                            down_sql: a_ent.entity.remove.clone(),
+                            reversible: true,
+                            requires_index_rebuild: move rebuilds,
+                            migration_name: .Some(clause.name.clone()),
+                        })
+                    },
+                    .Some(b_ent) => {
+                        let b_type = match b_ent.def {
+                            .Some(bd) => bd.type_name.clone(),
+                            .None => "",
+                        }
+                        let a_type = match a_ent.def {
+                            .Some(ad) => ad.type_name.clone(),
+                            .None => "",
+                        }
+                        let can_revert = diff_type_subtype(a_type, b_type)
+                        let down_sql = if can_revert {
+                            b_ent.stripped_define.clone()
+                        } else {
+                            "-- revert_migration required (${clause.name}_revert): ${b_ent.stripped_define}"
+                        }
+                        let up_sql = a_ent.entity.define.clone()
+                        steps.push(DiffStep {
+                            kind: .MigrateRows,
+                            key: a_ent.entity.key.clone(),
+                            display_sql: redact_ddl_secrets(up_sql),
+                            up_sql,
+                            down_sql,
+                            reversible: can_revert,
+                            requires_index_rebuild: move rebuilds,
+                            migration_name: .Some(clause.name.clone()),
+                        })
+                    },
+                }
+                continue
+            }
+        }
+
+        // Standard FIELD create/modify (stripping any already-applied MIGRATE EXISTING ROWS clause).
+        let eff_entity = SchemaEntity {
+            key: a_ent.entity.key.clone(),
+            define: a_ent.stripped_define.clone(),
+            remove: a_ent.entity.remove.clone(),
+        }
+        match before_map.get_view(norm_key) {
+            .None => {
+                let up_sql = diff_schema_create_checked(eff_entity)?
+                steps.push(DiffStep {
+                    kind: .Create,
+                    key: eff_entity.key.clone(),
+                    display_sql: redact_ddl_secrets(up_sql),
+                    up_sql,
+                    down_sql: eff_entity.remove.clone(),
+                    reversible: true,
+                })
+            },
+            .Some(b_ent) => {
+                if diff_equivalent_checked(b_ent.stripped_define, eff_entity.define)? {
+                    continue
+                }
+                if !opts.allow_modified {
+                    fail DiffError { kind: .UnapprovedModification }
+                }
+                let up_sql = eff_entity.define.clone()
+                steps.push(DiffStep {
+                    kind: .Modify,
+                    key: eff_entity.key.clone(),
+                    display_sql: redact_ddl_secrets(up_sql),
+                    up_sql,
+                    down_sql: b_ent.stripped_define.clone(),
+                    reversible: true,
+                })
+            },
+        }
+    }
+
+    // 7d. INDEX creations, modifications, and post-migration recreations.
+    let index_keys: Vec<str> = []
+    index_sorted.for_each { _, nk => index_keys.push(nk.clone()) }
+    for norm_key in index_keys {
+        let was_pre_dropped = pre_drop_index_keys.contains(norm_key)
+        match after_map.get_view(norm_key) {
+            .Some(a_idx) => match before_map.get_view(norm_key) {
+                .None => {
+                    let up_sql = diff_schema_create_checked(a_idx.entity)?
+                    steps.push(DiffStep {
+                        kind: .Create,
+                        key: a_idx.entity.key.clone(),
+                        display_sql: redact_ddl_secrets(up_sql),
+                        up_sql,
+                        down_sql: a_idx.entity.remove.clone(),
+                        reversible: true,
+                    })
+                },
+                .Some(b_idx) => {
+                    let changed = !diff_equivalent_checked(b_idx.entity.define, a_idx.entity.define)?
+                    if changed && !opts.allow_modified {
+                        fail DiffError { kind: .UnapprovedModification }
+                    }
+                    if was_pre_dropped {
+                        let up_sql = diff_schema_create_checked(a_idx.entity)?
+                        steps.push(DiffStep {
+                            kind: .Create,
+                            key: a_idx.entity.key.clone(),
+                            display_sql: redact_ddl_secrets(up_sql),
+                            up_sql,
+                            down_sql: a_idx.entity.remove.clone(),
+                            reversible: true,
+                        })
+                    } else if changed {
+                        let up_sql = a_idx.entity.define.clone()
+                        steps.push(DiffStep {
+                            kind: .Modify,
+                            key: a_idx.entity.key.clone(),
+                            display_sql: redact_ddl_secrets(up_sql),
+                            up_sql,
+                            down_sql: b_idx.entity.define.clone(),
+                            reversible: true,
+                        })
+                    }
+                },
+            },
+            .None => {
+                // Omitted from `after` with `remove_missing: false`, pre-dropped for a MigrateRows
+                // field (never for a Rename's removed `from_field`): recreate from `before`.
+                if migrate_pre_drop_index_keys.contains(norm_key) && !rename_pre_drop_index_keys.contains(norm_key) && !opts.remove_missing {
+                    if before_map.get_view(norm_key) is .Some(b_idx) {
+                        let up_sql = diff_schema_create_checked(b_idx.entity)?
+                        steps.push(DiffStep {
+                            kind: .Create,
+                            key: b_idx.entity.key.clone(),
+                            display_sql: redact_ddl_secrets(up_sql),
+                            up_sql,
+                            down_sql: b_idx.entity.remove.clone(),
+                            reversible: true,
+                        })
+                    }
+                }
+            },
+        }
+    }
+
+    // 7e. EVENT creations and modifications.
+    let event_keys: Vec<str> = []
+    event_sorted.for_each { _, nk => event_keys.push(nk.clone()) }
+    for norm_key in event_keys {
+        let .Some(a_ent) = after_map.get_view(norm_key) else { continue }
+        match before_map.get_view(norm_key) {
+            .None => {
+                let up_sql = diff_schema_create_checked(a_ent.entity)?
+                steps.push(DiffStep {
+                    kind: .Create,
+                    key: a_ent.entity.key.clone(),
+                    display_sql: redact_ddl_secrets(up_sql),
+                    up_sql,
+                    down_sql: a_ent.entity.remove.clone(),
+                    reversible: true,
+                })
+            },
+            .Some(b_ent) => {
+                if diff_equivalent_checked(b_ent.entity.define, a_ent.entity.define)? {
+                    continue
+                }
+                if !opts.allow_modified {
+                    fail DiffError { kind: .UnapprovedModification }
+                }
+                let up_sql = a_ent.entity.define.clone()
+                steps.push(DiffStep {
+                    kind: .Modify,
+                    key: a_ent.entity.key.clone(),
+                    display_sql: redact_ddl_secrets(up_sql),
+                    up_sql,
+                    down_sql: b_ent.entity.define.clone(),
+                    reversible: true,
+                })
+            },
+        }
+    }
+
+    // 8. Removals in exact reverse dependency order when `opts.remove_missing` is enabled.
+    if opts.remove_missing {
+        let remove_sorted: std.BTreeMap<str, str> = std.BTreeMap.new()
+        before_map.for_each { norm_key, b_ent =>
+            if !b_ent.unknown && !after_map.contains(norm_key) &&
+                !renamed_from_keys.contains(norm_key) && !pre_drop_index_keys.contains(norm_key) {
+                let sk = diff_rank_sort_key(b_ent.kind, b_ent.entity.key)
+                let _ = remove_sorted.insert(move sk, norm_key.clone())
+            }
+        }
+        let remove_asc: Vec<str> = []
+        remove_sorted.for_each { _, nk => remove_asc.push(nk.clone()) }
+        let n_rem = remove_asc.len()
+        for i in 0..n_rem {
+            let norm_key = remove_asc[n_rem - 1 - i]
+            let .Some(b_ent) = before_map.get_view(norm_key) else { continue }
+            has_destructive = true
+            let up_sql = b_ent.entity.remove.clone()
+            let down_sql = b_ent.stripped_define.clone()
+            let reversible = true
+            if b_ent.redacted_before {
+                let acc_name = match b_ent.def {
+                    .Some(bd) => bd.name.clone(),
+                    .None => b_ent.entity.key.clone(),
+                }
+                down_sql = unrestorable_access_marker(acc_name)
+                reversible = false
+                let _ = unrestorable_set.insert(b_ent.entity.key.clone())
+            }
+            steps.push(DiffStep {
+                kind: .Remove,
+                key: b_ent.entity.key.clone(),
+                display_sql: redact_ddl_secrets(up_sql),
+                up_sql,
+                down_sql,
+                reversible,
+            })
+        }
+    }
+
+    // 9. Detect unambiguous unconfirmed candidate renames on SCHEMAFULL tables.
+    let unconfirmed_renames = diff_detect_unconfirmed_renames(
+        before_map,
+        after_map,
+        renamed_from_keys,
+        renamed_to_keys,
+        opts.remove_missing,
+    )
+
+    let unrestorable_keys: Vec<str> = []
+    unrestorable_set.for_each { k => unrestorable_keys.push(k.clone()) }
+
+    SchemaDiff {
+        steps: move steps,
+        unconfirmed_renames: move unconfirmed_renames,
+        unrestorable_keys: move unrestorable_keys,
+        has_destructive,
+    }
+}

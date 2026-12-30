@@ -1,0 +1,1189 @@
+namespace claret
+
+// ============================================================================
+// Public Interop Types (M03, M07, K19–K21, K28)
+// ============================================================================
+
+/// Read-only view of one row recorded in Surqlize's `_migrations` table (`M03`, `M07`).
+@derive(Eq)
+pub struct SurqlizeMigrationEntry {
+    id: str,
+    applied_at: str,
+    up: Vec<str>,
+    down: Vec<str>,
+    checksum: str,
+    checksum_valid: bool,
+    has_unrestorable_access: bool,
+}
+
+/// Read-only view of one row recorded in SurrealKit's `__rollout` table (`K19`).
+@derive(Eq)
+pub struct KitRolloutEntry {
+    id: str,
+    name: str,
+    status: str,
+    manifest_checksum: str,
+    source_schema_hash: str,
+    target_schema_hash: str,
+}
+
+/// Read-only view of one row recorded in SurrealKit's `__seed` table (`K19`).
+@derive(Eq)
+pub struct KitSeedEntry {
+    key: str,
+    hash: str,
+    applied_at: str,
+}
+
+/// Read-only summary of SurrealKit's `__entity`, `__rollout`, and `__seed` tables (`K19`).
+@derive(Eq)
+pub struct KitDbSummary {
+    entities_count: u64,
+    rollouts: Vec<KitRolloutEntry>,
+    seeds: Vec<KitSeedEntry>,
+}
+
+/// File reference inside a SurrealKit `apply_files` rollout step (`K19–K21`).
+@derive(Eq)
+pub enum KitFileRef {
+    LivePath(str)
+    Frozen { path: str, sha256: str }
+}
+
+/// Parsed summary of a SurrealKit TOML rollout manifest (`K19–K21`).
+@derive(Eq)
+pub struct KitManifest {
+    id: str,
+    name: str,
+    source_schema_hash: str,
+    target_schema_hash: str,
+    module: Option<str> = .None,
+    files: Vec<KitFileRef> = [],
+    has_unconfirmed_renames: bool = false,
+}
+
+// ============================================================================
+// 1. Surqlize FNV-1a UTF-16 Checksum (M07)
+// ============================================================================
+
+priv const SURQLIZE_FNV1A_OFFSET_BASIS: u64 = 2_166_136_261u64
+priv const SURQLIZE_FNV1A_PRIME: u64 = 16_777_619u64
+priv const SURQLIZE_FNV1A_MASK32: u64 = 4_294_967_295u64
+priv const COMPAT_MAX_SNAPSHOT_BYTES: u64 = 67_108_864u64
+priv const COMPAT_MAX_SNAPSHOT_DEPTH: u64 = 32u64
+
+priv fn compat_fnv1a_step(hash: u64, code_unit: u64) -> u64 {
+    ((hash ^ code_unit) * SURQLIZE_FNV1A_PRIME) & SURQLIZE_FNV1A_MASK32
+}
+
+/// Computes Surqlize's exact 32-bit FNV-1a checksum over `up_statements` joined with `"\n"`,
+/// hashing UTF-16 code units identically to JavaScript's `charCodeAt` + `Math.imul` (`M07`).
+pub fn surqlize_fnv1a_checksum(up_statements: Vec<str>) -> str {
+    let joined = std.text.join(up_statements, "\n")
+    let hash = SURQLIZE_FNV1A_OFFSET_BASIS
+    for ch in std.text.chars(joined) {
+        let cp = ch.to_u64()
+        if cp <= 65_535u64 {
+            hash = compat_fnv1a_step(hash, cp)
+        } else {
+            let adj = cp - 65_536u64
+            let hi = 55_296u64 + (adj >> 10)
+            let lo = 56_320u64 + (adj & 1_023u64)
+            hash = compat_fnv1a_step(hash, hi)
+            hash = compat_fnv1a_step(hash, lo)
+        }
+    }
+    let out: [u8; 4] = [
+        ((hash >> 24) & 255u64).to_u8(),
+        ((hash >> 16) & 255u64).to_u8(),
+        ((hash >> 8) & 255u64).to_u8(),
+        (hash & 255u64).to_u8(),
+    ]
+    std.enc.hex_str(out)
+}
+
+// ============================================================================
+// 2. Strictly Read-Only DB Readers (M03, M07, K19)
+// ============================================================================
+
+priv fn compat_info_db_tables(req_opts: RequestOptions) -> std.BTreeMap<str, Value>
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    let db_map = migrate_exec_info_db(req_opts)?
+    match db_map.get_view("tables") {
+        .Some(.Object(pairs)) => introspect_pairs_to_btree(pairs) catch {
+            _ => fail MigrationError { kind: .Unobservable },
+        },
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+}
+
+priv fn compat_unwrap_row_array(values: Vec<Value>) -> Vec<std.BTreeMap<str, Value>> fails { MigrationError } {
+    if values.len() != 1 {
+        fail MigrationError { kind: .Unobservable }
+    }
+    match values[0] {
+        .Array(items) => {
+            let out: Vec<std.BTreeMap<str, Value>> = Vec.with_capacity(items.len())
+            for item in items {
+                match item {
+                    .Object(pairs) => {
+                        let row = introspect_pairs_to_btree(pairs) catch {
+                            _ => fail MigrationError { kind: .Unobservable },
+                        }
+                        out.push(move row)
+                    },
+                    _ => fail MigrationError { kind: .Unobservable },
+                }
+            }
+            out
+        },
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+}
+
+priv fn compat_row_req_str(row: std.BTreeMap<str, Value>, field: str) -> str fails { MigrationError } {
+    match row.get_view(field) {
+        .Some(.Str(s)) => s.clone(),
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+}
+
+priv fn compat_row_req_timestamp_str(row: std.BTreeMap<str, Value>, field: str) -> str fails { MigrationError } {
+    match row.get_view(field) {
+        .Some(.Str(s)) => s.clone(),
+        .Some(.Datetime { seconds, nanos }) => format_datetime(seconds, nanos),
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+}
+
+priv fn compat_row_req_str_list(row: std.BTreeMap<str, Value>, field: str) -> Vec<str> fails { MigrationError } {
+    match row.get_view(field) {
+        .Some(.Array(items)) => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                match item {
+                    .Str(s) => out.push(s.clone()),
+                    _ => fail MigrationError { kind: .Unobservable },
+                }
+            }
+            out
+        },
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+}
+
+priv fn compat_row_req_id_str(row: std.BTreeMap<str, Value>, field: str, include_table: bool) -> str fails { MigrationError } {
+    match row.get_view(field) {
+        .Some(.Str(s)) => s.clone(),
+        .Some(.RecordId(rid)) => {
+            let key_str = format_record_key(rid.key)
+            if include_table {
+                "${rid.table}:$key_str"
+            } else {
+                key_str
+            }
+        },
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+}
+
+/// Reads Surqlize's `_migrations` history strictly read-only (`M03`, `M07`).
+/// Checks `INFO FOR DB;` first and returns `[]` without creating `_migrations` when absent.
+pub fn read_surqlize_migrations(
+    req_opts: RequestOptions = RequestOptions {},
+) -> Vec<SurqlizeMigrationEntry>
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    let tables = compat_info_db_tables(req_opts)?
+    if migrate_find_table_entry(tables, "_migrations")?.is_none() {
+        return []
+    }
+    let vals = exec_values(
+        Statement { sql: "SELECT * FROM _migrations ORDER BY appliedAt ASC;", writes: false },
+        req_opts,
+    ) catch {
+        e => fail migrate_map_db_error(e, false),
+    }
+    let rows = compat_unwrap_row_array(vals)?
+    let entries: Vec<SurqlizeMigrationEntry> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let id = compat_row_req_id_str(row, "id", true)?
+        let applied_at = compat_row_req_timestamp_str(row, "appliedAt")?
+        let up = compat_row_req_str_list(row, "up")?
+        let down = compat_row_req_str_list(row, "down")?
+        let checksum = compat_row_req_str(row, "checksum")?
+        let checksum_valid = surqlize_fnv1a_checksum(up) == checksum
+        let has_unrestorable_access = false
+        for stmt in down {
+            if is_redacted_or_unrestorable_sql(stmt) {
+                has_unrestorable_access = true
+            }
+        }
+        entries.push(SurqlizeMigrationEntry {
+            id,
+            applied_at,
+            up: move up,
+            down: move down,
+            checksum,
+            checksum_valid,
+            has_unrestorable_access,
+        })
+    }
+    entries
+}
+
+/// Reads SurrealKit's `__entity`, `__rollout`, and `__seed` tables strictly read-only (`K19`).
+/// Checks `INFO FOR DB;` first and queries only tables that already exist without writing.
+pub fn read_surrealkit_history(
+    req_opts: RequestOptions = RequestOptions {},
+) -> KitDbSummary
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    let tables = compat_info_db_tables(req_opts)?
+    let has_entity = migrate_find_table_entry(tables, "__entity")?.is_some()
+    let has_rollout = migrate_find_table_entry(tables, "__rollout")?.is_some()
+    let has_seed = migrate_find_table_entry(tables, "__seed")?.is_some()
+
+    let entities_count: u64 = 0
+    if has_entity {
+        let vals = exec_values(
+            Statement { sql: "SELECT count() AS c FROM __entity GROUP ALL;", writes: false },
+            req_opts,
+        ) catch {
+            e => fail migrate_map_db_error(e, false),
+        }
+        let rows = compat_unwrap_row_array(vals)?
+        if rows.len() == 1 {
+            entities_count = match rows[0].get_view("c") {
+                .Some(.Int(n)) if n >= 0 => n.to_u64(),
+                .Some(.Uint(n)) => n,
+                _ => fail MigrationError { kind: .Unobservable },
+            }
+        } else if !rows.is_empty() {
+            fail MigrationError { kind: .Unobservable }
+        }
+    }
+
+    let rollouts: Vec<KitRolloutEntry> = []
+    if has_rollout {
+        let vals = exec_values(
+            Statement {
+                sql: "SELECT record::id(id) AS id, name, status, manifest_checksum, source_schema_hash, target_schema_hash, started_at FROM __rollout ORDER BY started_at ASC, id ASC;",
+                writes: false,
+            },
+            req_opts,
+        ) catch {
+            e => fail migrate_map_db_error(e, false),
+        }
+        let rows = compat_unwrap_row_array(vals)?
+        for row in rows {
+            rollouts.push(KitRolloutEntry {
+                id: compat_row_req_id_str(row, "id", false)?,
+                name: compat_row_req_str(row, "name")?,
+                status: compat_row_req_str(row, "status")?,
+                manifest_checksum: compat_row_req_str(row, "manifest_checksum")?,
+                source_schema_hash: compat_row_req_str(row, "source_schema_hash")?,
+                target_schema_hash: compat_row_req_str(row, "target_schema_hash")?,
+            })
+        }
+    }
+
+    let seeds: Vec<KitSeedEntry> = []
+    if has_seed {
+        let vals = exec_values(
+            Statement { sql: "SELECT key, hash, applied_at FROM __seed ORDER BY key ASC;", writes: false },
+            req_opts,
+        ) catch {
+            e => fail migrate_map_db_error(e, false),
+        }
+        let rows = compat_unwrap_row_array(vals)?
+        for row in rows {
+            seeds.push(KitSeedEntry {
+                key: compat_row_req_str(row, "key")?,
+                hash: compat_row_req_str(row, "hash")?,
+                applied_at: compat_row_req_timestamp_str(row, "applied_at")?,
+            })
+        }
+        seeds.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    }
+
+    KitDbSummary {
+        entities_count,
+        rollouts: move rollouts,
+        seeds: move seeds,
+    }
+}
+
+// ============================================================================
+// 3. Path, Digest, and Manifest Validation Helpers
+// ============================================================================
+
+priv fn compat_has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compat_is_safe_rollout_id(id: str) -> bool {
+    rollout_identity(id) && !id.starts_with(".") && !id.contains("..")
+}
+
+priv fn compat_is_safe_rel_path(path: str) -> bool {
+    if path.is_empty() || path.trim().is_empty() {
+        return false
+    }
+    if path.starts_with("/") || path.ends_with("/") || std.path.has_win_prefix(path) {
+        return false
+    }
+    if path.len() >= 2 && canon_is_ascii_alpha(path.byte(0)) && path.byte(1) == 58 {
+        return false
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == 92 {
+            return false
+        }
+    }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compat_is_valid_sha256_hex(h: str) -> bool {
+    if h.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let b = h.byte(i)
+        let is_digit = b >= 48 && b <= 57
+        let is_lower_hex = b >= 97 && b <= 102
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compat_toml_find_entry(entries: Vec<toml.Entry>, key: str) -> Option<toml.Value> {
+    for e in entries {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn compat_toml_req_str(entries: Vec<toml.Entry>, key: str) -> str fails { MigrationError } {
+    match compat_toml_find_entry(entries, key) {
+        .Some(.Str { v }) => v,
+        _ => fail MigrationError { kind: .InvalidInput },
+    }
+}
+
+priv fn compat_parse_frozen_table(entries: Vec<toml.Entry>) -> KitFileRef fails { MigrationError } {
+    if entries.len() != 2 {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let path: Option<str> = .None
+    let sha: Option<str> = .None
+    for e in entries {
+        if e.key == "path" {
+            match e.value {
+                .Str { v } => path = .Some(v.clone()),
+                _ => fail MigrationError { kind: .InvalidInput },
+            }
+        } else if e.key == "hash" {
+            match e.value {
+                .Str { v } => sha = .Some(v.clone()),
+                _ => fail MigrationError { kind: .InvalidInput },
+            }
+        } else {
+            fail MigrationError { kind: .InvalidInput }
+        }
+    }
+    let (.Some(p), .Some(h)) = (path, sha) else {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    if !compat_is_safe_rel_path(p) || !compat_is_valid_sha256_hex(h) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    .Frozen { path: p, sha256: h }
+}
+
+// ============================================================================
+// 4. SurrealKit TOML Manifest Parser & Chain Lint (K19–K21)
+// ============================================================================
+
+/// Parses a SurrealKit rollout TOML manifest using `pkg/toml`, validating required fields,
+/// safe relative paths, frozen SHA-256 digests, and unconfirmed rename proposals.
+pub fn parse_surrealkit_manifest_toml(toml_text: str) -> KitManifest fails { MigrationError } {
+    if toml_text.trim().is_empty() {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let doc = toml.parse_with(toml_text, .V1_1) catch {
+        _ => fail MigrationError { kind: .InvalidInput },
+    }
+    let toml.Value.Table { entries: root } = move doc else {
+        fail MigrationError { kind: .InvalidInput }
+    }
+
+    let id = compat_toml_req_str(root, "id")?
+    if !compat_is_safe_rollout_id(id) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let name = compat_toml_req_str(root, "name")?
+    if name.trim().is_empty() || compat_has_control_byte(name) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let source_schema_hash = compat_toml_req_str(root, "source_schema_hash")?
+    if source_schema_hash.trim().is_empty() || compat_has_control_byte(source_schema_hash) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let target_schema_hash = compat_toml_req_str(root, "target_schema_hash")?
+    if target_schema_hash.trim().is_empty() || compat_has_control_byte(target_schema_hash) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+
+    let module: Option<str> = match compat_toml_find_entry(root, "module") {
+        .None => .None,
+        .Some(.Str { v }) => {
+            if !rollout_identity(v) {
+                fail MigrationError { kind: .InvalidInput }
+            }
+            .Some(v)
+        },
+        .Some(_) => fail MigrationError { kind: .InvalidInput },
+    }
+
+    let files: Vec<KitFileRef> = []
+    match compat_toml_find_entry(root, "steps") {
+        .None => (),
+        .Some(.Array { items }) => {
+            for step_val in items {
+                let toml.Value.Table { entries: step_entries } = step_val else {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+                let kind = compat_toml_req_str(step_entries, "kind")?
+                if kind.trim().is_empty() {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+                if kind == "apply_files" {
+                    let .Some(.Array { items: file_items }) = compat_toml_find_entry(step_entries, "files") else {
+                        fail MigrationError { kind: .InvalidInput }
+                    }
+                    for fv in file_items {
+                        match fv {
+                            .Str { v: p } => {
+                                if !compat_is_safe_rel_path(p) {
+                                    fail MigrationError { kind: .InvalidInput }
+                                }
+                                files.push(.LivePath(p.clone()))
+                            },
+                            .Table { entries: fe } => {
+                                files.push(compat_parse_frozen_table(fe)?)
+                            },
+                            _ => fail MigrationError { kind: .InvalidInput },
+                        }
+                    }
+                }
+            }
+        },
+        .Some(_) => fail MigrationError { kind: .InvalidInput },
+    }
+
+    let has_unconfirmed_renames = false
+    match compat_toml_find_entry(root, "renames") {
+        .None => (),
+        .Some(.Array { items }) => {
+            for rv in items {
+                let toml.Value.Table { entries: re } = rv else {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+                match compat_toml_find_entry(re, "confirmed") {
+                    .Some(.Bool { v }) => {
+                        if !v {
+                            has_unconfirmed_renames = true
+                        }
+                    },
+                    .None => has_unconfirmed_renames = true,
+                    .Some(_) => fail MigrationError { kind: .InvalidInput },
+                }
+            }
+        },
+        .Some(_) => fail MigrationError { kind: .InvalidInput },
+    }
+
+    KitManifest {
+        id,
+        name,
+        source_schema_hash,
+        target_schema_hash,
+        module,
+        files: move files,
+        has_unconfirmed_renames,
+    }
+}
+
+/// Lints an ordered chain of SurrealKit manifests (`K20`): enforces unique IDs, safe paths,
+/// confirmed renames, predecessor `target_schema_hash == source_schema_hash` continuity,
+/// and exact SHA-256 verification of every frozen file against `frozen_file_contents`.
+pub fn lint_surrealkit_manifest_chain(
+    manifests: Vec<KitManifest>,
+    frozen_file_contents: Map<str, str>,
+) fails { MigrationError } {
+    let seen_ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..manifests.len() {
+        let m = manifests[i]
+        if !compat_is_safe_rollout_id(m.id) ||
+            m.name.trim().is_empty() ||
+            m.source_schema_hash.trim().is_empty() ||
+            m.target_schema_hash.trim().is_empty() {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        if m.module is .Some(mod_name) {
+            if !rollout_identity(mod_name) {
+                fail MigrationError { kind: .InvalidInput }
+            }
+        }
+        if !seen_ids.insert(m.id.clone()) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        if m.has_unconfirmed_renames {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        if i > 0 && manifests[i - 1].target_schema_hash != m.source_schema_hash {
+            fail MigrationError { kind: .DriftDetected }
+        }
+        for fref in m.files {
+            match fref {
+                .LivePath(p) => {
+                    if !compat_is_safe_rel_path(p) {
+                        fail MigrationError { kind: .InvalidInput }
+                    }
+                },
+                .Frozen { path, sha256 } => {
+                    if !compat_is_safe_rel_path(path) {
+                        fail MigrationError { kind: .InvalidInput }
+                    }
+                    if !compat_is_valid_sha256_hex(sha256) {
+                        fail MigrationError { kind: .TamperedManifest }
+                    }
+                    let scoped_key = "${m.id}/$path"
+                    let content_opt: Option<str> = match frozen_file_contents.get_view(scoped_key) {
+                        .Some(c) => .Some(c.to_owned()),
+                        .None => match frozen_file_contents.get_view(path) {
+                            .Some(c) => .Some(c.to_owned()),
+                            .None => .None,
+                        },
+                    }
+                    let .Some(content) = content_opt else {
+                        fail MigrationError { kind: .TamperedManifest }
+                    }
+                    let actual = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(content)))
+                    if actual != sha256 {
+                        fail MigrationError { kind: .TamperedManifest }
+                    }
+                },
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. Comment-Preserving CST Freeze (K21)
+// ============================================================================
+
+priv struct CompatSpanPatch {
+    start: u64,
+    end: u64,
+    replacement: str,
+}
+
+priv fn compat_slice_span(src: str, span: toml.Span) -> str fails { MigrationError } {
+    if span.start > span.end || span.end > src.len() {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    if !src.is_char_boundary(span.start) || !src.is_char_boundary(span.end) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let s: view str = src[span.start..span.end]
+    s.to_owned()
+}
+
+priv fn compat_decode_toml_value_slice(src: str, span: toml.Span) -> toml.Value fails { MigrationError } {
+    let raw = compat_slice_span(src, span)?
+    let wrapped = "v = $raw\n"
+    let parsed = toml.parse_with(wrapped, .V1_1) catch {
+        _ => fail MigrationError { kind: .InvalidInput },
+    }
+    let toml.Value.Table { entries } = move parsed else {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let .Some(v) = compat_toml_find_entry(entries, "v") else {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    v
+}
+
+priv fn compat_collect_files_array_patches(
+    toml_text: str,
+    arr: toml.CstArray,
+    file_hashes: Map<str, str>,
+    mut patches: Vec<CompatSpanPatch>,
+) fails { MigrationError } {
+    for item in arr.items {
+        match item.value {
+            .Scalar { .. } => {
+                let decoded = compat_decode_toml_value_slice(toml_text, item.value_span)?
+                let toml.Value.Str { v: path } = move decoded else {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+                if !compat_is_safe_rel_path(path) {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+                let .Some(hash_view) = file_hashes.get_view(path) else {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+                let fmt_path = toml.format_toml_string(path)
+                let fmt_hash = toml.format_toml_string(hash_view.to_owned())
+                patches.push(CompatSpanPatch {
+                    start: item.value_span.start,
+                    end: item.value_span.end,
+                    replacement: "{ path = $fmt_path, hash = $fmt_hash }",
+                })
+            },
+            .InlineTable { .. } => (),
+            .Array { .. } => fail MigrationError { kind: .InvalidInput },
+        }
+    }
+}
+
+priv fn compat_collect_inline_step_patches(
+    toml_text: str,
+    table: toml.CstInlineTable,
+    file_hashes: Map<str, str>,
+    mut patches: Vec<CompatSpanPatch>,
+) fails { MigrationError } {
+    let is_apply_files = false
+    for entry in table.entries {
+        if entry.keys.len() == 1 && entry.keys[0].name == "kind" {
+            let decoded = compat_decode_toml_value_slice(toml_text, entry.value_span)?
+            if decoded is .Str { v } && v == "apply_files" {
+                is_apply_files = true
+            }
+        }
+    }
+    if !is_apply_files {
+        return
+    }
+    for entry in table.entries {
+        if entry.keys.len() == 1 && entry.keys[0].name == "files" {
+            if entry.value is .Array { arr } {
+                compat_collect_files_array_patches(toml_text, arr, file_hashes, mut patches)?
+            }
+        }
+    }
+}
+
+/// Rewrites every `LivePath` entry inside `apply_files` steps of a SurrealKit TOML manifest
+/// to `{ path = "...", hash = "..." }` using `pkg/toml`'s lossless CST (`K21`).
+/// Preserves all comments, blank lines, and surrounding formatting byte-for-byte.
+pub fn freeze_surrealkit_manifest_toml(
+    toml_text: str,
+    file_hashes: Map<str, str>,
+) -> str fails { MigrationError } {
+    for k in file_hashes.keys_view() {
+        if !compat_is_safe_rel_path(k) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        let .Some(hv) = file_hashes.get_view(k) else {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        if !compat_is_valid_sha256_hex(hv.to_owned()) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+    }
+
+    let manifest = parse_surrealkit_manifest_toml(toml_text)?
+    let expected_live: u64 = 0
+    for fref in manifest.files {
+        match fref {
+            .LivePath(p) => {
+                if !file_hashes.contains(p) {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+                expected_live += 1
+            },
+            .Frozen { path, sha256 } => {
+                if file_hashes.get_view(path) is .Some(expected_hash) {
+                    if expected_hash != sha256 {
+                        fail MigrationError { kind: .TamperedManifest }
+                    }
+                }
+            },
+        }
+    }
+    if expected_live == 0 {
+        return toml_text.clone()
+    }
+
+    let raw_bytes = std.bytes.of_str(toml_text)
+    let cst = toml.parse_cst_bytes_with(raw_bytes, .V1_1) catch {
+        _ => fail MigrationError { kind: .InvalidInput },
+    }
+    let patches: Vec<CompatSpanPatch> = []
+
+    for sec in cst.sections {
+        if sec.kind == .ArrayTable && sec.addr.len() == 1 && sec.addr[0].key == "steps" {
+            let is_apply_files = false
+            for it in sec.items {
+                if it is .Entry { entry } {
+                    if entry.keys.len() == 1 && entry.keys[0].name == "kind" {
+                        let decoded = compat_decode_toml_value_slice(toml_text, entry.value_span)?
+                        if decoded is .Str { v } && v == "apply_files" {
+                            is_apply_files = true
+                        }
+                    }
+                }
+            }
+            if is_apply_files {
+                for it in sec.items {
+                    if it is .Entry { entry } {
+                        if entry.keys.len() == 1 && entry.keys[0].name == "files" {
+                            if entry.value is .Array { arr } {
+                                compat_collect_files_array_patches(toml_text, arr, file_hashes, mut patches)?
+                            }
+                        }
+                    }
+                }
+            }
+        } else if sec.kind == .Root {
+            for it in sec.items {
+                if it is .Entry { entry } {
+                    if entry.keys.len() == 1 && entry.keys[0].name == "steps" {
+                        if entry.value is .Array { arr } {
+                            for step_item in arr.items {
+                                if step_item.value is .InlineTable { table } {
+                                    compat_collect_inline_step_patches(toml_text, table, file_hashes, mut patches)?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if patches.len() != expected_live {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    patches.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(toml_text.len() + patches.len() * 96)
+    let cursor: u64 = 0
+    for p in patches {
+        if p.start < cursor || p.start > p.end || p.end > toml_text.len() {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        if !toml_text.is_char_boundary(p.start) || !toml_text.is_char_boundary(p.end) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        let prefix: view str = toml_text[cursor..p.start]
+        out.push_str(prefix)
+        out.push_str(p.replacement)
+        cursor = p.end
+    }
+    let tail: view str = toml_text[cursor..toml_text.len()]
+    out.push_str(tail)
+
+    let frozen_text = out.to_str() catch {
+        _ => fail MigrationError { kind: .InvalidInput },
+    }
+    let reparsed = parse_surrealkit_manifest_toml(frozen_text)?
+    for fref in reparsed.files {
+        if fref is .LivePath(_) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+    }
+    frozen_text
+}
+
+// ============================================================================
+// 6. Safe On-Disk Discard of Latest Manifest (K28, Review Focus #5)
+// ============================================================================
+
+priv fn compat_map_io_error(err: std.sys.IoError) -> MigrationError {
+    let kind: MigrationErrorKind = match err.kind {
+        .Denied | .NotPermitted => .Denied,
+        .NotFound | .NotDir | .IsDir | .Invalid | .Exists | .NotEmpty => .InvalidInput,
+        .TimedOut | .BrokenPipe | .UnexpectedEof | .WouldBlock | .Other { .. } => .Unavailable,
+    }
+    MigrationError { kind, write_state: .None }
+}
+
+priv fn compat_fs_lstat_opt(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs }
+    fails { MigrationError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => .Some(st),
+        .Err(err) => {
+            if err.kind == .NotFound {
+                .None
+            } else {
+                fail compat_map_io_error(err)
+            }
+        },
+    }
+}
+
+priv fn compat_strip_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let s: view str = path[0..end]
+    s.to_owned()
+}
+
+priv fn compat_is_within_root(canon_root: str, resolved: str) -> bool {
+    let root = compat_strip_trailing_slash(canon_root)
+    let target = compat_strip_trailing_slash(resolved)
+    if target == root {
+        return true
+    }
+    if !target.starts_with(root) {
+        return false
+    }
+    if root == "/" {
+        return true
+    }
+    target.len() > root.len() && target.byte(root.len()) == 47
+}
+
+priv fn compat_verify_resolved_inside(canon_root: str, path: str)
+    needs { std.sys.Fs }
+    fails { MigrationError } {
+    let resolved = std.sys.Fs.resolve(path) catch {
+        e => fail compat_map_io_error(e),
+    }
+    if !compat_is_within_root(canon_root, resolved) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+}
+
+priv fn compat_collect_snapshot_files(
+    canon_root: str,
+    base_dir: str,
+    rel_prefix: str,
+    mut out: Vec<(str, Vec<u8>)>,
+    depth: u64,
+) needs { std.sys.Fs } fails { MigrationError } {
+    if depth > COMPAT_MAX_SNAPSHOT_DEPTH {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let cur_dir = if rel_prefix.is_empty() {
+        base_dir.clone()
+    } else {
+        std.path.join(base_dir, rel_prefix)
+    }
+    let entries = std.sys.Fs.list(cur_dir) catch {
+        e => fail compat_map_io_error(e),
+    }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for ent in entries {
+        if ent.name.is_empty() || ent.name == "." || ent.name == ".." ||
+            ent.name.contains("/") || ent.name.contains("\\") ||
+            compat_has_control_byte(ent.name) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        let child_rel = if rel_prefix.is_empty() {
+            ent.name.clone()
+        } else {
+            "${rel_prefix}/${ent.name}"
+        }
+        if !compat_is_safe_rel_path(child_rel) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        let child_full = std.path.join(cur_dir, ent.name)
+        let st = std.sys.Fs.lstat(child_full) catch {
+            e => fail compat_map_io_error(e),
+        }
+        if st.kind == .Symlink || st.kind == .Other {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        compat_verify_resolved_inside(canon_root, child_full)?
+        if st.kind == .Dir {
+            compat_collect_snapshot_files(canon_root, base_dir, child_rel, mut out, depth + 1)?
+        } else {
+            let buf = std.sys.Fs.read_regular_bounded_nofollow(child_full, COMPAT_MAX_SNAPSHOT_BYTES) catch {
+                e => fail compat_map_io_error(e),
+            }
+            out.push((move child_rel, std.bytes.Bytes.into_vec(move buf)))
+        }
+    }
+}
+
+priv fn compat_preflight_snapshot_dst(
+    canon_root: str,
+    snapshots_dir: str,
+    rel: str,
+) needs { std.sys.Fs } fails { MigrationError } {
+    let segs = rel.split("/")
+    if segs.is_empty() {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let cur = snapshots_dir.clone()
+    for i in 0..segs.len() {
+        cur = std.path.join(cur, segs[i])
+        let is_leaf = i + 1 == segs.len()
+        if compat_fs_lstat_opt(cur)? is .Some(st) {
+            if st.kind == .Symlink || st.kind == .Other {
+                fail MigrationError { kind: .InvalidInput }
+            }
+            if is_leaf {
+                if st.kind != .File {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+            } else {
+                if st.kind != .Dir {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+            }
+            compat_verify_resolved_inside(canon_root, cur)?
+        }
+    }
+}
+
+priv fn compat_ensure_snapshot_parent_dirs(
+    canon_root: str,
+    snapshots_dir: str,
+    rel: str,
+) needs { std.sys.Fs } fails { MigrationError } {
+    let segs = rel.split("/")
+    if segs.len() <= 1 {
+        return
+    }
+    let cur = snapshots_dir.clone()
+    for i in 0..(segs.len() - 1) {
+        cur = std.path.join(cur, segs[i])
+        match compat_fs_lstat_opt(cur)? {
+            .Some(st) => {
+                if st.kind != .Dir {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+                compat_verify_resolved_inside(canon_root, cur)?
+            },
+            .None => {
+                std.sys.Fs.create_dir(cur) catch {
+                    e => fail compat_map_io_error(e),
+                }
+                compat_verify_resolved_inside(canon_root, cur)?
+            },
+        }
+    }
+}
+
+priv fn compat_verify_no_symlinks_tree(
+    canon_root: str,
+    dir: str,
+    depth: u64,
+) needs { std.sys.Fs } fails { MigrationError } {
+    if depth > COMPAT_MAX_SNAPSHOT_DEPTH {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail compat_map_io_error(e),
+    }
+    for ent in entries {
+        if ent.name.is_empty() || ent.name == "." || ent.name == ".." ||
+            ent.name.contains("/") || ent.name.contains("\\") ||
+            compat_has_control_byte(ent.name) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        let child = std.path.join(dir, ent.name)
+        let st = std.sys.Fs.lstat(child) catch {
+            e => fail compat_map_io_error(e),
+        }
+        if st.kind == .Symlink || st.kind == .Other {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        compat_verify_resolved_inside(canon_root, child)?
+        if st.kind == .Dir {
+            compat_verify_no_symlinks_tree(canon_root, child, depth + 1)?
+        }
+    }
+}
+
+/// Safely discards the strictly newest SurrealKit manifest on disk (`K28`).
+/// Refuses symlinks, path escapes, non-latest rollout IDs, and missing backup snapshots
+/// (unless `keep_snapshots` is true); restores `<project_root>/rollouts/<id>/snapshots/*`
+/// into `<project_root>/snapshots/` before removing `<id>.toml` and `<id>/`.
+pub fn discard_latest_manifest_on_disk(
+    project_root: str,
+    rollout_id: str,
+    keep_snapshots: bool = false,
+) needs { std.sys.Fs } fails { MigrationError } {
+    if project_root.is_empty() || project_root.trim().is_empty() || compat_has_control_byte(project_root) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    if !compat_is_safe_rollout_id(rollout_id) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+
+    let clean_root = compat_strip_trailing_slash(project_root)
+    if clean_root == "." || clean_root == ".." ||
+        clean_root.ends_with("/.") || clean_root.ends_with("/..") {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let root_st = std.sys.Fs.lstat(clean_root) catch {
+        e => fail compat_map_io_error(e),
+    }
+    if root_st.kind != .Dir {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let canon_root = std.sys.Fs.resolve(clean_root) catch {
+        e => fail compat_map_io_error(e),
+    }
+
+    let rollouts_dir = std.path.join(clean_root, "rollouts")
+    let rollouts_st = std.sys.Fs.lstat(rollouts_dir) catch {
+        e => fail compat_map_io_error(e),
+    }
+    if rollouts_st.kind != .Dir {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    compat_verify_resolved_inside(canon_root, rollouts_dir)?
+
+    let snapshots_dir = std.path.join(clean_root, "snapshots")
+    let snapshots_dir_exists = false
+    if compat_fs_lstat_opt(snapshots_dir)? is .Some(snap_st) {
+        if snap_st.kind != .Dir {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        compat_verify_resolved_inside(canon_root, snapshots_dir)?
+        snapshots_dir_exists = true
+    }
+
+    let entries = std.sys.Fs.list(rollouts_dir) catch {
+        e => fail compat_map_io_error(e),
+    }
+    let target_toml_name = "${rollout_id}.toml"
+    let found_target = false
+    let newest_id: Option<str> = .None
+
+    for entry in entries {
+        if entry.name == target_toml_name || entry.name == rollout_id {
+            if entry.kind == .Symlink {
+                fail MigrationError { kind: .InvalidInput }
+            }
+        }
+        if entry.name.ends_with(".toml") {
+            if entry.kind != .File {
+                fail MigrationError { kind: .InvalidInput }
+            }
+            let stem_end = entry.name.len() - 5
+            let stem_view: view str = entry.name[0..stem_end]
+            let stem = stem_view.to_owned()
+            if !compat_is_safe_rollout_id(stem) {
+                fail MigrationError { kind: .InvalidInput }
+            }
+            if stem == rollout_id {
+                found_target = true
+            }
+            let is_newer = match newest_id {
+                .None => true,
+                .Some(cur) => std.text.cmp(stem, cur) == .Greater,
+            }
+            if is_newer {
+                newest_id = .Some(move stem)
+            }
+        }
+    }
+    if !found_target || newest_id != .Some(rollout_id.clone()) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+
+    let target_toml = std.path.join(rollouts_dir, target_toml_name)
+    let toml_st = std.sys.Fs.lstat(target_toml) catch {
+        e => fail compat_map_io_error(e),
+    }
+    if toml_st.kind != .File {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    compat_verify_resolved_inside(canon_root, target_toml)?
+
+    let rollout_dir = std.path.join(rollouts_dir, rollout_id)
+    let rollout_dir_exists = false
+    if compat_fs_lstat_opt(rollout_dir)? is .Some(dir_st) {
+        if dir_st.kind != .Dir {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        compat_verify_resolved_inside(canon_root, rollout_dir)?
+        compat_verify_no_symlinks_tree(canon_root, rollout_dir, 0)?
+        rollout_dir_exists = true
+    }
+
+    let restored_files: Vec<(str, Vec<u8>)> = []
+    if !keep_snapshots {
+        if !rollout_dir_exists {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        let src_snaps = std.path.join(rollout_dir, "snapshots")
+        let src_snaps_st = std.sys.Fs.lstat(src_snaps) catch {
+            e => fail compat_map_io_error(e),
+        }
+        if src_snaps_st.kind != .Dir {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        compat_verify_resolved_inside(canon_root, src_snaps)?
+        compat_collect_snapshot_files(canon_root, src_snaps, "", mut restored_files, 0)?
+        if restored_files.is_empty() {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        for pair in restored_files {
+            compat_preflight_snapshot_dst(canon_root, snapshots_dir, pair.0)?
+        }
+    }
+
+    // All preflight checks passed; apply snapshot restoration and manifest removal.
+    if !keep_snapshots {
+        if !snapshots_dir_exists {
+            std.sys.Fs.create_dir(snapshots_dir) catch {
+                e => fail compat_map_io_error(e),
+            }
+            compat_verify_resolved_inside(canon_root, snapshots_dir)?
+        }
+        for pair in restored_files {
+            compat_ensure_snapshot_parent_dirs(canon_root, snapshots_dir, pair.0)?
+            let dst_file = std.path.join(snapshots_dir, pair.0)
+            std.sys.Fs.write_atomic(dst_file, pair.1.view_of()) catch {
+                e => fail compat_map_io_error(e),
+            }
+        }
+    }
+
+    std.sys.Fs.remove(target_toml) catch {
+        e => fail compat_map_io_error(e),
+    }
+    if rollout_dir_exists {
+        std.sys.Fs.remove_tree(rollout_dir) catch {
+            e => fail compat_map_io_error(e),
+        }
+    }
+}

@@ -258,9 +258,18 @@ priv fn schema_quoted_end(src: str, from: u64, delim: str, close: str) -> u64 fa
 
 priv fn schema_regex_start(tokens: Vec<SchemaToken>) -> bool {
     if tokens.is_empty() { return false }
-    let last = tokens[tokens.len() - 1].text
-    if last == "(" || last == "[" || last == "," || last == "=" || last == "~" || last == ";" || last == "{" || last == ":" {
+    let n = tokens.len()
+    let last_tok = tokens[n - 1]
+    let last = last_tok.text
+    if last == ":" && n >= 4 && tokens[n - 3].text == ":" && schema_upper(tokens[n - 4].text) == "FILE" {
+        return false
+    }
+    if last_tok.kind == .Symbol && (last == "(" || last == "[" || last == "," || last == "=" || last == "~" || last == ";" || last == "{" || last == ":") {
         return true
+    }
+    if last_tok.kind != .Word { return false }
+    if n >= 2 && tokens[n - 2].kind == .Symbol && (tokens[n - 2].text == "$" || tokens[n - 2].text == "." || tokens[n - 2].text == "::") {
+        return false
     }
     let upper = schema_upper(last)
     upper == "RETURN" || upper == "VALUE" || upper == "ASSERT"
@@ -369,8 +378,26 @@ priv fn schema_name_token(token: SchemaToken) -> bool {
 }
 
 priv fn schema_unquote_name(token: str) -> str {
-    let skip: u64 = if token.starts_with("⟨") { 3 } else if token.starts_with("`") || token.starts_with("'") || token.starts_with("\"") { 1 } else { 0 }
+    let skip: u64 = if token.starts_with("⟨") {
+        3
+    } else if token.starts_with("`") || token.starts_with("'") || token.starts_with("\"") {
+        1
+    } else {
+        0
+    }
     if skip == 0 { return token.clone() }
+    let close = if skip == 3 {
+        "⟩"
+    } else if token.starts_with("`") {
+        "`"
+    } else if token.starts_with("'") {
+        "'"
+    } else {
+        "\""
+    }
+    if token.len() < skip * 2 || !token.ends_with(close) {
+        return token.clone()
+    }
     let end = token.len() - skip
     let bytes = std.bytes.Bytes.with_capacity(end - skip)
     let i = skip
@@ -443,12 +470,84 @@ priv fn schema_parse_name(tokens: Vec<SchemaToken>, start: u64, path: bool, qual
     SchemaName { canonical, text: rendered, next: i }
 }
 
+priv fn schema_normalize_kind(word: str) -> str {
+    let upper = schema_upper(word)
+    match upper {
+        "NS" => "NAMESPACE",
+        "DB" => "DATABASE",
+        _ => upper,
+    }
+}
+
 priv fn schema_kind(kind: str) -> bool {
-    let names: Vec<str> = ["NAMESPACE", "DATABASE", "TABLE", "FIELD", "INDEX", "EVENT", "FUNCTION", "PARAM", "ACCESS", "USER", "ANALYZER", "API", "CONFIG", "BUCKET", "SEQUENCE", "TYPE", "SYSTEM", "EXTENSION"]
+    let names: Vec<str> = [
+        "NAMESPACE", "DATABASE", "TABLE", "FIELD", "INDEX", "EVENT", "FUNCTION",
+        "PARAM", "ACCESS", "USER", "ANALYZER", "API", "CONFIG", "BUCKET",
+        "SEQUENCE", "TYPE", "SYSTEM", "EXTENSION", "MODEL", "MODULE",
+    ]
     for name in names {
         if kind == name { return true }
     }
     false
+}
+
+priv fn schema_is_valid_kind_word(word: str) -> bool {
+    if word.is_empty() { return false }
+    let first = word.byte(0)
+    if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95) {
+        return false
+    }
+    for i in 1..word.len() {
+        let b = word.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn schema_parse_model_version(tokens: Vec<SchemaToken>, start: u64, mut canonical: str, mut rendered: str) -> u64 fails { SchemaError } {
+    let .Some(open) = tokens.get_view(start) else { return start }
+    if open.kind != .Symbol || open.text != "<" {
+        return start
+    }
+    let i = start + 1
+    let ver = std.bytes.Bytes.new()
+    let prev_end = open.end
+    let count: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.kind == .Symbol && tok.text == ">" {
+            if count == 0 {
+                fail .Syntax { offset: open.start, message: "empty model version" }
+            }
+            if tok.start != prev_end {
+                fail .Syntax { offset: tok.start, message: "unexpected whitespace in model version" }
+            }
+            let ver_str = ver.to_str() catch {
+                _ => fail .Syntax { offset: open.start, message: "invalid model version" },
+            }
+            canonical.push("<")
+            canonical.push(ver_str)
+            canonical.push(">")
+            rendered.push("<")
+            rendered.push(ver_str)
+            rendered.push(">")
+            return i + 1
+        }
+        if tok.start != prev_end {
+            fail .Syntax { offset: tok.start, message: "unexpected whitespace in model version" }
+        }
+        let ok = tok.kind == .Word || (tok.kind == .Symbol && (tok.text == "." || tok.text == "-" || tok.text == "+"))
+        if !ok {
+            fail .Syntax { offset: tok.start, message: "invalid token in model version" }
+        }
+        ver.push_str(tok.text)
+        prev_end = tok.end
+        count += 1
+        i += 1
+    }
+    fail .Syntax { offset: open.start, message: "unterminated model version" }
 }
 
 priv fn schema_scope_kind(kind: str) -> bool {
@@ -460,7 +559,7 @@ priv fn schema_field_clause(tokens: Vec<SchemaToken>, i: u64) -> bool {
     let word = schema_upper(tokens[i].text)
     word == "ASSERT" || word == "VALUE" || word == "DEFAULT" || word == "PERMISSIONS" || word == "COMMENT" ||
         word == "READONLY" || word == "REFERENCE" || word == "FLEXIBLE" || word == "COMPUTED" || word == "GRAPHQL" ||
-        word == "INLINE" || word == "MIGRATE" || word == "SQL"
+        word == "GRAPHQL_ALIAS" || word == "GRAPHQL_DEPRECATED" || word == "INLINE" || word == "MIGRATE" || word == "SQL"
 }
 
 priv fn schema_field_clause_boundary(tokens: Vec<SchemaToken>, i: u64, start: u64) -> bool {
@@ -639,12 +738,7 @@ priv fn schema_definition(statement: str) -> SchemaDefinition fails { SchemaErro
     let .Some(kind_token) = tokens.get_view(kind_at) else {
         fail .Syntax { offset: statement.len(), message: "missing definition kind" }
     }
-    let word = schema_upper(kind_token.text)
-    let kind = match word {
-        "NS" => "NAMESPACE",
-        "DB" => "DATABASE",
-        _ => word.clone(),
-    }
+    let kind = schema_normalize_kind(kind_token.text)
     if !schema_kind(kind) {
         fail .Unsupported { message: "unsupported definition kind $kind" }
     }
@@ -654,13 +748,19 @@ priv fn schema_definition(statement: str) -> SchemaDefinition fails { SchemaErro
     } else if schema_kw(tokens, name_at, "IF") && schema_kw(tokens, name_at + 1, "NOT") && schema_kw(tokens, name_at + 2, "EXISTS") {
         name_at += 3
     }
-    let name = schema_parse_name(tokens, name_at, kind == "FIELD", kind == "FUNCTION", kind == "PARAM")?
+    let is_qualified = kind == "FUNCTION" || kind == "MODULE" || kind == "EXTENSION" || kind == "MODEL"
+    let name = schema_parse_name(tokens, name_at, kind == "FIELD", is_qualified, kind == "PARAM")?
+    let name_canonical = name.canonical
+    let name_text = name.text
     let i = name.next
+    if kind == "MODEL" {
+        i = schema_parse_model_version(tokens, i, mut name_canonical, mut name_text)?
+    }
     let scope = ""
     let scope_sql = ""
     if schema_scope_kind(kind) || kind == "USER" || kind == "ACCESS" {
         if !schema_kw(tokens, i, "ON") {
-            fail .Syntax { offset: tokens[name.next - 1].end, message: "missing definition scope" }
+            fail .Syntax { offset: tokens[i - 1].end, message: "missing definition scope" }
         }
         i += 1
         if schema_scope_kind(kind) {
@@ -814,6 +914,13 @@ priv fn schema_definition(statement: str) -> SchemaDefinition fails { SchemaErro
                         continue
                     }
                 }
+                if schema_kw(tokens, i, "MIGRATE") && schema_kw(tokens, i + 1, "EXISTING") && schema_kw(tokens, i + 2, "ROWS") {
+                    let parsed_mig = schema_find_field_migration_in_tokens(statement, tokens)?
+                    if parsed_mig is .Some(span) {
+                        i = span.next_tok
+                        continue
+                    }
+                }
                 if schema_kw(tokens, i, "PERMISSIONS") {
                     if schema_kw(tokens, i + 1, "NONE") || schema_kw(tokens, i + 1, "FULL") {
                         i += 2
@@ -881,7 +988,7 @@ priv fn schema_definition(statement: str) -> SchemaDefinition fails { SchemaErro
         index_kind = "STANDARD"
     }
     SchemaDefinition {
-        kind, name: name.canonical.clone(), name_sql: name.text.clone(), scope, scope_sql, type_name,
+        kind, name: name_canonical, name_sql: name_text, scope, scope_sql, type_name,
         schemafull, relation, read_only, flexible, has_default, default_always, computed, computed_expr,
         enforced, in_tables, out_tables, table_kind, index_kind, index_fields, fn_params, fn_return,
         statement: statement.clone(), name_start: tokens[name_at].start,
@@ -894,7 +1001,7 @@ priv fn schema_entity_key(definition: SchemaDefinition) -> str {
 
 pub fn schema_parse(sql: str) -> Schema fails { SchemaError } {
     let definitions: Vec<SchemaDefinition> = []
-    let keys: Set<str> = Set.new()
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
     for statement in schema_split(sql)? {
         let definition = schema_definition(statement)?
         if !keys.insert(schema_entity_key(definition)) {
@@ -915,13 +1022,16 @@ pub fn schema_render(schema: Schema) -> str {
 }
 
 pub fn schema_snapshot(sql: str) -> Vec<SchemaEntity> fails { SchemaError } {
+    if is_redacted_or_unrestorable_sql(sql) {
+        fail .Unsupported { message: "redacted or unrestorable SQL is not allowed in schema definitions" }
+    }
     let tokens = schema_lex(sql)?
     schema_reject_redacted_tokens(tokens)?
     let schema = schema_parse(sql)?
     let entities: Vec<SchemaEntity> = []
     for definition in schema.definitions {
         let kind = definition.kind
-        if kind == "NAMESPACE" || kind == "DATABASE" || kind == "SYSTEM" || kind == "EXTENSION" ||
+        if kind == "NAMESPACE" || kind == "DATABASE" || kind == "SYSTEM" ||
             ((kind == "USER" || kind == "ACCESS") && definition.scope != "DATABASE") {
             fail .Unsupported { message: "snapshot requires a database-scoped definition: $kind" }
         }
@@ -938,17 +1048,416 @@ pub fn schema_snapshot(sql: str) -> Vec<SchemaEntity> fails { SchemaError } {
     entities
 }
 
+priv fn schema_key_kind_prefix(key: str) -> Option<str> {
+    let colon = std.text.find_from(key, ":", 0) catch {
+        NotFound { .. } => return .None,
+    }
+    if colon == 0 { return .None }
+    let prefix: view str = key[0..colon]
+    let raw = prefix.to_owned()
+    if !schema_is_valid_kind_word(raw) {
+        return .None
+    }
+    .Some(schema_normalize_kind(raw))
+}
+
+pub fn schema_entity_is_unknown(entity: SchemaEntity) -> bool {
+    if schema_key_kind_prefix(entity.key) is .Some(key_kind) {
+        if !schema_kind(key_kind) {
+            return true
+        }
+    }
+    match try schema_lex(entity.define) {
+        .Ok(tokens) => {
+            if tokens.len() >= 2 && schema_kw(tokens, 0, "DEFINE") && tokens[1].kind == .Word {
+                let def_kind = schema_normalize_kind(tokens[1].text)
+                if !schema_kind(def_kind) {
+                    return true
+                }
+            }
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn schema_preserve_unknown_entity(entity: SchemaEntity) -> SchemaEntity {
+    SchemaEntity {
+        key: entity.key.clone(),
+        define: entity.define.clone(),
+        remove: entity.remove.clone(),
+    }
+}
+
+pub fn schema_parse_catalog_preserving_unknown(entities: Vec<SchemaEntity>) -> Vec<SchemaEntity> fails { SchemaError } {
+    let out: Vec<SchemaEntity> = Vec.with_capacity(entities.len())
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for entity in entities {
+        if entity.key.is_empty() || entity.define.is_empty() || entity.remove.is_empty() {
+            fail .Syntax { offset: 0, message: "schema catalog entity requires non-empty key, define, and remove" }
+        }
+        if is_redacted_or_unrestorable_sql(entity.define) || is_redacted_or_unrestorable_sql(entity.remove) {
+            fail .Unsupported { message: "redacted or unrestorable SQL is not allowed in schema catalog" }
+        }
+        let .Some(key_kind) = schema_key_kind_prefix(entity.key) else {
+            fail .Syntax { offset: 0, message: "invalid entity key kind prefix" }
+        }
+        let def_stmts = schema_split(entity.define)?
+        if def_stmts.len() != 1 {
+            fail .Syntax { offset: 0, message: "catalog entity define must contain exactly one statement" }
+        }
+        let rem_stmts = schema_split(entity.remove)?
+        if rem_stmts.len() != 1 {
+            fail .Syntax { offset: 0, message: "catalog entity remove must contain exactly one statement" }
+        }
+        let def_tokens = schema_lex(def_stmts[0])?
+        let rem_tokens = schema_lex(rem_stmts[0])?
+        schema_reject_redacted_tokens(def_tokens)?
+        schema_reject_redacted_tokens(rem_tokens)?
+        if def_tokens.len() < 3 || !schema_kw(def_tokens, 0, "DEFINE") || def_tokens[1].kind != .Word {
+            fail .Syntax { offset: 0, message: "catalog entity define must be a valid DEFINE statement" }
+        }
+        if rem_tokens.len() < 3 || !schema_kw(rem_tokens, 0, "REMOVE") || rem_tokens[1].kind != .Word {
+            fail .Syntax { offset: 0, message: "catalog entity remove must be a valid REMOVE statement" }
+        }
+        let def_kind = schema_normalize_kind(def_tokens[1].text)
+        let rem_kind = schema_normalize_kind(rem_tokens[1].text)
+        if schema_entity_is_unknown(entity) {
+            if schema_kind(key_kind) || schema_kind(def_kind) || key_kind != def_kind || rem_kind != key_kind {
+                fail .Syntax { offset: 0, message: "inconsistent unknown entity kind across key, define, and remove" }
+            }
+            let name_at: u64 = 2
+            if schema_kw(def_tokens, name_at, "OVERWRITE") {
+                name_at += 1
+            } else if schema_kw(def_tokens, name_at, "IF") && schema_kw(def_tokens, name_at + 1, "NOT") && schema_kw(def_tokens, name_at + 2, "EXISTS") {
+                name_at += 3
+            }
+            if name_at >= def_tokens.len() {
+                fail .Syntax { offset: 0, message: "missing name in unknown entity definition" }
+            }
+            if !seen.insert(entity.key.clone()) {
+                fail .Duplicate { kind: key_kind, name: entity.key.clone(), scope: "" }
+            }
+            out.push(schema_preserve_unknown_entity(entity))
+        } else {
+            if key_kind != def_kind || rem_kind != key_kind {
+                fail .Syntax { offset: 0, message: "inconsistent entity kind across key, define, and remove" }
+            }
+            let parsed = schema_snapshot(entity.define)?
+            if parsed.len() != 1 || parsed[0].key != entity.key {
+                fail .Syntax { offset: 0, message: "inconsistent definition in schema catalog" }
+            }
+            let expected_rem = parsed[0].remove
+            let rem_ok = entity.remove == expected_rem
+            if !rem_ok && expected_rem.starts_with("REMOVE $key_kind ") {
+                let tail: view str = expected_rem[8 + key_kind.len()..expected_rem.len()]
+                rem_ok = entity.remove == "REMOVE $key_kind IF EXISTS $tail"
+            }
+            if !rem_ok {
+                fail .Syntax { offset: 0, message: "inconsistent removal statement in schema catalog" }
+            }
+            if !seen.insert(parsed[0].key.clone()) {
+                fail .Duplicate { kind: key_kind, name: entity.key.clone(), scope: "" }
+            }
+            out.push(parsed[0].clone())
+        }
+    }
+    out
+}
+
+@derive(Eq)
+pub struct FieldMigrationClause {
+    name: str,
+    using_expr: str,
+    fallback_expr: Option<str> = .None,
+}
+
+priv struct FieldMigrationSpan {
+    clause: FieldMigrationClause,
+    cut_start: u64,
+    cut_end: u64,
+    next_tok: u64,
+}
+
+priv fn schema_ident_token_non_string(token: SchemaToken) -> bool {
+    token.kind == .Word || (token.kind == .Quoted && (token.text.starts_with("`") || token.text.starts_with("⟨")))
+}
+
+priv fn schema_is_migrate_rows_at(tokens: Vec<SchemaToken>, at: u64) -> bool {
+    schema_kw(tokens, at, "MIGRATE") &&
+        schema_kw(tokens, at + 1, "EXISTING") &&
+        schema_kw(tokens, at + 2, "ROWS") &&
+        schema_field_clause_boundary(tokens, at, 0)
+}
+
+priv fn schema_prev_can_end_expr(tok: SchemaToken) -> bool {
+    if tok.kind == .Quoted { return true }
+    if tok.kind == .Symbol {
+        return tok.text == ")" || tok.text == "]" || tok.text == "}"
+    }
+    let up = schema_upper(tok.text)
+    match up {
+        "AND" | "OR" | "IS" | "IN" | "NOT" | "IF" | "THEN" | "ELSE" | "RETURN" | "LET" |
+        "SELECT" | "FROM" | "WHERE" | "CONTAINS" | "CONTAINSALL" | "CONTAINSANY" | "CONTAINSNONE" |
+        "INSIDE" | "NOTINSIDE" | "ALLINSIDE" | "ANYINSIDE" | "NONEINSIDE" | "OUTSIDE" |
+        "INTERSECTS" | "MATCHES" | "AS" | "BY" | "ASC" | "DESC" => false,
+        _ => true,
+    }
+}
+
+priv fn schema_is_fallback_clause_at(tokens: Vec<SchemaToken>, at: u64, expr_start: u64) -> bool {
+    if at <= expr_start || !schema_kw(tokens, at, "FALLBACK") { return false }
+    if !schema_prev_can_end_expr(tokens[at - 1]) { return false }
+    if at + 1 < tokens.len() && tokens[at + 1].kind == .Symbol && tokens[at + 1].text == "::" {
+        return false
+    }
+    true
+}
+
+priv fn schema_find_field_migration_in_tokens(src: str, tokens: Vec<SchemaToken>) -> Option<FieldMigrationSpan> fails { SchemaError } {
+    let stack: Vec<str> = []
+    let found_start: Option<u64> = .None
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if stack.is_empty() && schema_is_migrate_rows_at(tokens, i) {
+            if found_start.is_some() {
+                fail .Syntax { offset: tok.start, message: "a statement takes one MIGRATE EXISTING ROWS clause" }
+            }
+            found_start = .Some(i)
+        }
+        schema_balanced(mut stack, tok)?
+    }
+    if !stack.is_empty() {
+        fail .Syntax { offset: src.len(), message: "unterminated delimiter" }
+    }
+    let .Some(start) = found_start else { return .None }
+    let is_field = (schema_kw(tokens, 0, "DEFINE") || schema_kw(tokens, 0, "ALTER")) && schema_kw(tokens, 1, "FIELD")
+    if !is_field {
+        fail .Syntax { offset: tokens[start].start, message: "MIGRATE EXISTING ROWS field clause requires DEFINE FIELD or ALTER FIELD" }
+    }
+    if !schema_kw(tokens, start + 3, "AS") {
+        fail .Syntax { offset: tokens[start].start, message: "MIGRATE EXISTING ROWS requires AS <name>" }
+    }
+    let .Some(name_tok) = tokens.get_view(start + 4) else {
+        fail .Syntax { offset: src.len(), message: "MIGRATE EXISTING ROWS AS requires a migration name" }
+    }
+    if !schema_ident_token_non_string(name_tok) {
+        fail .Syntax { offset: name_tok.start, message: "invalid MIGRATE EXISTING ROWS name" }
+    }
+    let mig_name = schema_unquote_name(name_tok.text)
+    if mig_name.is_empty() {
+        fail .Syntax { offset: name_tok.start, message: "empty MIGRATE EXISTING ROWS name" }
+    }
+    if !schema_kw(tokens, start + 5, "USING") {
+        fail .Syntax { offset: name_tok.end, message: "MIGRATE EXISTING ROWS requires USING <expression>" }
+    }
+    let using_start = start + 6
+    let j = using_start
+    let expr_stack: Vec<str> = []
+    while j < tokens.len() {
+        let tok = tokens[j]
+        if expr_stack.is_empty() {
+            if tok.kind == .Symbol && tok.text == ";" { break }
+            if schema_is_fallback_clause_at(tokens, j, using_start) || schema_field_clause_boundary(tokens, j, using_start) { break }
+        }
+        schema_balanced(mut expr_stack, tok)?
+        j += 1
+    }
+    if !expr_stack.is_empty() {
+        fail .Syntax { offset: tokens[start + 5].start, message: "unterminated delimiter in USING expression" }
+    }
+    let using_end = j
+    if using_end == using_start {
+        fail .Syntax { offset: tokens[start + 5].end, message: "MIGRATE EXISTING ROWS has an empty USING expression" }
+    }
+    let using_expr = src[tokens[using_start].start..tokens[using_end - 1].end].clone()
+    let fallback_expr: Option<str> = .None
+    let clause_end_tok = using_end - 1
+    if using_end < tokens.len() && schema_kw(tokens, using_end, "FALLBACK") {
+        let fb_start = using_end + 1
+        let k = fb_start
+        let fb_stack: Vec<str> = []
+        while k < tokens.len() {
+            let tok = tokens[k]
+            if fb_stack.is_empty() {
+                if tok.kind == .Symbol && tok.text == ";" { break }
+                if schema_is_fallback_clause_at(tokens, k, fb_start) {
+                    fail .Syntax { offset: tok.start, message: "MIGRATE EXISTING ROWS takes at most one FALLBACK clause" }
+                }
+                if schema_field_clause_boundary(tokens, k, fb_start) { break }
+            }
+            schema_balanced(mut fb_stack, tok)?
+            k += 1
+        }
+        if !fb_stack.is_empty() {
+            fail .Syntax { offset: tokens[using_end].start, message: "unterminated delimiter in FALLBACK expression" }
+        }
+        if k == fb_start {
+            fail .Syntax { offset: tokens[using_end].end, message: "MIGRATE EXISTING ROWS has an empty FALLBACK expression" }
+        }
+        fallback_expr = .Some(src[tokens[fb_start].start..tokens[k - 1].end].clone())
+        clause_end_tok = k - 1
+        // Reject a second FALLBACK at top-level field clause boundaries (never inside trailing expression bodies).
+        let t_idx = k
+        while t_idx < tokens.len() {
+            let t_tok = tokens[t_idx]
+            if t_tok.kind == .Symbol && t_tok.text == ";" { break }
+            if schema_kw(tokens, t_idx, "FALLBACK") {
+                fail .Syntax { offset: t_tok.start, message: "MIGRATE EXISTING ROWS takes at most one FALLBACK clause" }
+            }
+            if schema_kw(tokens, t_idx, "COMMENT") && t_idx + 1 < tokens.len() && tokens[t_idx + 1].kind == .Quoted {
+                t_idx += 2
+                continue
+            }
+            if schema_kw(tokens, t_idx, "READONLY") || schema_kw(tokens, t_idx, "FLEXIBLE") || schema_kw(tokens, t_idx, "INLINE") {
+                t_idx += 1
+                continue
+            }
+            if schema_kw(tokens, t_idx, "PERMISSIONS") {
+                if schema_kw(tokens, t_idx + 1, "FULL") || schema_kw(tokens, t_idx + 1, "NONE") {
+                    t_idx += 2
+                    continue
+                }
+                t_idx += 1
+                let pstack: Vec<str> = []
+                while t_idx < tokens.len() {
+                    let pt = tokens[t_idx]
+                    if pstack.is_empty() {
+                        if pt.kind == .Symbol && pt.text == ";" { break }
+                        if schema_kw(tokens, t_idx, "COMMENT") && t_idx + 1 < tokens.len() && tokens[t_idx + 1].kind == .Quoted {
+                            break
+                        }
+                    }
+                    schema_balanced(mut pstack, pt)?
+                    t_idx += 1
+                }
+                continue
+            }
+            if schema_kw(tokens, t_idx, "DEFAULT") {
+                t_idx += 1
+                if schema_kw(tokens, t_idx, "ALWAYS") { t_idx += 1 }
+                t_idx = schema_field_expr_end(tokens, t_idx)?
+                continue
+            }
+            if schema_kw(tokens, t_idx, "VALUE") || schema_kw(tokens, t_idx, "ASSERT") ||
+                schema_kw(tokens, t_idx, "COMPUTED") || schema_kw(tokens, t_idx, "REFERENCE") ||
+                schema_kw(tokens, t_idx, "GRAPHQL_ALIAS") || schema_kw(tokens, t_idx, "GRAPHQL_DEPRECATED") {
+                t_idx = schema_field_expr_end(tokens, t_idx + 1)?
+                continue
+            }
+            break
+        }
+    }
+    let cut_start = if start > 0 { tokens[start - 1].end } else { tokens[start].start }
+    let cut_end = tokens[clause_end_tok].end
+    .Some(FieldMigrationSpan {
+        clause: FieldMigrationClause { name: mig_name, using_expr, fallback_expr },
+        cut_start,
+        cut_end,
+        next_tok: clause_end_tok + 1,
+    })
+}
+
+pub fn schema_extract_field_migration(define_sql: str) -> Option<FieldMigrationClause> fails { SchemaError } {
+    let stmts = schema_split(define_sql)?
+    if stmts.len() != 1 {
+        fail .Syntax { offset: 0, message: "expected a single statement for field migration extraction" }
+    }
+    let tokens = schema_lex(stmts[0])?
+    let .Some(span) = schema_find_field_migration_in_tokens(stmts[0], tokens)? else {
+        return .None
+    }
+    .Some(span.clause)
+}
+
+pub fn schema_strip_field_migration(define_sql: str) -> str fails { SchemaError } {
+    let stmts = schema_split(define_sql)?
+    if stmts.len() != 1 {
+        fail .Syntax { offset: 0, message: "expected a single statement for field migration stripping" }
+    }
+    let tokens = schema_lex(define_sql)?
+    let .Some(span) = schema_find_field_migration_in_tokens(define_sql, tokens)? else {
+        return define_sql.clone()
+    }
+    let prefix: view str = define_sql[0..span.cut_start]
+    let suffix: view str = define_sql[span.cut_end..define_sql.len()]
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + suffix.len() + 1)
+    out.push_str(prefix)
+    if !prefix.is_empty() && !suffix.is_empty() && !schema_space(suffix.byte(0)) && suffix.byte(0) != 59 {
+        out.push_byte(32)
+    }
+    out.push_str(suffix)
+    out.to_str() catch {
+        _ => fail .Syntax { offset: 0, message: "invalid utf-8 while stripping field migration clause" },
+    }
+}
+
+pub fn schema_parse_undeclared_migration(sql: str) -> Option<(str, str)> {
+    let stmts = schema_split(sql) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return .None,
+    }
+    if stmts.len() != 1 { return .None }
+    let tokens = schema_lex(stmts[0]) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return .None,
+    }
+    if !schema_kw(tokens, 0, "ALTER") || !schema_kw(tokens, 1, "TABLE") {
+        return .None
+    }
+    let tbl_at: u64 = if schema_kw(tokens, 2, "IF") && schema_kw(tokens, 3, "EXISTS") { 4 } else { 2 }
+    let .Some(tbl_tok) = tokens.get_view(tbl_at) else { return .None }
+    if !schema_ident_token_non_string(tbl_tok) { return .None }
+    let table_name = schema_unquote_name(tbl_tok.text)
+    if table_name.is_empty() { return .None }
+    let i = tbl_at + 1
+    if i + 8 != tokens.len() { return .None }
+    if !(schema_kw(tokens, i, "MIGRATE") &&
+        schema_kw(tokens, i + 1, "EXISTING") &&
+        schema_kw(tokens, i + 2, "ROWS") &&
+        schema_kw(tokens, i + 3, "AS") &&
+        schema_kw(tokens, i + 5, "REMOVE") &&
+        schema_kw(tokens, i + 6, "UNDECLARED") &&
+        schema_kw(tokens, i + 7, "FIELDS")) {
+        return .None
+    }
+    let name_tok = tokens[i + 4]
+    if !schema_ident_token_non_string(name_tok) { return .None }
+    let mig_name = schema_unquote_name(name_tok.text)
+    if mig_name.is_empty() { return .None }
+    .Some((move table_name, move mig_name))
+}
+
 priv fn schema_create_define(define: str) -> str fails { SchemaError } {
+    if is_redacted_or_unrestorable_sql(define) {
+        fail .Unsupported { message: "redacted or unrestorable SQL cannot be executed" }
+    }
+    let stmts = schema_split(define)?
+    if stmts.len() != 1 {
+        fail .Syntax { offset: 0, message: "invalid snapshot definition" }
+    }
     let tokens = schema_lex(define)?
     schema_reject_redacted_tokens(tokens)?
-    if !schema_kw(tokens, 0, "DEFINE") || !schema_kw(tokens, 2, "OVERWRITE") || tokens.len() < 4 {
+    if !schema_kw(tokens, 0, "DEFINE") || !schema_kw(tokens, 2, "OVERWRITE") || tokens.len() < 4 || tokens[1].kind != .Word {
         fail .Syntax { offset: 0, message: "invalid snapshot definition" }
+    }
+    let norm_kind = schema_normalize_kind(tokens[1].text)
+    if !schema_kind(norm_kind) || norm_kind == "NAMESPACE" || norm_kind == "DATABASE" || norm_kind == "SYSTEM" {
+        fail .Unsupported { message: "unsupported definition kind $norm_kind" }
+    }
+    let def = schema_definition(stmts[0])?
+    if (norm_kind == "USER" || norm_kind == "ACCESS") && def.scope != "DATABASE" {
+        fail .Unsupported { message: "snapshot requires a database-scoped definition: $norm_kind" }
     }
     let kind = tokens[1].text
     "DEFINE $kind ${define[tokens[3].start..define.len()]}"
 }
 
 pub fn schema_create(entity: SchemaEntity) -> str fails { SchemaError } {
+    if schema_entity_is_unknown(entity) {
+        fail .Unsupported { message: "cannot execute unknown schema entity kind" }
+    }
+    if is_redacted_or_unrestorable_sql(entity.define) || is_redacted_or_unrestorable_sql(entity.remove) {
+        fail .Unsupported { message: "redacted or unrestorable SQL cannot be executed" }
+    }
     schema_create_define(entity.define)?
 }
 
@@ -1121,7 +1630,8 @@ priv fn schema_review_validate_quoted(token: str) fails { SchemaError } {
         let .Some(unquoted) = schema_unquote_string_literal(token) else {
             fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" }
         }
-        if schema_upper(unquoted) == "[REDACTED]" {
+        let up = schema_upper(unquoted)
+        if up == "[REDACTED]" || up == "<REDACTED>" {
             fail .Unsupported { message: "redacted markers are not allowed in review mode" }
         }
         return
@@ -1131,9 +1641,10 @@ priv fn schema_review_validate_quoted(token: str) fails { SchemaError } {
 
 priv fn schema_review_redacted_at(tokens: Vec<SchemaToken>, at: u64) -> bool {
     if at + 2 >= tokens.len() { return false }
-    tokens[at].kind == .Symbol && tokens[at].text == "<" &&
-        schema_review_keyword(tokens[at + 1]) == "REDACTED" &&
-        tokens[at + 2].kind == .Symbol && tokens[at + 2].text == ">"
+    if tokens[at].kind != .Symbol || tokens[at + 2].kind != .Symbol { return false }
+    if schema_review_keyword(tokens[at + 1]) != "REDACTED" { return false }
+    (tokens[at].text == "<" && tokens[at + 2].text == ">") ||
+        (tokens[at].text == "[" && tokens[at + 2].text == "]")
 }
 
 priv fn schema_reject_redacted_tokens(tokens: Vec<SchemaToken>) fails { SchemaError } {
@@ -1144,7 +1655,8 @@ priv fn schema_reject_redacted_tokens(tokens: Vec<SchemaToken>) fails { SchemaEr
         let token = tokens[i]
         if token.kind == .Quoted && (token.text.starts_with("'") || token.text.starts_with("\"")) {
             let unquoted = schema_unquote_string_literal(token.text) ?? schema_unquote_name(token.text)
-            if schema_upper(unquoted) == "[REDACTED]" {
+            let up = schema_upper(unquoted)
+            if up == "[REDACTED]" || up == "<REDACTED>" {
                 fail .Unsupported { message: "redacted markers are not allowed in schema definitions" }
             }
         }
@@ -1152,6 +1664,9 @@ priv fn schema_reject_redacted_tokens(tokens: Vec<SchemaToken>) fails { SchemaEr
 }
 
 priv fn schema_guard_review_sql(sql: str) fails { SchemaError } {
+    if is_redacted_or_unrestorable_sql(sql) {
+        fail .Unsupported { message: "redacted markers are not allowed in review mode" }
+    }
     let tokens = schema_lex(sql) catch {
         _ => fail .Unsupported { message: "unsupported or ambiguous SQL syntax is not supported in review mode" },
     }

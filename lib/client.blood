@@ -2423,6 +2423,364 @@ pub fn Session.run_schema_fn<R: FromValue>(
     s.run_function_typed<R>(full_name, args, schema.may_write, "", options)?
 }
 
+/// Options controlling SurrealDB gRPC `ExportSurql` streaming backup and byte cap.
+@derive(Eq)
+pub struct ExportOptions {
+    tables: Vec<str> = [],
+    functions: bool = true,
+    analyzers: bool = true,
+    params: bool = true,
+    accesses: bool = true,
+    users: bool = true,
+    records: bool = true,
+    versions: bool = false,
+    max_bytes: u64 = 16_777_216,
+}
+
+priv const IMPORT_SURQL_CHUNK_BYTES: u64 = 262_144
+
+priv enum ExportCollectErr {
+    Grpc(grpc.Status)
+    Surreal(surrealdb.protocol.v1.SurrealError)
+    Oversized
+    InvalidUtf8
+    Protocol
+}
+
+priv fn build_export_config(opts: ExportOptions) -> surrealdb.protocol.rpc.v1.ExportConfig fails { DbError } {
+    if opts.max_bytes == 0 {
+        fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+    }
+    let tables_sel: surrealdb.protocol.rpc.v1.ExportConfig_Tables_Selection = if opts.tables.is_empty() {
+        .All(surrealdb.protocol.v1.NullValue {})
+    } else {
+        let names: Vec<str> = Vec.with_capacity(opts.tables.len())
+        for t in opts.tables {
+            if t.trim().is_empty() {
+                fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+            }
+            names.push(t.clone())
+        }
+        .Selected(surrealdb.protocol.rpc.v1.ExportConfig_SelectedTables { tables: move names })
+    }
+    surrealdb.protocol.rpc.v1.ExportConfig {
+        users: opts.users,
+        accesses: opts.accesses,
+        params: opts.params,
+        functions: opts.functions,
+        analyzers: opts.analyzers,
+        tables: .Some(surrealdb.protocol.rpc.v1.ExportConfig_Tables {
+            selection: .Some(move tables_sel),
+        }),
+        versions: opts.versions,
+        records: opts.records,
+        sequences: true,
+        apis: true,
+        buckets: true,
+        modules: true,
+        configs: true,
+    }
+}
+
+priv fn session_export_collect(
+    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    req: surrealdb.protocol.rpc.v1.ExportSurqlRequest,
+    move call_opts: grpc.CallOptions,
+    max_bytes: u64,
+) -> Result<str, ExportCollectErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let stream_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceExportSurqlStream, grpc.Status> =
+        try client.export_surql_with(req, move call_opts)
+    let stream = match move stream_res {
+        .Ok(st) => st,
+        .Err(status) => return .Err(.Grpc(status)),
+    }
+    defer stream.close(mut client)
+
+    let buf = std.bytes.Bytes.new()
+    let hasher = std.hash.Blake3.new()
+    let total_bytes: u64 = 0
+    let seen_trailer = false
+    let stream_err: Option<surrealdb.protocol.v1.SurrealError> = .None
+
+    loop {
+        let frame_res: Result<Option<surrealdb.protocol.rpc.v1.ExportSurqlResponse>, grpc.Status> =
+            try stream.recv(mut client)
+        let frame_opt = match move frame_res {
+            .Ok(opt) => opt,
+            .Err(status) => return .Err(.Grpc(status)),
+        }
+        let .Some(resp) = move frame_opt else { break }
+        if seen_trailer || stream_err.is_some() {
+            stream.cancel(mut client)
+            return .Err(.Protocol)
+        }
+        match move resp.frame {
+            .None => {
+                stream.cancel(mut client)
+                return .Err(.Protocol)
+            },
+            .Some(.Chunk(chunk)) => {
+                let n = chunk.data.len()
+                if n > max_bytes || total_bytes > max_bytes - n {
+                    stream.cancel(mut client)
+                    return .Err(.Oversized)
+                }
+                if n > 0 {
+                    hasher.update(chunk.data.view_of())
+                    buf.push_bytes(chunk.data.view_of())
+                    total_bytes += n
+                }
+            },
+            .Some(.Trailer(trailer)) => {
+                seen_trailer = true
+                if trailer.bytes != total_bytes {
+                    stream.cancel(mut client)
+                    return .Err(.Protocol)
+                }
+                let digest = std.enc.hex_32(hasher.finish())
+                if trailer.blake3 != digest {
+                    stream.cancel(mut client)
+                    return .Err(.Protocol)
+                }
+            },
+            .Some(.Error(se)) => {
+                stream_err = .Some(move se)
+            },
+        }
+    }
+
+    if stream_err is .Some(se) {
+        return .Err(.Surreal(move se))
+    }
+    if !seen_trailer {
+        return .Err(.Protocol)
+    }
+    match try buf.into_str() {
+        .Ok(text) => .Ok(move text),
+        .Err(_) => .Err(.InvalidUtf8),
+    }
+}
+
+/// Streams a read-only SurrealQL export from the current session via native gRPC `ExportSurql`.
+/// Validates `export_opts.max_bytes > 0` at `Phase.Build` (0 RPCs), enforces `max_bytes`
+/// incrementally, verifies the `DataTrailer` byte count and BLAKE3 digest, validates UTF-8,
+/// watches `options.cancel`, and preserves `WriteState.None` on every failure path.
+pub fn Session.export_surql(
+    mut s: Session,
+    export_opts: ExportOptions = ExportOptions {},
+    options: RequestOptions = RequestOptions {},
+) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Query)?
+    check_no_active_tx(s.active_tx, .Query)?
+    let cfg = build_export_config(export_opts)?
+    if s.broken || s.client.channel.failure().is_some() {
+        s.broken = true
+        fail DbError { kind: .Unavailable, phase: .Query, write_state: .None }
+    }
+
+    let req = surrealdb.protocol.rpc.v1.ExportSurqlRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        config: .Some(move cfg),
+    }
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let call_opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+
+    let outcome: Result<str, ExportCollectErr> = match options.cancel {
+        .Some(tok) if !std.tasks.scope_watches(tok) => {
+            let done = std.sync.Atomic.new(false)
+            scope {
+                let inner_tok = std.tasks.scope_token()
+                let watcher = fork {
+                    loop {
+                        if done.load(.Acquire) { break }
+                        if tok.is_cancelled() {
+                            inner_tok.cancel()
+                            break
+                        }
+                        if tok.wait_timeout(1_000_000u64) {
+                            inner_tok.cancel()
+                            break
+                        }
+                    }
+                }
+                let res = session_export_collect(mut s.client, req, move call_opts, export_opts.max_bytes)
+                done.store(true, .Release)
+                watcher.join_ok()
+                res
+            }
+        },
+        _ => session_export_collect(mut s.client, req, move call_opts, export_opts.max_bytes),
+    }
+
+    match move outcome {
+        .Ok(text) => text,
+        .Err(.Grpc(status)) => {
+            let (err, quarantine) = classify_grpc_status(status, .Query, false, false)
+            if quarantine || s.client.channel.failure().is_some() {
+                s.broken = true
+            }
+            fail err
+        },
+        .Err(.Surreal(se)) => {
+            if s.client.channel.failure().is_some() {
+                s.broken = true
+            }
+            let (kind, _) = classify_surreal_error(se)
+            fail DbError { kind, phase: .Query, write_state: .None }
+        },
+        .Err(.Oversized) => {
+            if s.client.channel.failure().is_some() {
+                s.broken = true
+            }
+            fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+        },
+        .Err(.InvalidUtf8) => {
+            if s.client.channel.failure().is_some() {
+                s.broken = true
+            }
+            fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+        },
+        .Err(.Protocol) => {
+            s.broken = true
+            fail DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+        },
+    }
+}
+
+priv fn session_import_send(
+    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    session_id: Vec<u8>,
+    surql: str,
+    move call_opts: grpc.CallOptions,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { grpc.Status } {
+    let call = client.import_surql_with(move call_opts)?
+    defer call.close(mut client)
+
+    let begin = surrealdb.protocol.rpc.v1.ImportSurqlRequest {
+        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.ImportSurqlBegin {
+            context: .Some(session_context(session_id, .None)),
+        })),
+    }
+    call.send(mut client, begin)?
+
+    let raw_bytes = std.bytes.of_str(surql)
+    let total_bytes = raw_bytes.len()
+    let hasher = std.hash.Blake3.new()
+    let offset: u64 = 0
+    while offset < total_bytes {
+        if std.tasks.scope_cancelled() {
+            call.cancel(mut client)
+            fail grpc.Status.cancelled("cancelled")
+        }
+        let rem = total_bytes - offset
+        let chunk_len = if rem > IMPORT_SURQL_CHUNK_BYTES { IMPORT_SURQL_CHUNK_BYTES } else { rem }
+        let chunk_vec = raw_bytes.slice(offset, offset + chunk_len)
+        hasher.update(chunk_vec.view_of())
+        let chunk_req = surrealdb.protocol.rpc.v1.ImportSurqlRequest {
+            frame: .Some(.Chunk(surrealdb.protocol.rpc.v1.DataChunk {
+                data: move chunk_vec,
+            })),
+        }
+        call.send(mut client, chunk_req)?
+        offset += chunk_len
+    }
+
+    let trailer = surrealdb.protocol.rpc.v1.ImportSurqlRequest {
+        frame: .Some(.Trailer(surrealdb.protocol.rpc.v1.DataTrailer {
+            bytes: total_bytes,
+            blake3: std.enc.hex_32(hasher.finish()),
+        })),
+    }
+    call.send(mut client, trailer)?
+    call.finish(mut client)?
+    let _ = call.recv(mut client)?
+}
+
+/// Streams a SurrealQL script into the current session via native client-streaming gRPC `ImportSurql`
+/// (`Begin` -> 256 KiB `Chunk`* -> `Trailer` with byte count and BLAKE3 digest).
+/// Rejects empty/whitespace/redacted SQL and active transactions at `Phase.Build` (0 RPCs) and
+/// watches `options.cancel`. Because `ImportSurql` is non-transactional, post-dispatch server
+/// rejections (other than pre-execution `Unauthenticated`/`Unimplemented`) preserve
+/// `WriteState.Unknown` so callers/retry wrappers never silently replay partially applied imports;
+/// ambiguous transport/deadline/cancel failures return `UnknownCommit` and quarantine the channel.
+pub fn Session.import_surql(
+    mut s: Session,
+    surql: str,
+    options: RequestOptions = RequestOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(options, .Query)?
+    check_no_active_tx(s.active_tx, .Build)?
+    if surql.trim().is_empty() || is_redacted_or_unrestorable_sql(surql) {
+        fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+    }
+    if s.broken || s.client.channel.failure().is_some() {
+        s.broken = true
+        fail DbError { kind: .Unavailable, phase: .Query, write_state: .None }
+    }
+    s.dirty_state = true
+
+    let timeout_ms = options.timeout_ms ?? s.timeout_ms
+    let call_opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+    let rpc_err: Option<grpc.Status> = match options.cancel {
+        .Some(tok) if !std.tasks.scope_watches(tok) => {
+            let done = std.sync.Atomic.new(false)
+            scope {
+                let inner_tok = std.tasks.scope_token()
+                let watcher = fork {
+                    loop {
+                        if done.load(.Acquire) { break }
+                        if tok.is_cancelled() {
+                            inner_tok.cancel()
+                            break
+                        }
+                        if tok.wait_timeout(1_000_000u64) {
+                            inner_tok.cancel()
+                            break
+                        }
+                    }
+                }
+                let out: Option<grpc.Status> = try {
+                    session_import_send(mut s.client, s.session_id, surql, move call_opts)?
+                    .None
+                } catch { status => .Some(status) }
+                done.store(true, .Release)
+                watcher.join_ok()
+                out
+            }
+        },
+        _ => try {
+            session_import_send(mut s.client, s.session_id, surql, move call_opts)?
+            .None
+        } catch { status => .Some(status) },
+    }
+
+    if rpc_err is .Some(status) {
+        let (err, quarantine) = classify_grpc_status(status, .Query, true, false)
+        if quarantine || s.client.channel.failure().is_some() {
+            s.broken = true
+        }
+        // ImportSurql is non-transactional (rpc.proto): statements are applied as read,
+        // so only pre-execution Unauthenticated/Unimplemented rejections guarantee zero writes.
+        let ws: WriteState = match status.code {
+            .Unauthenticated | .Unimplemented => .None,
+            _ => .Unknown,
+        }
+        fail DbError {
+            kind: err.kind,
+            phase: err.phase,
+            write_state: ws,
+            statement_index: err.statement_index,
+        }
+    }
+}
+
 priv fn compute_backoff_ms(policy: RetryPolicy, attempt: u64) -> u64 {
     if policy.base_delay_ms == 0 || policy.max_delay_ms == 0 {
         return 0

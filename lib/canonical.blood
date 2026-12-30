@@ -1,0 +1,2561 @@
+namespace claret
+
+// ---------------------------------------------------------------------------
+// M01: Secret Redaction & Unrestorable Access Markers
+// ---------------------------------------------------------------------------
+
+pub const UNRESTORABLE_ACCESS_PREFIX: str = "-- cannot restore access "
+
+priv const UNRESTORABLE_ACCESS_REASON: str = ": its keys are not readable from the database"
+
+priv const REDACTED_PLACEHOLDER: str = "<redacted>"
+
+pub fn unrestorable_access_marker(access_name: str) -> str {
+    "${UNRESTORABLE_ACCESS_PREFIX}${access_name}${UNRESTORABLE_ACCESS_REASON}"
+}
+
+priv fn canon_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn canon_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn canon_is_ascii_alnum_underscore(b: u8) -> bool {
+    canon_is_ascii_alpha(b) || canon_is_ascii_digit(b) || b == 95
+}
+
+priv fn canon_is_unicode_space_at(src: str, at: u64) -> u64 {
+    if at >= src.len() { return 0 }
+    let b = src.byte(at)
+    if schema_space(b) { return 1 }
+    if b == 194 && at + 1 < src.len() && (src.byte(at + 1) == 160 || src.byte(at + 1) == 133) {
+        return 2
+    }
+    if b == 226 && at + 2 < src.len() && src.byte(at + 1) == 128 {
+        let b2 = src.byte(at + 2)
+        if b2 >= 128 && b2 <= 139 || b2 == 168 || b2 == 169 || b2 == 175 {
+            return 3
+        }
+    }
+    if b == 227 && at + 2 < src.len() && src.byte(at + 1) == 128 && src.byte(at + 2) == 128 {
+        return 3
+    }
+    if b == 239 && at + 2 < src.len() && src.byte(at + 1) == 187 && src.byte(at + 2) == 191 {
+        return 3
+    }
+    0
+}
+
+priv fn canon_skip_ws_and_comments(src: str, from: u64) -> u64 {
+    let i = from
+    while i < src.len() {
+        let ws = canon_is_unicode_space_at(src, i)
+        if ws > 0 {
+            i += ws
+            continue
+        }
+        if std.text.matches_at(src, i, "--") || std.text.matches_at(src, i, "//") || src.byte(i) == 35 {
+            while i < src.len() && src.byte(i) != 10 && src.byte(i) != 13 {
+                i += 1
+            }
+            continue
+        }
+        if std.text.matches_at(src, i, "/*") {
+            let end = std.text.find_from(src, "*/", i + 2) catch {
+                NotFound { .. } => return src.len(),
+            }
+            i = end + 2
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn canon_scan_quoted_end_lenient(src: str, from: u64, close: str) -> u64 {
+    let delim_len: u64 = if close == "⟩" { 3 } else { 1 }
+    let i = from + delim_len
+    while i < src.len() {
+        if std.text.matches_at(src, i, close) {
+            return i + close.len()
+        }
+        if src.byte(i) == 92 {
+            if i + 1 >= src.len() {
+                return src.len()
+            }
+            i += 1 + schema_utf8_step(src, i + 1)
+        } else {
+            i += schema_utf8_step(src, i)
+        }
+    }
+    src.len()
+}
+
+priv fn canon_scan_string_or_raw_end(src: str, at: u64) -> Option<u64> {
+    if at >= src.len() { return .None }
+    let b = src.byte(at)
+    if b == 39 {
+        return .Some(canon_scan_quoted_end_lenient(src, at, "'"))
+    }
+    if b == 34 {
+        return .Some(canon_scan_quoted_end_lenient(src, at, "\""))
+    }
+    // Prefixed literals: r"...", s'...', b"...", u'...', r#"..."#
+    if (b == 114 || b == 82 || b == 115 || b == 83 || b == 98 || b == 66 || b == 117 || b == 85) && at + 1 < src.len() {
+        let next = src.byte(at + 1)
+        if next == 39 {
+            return .Some(canon_scan_quoted_end_lenient(src, at + 1, "'"))
+        }
+        if next == 34 {
+            return .Some(canon_scan_quoted_end_lenient(src, at + 1, "\""))
+        }
+        if (b == 114 || b == 82) && next == 35 {
+            let hashes: u64 = 0
+            let k = at + 1
+            while k < src.len() && src.byte(k) == 35 {
+                hashes += 1
+                k += 1
+            }
+            if k < src.len() && src.byte(k) == 34 {
+                let closing = std.bytes.Bytes.with_capacity(hashes + 1)
+                closing.push_byte(34)
+                for _ in 0..hashes { closing.push_byte(35) }
+                let close_str = closing.to_str() ?? "\""
+                let end = std.text.find_from(src, close_str, k + 1) catch {
+                    NotFound { .. } => return .Some(src.len()),
+                }
+                return .Some(end + close_str.len())
+            }
+        }
+    }
+    .None
+}
+
+priv fn canon_read_kw_at(src: str, at: u64) -> Option<(str, u64)> {
+    if at >= src.len() { return .None }
+    let b = src.byte(at)
+    if b == 96 {
+        let end = canon_scan_quoted_end_lenient(src, at, "`")
+        let raw = src[at..end].clone()
+        let inner = if raw.len() >= 2 && raw.ends_with("`") {
+            schema_unquote_name(raw)
+        } else if end > at + 1 {
+            src[at + 1..end].clone()
+        } else {
+            ""
+        }
+        return .Some((schema_upper(inner), end))
+    }
+    if std.text.matches_at(src, at, "⟨") {
+        let end = canon_scan_quoted_end_lenient(src, at, "⟩")
+        let raw = src[at..end].clone()
+        let inner = if raw.len() >= 6 && raw.ends_with("⟩") {
+            schema_unquote_name(raw)
+        } else if end > at + 3 {
+            src[at + 3..end].clone()
+        } else {
+            ""
+        }
+        return .Some((schema_upper(inner), end))
+    }
+    if canon_is_ascii_alpha(b) || b == 95 {
+        let j = at + 1
+        while j < src.len() && canon_is_ascii_alnum_underscore(src.byte(j)) {
+            j += 1
+        }
+        return .Some((schema_upper(src[at..j].clone()), j))
+    }
+    .None
+}
+
+priv fn canon_is_sensitive_stmt_start(src: str, at: u64) -> bool {
+    let .Some(first) = canon_read_kw_at(src, at) else { return false }
+    if first.0 != "DEFINE" && first.0 != "ALTER" { return false }
+    let cur = canon_skip_ws_and_comments(src, first.1)
+    while cur < src.len() {
+        let .Some(tok) = canon_read_kw_at(src, cur) else { return false }
+        if tok.0 == "OVERWRITE" {
+            cur = canon_skip_ws_and_comments(src, tok.1)
+            continue
+        }
+        if tok.0 == "IF" {
+            let n1 = canon_skip_ws_and_comments(src, tok.1)
+            let .Some(t1) = canon_read_kw_at(src, n1) else { return false }
+            if t1.0 == "EXISTS" {
+                cur = canon_skip_ws_and_comments(src, t1.1)
+                continue
+            }
+            if t1.0 == "NOT" {
+                let n2 = canon_skip_ws_and_comments(src, t1.1)
+                let .Some(t2) = canon_read_kw_at(src, n2) else { return false }
+                if t2.0 == "EXISTS" {
+                    cur = canon_skip_ws_and_comments(src, t2.1)
+                    continue
+                }
+            }
+            return false
+        }
+        return tok.0 == "ACCESS" || tok.0 == "USER"
+    }
+    false
+}
+
+priv fn canon_is_secret_kw(word: str) -> bool {
+    word == "KEY" || word == "PASS" || word == "PASSWORD" || word == "PASSHASH" || word == "PASSSCRAM" || word == "SECRET"
+}
+
+priv fn canon_is_crypto_secret_call(src: str, at: u64) -> Option<u64> {
+    let .Some(w0) = canon_read_kw_at(src, at) else { return .None }
+    if w0.0 != "CRYPTO" { return .None }
+    let i = w0.1
+    if !std.text.matches_at(src, i, "::") { return .None }
+    let .Some(w1) = canon_read_kw_at(src, i + 2) else { return .None }
+    if !std.text.matches_at(src, w1.1, "::") { return .None }
+    let .Some(w2) = canon_read_kw_at(src, w1.1 + 2) else { return .None }
+    if w2.0 != "GENERATE" && w2.0 != "COMPARE" { return .None }
+    let p = canon_skip_ws_and_comments(src, w2.1)
+    if p < src.len() && src.byte(p) == 40 {
+        return .Some(p)
+    }
+    .None
+}
+
+pub fn redact_ddl_secrets(sql: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(sql.len())
+    let i: u64 = 0
+    let depth: u64 = 0
+    let sensitive_depth: Option<u64> = .None
+    let auth_depth: Option<u64> = .None
+    let crypto_depth: Option<u64> = .None
+    let expect_auth_block = false
+
+    while i < sql.len() {
+        let ws = canon_is_unicode_space_at(sql, i)
+        if ws > 0 {
+            out.push_str(sql[i..i + ws])
+            i += ws
+            continue
+        }
+        // String and raw/prefixed string literals: check before `#` comments and words so
+        // `r#"..."#` is redacted inside crypto::*::generate/compare and `#` inside raw strings
+        // is never misparsed as a comment.
+        if canon_scan_string_or_raw_end(sql, i) is .Some(end) {
+            if crypto_depth.is_some() {
+                out.push_str(REDACTED_PLACEHOLDER)
+            } else {
+                out.push_str(sql[i..end])
+            }
+            i = end
+            expect_auth_block = false
+            continue
+        }
+        // Comments preserved verbatim.
+        if std.text.matches_at(sql, i, "--") || std.text.matches_at(sql, i, "//") || sql.byte(i) == 35 {
+            let start = i
+            while i < sql.len() && sql.byte(i) != 10 && sql.byte(i) != 13 {
+                i += 1
+            }
+            out.push_str(sql[start..i])
+            continue
+        }
+        if std.text.matches_at(sql, i, "/*") {
+            let stop = match try std.text.find_from(sql, "*/", i + 2) {
+                .Ok(end) => end + 2,
+                .Err(_) => sql.len(),
+            }
+            out.push_str(sql[i..stop])
+            i = stop
+            continue
+        }
+
+        let b = sql.byte(i)
+
+        // Delimiters & statement boundaries.
+        if b == 40 || b == 123 || b == 91 {
+            depth += 1
+            if expect_auth_block && (b == 40 || b == 123) {
+                auth_depth = .Some(depth)
+                expect_auth_block = false
+            }
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == 41 || b == 125 || b == 93 {
+            if crypto_depth is .Some(cd) {
+                if depth == cd { crypto_depth = .None }
+            }
+            if auth_depth is .Some(ad) {
+                if ad > 0 && depth == ad { auth_depth = .None }
+            }
+            if sensitive_depth is .Some(sd) {
+                if sd > 0 && depth <= sd {
+                    sensitive_depth = .None
+                    auth_depth = .None
+                    crypto_depth = .None
+                }
+            }
+            if depth > 0 { depth -= 1 }
+            expect_auth_block = false
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == 59 {
+            if sensitive_depth is .Some(sd) {
+                if depth == sd {
+                    sensitive_depth = .None
+                    auth_depth = .None
+                    crypto_depth = .None
+                }
+            }
+            expect_auth_block = false
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+
+        // Words & backtick/angle quoted keywords.
+        if canon_is_ascii_alpha(b) || b == 95 || b == 96 || std.text.matches_at(sql, i, "⟨") {
+            // Check for entry into a sensitive DEFINE/ALTER ACCESS/USER statement.
+            if sensitive_depth.is_none() && canon_is_sensitive_stmt_start(sql, i) {
+                sensitive_depth = .Some(depth)
+            }
+            let .Some(kw) = canon_read_kw_at(sql, i) else {
+                let step = schema_utf8_step(sql, i)
+                out.push_str(sql[i..i + step])
+                i += step
+                continue
+            }
+            let word = kw.0
+            let next_i = kw.1
+
+            // Inside a sensitive ACCESS/USER statement, check auth blocks, crypto calls, and secret keywords.
+            if sensitive_depth.is_some() {
+                if auth_depth.is_some() {
+                    if canon_is_crypto_secret_call(sql, i) is .Some(paren_pos) {
+                        out.push_str(sql[i..paren_pos + 1])
+                        depth += 1
+                        crypto_depth = .Some(depth)
+                        i = paren_pos + 1
+                        expect_auth_block = false
+                        continue
+                    }
+                }
+                if word == "SIGNIN" || word == "SIGNUP" || word == "AUTHENTICATE" {
+                    expect_auth_block = true
+                    if word == "AUTHENTICATE" {
+                        auth_depth = .Some(depth)
+                    }
+                    out.push_str(sql[i..next_i])
+                    i = next_i
+                    continue
+                }
+                if canon_is_secret_kw(word) {
+                    let after_ws = canon_skip_ws_and_comments(sql, next_i)
+                    // Direct literal: KEY '...', PASSWORD "...", KEY'...'
+                    if canon_scan_string_or_raw_end(sql, after_ws) is .Some(lit_end) {
+                        out.push_str(sql[i..after_ws])
+                        out.push_str(REDACTED_PLACEHOLDER)
+                        i = lit_end
+                        expect_auth_block = false
+                        continue
+                    }
+                    // Inline comparison/assignment inside SIGNIN/SIGNUP/AUTHENTICATE: password = '...', pass != '...', pass: '...'
+                    if auth_depth.is_some() && after_ws < sql.len() {
+                        let op_end: Option<u64> = if std.text.matches_at(sql, after_ws, "==") || std.text.matches_at(sql, after_ws, "!=") {
+                            .Some(after_ws + 2)
+                        } else if sql.byte(after_ws) == 61 || sql.byte(after_ws) == 58 {
+                            .Some(after_ws + 1)
+                        } else {
+                            .None
+                        }
+                        if op_end is .Some(oe) {
+                            let val_pos = canon_skip_ws_and_comments(sql, oe)
+                            if canon_scan_string_or_raw_end(sql, val_pos) is .Some(lit_end) {
+                                out.push_str(sql[i..val_pos])
+                                out.push_str(REDACTED_PLACEHOLDER)
+                                i = lit_end
+                                expect_auth_block = false
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+
+            expect_auth_block = false
+            out.push_str(sql[i..next_i])
+            i = next_i
+            continue
+        }
+
+        expect_auth_block = false
+        let step = schema_utf8_step(sql, i)
+        out.push_str(sql[i..i + step])
+        i += step
+    }
+
+    out.to_str() ?? sql.clone()
+}
+
+priv fn canon_has_unrestorable_comment(sql: str, marker_upper: str) -> bool {
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == 39 {
+            i = canon_scan_quoted_end_lenient(sql, i, "'")
+            continue
+        }
+        if b == 34 {
+            i = canon_scan_quoted_end_lenient(sql, i, "\"")
+            continue
+        }
+        if b == 96 {
+            i = canon_scan_quoted_end_lenient(sql, i, "`")
+            continue
+        }
+        if std.text.matches_at(sql, i, "⟨") {
+            i = canon_scan_quoted_end_lenient(sql, i, "⟩")
+            continue
+        }
+        if std.text.matches_at(sql, i, "/*") {
+            i = match try std.text.find_from(sql, "*/", i + 2) {
+                .Ok(end) => end + 2,
+                .Err(_) => sql.len(),
+            }
+            continue
+        }
+        if std.text.matches_at(sql, i, "--") {
+            let start = i
+            while i < sql.len() && sql.byte(i) != 10 && sql.byte(i) != 13 {
+                i += 1
+            }
+            let comment = sql[start..i].clone()
+            if schema_upper(comment).starts_with(marker_upper) {
+                return true
+            }
+            continue
+        }
+        if std.text.matches_at(sql, i, "//") || b == 35 {
+            while i < sql.len() && sql.byte(i) != 10 && sql.byte(i) != 13 {
+                i += 1
+            }
+            continue
+        }
+        i += schema_utf8_step(sql, i)
+    }
+    false
+}
+
+pub fn is_redacted_or_unrestorable_sql(sql: str) -> bool {
+    // 1. Comment-aware scan for unrestorable access comment marker (including inline after SQL or /* ... */).
+    let marker_upper = schema_upper(UNRESTORABLE_ACCESS_PREFIX)
+    if canon_has_unrestorable_comment(sql, marker_upper) {
+        return true
+    }
+    // 2. Token-aware check for <redacted>, [REDACTED] (including backtick/angle quoted inner ident),
+    //    and quoted '[REDACTED]' / '<redacted>'.
+    match try schema_lex(sql) {
+        .Ok(tokens) => {
+            for i in 0..tokens.len() {
+                let tok = tokens[i]
+                if i + 2 < tokens.len() && tok.kind == .Symbol {
+                    let mid = tokens[i + 1]
+                    let end = tokens[i + 2]
+                    if schema_review_keyword(mid) == "REDACTED" && end.kind == .Symbol {
+                        if (tok.text == "<" && end.text == ">") || (tok.text == "[" && end.text == "]") {
+                            return true
+                        }
+                    }
+                }
+                if tok.kind == .Quoted && (tok.text.starts_with("'") || tok.text.starts_with("\"")) {
+                    let unquoted = schema_unquote_string_literal(tok.text) ?? schema_unquote_name(tok.text)
+                    let up = schema_upper(unquoted)
+                    if up == "[REDACTED]" || up == "<REDACTED>" {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        .Err(_) => {
+            let up = schema_upper(sql)
+            up.contains("<REDACTED>") || up.contains("[REDACTED]") || up.contains(marker_upper)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M02: Canonical DDL Equivalence
+// ---------------------------------------------------------------------------
+
+priv struct CanonTok {
+    text: str,
+    kind: SchemaTokenKind,
+    glued_left: bool,
+    is_api_path: bool,
+}
+
+priv fn canon_is_simple_ascii_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    if !(canon_is_ascii_alpha(first) || first == 95) { return false }
+    for i in 1..s.len() {
+        if !canon_is_ascii_alnum_underscore(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn canon_is_reserved_ident(s: str) -> bool {
+    let up = schema_upper(s)
+    match up {
+        "SELECT" | "FROM" | "WHERE" | "CREATE" | "UPDATE" | "DELETE" | "UPSERT" | "INSERT" |
+        "RELATE" | "DEFINE" | "REMOVE" | "ALTER" | "RETURN" | "LET" | "IF" | "ELSE" | "THEN" |
+        "END" | "FOR" | "IN" | "OUT" | "ON" | "AS" | "AND" | "OR" | "NOT" | "IS" | "NULL" |
+        "NONE" | "TRUE" | "FALSE" | "TABLE" | "FIELD" | "INDEX" | "EVENT" | "FUNCTION" |
+        "PARAM" | "ACCESS" | "PERMISSIONS" | "COMMENT" | "DEFAULT" | "VALUE" | "ASSERT" |
+        "READONLY" | "FLEXIBLE" | "COMPUTED" | "TYPE" | "UNIQUE" | "FULL" | "SET" | "UNSET" |
+        "ORDER" | "GROUP" | "LIMIT" | "START" | "BEGIN" | "COMMIT" | "CANCEL" | "THROW" |
+        "SCHEMAFULL" | "SCHEMALESS" | "NORMAL" | "RELATION" | "ENFORCED" | "ANY" | "OVERWRITE" |
+        "EXISTS" | "WHEN" | "INFO" | "LIVE" | "KILL" | "USE" | "NS" | "DB" => true,
+        _ => false,
+    }
+}
+
+priv fn canon_is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !canon_is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn canon_strip_float_f_suffix(frac_word: str) -> Option<str> {
+    let n = frac_word.len()
+    if n < 2 { return .None }
+    let last = frac_word.byte(n - 1)
+    if last != 102 && last != 70 { return .None }
+    let stem: view str = frac_word[0..n - 1]
+    if canon_is_all_digits(stem.to_owned()) {
+        return .Some(stem.to_owned())
+    }
+    // Scientific notation like 5e3f or 5E2f
+    let i: u64 = 0
+    while i < stem.len() && canon_is_ascii_digit(stem.byte(i)) { i += 1 }
+    if i == 0 || i >= stem.len() { return .None }
+    let eb = stem.byte(i)
+    if eb != 101 && eb != 69 { return .None }
+    i += 1
+    if i >= stem.len() { return .None }
+    while i < stem.len() && canon_is_ascii_digit(stem.byte(i)) { i += 1 }
+    if i == stem.len() {
+        return .Some(stem.to_owned())
+    }
+    .None
+}
+
+priv fn canon_checked_mul_add(acc: u64, count: u64, unit_scale: u64) -> Option<u64> {
+    if unit_scale > 0 && count > std.u64.MAX / unit_scale {
+        return .None
+    }
+    let prod = count * unit_scale
+    if prod > std.u64.MAX - acc {
+        return .None
+    }
+    .Some(acc + prod)
+}
+
+priv fn canon_normalise_duration(word: str) -> Option<str> {
+    if word.is_empty() || !canon_is_ascii_digit(word.byte(0)) {
+        return .None
+    }
+    let total_secs: u64 = 0
+    let sub_nanos: u64 = 0
+    let i: u64 = 0
+    let parts: u64 = 0
+    while i < word.len() {
+        let num_start = i
+        while i < word.len() && canon_is_ascii_digit(word.byte(i)) {
+            i += 1
+        }
+        if i == num_start || i >= word.len() {
+            return .None
+        }
+        let count = std.num.parse_u64(word[num_start..i].clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        if std.text.matches_at(word, i, "ns") {
+            let add_secs = count / 1_000_000_000
+            let add_ns = count % 1_000_000_000
+            let .Some(next_s) = canon_checked_mul_add(total_secs, add_secs, 1) else { return .None }
+            total_secs = next_s
+            sub_nanos += add_ns
+            i += 2
+        } else if std.text.matches_at(word, i, "µs") {
+            let add_secs = count / 1_000_000
+            let add_ns = (count % 1_000_000) * 1_000
+            let .Some(next_s) = canon_checked_mul_add(total_secs, add_secs, 1) else { return .None }
+            total_secs = next_s
+            sub_nanos += add_ns
+            i += 3
+        } else if std.text.matches_at(word, i, "us") {
+            let add_secs = count / 1_000_000
+            let add_ns = (count % 1_000_000) * 1_000
+            let .Some(next_s) = canon_checked_mul_add(total_secs, add_secs, 1) else { return .None }
+            total_secs = next_s
+            sub_nanos += add_ns
+            i += 2
+        } else if std.text.matches_at(word, i, "ms") {
+            let add_secs = count / 1_000
+            let add_ns = (count % 1_000) * 1_000_000
+            let .Some(next_s) = canon_checked_mul_add(total_secs, add_secs, 1) else { return .None }
+            total_secs = next_s
+            sub_nanos += add_ns
+            i += 2
+        } else {
+            let u = word.byte(i)
+            let scale: u64 = match u {
+                121 => 31_536_000, // y (365d)
+                119 => 604_800,    // w (7d)
+                100 => 86_400,     // d
+                104 => 3_600,      // h
+                109 => 60,         // m
+                115 => 1,          // s
+                _ => return .None,
+            }
+            let .Some(next_s) = canon_checked_mul_add(total_secs, count, scale) else { return .None }
+            total_secs = next_s
+            i += 1
+        }
+        if sub_nanos >= 1_000_000_000 {
+            let carry = sub_nanos / 1_000_000_000
+            let .Some(next_s) = canon_checked_mul_add(total_secs, carry, 1) else { return .None }
+            total_secs = next_s
+            sub_nanos = sub_nanos % 1_000_000_000
+        }
+        parts += 1
+    }
+    if parts == 0 { return .None }
+    if total_secs == 0 && sub_nanos == 0 {
+        return .Some("0ns")
+    }
+    let out = std.bytes.Bytes.new()
+    let rem = total_secs
+    let y = rem / 31_536_000
+    if y > 0 { out.push_u64(y); out.push_str("y"); rem = rem % 31_536_000 }
+    let w = rem / 604_800
+    if w > 0 { out.push_u64(w); out.push_str("w"); rem = rem % 604_800 }
+    let d = rem / 86_400
+    if d > 0 { out.push_u64(d); out.push_str("d"); rem = rem % 86_400 }
+    let h = rem / 3_600
+    if h > 0 { out.push_u64(h); out.push_str("h"); rem = rem % 3_600 }
+    let m = rem / 60
+    if m > 0 { out.push_u64(m); out.push_str("m"); rem = rem % 60 }
+    if rem > 0 { out.push_u64(rem); out.push_str("s") }
+    let nrem = sub_nanos
+    let ms = nrem / 1_000_000
+    if ms > 0 { out.push_u64(ms); out.push_str("ms"); nrem = nrem % 1_000_000 }
+    let us = nrem / 1_000
+    if us > 0 { out.push_u64(us); out.push_str("us"); nrem = nrem % 1_000 }
+    if nrem > 0 { out.push_u64(nrem); out.push_str("ns") }
+    match try out.to_str() {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn canon_ident_for_type(name: str) -> str fails { SchemaError } {
+    if canon_is_simple_ascii_ident(name) && !canon_is_reserved_ident(name) {
+        return name.clone()
+    }
+    schema_identifier(name)?
+}
+
+priv fn canon_collect_union_arms(ts: TypeSpec, mut has_none: bool, mut arms: std.BTreeSet<str>, depth: u64) fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: 0, message: "type nesting exceeds maximum depth" }
+    }
+    match ts {
+        .None => has_none = true,
+        .Option(inner) => {
+            has_none = true
+            canon_collect_union_arms(inner.view(), mut has_none, mut arms, depth + 1)?
+        },
+        .Union(nested) => {
+            for sub in nested {
+                canon_collect_union_arms(sub, mut has_none, mut arms, depth + 1)?
+            }
+        },
+        other => {
+            let rendered = canon_typespec_inner(other, true, depth + 1)?
+            let _ = arms.insert(move rendered)
+        },
+    }
+}
+
+priv fn canon_typespec_inner(ts: TypeSpec, inline_object: bool, depth: u64) -> str fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: 0, message: "type nesting exceeds maximum depth" }
+    }
+    match ts {
+        .Option(_) | .Union(_) => {
+            let has_none = false
+            let arms: std.BTreeSet<str> = std.BTreeSet.new()
+            canon_collect_union_arms(ts, mut has_none, mut arms, depth)?
+            let ordered: Vec<str> = []
+            if has_none {
+                ordered.push("none")
+            }
+            arms.for_each { arm =>
+                ordered.push(arm.clone())
+            }
+            if ordered.is_empty() {
+                "none"
+            } else {
+                std.text.join(ordered, " | ")
+            }
+        },
+        .Array { item, max } => {
+            let inner = item.view()
+            match max {
+                .None => {
+                    if inner is .Any {
+                        "array"
+                    } else {
+                        "array<${canon_typespec_inner(inner, true, depth + 1)?}>"
+                    }
+                },
+                .Some(n) => "array<${canon_typespec_inner(inner, true, depth + 1)?}, $n>",
+            }
+        },
+        .Set { item, max } => {
+            let inner = item.view()
+            match max {
+                .None => {
+                    if inner is .Any {
+                        "set"
+                    } else {
+                        "set<${canon_typespec_inner(inner, true, depth + 1)?}>"
+                    }
+                },
+                .Some(n) => "set<${canon_typespec_inner(inner, true, depth + 1)?}, $n>",
+            }
+        },
+        .Record(tables) => {
+            if tables.is_empty() {
+                "record"
+            } else {
+                let sorted: std.BTreeSet<str> = std.BTreeSet.new()
+                for tbl in tables {
+                    let _ = sorted.insert(canon_ident_for_type(tbl)?)
+                }
+                let names: Vec<str> = []
+                sorted.for_each { name =>
+                    names.push(name.clone())
+                }
+                "record<${std.text.join(names, " | ")}>"
+            }
+        },
+        .Tuple(items) => {
+            let parts: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                parts.push(canon_typespec_inner(item, true, depth + 1)?)
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { fields, .. } => {
+            if !inline_object || fields.is_empty() {
+                "object"
+            } else {
+                let sorted: std.BTreeMap<str, str> = std.BTreeMap.new()
+                for pair in fields {
+                    let k = canon_ident_for_type(pair.0)?
+                    let v = canon_typespec_inner(pair.1, true, depth + 1)?
+                    let _ = sorted.insert(move k, move v)
+                }
+                let parts: Vec<str> = []
+                sorted.for_each { k, v =>
+                    parts.push("$k: $v")
+                }
+                "{ ${std.text.join(parts, ", ")} }"
+            }
+        },
+        other => TypeSpec.to_canonical(other, inline_object)?,
+    }
+}
+
+priv fn canon_split_top_level(tokens: Vec<CanonTok>, sep: str) -> Vec<Vec<CanonTok>> fails { SchemaError } {
+    let parts: Vec<Vec<CanonTok>> = []
+    let cur: Vec<CanonTok> = []
+    let angles: u64 = 0
+    let stack: Vec<str> = []
+    for tok in tokens {
+        if stack.is_empty() && angles == 0 && tok.kind == .Symbol && tok.text == sep {
+            parts.push(move cur)
+            cur = []
+            continue
+        }
+        if tok.kind == .Symbol {
+            if tok.text == "<" || tok.text == "<-" { angles += 1 }
+            if tok.text == ">" {
+                if angles == 0 {
+                    fail .Syntax { offset: 0, message: "unexpected '>' in type expression" }
+                }
+                angles -= 1
+            }
+        }
+        canon_tok_balanced(mut stack, tok)?
+        cur.push(tok.clone())
+    }
+    if angles != 0 || !stack.is_empty() {
+        fail .Syntax { offset: 0, message: "unbalanced type expression" }
+    }
+    parts.push(move cur)
+    parts
+}
+
+priv fn canon_is_builtin_type_kw(up: str) -> bool {
+    match up {
+        "ANY" | "NEVER" | "NONE" | "NULL" | "BOOL" | "STRING" | "INT" | "BIGINT" |
+        "I8" | "I16" | "I32" | "I64" | "U8" | "U16" | "U32" | "U64" | "FLOAT" |
+        "F16" | "F32" | "F64" | "NUMBER" | "DECIMAL" | "BIGDECIMAL" | "DURATION" |
+        "DATETIME" | "DATE" | "TIME" | "TIMESTAMP" | "INTERVAL" | "BYTES" | "UUID" |
+        "RANGE" | "GEOMETRY" | "FILE" | "REGEX" | "RECORD" | "OPTION" | "ARRAY" |
+        "SET" | "OBJECT" | "POINT" | "LINE" | "POLYGON" | "MULTIPOINT" | "MULTILINE" |
+        "MULTIPOLYGON" | "COLLECTION" => true,
+        _ => false,
+    }
+}
+
+priv fn canon_collect_fallback_union(tokens: Vec<CanonTok>, mut has_none: bool, mut arms: std.BTreeSet<str>, depth: u64) fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: 0, message: "type nesting exceeds maximum depth" }
+    }
+    let parts = canon_split_top_level(tokens, "|")?
+    for part in parts {
+        let cur = part.clone()
+        // Unwrap enclosing (...)
+        while cur.len() >= 2 && cur[0].kind == .Symbol && cur[0].text == "(" &&
+            cur[cur.len() - 1].kind == .Symbol && cur[cur.len() - 1].text == ")" {
+            let pstack: Vec<str> = []
+            let wraps_all = for j in 0..cur.len() {
+                canon_tok_balanced(mut pstack, cur[j])?
+                if j + 1 < cur.len() && pstack.is_empty() {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !wraps_all { break }
+            let trimmed: Vec<CanonTok> = Vec.with_capacity(cur.len() - 2)
+            for j in 1..cur.len() - 1 { trimmed.push(cur[j].clone()) }
+            cur = trimmed
+        }
+        if cur.is_empty() {
+            fail .Syntax { offset: 0, message: "empty union arm in type expression" }
+        }
+        if cur.len() == 1 && cur[0].kind == .Word && schema_upper(cur[0].text) == "NONE" {
+            has_none = true
+            continue
+        }
+        // Generic `name<...>`
+        if cur.len() >= 4 && cur[0].kind == .Word && cur[1].kind == .Symbol && cur[1].text == "<" &&
+            cur[cur.len() - 1].kind == .Symbol && cur[cur.len() - 1].text == ">" {
+            let angles: u64 = 0
+            let wraps_angle = for j in 1..cur.len() {
+                if cur[j].kind == .Symbol && cur[j].text == "<" { angles += 1 }
+                if cur[j].kind == .Symbol && cur[j].text == ">" {
+                    if angles == 0 { break false }
+                    angles -= 1
+                }
+                if j + 1 < cur.len() && angles == 0 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if wraps_angle && angles == 0 {
+                let head_up = schema_upper(cur[0].text)
+                let inner: Vec<CanonTok> = Vec.with_capacity(cur.len() - 3)
+                for j in 2..cur.len() - 1 { inner.push(cur[j].clone()) }
+                if head_up == "OPTION" {
+                    has_none = true
+                    canon_collect_fallback_union(inner, mut has_none, mut arms, depth + 1)?
+                    continue
+                }
+                if head_up == "ARRAY" || head_up == "SET" {
+                    let col_name = if head_up == "ARRAY" { "array" } else { "set" }
+                    let args = canon_split_top_level(inner, ",")?
+                    if args.len() == 1 {
+                        let norm_elem = canon_normalise_fallback_type(args[0], depth + 1)?
+                        let rendered = if norm_elem == "any" {
+                            col_name.clone()
+                        } else {
+                            "$col_name<$norm_elem>"
+                        }
+                        let _ = arms.insert(move rendered)
+                        continue
+                    }
+                    if args.len() == 2 {
+                        let norm_elem = canon_normalise_fallback_type(args[0], depth + 1)?
+                        let bound = canon_render_tokens(args[1], "", 0)
+                        let _ = arms.insert("$col_name<$norm_elem, $bound>")
+                        continue
+                    }
+                }
+                if head_up == "RECORD" {
+                    let tbl_parts = canon_split_top_level(inner, "|")?
+                    let sorted_tbls: std.BTreeSet<str> = std.BTreeSet.new()
+                    for tp in tbl_parts {
+                        let tname = canon_render_tokens(tp, "", 0)
+                        let _ = sorted_tbls.insert(move tname)
+                    }
+                    let names: Vec<str> = []
+                    sorted_tbls.for_each { nm => names.push(nm.clone()) }
+                    let _ = arms.insert("record<${std.text.join(names, " | ")}>")
+                    continue
+                }
+                let head_norm = if canon_is_builtin_type_kw(head_up) { canon_ascii_lower(cur[0].text) } else { cur[0].text.clone() }
+                let norm_inner = canon_normalise_fallback_type(inner, depth + 1)?
+                let _ = arms.insert("$head_norm<$norm_inner>")
+                continue
+            }
+        }
+        // Tuple `[t1, t2]`
+        if cur.len() >= 3 && cur[0].kind == .Symbol && cur[0].text == "[" &&
+            cur[cur.len() - 1].kind == .Symbol && cur[cur.len() - 1].text == "]" {
+            let inner: Vec<CanonTok> = Vec.with_capacity(cur.len() - 2)
+            for j in 1..cur.len() - 1 { inner.push(cur[j].clone()) }
+            let elems = canon_split_top_level(inner, ",")?
+            let rendered_elems: Vec<str> = Vec.with_capacity(elems.len())
+            for elem in elems {
+                rendered_elems.push(canon_normalise_fallback_type(elem, depth + 1)?)
+            }
+            let _ = arms.insert("[${std.text.join(rendered_elems, ", ")}]")
+            continue
+        }
+        // Inline object `{ k: v, ... }`
+        if cur.len() >= 2 && cur[0].kind == .Symbol && cur[0].text == "{" &&
+            cur[cur.len() - 1].kind == .Symbol && cur[cur.len() - 1].text == "}" {
+            let ostack: Vec<str> = []
+            let wraps_obj = for j in 0..cur.len() {
+                canon_tok_balanced(mut ostack, cur[j])?
+                if j + 1 < cur.len() && ostack.is_empty() {
+                    break false
+                }
+            } else {
+                true
+            }
+            if wraps_obj {
+                if cur.len() == 2 {
+                    let _ = arms.insert("object")
+                    continue
+                }
+                let inner: Vec<CanonTok> = Vec.with_capacity(cur.len() - 2)
+                for j in 1..cur.len() - 1 { inner.push(cur[j].clone()) }
+                let entries = canon_split_top_level(inner, ",")?
+                let sorted: std.BTreeMap<str, str> = std.BTreeMap.new()
+                let valid_obj = for entry in entries {
+                    if entry.is_empty() { continue }
+                    if entry.len() < 3 || entry[1].kind != .Symbol || entry[1].text != ":" {
+                        break false
+                    }
+                    let key_raw = if entry[0].kind == .Quoted {
+                        schema_unquote_string_literal(entry[0].text) ?? schema_unquote_name(entry[0].text)
+                    } else if entry[0].kind == .Word {
+                        entry[0].text.clone()
+                    } else {
+                        break false
+                    }
+                    let key_norm = canon_ident_for_type(key_raw)?
+                    let val_toks: Vec<CanonTok> = Vec.with_capacity(entry.len() - 2)
+                    for j in 2..entry.len() { val_toks.push(entry[j].clone()) }
+                    let val_norm = canon_normalise_fallback_type(val_toks, depth + 1)?
+                    let _ = sorted.insert(move key_norm, move val_norm)
+                } else {
+                    true
+                }
+                if valid_obj {
+                    if sorted.is_empty() {
+                        let _ = arms.insert("object")
+                    } else {
+                        let rendered_fields: Vec<str> = []
+                        sorted.for_each { k, v => rendered_fields.push("$k: $v") }
+                        let _ = arms.insert("{ ${std.text.join(rendered_fields, ", ")} }")
+                    }
+                    continue
+                }
+            }
+        }
+        // Single scalar / custom identifier.
+        if cur.len() == 1 && cur[0].kind == .Word {
+            let up = schema_upper(cur[0].text)
+            let atom = if up == "BIGINT" {
+                "int"
+            } else if canon_is_builtin_type_kw(up) {
+                canon_ascii_lower(cur[0].text)
+            } else {
+                cur[0].text.clone()
+            }
+            let _ = arms.insert(move atom)
+            continue
+        }
+        let _ = arms.insert(canon_render_tokens(cur, "", 0))
+    }
+}
+
+priv fn canon_normalise_fallback_type(tokens: Vec<CanonTok>, depth: u64) -> str fails { SchemaError } {
+    let has_none = false
+    let arms: std.BTreeSet<str> = std.BTreeSet.new()
+    canon_collect_fallback_union(tokens, mut has_none, mut arms, depth)?
+    let ordered: Vec<str> = []
+    if has_none {
+        ordered.push("none")
+    }
+    arms.for_each { arm => ordered.push(arm.clone()) }
+    if ordered.is_empty() {
+        "none"
+    } else {
+        std.text.join(ordered, " | ")
+    }
+}
+
+priv fn canon_normalise_type_str(raw: str) -> str fails { SchemaError } {
+    match try TypeSpec.parse(raw) {
+        .Ok(parsed) => canon_typespec_inner(parsed, true, 0)?,
+        .Err(_) => {
+            // Fallback for custom named DEFINE TYPE identifiers (e.g. `option<money>`) or multi-kind geometry.
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                fail .Syntax { offset: 0, message: "empty type expression" }
+            }
+            let tokens = schema_lex(trimmed)?
+            let norm = canon_prepare_raw_tokens(tokens, false)
+            canon_normalise_fallback_type(norm, 0)?
+        },
+    }
+}
+
+priv fn canon_coalesce_symbols(raw: Vec<SchemaToken>) -> Vec<CanonTok> {
+    let out: Vec<CanonTok> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let tok = raw[i]
+        let glued_left = i > 0 && tok.start == raw[i - 1].end
+        if tok.kind == .Symbol && i + 1 < raw.len() {
+            let next = raw[i + 1]
+            if next.kind == .Symbol && next.start == tok.end {
+                if tok.text == "." && next.text == "." && i + 2 < raw.len() &&
+                    raw[i + 2].kind == .Symbol && raw[i + 2].text == "=" && raw[i + 2].start == next.end {
+                    out.push(CanonTok { text: "..=", kind: .Symbol, glued_left, is_api_path: false })
+                    i += 3
+                    continue
+                }
+                let pair: Option<str> = match tok.text {
+                    "<" => if next.text == "=" { .Some("<=") } else { .None },
+                    ">" => if next.text == "=" { .Some(">=") } else { .None },
+                    "!" => if next.text == "=" { .Some("!=") } else if next.text == "~" { .Some("!~") } else { .None },
+                    "=" => if next.text == "=" { .Some("==") } else { .None },
+                    "?" => if next.text == "?" { .Some("??") } else if next.text == "~" { .Some("?~") } else { .None },
+                    "&" => if next.text == "&" { .Some("&&") } else { .None },
+                    "|" => if next.text == "|" { .Some("||") } else { .None },
+                    "." => if next.text == "." { .Some("..") } else { .None },
+                    "+" => if next.text == "=" { .Some("+=") } else { .None },
+                    "-" => if next.text == "=" { .Some("-=") } else { .None },
+                    "*" => if next.text == "=" { .Some("*=") } else if next.text == "~" { .Some("*~") } else { .None },
+                    "/" => if next.text == "=" { .Some("/=") } else { .None },
+                    _ => .None,
+                }
+                if pair is .Some(sym) {
+                    out.push(CanonTok { text: sym, kind: .Symbol, glued_left, is_api_path: false })
+                    i += 2
+                    continue
+                }
+            }
+        }
+        out.push(CanonTok { text: tok.text.clone(), kind: tok.kind, glued_left, is_api_path: false })
+        i += 1
+    }
+    out
+}
+
+priv fn canon_is_simple_double_quoted(tok: str) -> bool {
+    if tok.len() < 2 || tok.byte(0) != 34 || tok.byte(tok.len() - 1) != 34 {
+        return false
+    }
+    for i in 1..tok.len() - 1 {
+        let b = tok.byte(i)
+        if b == 39 || b == 34 || b == 92 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn canon_unify_quote(tok: str) -> str {
+    if !canon_is_simple_double_quoted(tok) {
+        return tok.clone()
+    }
+    let inner: view str = tok[1..tok.len() - 1]
+    "'${inner}'"
+}
+
+priv fn canon_normalise_quoted_ident(tok: str) -> (str, SchemaTokenKind) {
+    if !(tok.starts_with("`") || tok.starts_with("⟨")) {
+        return (tok.clone(), .Quoted)
+    }
+    let unquoted = schema_unquote_name(tok)
+    if canon_is_simple_ascii_ident(unquoted) && !canon_is_reserved_ident(unquoted) {
+        return (unquoted, .Word)
+    }
+    if tok.starts_with("⟨") && !unquoted.contains("`") && !unquoted.contains("\\") {
+        return ("`$unquoted`", .Quoted)
+    }
+    (tok.clone(), .Quoted)
+}
+
+priv fn canon_is_cast_type_word(word: str) -> bool {
+    let up = schema_upper(word)
+    match up {
+        "SET" | "INT" | "FLOAT" | "STRING" | "BOOL" | "DECIMAL" | "NUMBER" |
+        "DATETIME" | "DURATION" | "UUID" | "BYTES" | "RECORD" | "ARRAY" | "OBJECT" | "FUTURE" => true,
+        _ => false,
+    }
+}
+
+priv fn canon_is_literal_prefix(word: str) -> bool {
+    if word.len() != 1 { return false }
+    let b = word.byte(0)
+    b == 100 || b == 68 || b == 117 || b == 85 || b == 102 || b == 70 ||
+        b == 98 || b == 66 || b == 114 || b == 82 || b == 115 || b == 83
+}
+
+priv fn canon_tok_kw(tokens: Vec<CanonTok>, at: u64, word: str) -> bool {
+    let .Some(tok) = tokens.get_view(at) else { return false }
+    tok.kind == .Word && schema_upper(tok.text) == word
+}
+
+priv fn canon_tok_balanced(mut stack: Vec<str>, tok: CanonTok) fails { SchemaError } {
+    if tok.kind != .Symbol { return }
+    if tok.text == "(" || tok.text == "[" || tok.text == "{" {
+        let close = match tok.text {
+            "(" => ")",
+            "[" => "]",
+            _ => "}",
+        }
+        stack.push(close)
+    } else if tok.text == ")" || tok.text == "]" || tok.text == "}" {
+        let close = stack.pop() catch {
+            NotFound { .. } => fail .Syntax { offset: 0, message: "unexpected closing delimiter" },
+        }
+        if close != tok.text {
+            fail .Syntax { offset: 0, message: "mismatched closing delimiter" }
+        }
+    }
+}
+
+priv fn canon_prepare_raw_tokens(raw: Vec<SchemaToken>, allow_durations: bool) -> Vec<CanonTok> {
+    let coalesced = canon_coalesce_symbols(raw)
+    let out: Vec<CanonTok> = Vec.with_capacity(coalesced.len())
+    let i: u64 = 0
+    while i < coalesced.len() {
+        let tok = coalesced[i]
+        // Drop ';' right before '}'
+        if tok.kind == .Symbol && tok.text == ";" && i + 1 < coalesced.len() &&
+            coalesced[i + 1].kind == .Symbol && coalesced[i + 1].text == "}" {
+            i += 1
+            continue
+        }
+        // [*] -> .*
+        if tok.kind == .Symbol && tok.text == "[" && i + 2 < coalesced.len() &&
+            coalesced[i + 1].kind == .Symbol && coalesced[i + 1].text == "*" &&
+            coalesced[i + 2].kind == .Symbol && coalesced[i + 2].text == "]" {
+            out.push(CanonTok { text: ".", kind: .Symbol, glued_left: true, is_api_path: false })
+            out.push(CanonTok { text: "*", kind: .Symbol, glued_left: true, is_api_path: false })
+            i += 3
+            continue
+        }
+        // Float f suffix: 1.5f -> 1.5
+        if tok.kind == .Word && canon_is_all_digits(tok.text) && i + 2 < coalesced.len() &&
+            coalesced[i + 1].kind == .Symbol && coalesced[i + 1].text == "." && coalesced[i + 1].glued_left &&
+            coalesced[i + 2].kind == .Word && coalesced[i + 2].glued_left {
+            if canon_strip_float_f_suffix(coalesced[i + 2].text) is .Some(stripped) {
+                out.push(tok.clone())
+                out.push(coalesced[i + 1].clone())
+                out.push(CanonTok {
+                    text: stripped,
+                    kind: .Word,
+                    glued_left: true,
+                    is_api_path: false,
+                })
+                i += 3
+                continue
+            }
+        }
+        // Backtick / angle identifier normalization.
+        if tok.kind == .Quoted && (tok.text.starts_with("`") || tok.text.starts_with("⟨")) {
+            let norm = canon_normalise_quoted_ident(tok.text)
+            out.push(CanonTok {
+                text: norm.0,
+                kind: norm.1,
+                glued_left: tok.glued_left,
+                is_api_path: tok.is_api_path,
+            })
+            i += 1
+            continue
+        }
+        // Duration normalization (skip after '.', '::', '$').
+        if allow_durations && tok.kind == .Word && !tok.text.is_empty() && canon_is_ascii_digit(tok.text.byte(0)) {
+            let blocked = !out.is_empty() && (out[out.len() - 1].kind == .Symbol &&
+                (out[out.len() - 1].text == "." || out[out.len() - 1].text == "::" || out[out.len() - 1].text == "$"))
+            if !blocked {
+                if canon_normalise_duration(tok.text) is .Some(norm_dur) {
+                    out.push(CanonTok {
+                        text: norm_dur,
+                        kind: .Word,
+                        glued_left: tok.glued_left,
+                        is_api_path: false,
+                    })
+                    i += 1
+                    continue
+                }
+            }
+        }
+        out.push(tok.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn canon_is_unary_minus_prev(prev: CanonTok) -> bool {
+    if prev.kind == .Symbol {
+        return prev.text == "(" || prev.text == "[" || prev.text == "{" || prev.text == "," ||
+            prev.text == ":" || prev.text == "=" || prev.text == "==" || prev.text == "!=" ||
+            prev.text == "<" || prev.text == ">" || prev.text == "<=" || prev.text == ">=" ||
+            prev.text == "+" || prev.text == "-" || prev.text == "*" || prev.text == "/" ||
+            prev.text == "??" || prev.text == "&&" || prev.text == "||"
+    }
+    if prev.kind == .Word {
+        let up = schema_upper(prev.text)
+        return up == "RETURN" || up == "DEFAULT" || up == "VALUE" || up == "ASSERT" ||
+            up == "FALLBACK" || up == "USING" || up == "START" || up == "WHEN" ||
+            up == "THEN" || up == "WHERE" || up == "AND" || up == "OR" || up == "BATCH"
+    }
+    false
+}
+
+priv fn canon_is_space_before_paren_word(word: str) -> bool {
+    let up = schema_upper(word)
+    match up {
+        "WHEN" | "THEN" | "WHERE" | "ASSERT" | "VALUE" | "DEFAULT" | "ALWAYS" | "USING" |
+        "FALLBACK" | "RETURN" | "SIGNIN" | "SIGNUP" | "AUTHENTICATE" | "AND" | "OR" | "NOT" |
+        "IN" | "IS" | "IF" | "ELSE" | "SET" | "LET" | "SELECT" | "FROM" | "DELETE" | "UPDATE" |
+        "CREATE" | "COMPUTED" => true,
+        _ => false,
+    }
+}
+
+priv fn canon_render_tokens(tokens: Vec<CanonTok>, stmt_kind: str, header_end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let delim_stack: Vec<bool> = [] // true = `{`, false = `(` or `[`
+    let paren_depth: u64 = 0
+    let is_function_sig = stmt_kind == "FUNCTION"
+    let in_fn_params = false
+    let seen_fn_body = false
+    let in_model_version = false
+    let in_file_path = false
+
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        // Track `<type>` casts like `<set>`, `<int>`
+        let is_cast_open = tok.kind == .Symbol && tok.text == "<" && i + 2 < tokens.len() &&
+            tokens[i + 1].kind == .Word && canon_is_cast_type_word(tokens[i + 1].text) &&
+            tokens[i + 2].kind == .Symbol && tokens[i + 2].text == ">"
+        let is_cast_word = i > 0 && i + 1 < tokens.len() &&
+            tokens[i - 1].kind == .Symbol && tokens[i - 1].text == "<" &&
+            tok.kind == .Word && canon_is_cast_type_word(tok.text) &&
+            tokens[i + 1].kind == .Symbol && tokens[i + 1].text == ">"
+        let is_cast_close = i >= 2 &&
+            tokens[i - 2].kind == .Symbol && tokens[i - 2].text == "<" &&
+            tokens[i - 1].kind == .Word && canon_is_cast_type_word(tokens[i - 1].text) &&
+            tok.kind == .Symbol && tok.text == ">"
+        let prev_was_set_cast = i >= 3 &&
+            tokens[i - 3].kind == .Symbol && tokens[i - 3].text == "<" &&
+            tokens[i - 2].kind == .Word && schema_upper(tokens[i - 2].text) == "SET" &&
+            tokens[i - 1].kind == .Symbol && tokens[i - 1].text == ">"
+
+        // Model version `<1.0.0>` tracking strictly inside `DEFINE MODEL` entity header.
+        if stmt_kind == "MODEL" && i >= 2 && i < header_end && tok.kind == .Symbol && tok.text == "<" {
+            in_model_version = true
+        }
+
+        // File URI path tracking: `file:<bucket>:/dir/sub/file.surli`
+        if in_file_path {
+            let path_part = tok.glued_left && (tok.kind == .Word || (tok.kind == .Symbol &&
+                (tok.text == "/" || tok.text == "." || tok.text == "-" || tok.text == "+")))
+            if !path_part {
+                in_file_path = false
+            }
+        } else if tok.kind == .Symbol && tok.text == "/" && tok.glued_left && i >= 4 &&
+            tokens[i - 1].kind == .Symbol && tokens[i - 1].text == ":" &&
+            tokens[i - 3].kind == .Symbol && tokens[i - 3].text == ":" &&
+            tokens[i - 4].kind == .Word && schema_upper(tokens[i - 4].text) == "FILE" {
+            in_file_path = true
+        }
+
+        if i > 0 {
+            let prev = tokens[i - 1]
+            let need_space = true
+
+            if in_model_version {
+                need_space = false
+            } else if in_file_path {
+                need_space = false
+            } else if is_cast_word || is_cast_close {
+                need_space = false
+            } else if prev_was_set_cast && tok.kind == .Symbol && tok.text == "[" {
+                need_space = false
+            } else if prev.kind == .Symbol && prev.text == "{" && tok.kind == .Symbol && tok.text == "}" {
+                need_space = false
+            } else if prev.kind == .Symbol && (prev.text == "(" || prev.text == "[" || prev.text == "$" || prev.text == "::" || prev.text == ".") {
+                need_space = false
+            } else if tok.kind == .Symbol && (tok.text == ")" || tok.text == "]" || tok.text == "," || tok.text == ";" || tok.text == "::" || tok.text == "." || tok.text == ":") {
+                need_space = false
+            } else if prev.kind == .Symbol && prev.text == ":" {
+                // Space after `:` inside `{ ... }` or function params, no space in `record:id` / `file:bucket:/path`.
+                let in_braces = !delim_stack.is_empty() && delim_stack[delim_stack.len() - 1]
+                let prev_prev_is_key = i >= 2 && (tokens[i - 2].kind == .Word || tokens[i - 2].kind == .Quoted)
+                let key_pos = in_braces && prev_prev_is_key && (i < 3 ||
+                    (tokens[i - 3].kind == .Symbol && (tokens[i - 3].text == "{" || tokens[i - 3].text == ",")))
+                need_space = key_pos || in_fn_params
+            } else if prev.kind == .Symbol && prev.text == "*" && tok.kind == .Symbol && tok.text == "." {
+                need_space = false
+            } else if prev.kind == .Symbol && prev.text == "-" && i >= 2 && canon_is_unary_minus_prev(tokens[i - 2]) {
+                need_space = false
+            } else if prev.kind == .Symbol && prev.text == "-" && i == 1 {
+                need_space = false
+            } else if tok.kind == .Symbol && tok.text == "(" {
+                let prev_is_qualified = i >= 2 && tokens[i - 2].kind == .Symbol &&
+                    (tokens[i - 2].text == "::" || tokens[i - 2].text == ".")
+                if prev.kind == .Word && (prev_is_qualified || !canon_is_space_before_paren_word(prev.text)) {
+                    need_space = false
+                } else if prev.kind == .Symbol && (prev.text == ")" || prev.text == "]") {
+                    need_space = false
+                }
+            } else if tok.kind == .Symbol && tok.text == "[" {
+                if prev.kind == .Word && !canon_is_space_before_paren_word(prev.text) && schema_upper(prev.text) != "DEFAULT" && schema_upper(prev.text) != "VALUE" {
+                    need_space = false
+                }
+            } else if tok.kind == .Quoted && tok.glued_left && prev.kind == .Word && canon_is_literal_prefix(prev.text) {
+                need_space = false
+            } else if (prev.kind == .Symbol && (prev.text == "->" || prev.text == "<-")) ||
+                (tok.kind == .Symbol && (tok.text == "->" || tok.text == "<-")) {
+                let fn_arrow = is_function_sig && !seen_fn_body &&
+                    ((tok.text == "->" && prev.kind == .Symbol && prev.text == ")") ||
+                    (prev.text == "->"))
+                need_space = fn_arrow
+            }
+
+            if need_space {
+                out.push_byte(32)
+            }
+        }
+
+        if is_cast_word {
+            out.push_str(canon_ascii_lower(tok.text))
+        } else if is_cast_open {
+            out.push_byte(60)
+        } else {
+            out.push_str(tok.text)
+        }
+
+        if in_model_version && tok.kind == .Symbol && tok.text == ">" {
+            in_model_version = false
+        }
+        if tok.kind == .Symbol {
+            if tok.text == "{" {
+                delim_stack.push(true)
+                if is_function_sig { seen_fn_body = true }
+            } else if tok.text == "(" {
+                delim_stack.push(false)
+                if is_function_sig && !seen_fn_body && paren_depth == 0 {
+                    in_fn_params = true
+                }
+                paren_depth += 1
+            } else if tok.text == "[" {
+                delim_stack.push(false)
+            } else if tok.text == "}" || tok.text == "]" || tok.text == ")" {
+                if !delim_stack.is_empty() {
+                    let _ = delim_stack.pop() catch { NotFound { .. } => false }
+                }
+                if tok.text == ")" {
+                    if paren_depth > 0 { paren_depth -= 1 }
+                    if paren_depth == 0 { in_fn_params = false }
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn canon_ascii_lower(input: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        bytes.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    bytes.to_str() ?? input.clone()
+}
+
+priv fn canon_normalise_permissions_clause(perm_tokens: Option<Vec<CanonTok>>, is_field: bool) -> str fails { SchemaError } {
+    let fallback = if is_field { "FULL" } else { "NONE" }
+    let r_create = fallback.clone()
+    let r_delete = fallback.clone()
+    let r_select = fallback.clone()
+    let r_update = fallback.clone()
+
+    let .Some(ptoks) = perm_tokens else {
+        return "PERMISSIONS FOR create $r_create, FOR delete $r_delete, FOR select $r_select, FOR update $r_update"
+    }
+    if ptoks.is_empty() {
+        return "PERMISSIONS FOR create $r_create, FOR delete $r_delete, FOR select $r_select, FOR update $r_update"
+    }
+    if ptoks.len() == 1 && ptoks[0].kind == .Word {
+        let up = schema_upper(ptoks[0].text)
+        if up == "FULL" || up == "NONE" {
+            return "PERMISSIONS FOR create $up, FOR delete $up, FOR select $up, FOR update $up"
+        }
+    }
+    // Shorthand `PERMISSIONS WHERE <expr>` applies to all 4 ops.
+    if canon_tok_kw(ptoks, 0, "WHERE") {
+        let expr_toks: Vec<CanonTok> = []
+        for k in 0..ptoks.len() {
+            let t = ptoks[k]
+            if k == 0 {
+                expr_toks.push(CanonTok { text: "WHERE", kind: .Word, glued_left: false, is_api_path: false })
+            } else {
+                expr_toks.push(t.clone())
+            }
+        }
+        let rule = canon_render_tokens(expr_toks, "", 0)
+        return "PERMISSIONS FOR create $rule, FOR delete $rule, FOR select $rule, FOR update $rule"
+    }
+
+    // Split on top-level `FOR`.
+    let stack: Vec<str> = []
+    let groups: Vec<Vec<CanonTok>> = []
+    let cur: Vec<CanonTok> = []
+    for k in 0..ptoks.len() {
+        let t = ptoks[k]
+        if stack.is_empty() && t.kind == .Word && schema_upper(t.text) == "FOR" {
+            if !cur.is_empty() {
+                groups.push(move cur)
+                cur = []
+            }
+            continue
+        }
+        canon_tok_balanced(mut stack, t)?
+        cur.push(t.clone())
+    }
+    if !cur.is_empty() {
+        groups.push(move cur)
+    }
+
+    for group in groups {
+        // Strip trailing comma if present.
+        let end = group.len()
+        if end > 0 && group[end - 1].kind == .Symbol && group[end - 1].text == "," {
+            end -= 1
+        }
+        let ops: Vec<str> = []
+        let idx: u64 = 0
+        while idx < end {
+            let t = group[idx]
+            if t.kind == .Word {
+                let low = canon_ascii_lower(t.text)
+                if low == "create" || low == "delete" || low == "select" || low == "update" {
+                    ops.push(move low)
+                    idx += 1
+                    if idx < end && group[idx].kind == .Symbol && group[idx].text == "," {
+                        idx += 1
+                    }
+                    continue
+                }
+            }
+            break
+        }
+        let rule_toks: Vec<CanonTok> = []
+        for r in idx..end {
+            let rt = group[r]
+            if r == idx && rt.kind == .Word {
+                let up = schema_upper(rt.text)
+                if up == "FULL" || up == "NONE" || up == "WHERE" {
+                    rule_toks.push(CanonTok { text: up, kind: .Word, glued_left: false, is_api_path: false })
+                    continue
+                }
+            }
+            rule_toks.push(rt.clone())
+        }
+        let rule = if rule_toks.is_empty() { "FULL" } else { canon_render_tokens(rule_toks, "", 0) }
+        for op in ops {
+            match op {
+                "create" => r_create = rule.clone(),
+                "delete" => r_delete = rule.clone(),
+                "select" => r_select = rule.clone(),
+                "update" => r_update = rule.clone(),
+                _ => (),
+            }
+        }
+    }
+
+    "PERMISSIONS FOR create $r_create, FOR delete $r_delete, FOR select $r_select, FOR update $r_update"
+}
+
+priv fn canon_is_field_clause_kw(tokens: Vec<CanonTok>, at: u64, start: u64) -> bool {
+    let .Some(tok) = tokens.get_view(at) else { return false }
+    if tok.kind != .Word { return false }
+    let up = schema_upper(tok.text)
+    let is_clause = up == "ASSERT" || up == "VALUE" || up == "DEFAULT" || up == "PERMISSIONS" ||
+        up == "COMMENT" || up == "READONLY" || up == "REFERENCE" || up == "FLEXIBLE" ||
+        up == "COMPUTED" || up == "GRAPHQL" || up == "GRAPHQL_ALIAS" || up == "GRAPHQL_DEPRECATED" ||
+        up == "INLINE" || up == "MIGRATE" || up == "SQL"
+    if !is_clause { return false }
+    if at > start {
+        let prev = tokens[at - 1]
+        if prev.kind == .Symbol && (prev.text == "." || prev.text == "::" || prev.text == "$") {
+            return false
+        }
+    }
+    if at + 1 < tokens.len() && tokens[at + 1].kind == .Symbol && tokens[at + 1].text == "::" {
+        return false
+    }
+    true
+}
+
+priv fn canon_double_quote_api_path(tok: str) -> str {
+    if tok.len() < 2 || tok.byte(0) != 39 || tok.byte(tok.len() - 1) != 39 {
+        return tok.clone()
+    }
+    let inner = schema_unquote_string_literal(tok) ?? schema_unquote_name(tok)
+    let out = std.bytes.Bytes.with_capacity(inner.len() + 2)
+    out.push_byte(34)
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if b == 92 || b == 34 {
+            out.push_byte(92)
+        }
+        out.push_byte(b)
+    }
+    out.push_byte(34)
+    out.to_str() ?? tok.clone()
+}
+
+priv fn canon_normalise_clause_keywords(tokens: Vec<CanonTok>, stmt_kind: str) -> Vec<CanonTok> {
+    let out: Vec<CanonTok> = Vec.with_capacity(tokens.len())
+    let depth: u64 = 0
+    let in_analyzer_list = false
+    let in_config_list = false
+    let in_index_fields = false
+    let in_table_rel_list = false
+    let in_expr_clause = false
+    let in_api_methods = false
+    let past_on = false
+    let skip_next_ident = false
+    let header_name_done = stmt_kind == "CONFIG"
+
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        // Unify simple double quotes (or normalize API path literal to double quotes to match introspected API DDL).
+        let text = if tok.kind == .Quoted && tok.is_api_path && tok.text.starts_with("'") {
+            canon_double_quote_api_path(tok.text)
+        } else if tok.kind == .Quoted && !tok.is_api_path && tok.text.starts_with("\"") {
+            canon_unify_quote(tok.text)
+        } else {
+            tok.text.clone()
+        }
+        let kind = tok.kind
+
+        if depth == 0 {
+            if !header_name_done {
+                if i == 0 && kind == .Word && schema_upper(text) == "DEFINE" {
+                    text = "DEFINE"
+                } else if i == 1 && kind == .Word && !stmt_kind.is_empty() {
+                    text = stmt_kind.clone()
+                } else if i >= 2 {
+                    if (stmt_kind == "FIELD" || stmt_kind == "INDEX" || stmt_kind == "EVENT" || stmt_kind == "USER" || stmt_kind == "ACCESS") &&
+                        kind == .Word && schema_upper(text) == "ON" {
+                        text = "ON"
+                        header_name_done = true
+                        past_on = true
+                        if stmt_kind == "FIELD" || stmt_kind == "INDEX" || stmt_kind == "EVENT" {
+                            skip_next_ident = true
+                        }
+                    } else if stmt_kind == "API" && tok.is_api_path {
+                        header_name_done = true
+                    } else if stmt_kind != "FIELD" && stmt_kind != "INDEX" && stmt_kind != "EVENT" && stmt_kind != "USER" && stmt_kind != "ACCESS" {
+                        let is_sep = kind == .Symbol && (text == "." || text == "::" || text == "$" || text == "<" || text == ">" || text == "-" || text == "+")
+                        let next_is_sep = i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol &&
+                            (tokens[i + 1].text == "." || tokens[i + 1].text == "::" || tokens[i + 1].text == "<" || tokens[i + 1].text == ">" || tokens[i + 1].text == "-" || tokens[i + 1].text == "+")
+                        if !is_sep && !next_is_sep {
+                            header_name_done = true
+                        }
+                    }
+                }
+            } else if skip_next_ident {
+                skip_next_ident = false
+            } else if kind == .Word {
+                let up = schema_upper(text)
+                let prev_member = i > 0 && tokens[i - 1].kind == .Symbol &&
+                    (tokens[i - 1].text == "." || tokens[i - 1].text == "::" || tokens[i - 1].text == "$")
+                let next_ns = i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol && tokens[i + 1].text == "::"
+                if !prev_member && !next_ns {
+                    if stmt_kind == "CONFIG" {
+                        if up == "GRAPHQL" || up == "API" || up == "TABLES" || up == "FUNCTIONS" ||
+                            up == "AUTO" || up == "NONE" || up == "PERMISSIONS" || up == "FULL" {
+                            text = up
+                            in_config_list = false
+                        } else if up == "INCLUDE" || up == "EXCLUDE" {
+                            text = up
+                            in_config_list = true
+                        } else if !in_config_list && (up == "COMMENT") {
+                            text = up
+                        }
+                    } else if stmt_kind == "ANALYZER" {
+                        if up == "TOKENIZERS" || up == "FILTERS" {
+                            text = up
+                            in_analyzer_list = true
+                        } else if up == "COMMENT" || up == "PERMISSIONS" {
+                            text = up
+                            in_analyzer_list = false
+                        } else if in_analyzer_list {
+                            text = canon_ascii_lower(text)
+                        }
+                    } else if stmt_kind == "TABLE" {
+                        if up == "AS" || up == "PERMISSIONS" || up == "COMMENT" {
+                            in_table_rel_list = false
+                            in_expr_clause = up == "AS" || up == "PERMISSIONS"
+                            text = move up
+                        } else if !in_expr_clause {
+                            if up == "IN" || up == "FROM" {
+                                text = "IN"
+                                in_table_rel_list = true
+                            } else if up == "OUT" || up == "TO" {
+                                text = "OUT"
+                                in_table_rel_list = true
+                            } else if up == "SCHEMAFUL" || up == "SCHEMAFULL" {
+                                text = "SCHEMAFULL"
+                                in_table_rel_list = false
+                            } else if up == "SCHEMALESS" || up == "TYPE" || up == "NORMAL" || up == "ANY" ||
+                                up == "RELATION" || up == "ENFORCED" || up == "CHANGEFEED" || up == "DROP" {
+                                text = up
+                                in_table_rel_list = false
+                            } else if !in_table_rel_list && (up == "FULL" || up == "NONE") {
+                                text = up
+                            }
+                        }
+                    } else if stmt_kind == "FIELD" {
+                        let is_comment_clause = up == "COMMENT" && i + 1 < tokens.len() && tokens[i + 1].kind == .Quoted &&
+                            (tokens[i + 1].text.starts_with("'") || tokens[i + 1].text.starts_with("\""))
+                        let is_perm_clause = up == "PERMISSIONS" && i + 1 < tokens.len() &&
+                            (canon_tok_kw(tokens, i + 1, "FULL") || canon_tok_kw(tokens, i + 1, "NONE") ||
+                            canon_tok_kw(tokens, i + 1, "FOR") || canon_tok_kw(tokens, i + 1, "WHERE"))
+                        let is_migrate_clause = up == "MIGRATE" && canon_tok_kw(tokens, i + 1, "EXISTING") && canon_tok_kw(tokens, i + 2, "ROWS")
+                        if is_comment_clause || is_perm_clause || is_migrate_clause ||
+                            up == "TYPE" || up == "FLEXIBLE" || up == "READONLY" || up == "DEFAULT" ||
+                            up == "VALUE" || up == "ASSERT" || up == "COMPUTED" || up == "REFERENCE" ||
+                            up == "GRAPHQL_ALIAS" || up == "GRAPHQL_DEPRECATED" {
+                            in_expr_clause = up == "DEFAULT" || up == "VALUE" || up == "ASSERT" ||
+                                up == "COMPUTED" || is_perm_clause
+                            text = move up
+                        } else if up == "ALWAYS" && i > 0 && canon_tok_kw(tokens, i - 1, "DEFAULT") {
+                            text = "ALWAYS"
+                        } else if !in_expr_clause && (up == "ON" || up == "DELETE" || up == "CASCADE" ||
+                            up == "IGNORE" || up == "REJECT" || up == "UNSET" || up == "THEN" ||
+                            up == "EXISTING" || up == "ROWS" || up == "AS" || up == "USING" || up == "FALLBACK") {
+                            if up == "AS" {
+                                skip_next_ident = true
+                            } else if up == "USING" || up == "FALLBACK" {
+                                in_expr_clause = true
+                            }
+                            text = move up
+                        } else if in_expr_clause && up == "FALLBACK" {
+                            text = "FALLBACK"
+                        }
+                    } else if stmt_kind == "INDEX" {
+                        if up == "FIELDS" || up == "COLUMNS" {
+                            text = "FIELDS"
+                            in_index_fields = true
+                        } else if up == "WHERE" || up == "COMMENT" || up == "PERMISSIONS" {
+                            in_index_fields = false
+                            in_expr_clause = up == "WHERE" || up == "PERMISSIONS"
+                            text = move up
+                        } else if !in_expr_clause && (up == "UNIQUE" || up == "COUNT" || up == "FULLTEXT" ||
+                            up == "SEARCH" || up == "ANALYZER" || up == "HNSW" || up == "DISKANN" ||
+                            up == "MTREE" || up == "BRUTEFORCE" || up == "SPATIAL" || up == "DIMENSION" ||
+                            up == "DIST" || up == "TYPE" || up == "EFC" || up == "M" || up == "M0") {
+                            in_index_fields = false
+                            if up == "ANALYZER" { skip_next_ident = true }
+                            text = move up
+                        } else if !in_index_fields && !in_expr_clause && (up == "COSINE" || up == "EUCLIDEAN" ||
+                            up == "MANHATTAN" || up == "F32" || up == "F64" || up == "I16" || up == "I32" || up == "I64") {
+                            text = up
+                        }
+                    } else if stmt_kind == "EVENT" {
+                        if up == "WHEN" && !in_expr_clause {
+                            text = "WHEN"
+                        } else if up == "THEN" && !in_expr_clause {
+                            text = "THEN"
+                            in_expr_clause = true
+                        } else if up == "COMMENT" && i + 1 < tokens.len() && tokens[i + 1].kind == .Quoted &&
+                            (tokens[i + 1].text.starts_with("'") || tokens[i + 1].text.starts_with("\"")) {
+                            text = "COMMENT"
+                        } else if up == "PERMISSIONS" && i + 1 < tokens.len() &&
+                            (canon_tok_kw(tokens, i + 1, "FULL") || canon_tok_kw(tokens, i + 1, "NONE") ||
+                            canon_tok_kw(tokens, i + 1, "FOR") || canon_tok_kw(tokens, i + 1, "WHERE")) {
+                            text = "PERMISSIONS"
+                        }
+                    } else if stmt_kind == "FUNCTION" {
+                        if up == "COMMENT" || up == "PERMISSIONS" {
+                            text = up
+                        }
+                    } else if stmt_kind == "API" {
+                        if up == "FOR" {
+                            text = "FOR"
+                            in_api_methods = true
+                            in_expr_clause = false
+                        } else if up == "PERMISSIONS" || up == "THEN" || up == "COMMENT" {
+                            text = up
+                            in_api_methods = false
+                            in_expr_clause = false
+                        } else if !in_api_methods && !in_expr_clause && (up == "FULL" || up == "NONE" || up == "WHERE") {
+                            if up == "WHERE" {
+                                in_expr_clause = true
+                            }
+                            text = move up
+                        } else if in_api_methods {
+                            text = canon_ascii_lower(text)
+                        }
+                    } else if stmt_kind == "ACCESS" {
+                        if past_on && (up == "DB" || up == "DATABASE" || up == "NS" || up == "NAMESPACE" || up == "ROOT") {
+                            text = match up {
+                                "DB" => "DATABASE",
+                                "NS" => "NAMESPACE",
+                                _ => up,
+                            }
+                            past_on = false
+                        } else if up == "TYPE" || up == "JWT" || up == "BEARER" || up == "RECORD" ||
+                            up == "FOR" || up == "USER" || up == "ALGORITHM" || up == "KEY" || up == "URL" ||
+                            up == "WITH" || up == "ISSUER" || up == "SIGNIN" || up == "SIGNUP" ||
+                            up == "AUTHENTICATE" || up == "DURATION" || up == "GRANT" || up == "TOKEN" ||
+                            up == "SESSION" || up == "NONE" || up == "COMMENT" || up == "PERMISSIONS" {
+                            text = up
+                        }
+                    } else if stmt_kind == "USER" {
+                        if past_on && (up == "DB" || up == "DATABASE" || up == "NS" || up == "NAMESPACE" || up == "ROOT") {
+                            text = match up {
+                                "DB" => "DATABASE",
+                                "NS" => "NAMESPACE",
+                                _ => up,
+                            }
+                            past_on = false
+                        } else if up == "PASSWORD" || up == "PASSHASH" || up == "PASSSCRAM" || up == "PASS" || up == "ROLES" ||
+                            up == "DURATION" || up == "FOR" || up == "TOKEN" || up == "SESSION" ||
+                            up == "NONE" || up == "COMMENT" || up == "PERMISSIONS" {
+                            text = up
+                        }
+                    } else if stmt_kind == "PARAM" {
+                        if up == "VALUE" || up == "COMMENT" || up == "PERMISSIONS" {
+                            text = up
+                        }
+                    } else if stmt_kind == "BUCKET" {
+                        if up == "BACKEND" || up == "COMMENT" || up == "PERMISSIONS" {
+                            text = up
+                        }
+                    } else if stmt_kind == "SEQUENCE" {
+                        if up == "BATCH" || up == "START" || up == "COMMENT" || up == "PERMISSIONS" {
+                            text = up
+                        }
+                    } else if stmt_kind == "TYPE" || stmt_kind == "MODULE" || stmt_kind == "EXTENSION" || stmt_kind == "MODEL" {
+                        if up == "AS" || up == "COMMENT" || up == "PERMISSIONS" {
+                            text = up
+                        }
+                    }
+                }
+            }
+        } else if stmt_kind == "ANALYZER" && in_analyzer_list && kind == .Word {
+            text = canon_ascii_lower(text)
+        }
+
+        if kind == .Symbol {
+            if text == "(" || text == "[" || text == "{" {
+                depth += 1
+            } else if text == ")" || text == "]" || text == "}" {
+                if depth > 0 { depth -= 1 }
+            }
+        }
+        out.push(CanonTok {
+            text: move text,
+            kind,
+            glued_left: tok.glued_left,
+            is_api_path: tok.is_api_path,
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn canon_strip_index_noise(tokens: Vec<CanonTok>) -> Vec<CanonTok> {
+    let out: Vec<CanonTok> = Vec.with_capacity(tokens.len())
+    let clauses_at = canon_clauses_start(tokens, "INDEX")
+    let depth: u64 = 0
+    let in_where_or_comment = false
+    let expect_field = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if i >= clauses_at && depth == 0 {
+            if expect_field {
+                // Consume field path segment(s): ident(.ident|.*)*
+                out.push(tok.clone())
+                let next_is_path = i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol && tokens[i + 1].text == "."
+                let cur_is_path_sep = tok.kind == .Symbol && tok.text == "."
+                if !cur_is_path_sep && !next_is_path {
+                    expect_field = false
+                }
+                i += 1
+                continue
+            }
+            if tok.kind == .Symbol && tok.text == "," && !in_where_or_comment {
+                out.push(tok.clone())
+                expect_field = true
+                i += 1
+                continue
+            }
+            if tok.kind == .Word {
+                let up = schema_upper(tok.text)
+                let prev_member = i > 0 && tokens[i - 1].kind == .Symbol &&
+                    (tokens[i - 1].text == "." || tokens[i - 1].text == "::" || tokens[i - 1].text == "$")
+                let next_ns = i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol && tokens[i + 1].text == "::"
+                if !prev_member && !next_ns {
+                    if up == "FIELDS" || up == "COLUMNS" {
+                        out.push(tok.clone())
+                        expect_field = true
+                        i += 1
+                        continue
+                    }
+                    if up == "WHERE" || up == "COMMENT" || up == "PERMISSIONS" {
+                        in_where_or_comment = true
+                    }
+                    if !in_where_or_comment {
+                        if up == "CONCURRENTLY" {
+                            i += 1
+                            continue
+                        }
+                        if up == "LM" && i + 1 < tokens.len() && tokens[i + 1].kind == .Word &&
+                            !tokens[i + 1].text.is_empty() && canon_is_ascii_digit(tokens[i + 1].text.byte(0)) {
+                            i += 2
+                            if i + 1 < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == "." &&
+                                tokens[i + 1].kind == .Word {
+                                i += 2
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if tok.kind == .Symbol {
+            if tok.text == "(" || tok.text == "[" || tok.text == "{" {
+                depth += 1
+            } else if tok.text == ")" || tok.text == "]" || tok.text == "}" {
+                if depth > 0 { depth -= 1 }
+            }
+        }
+        out.push(tok.clone())
+        i += 1
+    }
+    out
+}
+
+priv fn canon_event_inner_safe_to_unwrap(tokens: Vec<CanonTok>, from: u64, to: u64) -> bool fails { SchemaError } {
+    if from >= to { return false }
+    let stack: Vec<str> = []
+    for i in from..to {
+        let tok = tokens[i]
+        if stack.is_empty() {
+            if tok.kind == .Symbol && tok.text == ";" {
+                return false
+            }
+            if tok.kind == .Word {
+                let prev_member = i > from && tokens[i - 1].kind == .Symbol &&
+                    (tokens[i - 1].text == "." || tokens[i - 1].text == "::" || tokens[i - 1].text == "$")
+                let next_ns = i + 1 < to && tokens[i + 1].kind == .Symbol && tokens[i + 1].text == "::"
+                if !prev_member && !next_ns {
+                    let up = schema_upper(tok.text)
+                    if up == "WHEN" || up == "THEN" {
+                        return false
+                    }
+                    if up == "ON" && i + 1 < to && canon_tok_kw(tokens, i + 1, "TABLE") {
+                        return false
+                    }
+                    if up == "COMMENT" && i + 1 < to && tokens[i + 1].kind == .Quoted &&
+                        (tokens[i + 1].text.starts_with("'") || tokens[i + 1].text.starts_with("\"")) {
+                        return false
+                    }
+                    if up == "PERMISSIONS" && i + 1 < to &&
+                        (canon_tok_kw(tokens, i + 1, "FULL") || canon_tok_kw(tokens, i + 1, "NONE") ||
+                        canon_tok_kw(tokens, i + 1, "FOR") || canon_tok_kw(tokens, i + 1, "WHERE")) {
+                        return false
+                    }
+                }
+            }
+        }
+        canon_tok_balanced(mut stack, tok)?
+    }
+    stack.is_empty()
+}
+
+priv fn canon_unwrap_event_then(tokens: Vec<CanonTok>) -> Vec<CanonTok> fails { SchemaError } {
+    let stack: Vec<str> = []
+    let then_idx: Option<u64> = .None
+    for i in 0..tokens.len() {
+        if stack.is_empty() && canon_tok_kw(tokens, i, "THEN") {
+            then_idx = .Some(i)
+            break
+        }
+        canon_tok_balanced(mut stack, tokens[i])?
+    }
+    let .Some(ti) = then_idx else { return tokens.clone() }
+    let cur = tokens.clone()
+    while ti + 2 < cur.len() && cur[ti + 1].kind == .Symbol && cur[ti + 1].text == "(" {
+        // Find matching ')' for cur[ti + 1]
+        let pstack: Vec<str> = []
+        let close_at: Option<u64> = .None
+        for j in ti + 1..cur.len() {
+            canon_tok_balanced(mut pstack, cur[j])?
+            if pstack.is_empty() {
+                close_at = .Some(j)
+                break
+            }
+        }
+        let .Some(ci) = close_at else { break }
+        if ci != cur.len() - 1 {
+            break
+        }
+        // Strip all redundant trailing ';' right before ')' inside THEN (...;;)
+        let inner_end = ci
+        while inner_end > ti + 2 && cur[inner_end - 1].kind == .Symbol && cur[inner_end - 1].text == ";" {
+            inner_end -= 1
+        }
+        if !canon_event_inner_safe_to_unwrap(cur, ti + 2, inner_end)? {
+            // Keep parens, but still drop redundant trailing ';' before ')' for equivalence and idempotency.
+            if inner_end < ci {
+                let cleaned: Vec<CanonTok> = Vec.with_capacity(cur.len() - (ci - inner_end))
+                for k in 0..cur.len() {
+                    if k >= inner_end && k < ci { continue }
+                    cleaned.push(cur[k].clone())
+                }
+                cur = cleaned
+            }
+            break
+        }
+        let unwrapped: Vec<CanonTok> = Vec.with_capacity(cur.len() - 2)
+        for k in 0..cur.len() {
+            if k == ti + 1 || (k >= inner_end && k <= ci) { continue }
+            unwrapped.push(cur[k].clone())
+        }
+        cur = unwrapped
+    }
+    cur
+}
+
+priv fn canon_clauses_start(tokens: Vec<CanonTok>, stmt_kind: str) -> u64 {
+    if stmt_kind == "CONFIG" || stmt_kind.is_empty() {
+        return 0
+    }
+    if stmt_kind == "FIELD" || stmt_kind == "INDEX" || stmt_kind == "EVENT" || stmt_kind == "USER" || stmt_kind == "ACCESS" {
+        let i: u64 = 3
+        while i < tokens.len() {
+            if canon_tok_kw(tokens, i, "ON") {
+                return if i + 2 <= tokens.len() { i + 2 } else { tokens.len() }
+            }
+            i += 1
+        }
+        return tokens.len()
+    }
+    if stmt_kind == "API" {
+        return if tokens.len() >= 3 { 3 } else { tokens.len() }
+    }
+    let i: u64 = 2
+    while i < tokens.len() {
+        let is_sep = tokens[i].kind == .Symbol &&
+            (tokens[i].text == "." || tokens[i].text == "::" || tokens[i].text == "$" ||
+            tokens[i].text == "<" || tokens[i].text == ">" || tokens[i].text == "-" || tokens[i].text == "+")
+        let next_is_sep = i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol &&
+            (tokens[i + 1].text == "." || tokens[i + 1].text == "::" ||
+            tokens[i + 1].text == "<" || tokens[i + 1].text == ">" || tokens[i + 1].text == "-" || tokens[i + 1].text == "+")
+        if !is_sep && !next_is_sep {
+            return i + 1
+        }
+        i += 1
+    }
+    tokens.len()
+}
+
+priv fn canon_normalise_field_or_type_clause(tokens: Vec<CanonTok>, stmt_kind: str) -> Vec<CanonTok> fails { SchemaError } {
+    if stmt_kind != "FIELD" && stmt_kind != "TYPE" {
+        return tokens.clone()
+    }
+    let stack: Vec<str> = []
+    let kw_word = if stmt_kind == "FIELD" { "TYPE" } else { "AS" }
+    let kw_at: Option<u64> = .None
+    let start_scan = canon_clauses_start(tokens, stmt_kind)
+    for i in start_scan..tokens.len() {
+        if stack.is_empty() && canon_tok_kw(tokens, i, kw_word) {
+            let prev_member = i > 0 && tokens[i - 1].kind == .Symbol &&
+                (tokens[i - 1].text == "." || tokens[i - 1].text == "::" || tokens[i - 1].text == "$")
+            let next_ns = i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol && tokens[i + 1].text == "::"
+            if !prev_member && !next_ns {
+                kw_at = .Some(i)
+                break
+            }
+        }
+        canon_tok_balanced(mut stack, tokens[i])?
+    }
+    let .Some(at) = kw_at else { return tokens.clone() }
+    let type_start = at + 1
+    if type_start >= tokens.len() {
+        fail .Syntax { offset: 0, message: "missing type expression" }
+    }
+    let angles: u64 = 0
+    let tstack: Vec<str> = []
+    let type_end = type_start
+    while type_end < tokens.len() {
+        let tok = tokens[type_end]
+        if tstack.is_empty() && angles == 0 && stmt_kind == "FIELD" && canon_is_field_clause_kw(tokens, type_end, type_start) {
+            break
+        }
+        if tstack.is_empty() && angles == 0 && stmt_kind == "TYPE" && tok.kind == .Word {
+            let up = schema_upper(tok.text)
+            if up == "COMMENT" || up == "PERMISSIONS" { break }
+        }
+        if tok.kind == .Symbol {
+            if tok.text == "<" || tok.text == "<-" { angles += 1 }
+            if tok.text == ">" {
+                if angles == 0 {
+                    fail .Syntax { offset: 0, message: "unexpected '>' in type expression" }
+                }
+                angles -= 1
+            }
+        }
+        canon_tok_balanced(mut tstack, tok)?
+        type_end += 1
+    }
+    if angles != 0 || !tstack.is_empty() || type_end == type_start {
+        fail .Syntax { offset: 0, message: "invalid type expression" }
+    }
+    let slice_toks: Vec<CanonTok> = []
+    for k in type_start..type_end {
+        slice_toks.push(tokens[k].clone())
+    }
+    let raw_type = canon_render_tokens(slice_toks, "", 0)
+    let norm_type = canon_normalise_type_str(raw_type)?
+
+    let out: Vec<CanonTok> = Vec.with_capacity(tokens.len())
+    for k in 0..type_start {
+        out.push(tokens[k].clone())
+    }
+    out.push(CanonTok { text: norm_type, kind: .Word, glued_left: false, is_api_path: false })
+    for k in type_end..tokens.len() {
+        out.push(tokens[k].clone())
+    }
+    out
+}
+
+priv fn canon_normalise_function_sig_types(tokens: Vec<CanonTok>) -> Vec<CanonTok> fails { SchemaError } {
+    // Find the parameter list '(' after DEFINE FUNCTION <name>
+    let lparen: Option<u64> = .None
+    for i in 2..tokens.len() {
+        if tokens[i].kind == .Symbol && tokens[i].text == "(" {
+            lparen = .Some(i)
+            break
+        }
+        if tokens[i].kind == .Symbol && tokens[i].text == "{" {
+            break
+        }
+    }
+    let .Some(pstart) = lparen else { return tokens.clone() }
+    let out: Vec<CanonTok> = Vec.with_capacity(tokens.len())
+    for k in 0..pstart + 1 {
+        out.push(tokens[k].clone())
+    }
+    let i = pstart + 1
+    // Normalize each parameter's `: <type>` up to matching ')'
+    while i < tokens.len() {
+        if tokens[i].kind == .Symbol && tokens[i].text == ")" {
+            out.push(tokens[i].clone())
+            i += 1
+            break
+        }
+        if tokens[i].kind == .Symbol && tokens[i].text == ":" {
+            out.push(tokens[i].clone())
+            i += 1
+            let tstart = i
+            let tstack: Vec<str> = []
+            let angles: u64 = 0
+            while i < tokens.len() {
+                let tok = tokens[i]
+                if tstack.is_empty() && angles == 0 && tok.kind == .Symbol && (tok.text == "," || tok.text == ")") {
+                    break
+                }
+                if tok.kind == .Symbol {
+                    if tok.text == "<" || tok.text == "<-" { angles += 1 }
+                    if tok.text == ">" {
+                        if angles == 0 {
+                            fail .Syntax { offset: 0, message: "unexpected '>' in function parameter type" }
+                        }
+                        angles -= 1
+                    }
+                }
+                canon_tok_balanced(mut tstack, tok)?
+                i += 1
+            }
+            if i > tstart {
+                let slice_toks: Vec<CanonTok> = []
+                for k in tstart..i { slice_toks.push(tokens[k].clone()) }
+                let raw_t = canon_render_tokens(slice_toks, "", 0)
+                let norm_t = canon_normalise_type_str(raw_t)?
+                out.push(CanonTok { text: norm_t, kind: .Word, glued_left: false, is_api_path: false })
+            }
+            continue
+        }
+        out.push(tokens[i].clone())
+        i += 1
+    }
+    // Normalize optional `-> <return_type>` up to '{'
+    if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == "->" {
+        out.push(tokens[i].clone())
+        i += 1
+        let rstart = i
+        let rstack: Vec<str> = []
+        let angles: u64 = 0
+        while i < tokens.len() {
+            let tok = tokens[i]
+            if rstack.is_empty() && angles == 0 && tok.kind == .Symbol && tok.text == "{" &&
+                i > rstart && !(tokens[i - 1].kind == .Symbol && tokens[i - 1].text == "|") {
+                break
+            }
+            if tok.kind == .Symbol {
+                if tok.text == "<" || tok.text == "<-" { angles += 1 }
+                if tok.text == ">" {
+                    if angles == 0 {
+                        fail .Syntax { offset: 0, message: "unexpected '>' in function return type" }
+                    }
+                    angles -= 1
+                }
+            }
+            canon_tok_balanced(mut rstack, tok)?
+            i += 1
+        }
+        if i > rstart {
+            let slice_toks: Vec<CanonTok> = []
+            for k in rstart..i { slice_toks.push(tokens[k].clone()) }
+            let raw_r = canon_render_tokens(slice_toks, "", 0)
+            let norm_r = canon_normalise_type_str(raw_r)?
+            out.push(CanonTok { text: norm_r, kind: .Word, glued_left: false, is_api_path: false })
+        }
+    }
+    while i < tokens.len() {
+        out.push(tokens[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn canon_normalise_sequence_clauses(tokens: Vec<CanonTok>) -> Vec<CanonTok> {
+    let header_end = canon_clauses_start(tokens, "SEQUENCE")
+    if header_end > tokens.len() {
+        return tokens.clone()
+    }
+    let batch_toks: Vec<CanonTok> = []
+    let start_toks: Vec<CanonTok> = []
+    let other_toks: Vec<CanonTok> = []
+    let i = header_end
+    while i < tokens.len() {
+        if canon_tok_kw(tokens, i, "BATCH") && i + 1 < tokens.len() {
+            batch_toks = []
+            i += 1
+            if tokens[i].kind == .Symbol && tokens[i].text == "-" && i + 1 < tokens.len() {
+                batch_toks.push(tokens[i].clone())
+                i += 1
+            }
+            batch_toks.push(tokens[i].clone())
+            i += 1
+            continue
+        }
+        if canon_tok_kw(tokens, i, "START") && i + 1 < tokens.len() {
+            start_toks = []
+            i += 1
+            if tokens[i].kind == .Symbol && tokens[i].text == "-" && i + 1 < tokens.len() {
+                start_toks.push(tokens[i].clone())
+                i += 1
+            }
+            start_toks.push(tokens[i].clone())
+            i += 1
+            continue
+        }
+        other_toks.push(tokens[i].clone())
+        i += 1
+    }
+    let out: Vec<CanonTok> = Vec.with_capacity(tokens.len() + 4)
+    for k in 0..header_end {
+        out.push(tokens[k].clone())
+    }
+    out.push(CanonTok { text: "BATCH", kind: .Word, glued_left: false, is_api_path: false })
+    if batch_toks.is_empty() {
+        out.push(CanonTok { text: "1000", kind: .Word, glued_left: false, is_api_path: false })
+    } else {
+        for t in batch_toks { out.push(t.clone()) }
+    }
+    out.push(CanonTok { text: "START", kind: .Word, glued_left: false, is_api_path: false })
+    if start_toks.is_empty() {
+        out.push(CanonTok { text: "0", kind: .Word, glued_left: false, is_api_path: false })
+    } else {
+        for t in start_toks { out.push(t.clone()) }
+    }
+    for t in other_toks {
+        out.push(t.clone())
+    }
+    out
+}
+
+priv fn canon_tok_unguarded_kw(tokens: Vec<CanonTok>, at: u64, word: str) -> bool {
+    if !canon_tok_kw(tokens, at, word) {
+        return false
+    }
+    let prev_member = at > 0 && tokens[at - 1].kind == .Symbol &&
+        (tokens[at - 1].text == "." || tokens[at - 1].text == "::" || tokens[at - 1].text == "$")
+    let next_ns = at + 1 < tokens.len() && tokens[at + 1].kind == .Symbol && tokens[at + 1].text == "::"
+    !prev_member && !next_ns
+}
+
+priv struct CanonApiSegment {
+    methods: Vec<CanonTok>,
+    perm: Vec<CanonTok>,
+    tail: Vec<CanonTok>,
+    is_bare_any: bool,
+    perm_is_empty: bool,
+    perm_is_explicit_full: bool,
+}
+
+priv fn canon_normalise_api_actions(tokens: Vec<CanonTok>) -> Vec<CanonTok> fails { SchemaError } {
+    let header_end = canon_clauses_start(tokens, "API")
+    if header_end >= tokens.len() {
+        return tokens.clone()
+    }
+    let out: Vec<CanonTok> = Vec.with_capacity(tokens.len())
+    for k in 0..header_end {
+        out.push(tokens[k].clone())
+    }
+
+    // Collect top-level `FOR ...` action segments (preserving any leading non-FOR tokens other than default PERMISSIONS FULL).
+    let segments: Vec<Vec<CanonTok>> = []
+    let prefix: Vec<CanonTok> = []
+    let cur: Vec<CanonTok> = []
+    let in_for = false
+    let stack: Vec<str> = []
+    for i in header_end..tokens.len() {
+        let tok = tokens[i]
+        if stack.is_empty() && canon_tok_unguarded_kw(tokens, i, "FOR") {
+            if in_for && !cur.is_empty() {
+                segments.push(move cur)
+                cur = []
+            }
+            in_for = true
+        }
+        canon_tok_balanced(mut stack, tok)?
+        if in_for {
+            cur.push(tok.clone())
+        } else {
+            prefix.push(tok.clone())
+        }
+    }
+    if in_for && !cur.is_empty() {
+        segments.push(move cur)
+    }
+
+    // Emit any non-default prefix tokens (stripping bare PERMISSIONS FULL) and track non-FULL defaults.
+    let has_non_full_default = false
+    let pi: u64 = 0
+    while pi < prefix.len() {
+        if canon_tok_unguarded_kw(prefix, pi, "PERMISSIONS") {
+            if pi + 1 < prefix.len() && canon_tok_kw(prefix, pi + 1, "FULL") {
+                pi += 2
+                continue
+            }
+            has_non_full_default = true
+        }
+        out.push(prefix[pi].clone())
+        pi += 1
+    }
+
+    // Parse each `FOR <methods> [PERMISSIONS <rule>] [THEN <expr>]` segment before emitting
+    // so API-level / `FOR any` non-FULL defaults preserve explicit `PERMISSIONS FULL` overrides.
+    let parsed_segs: Vec<CanonApiSegment> = Vec.with_capacity(segments.len())
+    for seg in segments {
+        // seg[0] is "FOR"
+        let methods: Vec<CanonTok> = []
+        let perm: Vec<CanonTok> = []
+        let tail: Vec<CanonTok> = []
+        let idx: u64 = 1
+        let sstack: Vec<str> = []
+        while idx < seg.len() {
+            if sstack.is_empty() && (canon_tok_unguarded_kw(seg, idx, "PERMISSIONS") || canon_tok_unguarded_kw(seg, idx, "THEN")) {
+                break
+            }
+            canon_tok_balanced(mut sstack, seg[idx])?
+            methods.push(seg[idx].clone())
+            idx += 1
+        }
+        if idx < seg.len() && canon_tok_unguarded_kw(seg, idx, "PERMISSIONS") {
+            idx += 1
+            let pstack: Vec<str> = []
+            while idx < seg.len() {
+                if pstack.is_empty() && canon_tok_unguarded_kw(seg, idx, "THEN") {
+                    break
+                }
+                canon_tok_balanced(mut pstack, seg[idx])?
+                perm.push(seg[idx].clone())
+                idx += 1
+            }
+        }
+        while idx < seg.len() {
+            tail.push(seg[idx].clone())
+            idx += 1
+        }
+        let perm_is_empty = perm.is_empty()
+        let perm_is_explicit_full = perm.len() == 1 && canon_tok_kw(perm, 0, "FULL")
+        let is_bare_any = methods.len() == 1 && methods[0].kind == .Word && canon_ascii_lower(methods[0].text) == "any"
+        let has_any_method = for m in methods {
+            if m.kind == .Word && canon_ascii_lower(m.text) == "any" {
+                break true
+            }
+        } else { false }
+        if has_any_method && !perm_is_empty && !perm_is_explicit_full {
+            has_non_full_default = true
+        }
+        parsed_segs.push(CanonApiSegment {
+            methods: move methods,
+            perm: move perm,
+            tail: move tail,
+            is_bare_any,
+            perm_is_empty,
+            perm_is_explicit_full,
+        })
+    }
+
+    for seg in parsed_segs {
+        let perm_is_default_full = seg.perm_is_empty || seg.perm_is_explicit_full
+        // SurrealDB 4.1.5 emits a default `FOR any PERMISSIONS FULL` prefix on every API; omit it when bare + default
+        // and no API-level non-FULL default applies.
+        if seg.is_bare_any && perm_is_default_full && seg.tail.is_empty() && !has_non_full_default {
+            continue
+        }
+        let emit_perm = if seg.perm_is_empty {
+            false
+        } else if seg.perm_is_explicit_full {
+            has_non_full_default
+        } else {
+            true
+        }
+        out.push(CanonTok { text: "FOR", kind: .Word, glued_left: false, is_api_path: false })
+        for m in seg.methods { out.push(m.clone()) }
+        if emit_perm {
+            out.push(CanonTok { text: "PERMISSIONS", kind: .Word, glued_left: false, is_api_path: false })
+            for p in seg.perm { out.push(p.clone()) }
+        }
+        for t in seg.tail { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn canonicalise_ddl(sql: str) -> str fails { SchemaError } {
+    let stmts = schema_split(sql)?
+    if stmts.len() != 1 {
+        fail .Syntax { offset: 0, message: "expected a single DDL statement" }
+    }
+    let raw_tokens = schema_lex(stmts[0])?
+    if raw_tokens.is_empty() {
+        fail .Syntax { offset: 0, message: "empty DDL statement" }
+    }
+    // Verify balanced delimiters across the whole statement.
+    let check_stack: Vec<str> = []
+    for rt in raw_tokens {
+        schema_balanced(mut check_stack, rt)?
+    }
+    if !check_stack.is_empty() {
+        fail .Syntax { offset: stmts[0].len(), message: "unterminated delimiter" }
+    }
+
+    // Identify statement kind & strip OVERWRITE / IF NOT EXISTS / DEFINE CONFIG / ON TABLE.
+    let prep = canon_prepare_raw_tokens(raw_tokens, true)
+    let stmt_kind = ""
+    let header_toks: Vec<CanonTok> = Vec.with_capacity(prep.len())
+    let idx: u64 = 0
+    if canon_tok_kw(prep, 0, "DEFINE") && prep.len() >= 2 && prep[1].kind == .Word {
+        stmt_kind = schema_normalize_kind(prep[1].text)
+        idx = 2
+        if canon_tok_kw(prep, idx, "OVERWRITE") {
+            idx += 1
+        } else if canon_tok_kw(prep, idx, "IF") && canon_tok_kw(prep, idx + 1, "NOT") && canon_tok_kw(prep, idx + 2, "EXISTS") {
+            idx += 3
+        }
+        if stmt_kind != "CONFIG" {
+            header_toks.push(CanonTok { text: "DEFINE", kind: .Word, glued_left: false, is_api_path: false })
+            header_toks.push(CanonTok { text: stmt_kind.clone(), kind: .Word, glued_left: false, is_api_path: false })
+        }
+        if stmt_kind == "API" && idx < prep.len() {
+            let api_tok = prep[idx]
+            header_toks.push(CanonTok {
+                text: api_tok.text.clone(),
+                kind: api_tok.kind,
+                glued_left: false,
+                is_api_path: true,
+            })
+            idx += 1
+        }
+    } else if !prep.is_empty() && prep[0].kind == .Word {
+        let up0 = schema_upper(prep[0].text)
+        if up0 == "GRAPHQL" || up0 == "API" {
+            stmt_kind = "CONFIG"
+        }
+    }
+
+    // Copy remaining tokens while stripping `ON TABLE` -> `ON` for FIELD/INDEX/EVENT.
+    let copy_stack: Vec<str> = []
+    while idx < prep.len() {
+        let tok = prep[idx]
+        if copy_stack.is_empty() &&
+            (stmt_kind == "FIELD" || stmt_kind == "INDEX" || stmt_kind == "EVENT") &&
+            canon_tok_kw(prep, idx, "ON") && canon_tok_kw(prep, idx + 1, "TABLE") {
+            header_toks.push(CanonTok { text: "ON", kind: .Word, glued_left: false, is_api_path: false })
+            idx += 2
+            continue
+        }
+        canon_tok_balanced(mut copy_stack, tok)?
+        header_toks.push(tok.clone())
+        idx += 1
+    }
+
+    // Index-specific noise stripping (CONCURRENTLY, HNSW LM).
+    let cleaned = if stmt_kind == "INDEX" {
+        canon_strip_index_noise(header_toks)
+    } else {
+        header_toks
+    }
+
+    // Normalize keyword casing and simple double quotes.
+    let cased = canon_normalise_clause_keywords(cleaned, stmt_kind)
+
+    // Extract top-level COMMENT and PERMISSIONS clauses (after entity header) so they can be re-emitted in canonical position.
+    let clauses_at = canon_clauses_start(cased, stmt_kind)
+    let body: Vec<CanonTok> = Vec.with_capacity(cased.len())
+    let comment_tok: Option<str> = .None
+    let perm_toks: Option<Vec<CanonTok>> = .None
+    let ext_stack: Vec<str> = []
+    let k: u64 = 0
+    while k < cased.len() {
+        let tok = cased[k]
+        let prev_member = k > 0 && cased[k - 1].kind == .Symbol &&
+            (cased[k - 1].text == "." || cased[k - 1].text == "::" || cased[k - 1].text == "$")
+        let next_ns = k + 1 < cased.len() && cased[k + 1].kind == .Symbol && cased[k + 1].text == "::"
+        if k >= clauses_at && ext_stack.is_empty() && tok.kind == .Word && !prev_member && !next_ns {
+            let up = schema_upper(tok.text)
+            if up == "COMMENT" && k + 1 < cased.len() && cased[k + 1].kind == .Quoted &&
+                (cased[k + 1].text.starts_with("'") || cased[k + 1].text.starts_with("\"")) {
+                comment_tok = .Some(cased[k + 1].text.clone())
+                k += 2
+                continue
+            }
+            if stmt_kind != "API" && up == "PERMISSIONS" && k + 1 < cased.len() &&
+                (canon_tok_kw(cased, k + 1, "FULL") || canon_tok_kw(cased, k + 1, "NONE") ||
+                canon_tok_kw(cased, k + 1, "FOR") || canon_tok_kw(cased, k + 1, "WHERE")) {
+                let p_list: Vec<CanonTok> = []
+                let p = k + 1
+                if canon_tok_kw(cased, p, "FULL") || canon_tok_kw(cased, p, "NONE") {
+                    p_list.push(CanonTok { text: schema_upper(cased[p].text), kind: .Word, glued_left: false, is_api_path: false })
+                    perm_toks = .Some(move p_list)
+                    k = p + 1
+                    continue
+                }
+                let pstack: Vec<str> = []
+                while p < cased.len() {
+                    let pt = cased[p]
+                    let p_prev_member = p > 0 && cased[p - 1].kind == .Symbol &&
+                        (cased[p - 1].text == "." || cased[p - 1].text == "::" || cased[p - 1].text == "$")
+                    let p_next_ns = p + 1 < cased.len() && cased[p + 1].kind == .Symbol && cased[p + 1].text == "::"
+                    if pstack.is_empty() && pt.kind == .Word && !p_prev_member && !p_next_ns {
+                        let pup = schema_upper(pt.text)
+                        if pup == "COMMENT" && p + 1 < cased.len() && cased[p + 1].kind == .Quoted &&
+                            (cased[p + 1].text.starts_with("'") || cased[p + 1].text.starts_with("\"")) {
+                            break
+                        }
+                        if pup == "MIGRATE" && canon_tok_kw(cased, p + 1, "EXISTING") && canon_tok_kw(cased, p + 2, "ROWS") {
+                            break
+                        }
+                    }
+                    canon_tok_balanced(mut pstack, pt)?
+                    p_list.push(pt.clone())
+                    p += 1
+                }
+                perm_toks = .Some(move p_list)
+                k = p
+                continue
+            }
+        }
+        canon_tok_balanced(mut ext_stack, tok)?
+        body.push(tok.clone())
+        k += 1
+    }
+
+    // Normalize TYPE clause (FIELD / TYPE), FUNCTION sig types, EVENT THEN (...), SEQUENCE defaults, and API actions.
+    let body_typed = if stmt_kind == "FUNCTION" {
+        canon_normalise_function_sig_types(body)?
+    } else if stmt_kind == "SEQUENCE" {
+        canon_normalise_sequence_clauses(body)
+    } else if stmt_kind == "API" {
+        canon_normalise_api_actions(body)?
+    } else {
+        canon_normalise_field_or_type_clause(body, stmt_kind)?
+    }
+    let body_final = if stmt_kind == "EVENT" {
+        canon_unwrap_event_then(body_typed)?
+    } else {
+        body_typed
+    }
+
+    let body_header_end = canon_clauses_start(body_final, stmt_kind)
+    let parts: Vec<str> = []
+    parts.push(canon_render_tokens(body_final, stmt_kind, body_header_end))
+    if comment_tok is .Some(c) {
+        parts.push("COMMENT $c")
+    }
+    if stmt_kind == "FIELD" || stmt_kind == "TABLE" {
+        parts.push(canon_normalise_permissions_clause(perm_toks, stmt_kind == "FIELD")?)
+    } else if perm_toks is .Some(pt) {
+        let rendered_perm = canon_render_tokens(pt, "", 0)
+        if stmt_kind == "CONFIG" || schema_upper(rendered_perm) != "FULL" {
+            parts.push("PERMISSIONS $rendered_perm")
+        }
+    }
+
+    std.text.join(parts, " ")
+}
+
+pub fn equivalent_ddl(left: str, right: str) -> bool fails { SchemaError } {
+    canonicalise_ddl(left)? == canonicalise_ddl(right)?
+}

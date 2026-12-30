@@ -1,0 +1,908 @@
+namespace claret
+
+// ============================================================================
+// Test Helpers
+// ============================================================================
+
+priv fn compat_test_sha256(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn compat_test_db_info(tables: Vec<(str, Value)>) -> Value {
+    Value.Object([
+        ("compatibility", .Int(4)),
+        ("tables", .Object(tables.clone())),
+    ])
+}
+
+priv fn assert_compat_zero_writes(fake: FakeExecutor) needs { std.r#test.Asserts } {
+    let calls = fake.calls()
+    for c in calls {
+        assert !c.writes
+        assert c.kind != .TxBegin
+        assert c.kind != .TxStatement
+        assert c.kind != .TxCommit
+        assert c.kind != .TxCancel
+    }
+}
+
+priv fn assert_compat_err<T>(res: Result<T, MigrationError>, expected_kind: MigrationErrorKind) needs { std.r#test.Asserts } {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.kind == expected_kind
+            assert err.write_state == .None
+        },
+    }
+}
+
+// ============================================================================
+// 1. Surqlize FNV-1a UTF-16 Checksum Parity (M07)
+// ============================================================================
+
+test "surqlize_fnv1a_checksum matches JS UTF-16 FNV-1a bit-for-bit across empty, ASCII, leading-zero, BMP, and surrogate-pair Unicode" {
+    assert surqlize_fnv1a_checksum([]) == "811c9dc5"
+    assert surqlize_fnv1a_checksum([""]) == "811c9dc5"
+    assert surqlize_fnv1a_checksum(["DEFINE TABLE user SCHEMAFULL;"]) == "890abfe6"
+    assert surqlize_fnv1a_checksum(["DEFINE TABLE a;", "DEFINE FIELD x ON a TYPE string;"]) == "68e1b45b"
+    assert surqlize_fnv1a_checksum(["DEFINE TABLE a;\nDEFINE FIELD x ON a TYPE string;"]) == "68e1b45b"
+
+    // Two leading zeros must be preserved (8-char lowercase hex).
+    let padded = surqlize_fnv1a_checksum(["DEFINE TABLE t670;"])
+    assert padded == "00dd5924"
+    assert padded.len() == 8
+
+    // BMP Unicode (2-byte and 3-byte UTF-8 -> single UTF-16 code units).
+    assert surqlize_fnv1a_checksum(["café"]) == "3308be7c"
+    assert surqlize_fnv1a_checksum(["日本語"]) == "5406374e"
+
+    // Supplementary plane emoji (4-byte UTF-8 -> UTF-16 surrogate pair 0xD83D 0xDE80).
+    assert surqlize_fnv1a_checksum(["🚀"]) == "4b328e38"
+    assert surqlize_fnv1a_checksum(["DEFINE FIELD bio ON user DEFAULT 'café 日本語 🚀';"]) == "1bf8f7fb"
+
+    // Tampering any byte changes the digest.
+    assert surqlize_fnv1a_checksum(["DEFINE TABLE user SCHEMALESS;"]) != "890abfe6"
+}
+
+// ============================================================================
+// 2. Read-Only Surqlize Migration History Reader (M03, M07)
+// ============================================================================
+
+test "read_surqlize_migrations executes zero writes and returns empty without creating _migrations when table is absent" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.on_sql_contains("INFO FOR DB;", .Ok([
+        compat_test_db_info([
+            ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ]),
+    ]))
+
+    let entries = provide { QueryExecutor.Fake(fake.handle()) } {
+        read_surqlize_migrations()?
+    }
+    assert entries == []
+    assert fake.call_count() == 1
+    assert_compat_zero_writes(fake)
+}
+
+test "read_surqlize_migrations validates checksums, detects tampered rows, and flags unrestorable access markers" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let up_ok: Vec<str> = ["DEFINE TABLE person SCHEMAFULL;", "DEFINE FIELD email ON person TYPE string;"]
+    let sum_ok = surqlize_fnv1a_checksum(up_ok)
+    let up_access: Vec<str> = ["DEFINE ACCESS account ON DATABASE TYPE JWT ALGORITHM HS512 KEY <redacted>;"]
+    let sum_access = surqlize_fnv1a_checksum(up_access)
+    let down_unrestorable: Vec<str> = [unrestorable_access_marker("account")]
+    let down_legacy_redacted: Vec<str> = ["DEFINE ACCESS legacy ON DATABASE TYPE JWT ALGORITHM HS512 KEY '[REDACTED]';"]
+
+    let rid_ok = RecordId.new("_migrations", .Str("001_init"))?
+    let rows = Value.Array([
+        .Object([
+            ("id", .RecordId(rid_ok)),
+            ("appliedAt", .Str("2026-04-01T10:00:00.000Z")),
+            ("up", .Array([.Str(up_ok[0].clone()), .Str(up_ok[1].clone())])),
+            ("down", .Array([.Str("REMOVE TABLE person;")])),
+            ("checksum", .Str(sum_ok.clone())),
+        ]),
+        .Object([
+            ("id", .Str("_migrations:002_tampered")),
+            ("appliedAt", .Datetime { seconds: 1_775_040_000, nanos: 0 }),
+            ("up", .Array([.Str("DEFINE TABLE edited SCHEMAFULL;")])),
+            ("down", .Array([.Str("REMOVE TABLE edited;")])),
+            ("checksum", .Str(sum_ok.clone())),
+        ]),
+        .Object([
+            ("id", .Str("_migrations:003_unrestorable")),
+            ("appliedAt", .Str("2026-04-02T10:00:00.000Z")),
+            ("up", .Array([.Str(up_access[0].clone())])),
+            ("down", .Array([.Str(down_unrestorable[0].clone())])),
+            ("checksum", .Str(sum_access.clone())),
+        ]),
+        .Object([
+            ("id", .Str("_migrations:004_legacy_redacted")),
+            ("appliedAt", .Str("2026-04-03T10:00:00.000Z")),
+            ("up", .Array([.Str("REMOVE ACCESS legacy ON DATABASE;")])),
+            ("down", .Array([.Str(down_legacy_redacted[0].clone())])),
+            ("checksum", .Str(surqlize_fnv1a_checksum(["REMOVE ACCESS legacy ON DATABASE;"]))),
+        ]),
+        .Object([
+            ("id", .Str("_migrations:005_create_access_rollbackable")),
+            ("appliedAt", .Str("2026-04-04T10:00:00.000Z")),
+            ("up", .Array([.Str(up_access[0].clone())])),
+            ("down", .Array([.Str("REMOVE ACCESS account ON DATABASE;")])),
+            ("checksum", .Str(sum_access.clone())),
+        ]),
+    ])
+
+    fake.on_sql_contains("INFO FOR DB;", .Ok([
+        compat_test_db_info([
+            ("_migrations", .Str("DEFINE TABLE _migrations TYPE NORMAL SCHEMALESS PERMISSIONS FULL")),
+        ]),
+    ]))
+    fake.on_sql_contains("SELECT * FROM _migrations ORDER BY appliedAt ASC;", .Ok([rows]))
+
+    let entries = provide { QueryExecutor.Fake(fake.handle()) } {
+        read_surqlize_migrations()?
+    }
+    assert entries.len() == 5
+    assert entries[0].id == "_migrations:001_init"
+    assert entries[0].applied_at == "2026-04-01T10:00:00.000Z"
+    assert entries[0].up == up_ok
+    assert entries[0].down == ["REMOVE TABLE person;"]
+    assert entries[0].checksum == sum_ok
+    assert entries[0].checksum_valid
+    assert !entries[0].has_unrestorable_access
+
+    assert entries[1].id == "_migrations:002_tampered"
+    assert !entries[1].applied_at.is_empty()
+    assert !entries[1].checksum_valid
+    assert !entries[1].has_unrestorable_access
+
+    assert entries[2].id == "_migrations:003_unrestorable"
+    assert entries[2].checksum_valid
+    assert entries[2].has_unrestorable_access
+
+    assert entries[3].id == "_migrations:004_legacy_redacted"
+    assert entries[3].checksum_valid
+    assert entries[3].has_unrestorable_access
+
+    // Redacted display SQL in `up` with `REMOVE ACCESS` in `down` is rollbackable.
+    assert entries[4].id == "_migrations:005_create_access_rollbackable"
+    assert entries[4].checksum_valid
+    assert !entries[4].has_unrestorable_access
+
+    assert fake.call_count() == 2
+    assert_compat_zero_writes(fake)
+}
+
+test "read_surqlize_migrations maps Denied and malformed INFO/rows fail-closed" {
+    let fake_denied = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_denied)
+    fake_denied.on_sql_contains("INFO FOR DB;", .Denied)
+    let res_denied = provide { QueryExecutor.Fake(fake_denied.handle()) } {
+        try read_surqlize_migrations()
+    }
+    assert_compat_err(res_denied, .Denied)
+
+    let fake_bad_info = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_bad_info)
+    fake_bad_info.on_sql_contains("INFO FOR DB;", .Ok([Value.Object([("compatibility", .Int(4))])]))
+    let res_bad_info = provide { QueryExecutor.Fake(fake_bad_info.handle()) } {
+        try read_surqlize_migrations()
+    }
+    assert_compat_err(res_bad_info, .Unobservable)
+
+    let fake_bad_row = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_bad_row)
+    fake_bad_row.on_sql_contains("INFO FOR DB;", .Ok([
+        compat_test_db_info([("_migrations", .Str("DEFINE TABLE _migrations SCHEMALESS"))]),
+    ]))
+    fake_bad_row.on_sql_contains("SELECT * FROM _migrations", .Ok([
+        Value.Array([
+            .Object([("id", .Str("m1")), ("appliedAt", .Str("2026-04-01T00:00:00Z"))]),
+        ]),
+    ]))
+    let res_bad_row = provide { QueryExecutor.Fake(fake_bad_row.handle()) } {
+        try read_surqlize_migrations()
+    }
+    assert_compat_err(res_bad_row, .Unobservable)
+}
+
+// ============================================================================
+// 3. Read-Only SurrealKit History Reader (K19)
+// ============================================================================
+
+test "read_surrealkit_history executes zero writes and skips absent metadata tables" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.on_sql_contains("INFO FOR DB;", .Ok([
+        compat_test_db_info([
+            ("person", .Str("DEFINE TABLE person SCHEMAFULL")),
+        ]),
+    ]))
+
+    let summary = provide { QueryExecutor.Fake(fake.handle()) } {
+        read_surrealkit_history()?
+    }
+    assert summary == KitDbSummary { entities_count: 0, rollouts: [], seeds: [] }
+    assert fake.call_count() == 1
+    assert_compat_zero_writes(fake)
+}
+
+test "read_surrealkit_history reads __entity, __rollout, and __seed deterministically without writing" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.on_sql_contains("INFO FOR DB;", .Ok([
+        compat_test_db_info([
+            ("__entity", .Str("DEFINE TABLE __entity SCHEMAFULL PERMISSIONS NONE")),
+            ("__rollout", .Str("DEFINE TABLE __rollout SCHEMAFULL PERMISSIONS NONE")),
+            ("__seed", .Str("DEFINE TABLE __seed SCHEMAFULL PERMISSIONS NONE")),
+        ]),
+    ]))
+    fake.on_sql_contains("FROM __entity", .Ok([
+        Value.Array([.Object([("c", .Int(12))])]),
+    ]))
+    let rid = RecordId.new("__rollout", .Str("20260402_add_posts"))?
+    let expected_rollout_sql = "SELECT record::id(id) AS id, name, status, manifest_checksum, source_schema_hash, target_schema_hash, started_at FROM __rollout ORDER BY started_at ASC, id ASC;"
+    fake.on_sql_contains(expected_rollout_sql, .Ok([
+        Value.Array([
+            .Object([
+                ("id", .Str("20260401_init")),
+                ("name", .Str("init")),
+                ("status", .Str("completed")),
+                ("manifest_checksum", .Str("aaaa")),
+                ("source_schema_hash", .Str("h0")),
+                ("target_schema_hash", .Str("h1")),
+                ("started_at", .Datetime { seconds: 1_775_000_000, nanos: 0 }),
+            ]),
+            .Object([
+                ("id", .RecordId(rid)),
+                ("name", .Str("add posts")),
+                ("status", .Str("ready_to_complete")),
+                ("manifest_checksum", .Str("bbbb")),
+                ("source_schema_hash", .Str("h1")),
+                ("target_schema_hash", .Str("h2")),
+                ("started_at", .Datetime { seconds: 1_775_040_000, nanos: 0 }),
+            ]),
+        ]),
+    ]))
+    fake.on_sql_contains("FROM __seed", .Ok([
+        Value.Array([
+            .Object([
+                ("key", .Str("seed/02_roles.surql")),
+                ("hash", .Str("hash2")),
+                ("applied_at", .Datetime { seconds: 1_775_040_000, nanos: 0 }),
+            ]),
+            .Object([
+                ("key", .Str("seed/01_admin.surql")),
+                ("hash", .Str("hash1")),
+                ("applied_at", .Str("2026-04-01T10:00:00Z")),
+            ]),
+        ]),
+    ]))
+
+    let summary = provide { QueryExecutor.Fake(fake.handle()) } {
+        read_surrealkit_history()?
+    }
+    assert summary.entities_count == 12
+    assert summary.rollouts == [
+        KitRolloutEntry {
+            id: "20260401_init",
+            name: "init",
+            status: "completed",
+            manifest_checksum: "aaaa",
+            source_schema_hash: "h0",
+            target_schema_hash: "h1",
+        },
+        KitRolloutEntry {
+            id: "20260402_add_posts",
+            name: "add posts",
+            status: "ready_to_complete",
+            manifest_checksum: "bbbb",
+            source_schema_hash: "h1",
+            target_schema_hash: "h2",
+        },
+    ]
+    // Seeds sorted deterministically by key ascending.
+    assert summary.seeds.len() == 2
+    assert summary.seeds[0].key == "seed/01_admin.surql"
+    assert summary.seeds[0].hash == "hash1"
+    assert summary.seeds[0].applied_at == "2026-04-01T10:00:00Z"
+    assert summary.seeds[1].key == "seed/02_roles.surql"
+    assert summary.seeds[1].hash == "hash2"
+    assert !summary.seeds[1].applied_at.is_empty()
+
+    assert fake.call_count() == 4
+    let calls = fake.calls()
+    assert calls[2].sql == expected_rollout_sql
+    assert_compat_zero_writes(fake)
+}
+
+test "read_surrealkit_history handles partial table presence and empty __entity count" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.on_sql_contains("INFO FOR DB;", .Ok([
+        compat_test_db_info([
+            ("__entity", .Str("DEFINE TABLE __entity SCHEMAFULL PERMISSIONS NONE")),
+        ]),
+    ]))
+    fake.on_sql_contains("FROM __entity", .Ok([Value.Array([])]))
+
+    let summary = provide { QueryExecutor.Fake(fake.handle()) } {
+        read_surrealkit_history()?
+    }
+    assert summary == KitDbSummary { entities_count: 0, rollouts: [], seeds: [] }
+    assert fake.call_count() == 2
+    assert_compat_zero_writes(fake)
+}
+
+// ============================================================================
+// 4. SurrealKit TOML Manifest Parser (K19–K21)
+// ============================================================================
+
+test "parse_surrealkit_manifest_toml parses live, inline frozen, table-array frozen files, module, and rename confirmation" {
+    let h_user = compat_test_sha256("DEFINE TABLE user SCHEMAFULL;")
+    let h_post = compat_test_sha256("DEFINE TABLE post SCHEMAFULL;")
+
+    let toml_text = """
+# SurrealKit rollout manifest
+id = "20260401_add_core"
+name = "add core"
+source_schema_hash = "h0"
+target_schema_hash = "h1"
+module = "billing"
+
+[[renames]]
+kind = "field"
+scope = "user"
+from = "full_name"
+to = "display_name"
+step = "copy_user_full_name"
+confirmed = true
+
+[[steps]]
+id = "apply_live"
+phase = "start"
+kind = "apply_files"
+files = [
+    "schema/audit.surql",
+    { path = "schema/user.surql", hash = "$h_user" },
+]
+
+[[steps]]
+id = "apply_frozen_aot"
+phase = "start"
+kind = "apply_files"
+
+[[steps.files]]
+path = "schema/post.surql"
+hash = "$h_post"
+
+[[steps]]
+id = "backfill"
+phase = "start"
+kind = "run_sql"
+sql = "UPDATE user SET active = true;"
+"""
+
+    let parsed = parse_surrealkit_manifest_toml(toml_text)?
+    assert parsed == KitManifest {
+        id: "20260401_add_core",
+        name: "add core",
+        source_schema_hash: "h0",
+        target_schema_hash: "h1",
+        module: .Some("billing"),
+        files: [
+            .LivePath("schema/audit.surql"),
+            .Frozen { path: "schema/user.surql", sha256: h_user },
+            .Frozen { path: "schema/post.surql", sha256: h_post },
+        ],
+        has_unconfirmed_renames: false,
+    }
+
+    // Unconfirmed rename (confirmed = false)
+    let unconfirmed_false = """
+id = "20260402_rename"
+name = "rename"
+source_schema_hash = "h1"
+target_schema_hash = "h2"
+
+[[renames]]
+kind = "field"
+scope = "user"
+from = "a"
+to = "b"
+step = "copy_a_to_b"
+confirmed = false
+"""
+    let m_false = parse_surrealkit_manifest_toml(unconfirmed_false)?
+    assert m_false.module == .None
+    assert m_false.has_unconfirmed_renames
+
+    // Unconfirmed rename (confirmed omitted)
+    let unconfirmed_omitted = """
+id = "20260403_rename_hint"
+name = "rename hint"
+source_schema_hash = "h2"
+target_schema_hash = "h3"
+
+[[renames]]
+kind = "field"
+scope = "user"
+from = "a"
+to = "b"
+"""
+    let m_omitted = parse_surrealkit_manifest_toml(unconfirmed_omitted)?
+    assert m_omitted.has_unconfirmed_renames
+}
+
+test "parse_surrealkit_manifest_toml refuses malformed TOML, missing required fields, bad hashes, and path escapes" {
+    assert_compat_err(try parse_surrealkit_manifest_toml("not valid = [toml"), .InvalidInput)
+    assert_compat_err(try parse_surrealkit_manifest_toml("id = \"m1\"\nname = \"n\"\n"), .InvalidInput)
+
+    let bad_paths: Vec<str> = [
+        "../secret.surql",
+        "schema/../../etc/passwd",
+        "/etc/passwd",
+        "./schema/user.surql",
+        "schema\\\\user.surql",
+        "C:schema/user.surql",
+        "C:/schema/user.surql",
+        "",
+        "   ",
+        "schema//user.surql",
+        "schema/user.surql/",
+        "schema/bad\\u0000.surql",
+    ]
+    for bad in bad_paths {
+        let doc = """
+id = "20260401_bad"
+name = "bad"
+source_schema_hash = "h0"
+target_schema_hash = "h1"
+
+[[steps]]
+id = "s1"
+phase = "start"
+kind = "apply_files"
+files = ["$bad"]
+"""
+        assert_compat_err(try parse_surrealkit_manifest_toml(doc), .InvalidInput)
+    }
+
+    // Invalid frozen hash (uppercase or short) & extra unknown field
+    let bad_hash = """
+id = "20260401_bad_hash"
+name = "bad hash"
+source_schema_hash = "h0"
+target_schema_hash = "h1"
+
+[[steps]]
+id = "s1"
+phase = "start"
+kind = "apply_files"
+files = [{ path = "schema/a.surql", hash = "ABCDEF" }]
+"""
+    assert_compat_err(try parse_surrealkit_manifest_toml(bad_hash), .InvalidInput)
+
+    let extra_field = """
+id = "20260401_extra"
+name = "extra"
+source_schema_hash = "h0"
+target_schema_hash = "h1"
+
+[[steps]]
+id = "s1"
+phase = "start"
+kind = "apply_files"
+files = [{ path = "schema/a.surql", hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", extra = true }]
+"""
+    assert_compat_err(try parse_surrealkit_manifest_toml(extra_field), .InvalidInput)
+}
+
+// ============================================================================
+// 5. SurrealKit Manifest Chain Lint (K20)
+// ============================================================================
+
+test "lint_surrealkit_manifest_chain verifies valid chains and catches tampered hashes, missing content, broken predecessors, duplicates, and unconfirmed renames" {
+    let sql_a = "DEFINE TABLE user SCHEMAFULL;\n"
+    let sql_b = "DEFINE TABLE post SCHEMAFULL;\n"
+    let hash_a = compat_test_sha256(sql_a)
+    let hash_b = compat_test_sha256(sql_b)
+
+    let m1 = KitManifest {
+        id: "20260401_01_user",
+        name: "user",
+        source_schema_hash: "empty",
+        target_schema_hash: "hash_v1",
+        files: [.Frozen { path: "schema/user.surql", sha256: hash_a.clone() }],
+    }
+    let m2 = KitManifest {
+        id: "20260402_02_post",
+        name: "post",
+        source_schema_hash: "hash_v1",
+        target_schema_hash: "hash_v2",
+        files: [.Frozen { path: "schema/post.surql", sha256: hash_b.clone() }],
+    }
+
+    let contents: Map<str, str> = Map.new()
+    contents.insert("schema/user.surql", sql_a.clone())
+    contents.insert("schema/post.surql", sql_b.clone())
+
+    lint_surrealkit_manifest_chain([m1.clone(), m2.clone()], contents)?
+
+    // Tampered SQL content -> TamperedManifest
+    let tampered_contents: Map<str, str> = Map.new()
+    tampered_contents.insert("schema/user.surql", "DEFINE TABLE user SCHEMALESS;\n")
+    tampered_contents.insert("schema/post.surql", sql_b.clone())
+    assert_compat_err(try lint_surrealkit_manifest_chain([m1.clone(), m2.clone()], tampered_contents), .TamperedManifest)
+
+    // Missing frozen file content -> TamperedManifest
+    let missing_contents: Map<str, str> = Map.new()
+    missing_contents.insert("schema/user.surql", sql_a.clone())
+    assert_compat_err(try lint_surrealkit_manifest_chain([m1.clone(), m2.clone()], missing_contents), .TamperedManifest)
+
+    // Broken predecessor hash -> DriftDetected
+    let m2_broken = KitManifest {
+        id: "20260402_02_post",
+        name: "post",
+        source_schema_hash: "wrong_source",
+        target_schema_hash: "hash_v2",
+        files: [.Frozen { path: "schema/post.surql", sha256: hash_b.clone() }],
+    }
+    assert_compat_err(try lint_surrealkit_manifest_chain([m1.clone(), m2_broken], contents), .DriftDetected)
+
+    // Duplicate ID -> InvalidInput
+    let m1_dup = KitManifest {
+        id: "20260401_01_user",
+        name: "dup",
+        source_schema_hash: "hash_v1",
+        target_schema_hash: "hash_v2",
+    }
+    assert_compat_err(try lint_surrealkit_manifest_chain([m1.clone(), m1_dup], contents), .InvalidInput)
+
+    // Unconfirmed rename -> InvalidInput
+    let m2_unconfirmed = KitManifest {
+        id: "20260402_02_post",
+        name: "post",
+        source_schema_hash: "hash_v1",
+        target_schema_hash: "hash_v2",
+        has_unconfirmed_renames: true,
+    }
+    assert_compat_err(try lint_surrealkit_manifest_chain([m1.clone(), m2_unconfirmed], contents), .InvalidInput)
+
+    // Multi-manifest chain touching the same relative file path with distinct frozen versions
+    // via rollout-scoped "<id>/<path>" keys succeeds cleanly.
+    let sql_user_v2 = "DEFINE TABLE user SCHEMAFULL; DEFINE FIELD email ON user TYPE string;\n"
+    let hash_user_v2 = compat_test_sha256(sql_user_v2)
+    let m2_same_file = KitManifest {
+        id: "20260402_02_user_v2",
+        name: "user v2",
+        source_schema_hash: "hash_v1",
+        target_schema_hash: "hash_v2",
+        files: [.Frozen { path: "schema/user.surql", sha256: hash_user_v2 }],
+    }
+    let scoped_contents: Map<str, str> = Map.new()
+    scoped_contents.insert("20260401_01_user/schema/user.surql", sql_a)
+    scoped_contents.insert("20260402_02_user_v2/schema/user.surql", sql_user_v2)
+    lint_surrealkit_manifest_chain([m1, m2_same_file], scoped_contents)?
+}
+
+// ============================================================================
+// 6. Comment-Preserving CST Freeze (K21)
+// ============================================================================
+
+test "freeze_surrealkit_manifest_toml rewrites live paths in place while preserving all comments and formatting byte-for-byte" {
+    let sql_user = "DEFINE TABLE user SCHEMAFULL;\n"
+    let sql_post = "DEFINE TABLE post SCHEMAFULL;\n"
+    let h_user = compat_test_sha256(sql_user)
+    let h_post = compat_test_sha256(sql_post)
+
+    let original = """
+# Top-level header comment
+# Second line of header
+
+id = "20260401_01_core" # inline id comment
+name = "core schema"
+source_schema_hash = "h0"
+target_schema_hash = "h1"
+
+# First step comment
+[[steps]]
+id = "apply_start"
+phase = "start"
+kind = "apply_files"
+files = [
+    # user table definition
+    "schema/user.surql", # keep this comment
+    # post table definition (literal string)
+    'schema/post.surql',
+] # end of files array
+
+# Non-file step untouched
+[[steps]]
+id = "backfill"
+phase = "start"
+kind = "run_sql"
+sql = "UPDATE user SET active = true;" # trailing sql comment
+"""
+
+    let expected = """
+# Top-level header comment
+# Second line of header
+
+id = "20260401_01_core" # inline id comment
+name = "core schema"
+source_schema_hash = "h0"
+target_schema_hash = "h1"
+
+# First step comment
+[[steps]]
+id = "apply_start"
+phase = "start"
+kind = "apply_files"
+files = [
+    # user table definition
+    { path = "schema/user.surql", hash = "$h_user" }, # keep this comment
+    # post table definition (literal string)
+    { path = "schema/post.surql", hash = "$h_post" },
+] # end of files array
+
+# Non-file step untouched
+[[steps]]
+id = "backfill"
+phase = "start"
+kind = "run_sql"
+sql = "UPDATE user SET active = true;" # trailing sql comment
+"""
+
+    let hashes: Map<str, str> = Map.new()
+    hashes.insert("schema/user.surql", h_user.clone())
+    hashes.insert("schema/post.surql", h_post.clone())
+
+    let frozen = freeze_surrealkit_manifest_toml(original, hashes)?
+    assert frozen == expected
+
+    // Freezing an already-frozen manifest with matching hashes is a byte-identical no-op.
+    let frozen_again = freeze_surrealkit_manifest_toml(frozen, hashes)?
+    assert frozen_again == expected
+
+    // Re-parsing & linting the frozen manifest succeeds cleanly.
+    let parsed = parse_surrealkit_manifest_toml(frozen)?
+    let contents: Map<str, str> = Map.new()
+    contents.insert("schema/user.surql", sql_user)
+    contents.insert("schema/post.surql", sql_post)
+    lint_surrealkit_manifest_chain([parsed], contents)?
+
+    // CRLF line endings + mixed Frozen and LivePath in one files array preserve CRLF verbatim.
+    let crlf_in = "# CRLF header\r\nid = \"20260401_crlf\"\r\nname = \"crlf\"\r\nsource_schema_hash = \"h0\"\r\ntarget_schema_hash = \"h1\"\r\n\r\n[[steps]]\r\nid = \"s1\"\r\nphase = \"start\"\r\nkind = \"apply_files\"\r\nfiles = [\r\n    { path = \"schema/user.surql\", hash = \"$h_user\" }, # already frozen\r\n    \"schema/post.surql\", # freeze me\r\n]\r\n"
+    let crlf_expected = "# CRLF header\r\nid = \"20260401_crlf\"\r\nname = \"crlf\"\r\nsource_schema_hash = \"h0\"\r\ntarget_schema_hash = \"h1\"\r\n\r\n[[steps]]\r\nid = \"s1\"\r\nphase = \"start\"\r\nkind = \"apply_files\"\r\nfiles = [\r\n    { path = \"schema/user.surql\", hash = \"$h_user\" }, # already frozen\r\n    { path = \"schema/post.surql\", hash = \"$h_post\" }, # freeze me\r\n]\r\n"
+    assert freeze_surrealkit_manifest_toml(crlf_in, hashes)? == crlf_expected
+}
+
+test "freeze_surrealkit_manifest_toml refuses missing hashes, already-frozen mismatches, and unsafe paths" {
+    let h_user = compat_test_sha256("DEFINE TABLE user SCHEMAFULL;\n")
+    let h_other = compat_test_sha256("DEFINE TABLE user SCHEMALESS;\n")
+
+    let live_doc = """
+id = "20260401_01_live"
+name = "live"
+source_schema_hash = "h0"
+target_schema_hash = "h1"
+
+[[steps]]
+id = "s1"
+phase = "start"
+kind = "apply_files"
+files = ["schema/user.surql"]
+"""
+    // Missing hash for live path -> InvalidInput
+    let empty_hashes: Map<str, str> = Map.new()
+    assert_compat_err(try freeze_surrealkit_manifest_toml(live_doc, empty_hashes), .InvalidInput)
+
+    // Invalid non-sha256 hash -> InvalidInput
+    let bad_hashes: Map<str, str> = Map.new()
+    bad_hashes.insert("schema/user.surql", "not-a-sha256")
+    assert_compat_err(try freeze_surrealkit_manifest_toml(live_doc, bad_hashes), .InvalidInput)
+
+    // Already-frozen hash mismatch -> TamperedManifest
+    let frozen_doc = """
+id = "20260401_01_frozen"
+name = "frozen"
+source_schema_hash = "h0"
+target_schema_hash = "h1"
+
+[[steps]]
+id = "s1"
+phase = "start"
+kind = "apply_files"
+files = [{ path = "schema/user.surql", hash = "$h_user" }]
+"""
+    let mismatched_hashes: Map<str, str> = Map.new()
+    mismatched_hashes.insert("schema/user.surql", h_other)
+    assert_compat_err(try freeze_surrealkit_manifest_toml(frozen_doc, mismatched_hashes), .TamperedManifest)
+
+    // Unsafe path in file_hashes -> InvalidInput
+    let escape_hashes: Map<str, str> = Map.new()
+    escape_hashes.insert("../escape.surql", h_user)
+    assert_compat_err(try freeze_surrealkit_manifest_toml(live_doc, escape_hashes), .InvalidInput)
+}
+
+// ============================================================================
+// 7. Safe On-Disk Discard of Latest Manifest (K28, Review Focus #5)
+// ============================================================================
+
+priv fn compat_test_setup_discard_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "rollouts/20260402_02_users/snapshots"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "rollouts/20260402_02_users/schema"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "snapshots"))?
+
+    std.sys.write_text(
+        std.path.join(root, "rollouts/20260401_01_init.toml"),
+        "id = \"20260401_01_init\"\nname = \"init\"\nsource_schema_hash = \"h0\"\ntarget_schema_hash = \"h1\"\n",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "rollouts/20260402_02_users.toml"),
+        "id = \"20260402_02_users\"\nname = \"users\"\nsource_schema_hash = \"h1\"\ntarget_schema_hash = \"h2\"\n",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "rollouts/20260402_02_users/schema/user.surql"),
+        "DEFINE TABLE user SCHEMAFULL;\n",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "rollouts/20260402_02_users/snapshots/schema_snapshot.json"),
+        "{\"version\":1,\"state\":\"before_02\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "rollouts/20260402_02_users/snapshots/catalog_snapshot.json"),
+        "{\"version\":2,\"state\":\"before_02\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "snapshots/schema_snapshot.json"),
+        "{\"version\":1,\"state\":\"after_02\"}",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "snapshots/catalog_snapshot.json"),
+        "{\"version\":2,\"state\":\"after_02\"}",
+    )?
+}
+
+test "discard_latest_manifest_on_disk restores snapshots and removes newest manifest dir and file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_discard_ok_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        compat_test_setup_discard_fixture(root)?
+
+        discard_latest_manifest_on_disk(root, "20260402_02_users", false)?
+
+        assert !std.sys.Fs.exists(std.path.join(root, "rollouts/20260402_02_users.toml"))?
+        assert !std.sys.Fs.exists(std.path.join(root, "rollouts/20260402_02_users"))?
+        assert std.sys.Fs.exists(std.path.join(root, "rollouts/20260401_01_init.toml"))?
+        assert std.sys.Fs.read_text(std.path.join(root, "snapshots/schema_snapshot.json"))? == "{\"version\":1,\"state\":\"before_02\"}"
+        assert std.sys.Fs.read_text(std.path.join(root, "snapshots/catalog_snapshot.json"))? == "{\"version\":2,\"state\":\"before_02\"}"
+    }
+}
+
+test "discard_latest_manifest_on_disk with keep_snapshots leaves snapshots untouched even without backup snapshots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_discard_keep_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "rollouts"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "snapshots"))?
+        std.sys.write_text(
+            std.path.join(root, "rollouts/20260401_01_only.toml"),
+            "id = \"20260401_01_only\"\nname = \"only\"\nsource_schema_hash = \"h0\"\ntarget_schema_hash = \"h1\"\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "snapshots/schema_snapshot.json"),
+            "{\"kept\":true}",
+        )?
+
+        discard_latest_manifest_on_disk(root, "20260401_01_only", true)?
+
+        assert !std.sys.Fs.exists(std.path.join(root, "rollouts/20260401_01_only.toml"))?
+        assert std.sys.Fs.read_text(std.path.join(root, "snapshots/schema_snapshot.json"))? == "{\"kept\":true}"
+    }
+}
+
+test "discard_latest_manifest_on_disk refuses older IDs, missing backup snapshots, path escapes, and symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_discard_refuse_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        compat_test_setup_discard_fixture(root)?
+
+        // Older ID must be refused and leave everything untouched.
+        assert_compat_err(try discard_latest_manifest_on_disk(root, "20260401_01_init", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk(root, "20260401_01_init", true), .InvalidInput)
+        assert std.sys.Fs.exists(std.path.join(root, "rollouts/20260401_01_init.toml"))?
+        assert std.sys.Fs.exists(std.path.join(root, "rollouts/20260402_02_users.toml"))?
+
+        // Path escapes / invalid IDs must be refused.
+        assert_compat_err(try discard_latest_manifest_on_disk(root, "../20260402_02_users", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk(root, "a/b", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk(root, "a\\b", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk(root, "..", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk(root, "", false), .InvalidInput)
+
+        // Symlinked project_root refused (bare, trailing slash, and trailing /. or /.. dereference attempts).
+        let link_root = std.path.join(tmp.path(), "root_link")
+        std.sys.Fs.symlink(root, link_root)?
+        assert_compat_err(try discard_latest_manifest_on_disk(link_root, "20260402_02_users", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk("${link_root}/", "20260402_02_users", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk("${link_root}/.", "20260402_02_users", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk("${link_root}/./", "20260402_02_users", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk("${link_root}/..", "20260402_02_users", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk(".", "20260402_02_users", false), .InvalidInput)
+        assert_compat_err(try discard_latest_manifest_on_disk("..", "20260402_02_users", false), .InvalidInput)
+        assert std.sys.Fs.exists(std.path.join(root, "rollouts/20260402_02_users.toml"))?
+
+        // Symlinked destination snapshot file refused and external target untouched.
+        let outside = std.path.join(root, "outside_secret.json")
+        std.sys.write_text(outside, "{\"secret\":true}")?
+        std.sys.Fs.remove(std.path.join(root, "snapshots/schema_snapshot.json"))?
+        std.sys.Fs.symlink(outside, std.path.join(root, "snapshots/schema_snapshot.json"))?
+        assert_compat_err(try discard_latest_manifest_on_disk(root, "20260402_02_users", false), .InvalidInput)
+        assert std.sys.Fs.read_text(outside)? == "{\"secret\":true}"
+        assert std.sys.Fs.exists(std.path.join(root, "rollouts/20260402_02_users.toml"))?
+        std.sys.Fs.remove(std.path.join(root, "snapshots/schema_snapshot.json"))?
+        std.sys.write_text(std.path.join(root, "snapshots/schema_snapshot.json"), "{\"version\":1,\"state\":\"after_02\"}")?
+
+        // Symlinked backup snapshot file refused and snapshots/ untouched.
+        let snap_link = std.path.join(root, "rollouts/20260402_02_users/snapshots/evil.json")
+        std.sys.Fs.symlink(outside, snap_link)?
+        assert_compat_err(try discard_latest_manifest_on_disk(root, "20260402_02_users", false), .InvalidInput)
+        assert std.sys.Fs.exists(std.path.join(root, "rollouts/20260402_02_users.toml"))?
+        assert std.sys.Fs.read_text(std.path.join(root, "snapshots/schema_snapshot.json"))? == "{\"version\":1,\"state\":\"after_02\"}"
+        std.sys.Fs.remove(snap_link)?
+
+        // Symlinked snapshots/ directory refused.
+        let alt_snaps = std.path.join(root, "alt_snaps")
+        std.sys.Fs.make_dir_all(alt_snaps)?
+        std.sys.Fs.remove_tree(std.path.join(root, "snapshots"))?
+        std.sys.Fs.symlink(alt_snaps, std.path.join(root, "snapshots"))?
+        assert_compat_err(try discard_latest_manifest_on_disk(root, "20260402_02_users", false), .InvalidInput)
+        assert std.sys.Fs.exists(std.path.join(root, "rollouts/20260402_02_users.toml"))?
+
+        // Missing backup snapshots with keep_snapshots = false refused without deleting manifest.
+        let tmp_nobak = std.r#test.TempDir.with_prefix("claret_discard_nobak_")?
+        defer std.r#test.TempDir.close_quiet(move tmp_nobak)
+        let root_nobak = tmp_nobak.path()
+        std.sys.Fs.make_dir_all(std.path.join(root_nobak, "rollouts"))?
+        std.sys.write_text(
+            std.path.join(root_nobak, "rollouts/20260405_nobak.toml"),
+            "id = \"20260405_nobak\"\n",
+        )?
+        assert_compat_err(try discard_latest_manifest_on_disk(root_nobak, "20260405_nobak", false), .InvalidInput)
+        assert std.sys.Fs.exists(std.path.join(root_nobak, "rollouts/20260405_nobak.toml"))?
+
+        // Symlinked manifest .toml refused.
+        let tmp2 = std.r#test.TempDir.with_prefix("claret_discard_symtoml_")?
+        defer std.r#test.TempDir.close_quiet(move tmp2)
+        let root2 = tmp2.path()
+        std.sys.Fs.make_dir_all(std.path.join(root2, "rollouts"))?
+        let real_toml = std.path.join(root2, "real.toml")
+        std.sys.write_text(real_toml, "id = \"20260409_link\"\n")?
+        std.sys.Fs.symlink(real_toml, std.path.join(root2, "rollouts/20260409_link.toml"))?
+        assert_compat_err(try discard_latest_manifest_on_disk(root2, "20260409_link", true), .InvalidInput)
+        assert std.sys.Fs.exists(real_toml)?
+
+        // Symlinked rollouts/ directory refused.
+        let tmp3 = std.r#test.TempDir.with_prefix("claret_discard_symdir_")?
+        defer std.r#test.TempDir.close_quiet(move tmp3)
+        let root3 = tmp3.path()
+        let real_rollouts = std.path.join(root3, "real_rollouts")
+        std.sys.Fs.make_dir_all(real_rollouts)?
+        std.sys.write_text(std.path.join(real_rollouts, "20260410_r.toml"), "id = \"20260410_r\"\n")?
+        std.sys.Fs.symlink(real_rollouts, std.path.join(root3, "rollouts"))?
+        assert_compat_err(try discard_latest_manifest_on_disk(root3, "20260410_r", true), .InvalidInput)
+        assert std.sys.Fs.exists(std.path.join(real_rollouts, "20260410_r.toml"))?
+    }
+}

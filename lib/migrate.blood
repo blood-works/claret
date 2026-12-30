@@ -1,0 +1,2651 @@
+namespace claret
+
+// ============================================================================
+// Public Types (M05–M08, K07–K08, K10, K18, K22–K27, K29–K30)
+// ============================================================================
+
+/// Strictly redacted failure category for durable migration and rollout execution.
+@derive(Copy, Eq)
+pub enum MigrationErrorKind {
+    InvalidInput
+    RedactedInput
+    Unobservable
+    DriftDetected
+    RevisionConflict
+    ActiveRolloutExists
+    NoActiveRollout
+    TerminalRollout
+    TamperedManifest
+    UnconfirmedDestructive
+    UnrestorableRollback
+    AssertionFailed
+    MigrationTimeout
+    UnknownCommit
+    Denied
+    Unavailable
+}
+
+/// Strictly redacted migration error carrying only `kind` and `write_state`
+/// (zero SQL, rollout IDs, secrets, credentials, or raw server text).
+@derive(Copy, Eq)
+pub struct MigrationError {
+    kind: MigrationErrorKind,
+    write_state: WriteState = .None,
+}
+
+/// Tamper-evident rollout manifest sealing both forward (expand + contract)
+/// and reverse (revert) instructions with SHA-256 digests.
+@derive(std.Json, Eq)
+pub struct DurableManifest {
+    plan: RolloutPlan,
+    forward_sha256: str,
+    reverse_sha256: str,
+    manifest_sha256: str,
+}
+
+/// Result of idempotent metadata table setup and index recovery (`K07`).
+@derive(Copy, Eq)
+pub struct SetupResult {
+    applied_ddl: bool,
+    recovered_index: bool,
+    revision: u64,
+}
+
+/// Strictly read-only status snapshot for a rollout scope (`M07`, `K25`).
+/// When `filter_id` is `.Some(id)`, `history` and `active_id` are filtered to `id`,
+/// and `history_count` equals `history.len()`.
+@derive(Eq)
+pub struct MigrateStatusReport {
+    scope: str,
+    exists: bool,
+    revision: u64,
+    active_id: Option<str>,
+    history_count: u64,
+    history: Vec<(str, RolloutStatus)>,
+    seeds_count: u64,
+    compatibility: Option<u64>,
+}
+
+/// Execution options for `migrate_up` (`K26`).
+@derive(Eq)
+pub struct UpOptions {
+    from_id: Option<str> = .None,
+    complete_latest: bool = false,
+    dry_run: bool = false,
+    confirm_destructive: bool = false,
+}
+
+/// Outcome report returned by `migrate_up` (`K26`).
+@derive(Eq)
+pub struct UpReport {
+    planned_ids: Vec<str>,
+    started_ids: Vec<str>,
+    completed_ids: Vec<str>,
+    active_id: Option<str>,
+    stopped_on_rolled_back: Option<str>,
+    revision: u64,
+}
+
+/// Fresh-observer reconciliation verdict after an `UnknownCommit` write failure.
+@derive(Copy, Eq)
+pub enum ReconcileOutcome {
+    Committed { revision: u64 }
+    NotApplied { revision: u64 }
+    Inconclusive
+}
+
+/// One step in a programmatic rollout specification (`K30`).
+@derive(Eq)
+pub enum ProgrammaticStep {
+    ApplySchema(Vec<SchemaEntity>)
+    RunSql { sql: str, revert_sql: Option<str> = .None }
+    AssertSql { sql: str, expected: Value }
+    RemoveEntities(Vec<SchemaEntity>)
+    AwaitMigrations { table: str, timeout_ms: u64 = 10_000 }
+}
+
+/// Code-defined programmatic rollout specification (`K30`).
+@derive(Eq)
+pub struct ProgrammaticRolloutSpec {
+    id: str,
+    before: Vec<SchemaEntity>,
+    after: Vec<SchemaEntity>,
+    allow_modified: bool = false,
+    steps: Vec<ProgrammaticStep> = [],
+}
+
+/// Per-step execution summary emitted by `migrate_run_programmatic` (`K30`).
+@derive(Eq)
+pub struct StepReport {
+    index: u64,
+    kind: str,
+    applied: bool,
+}
+
+// ============================================================================
+// Metadata Table Contract (`_claret_rollout`) & Internal Helpers
+// ============================================================================
+
+priv const ROLLOUT_TABLE_DDL: str = "DEFINE TABLE IF NOT EXISTS _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"
+priv const ROLLOUT_TABLE_OVERWRITE_DDL: str = "DEFINE TABLE OVERWRITE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"
+priv const ROLLOUT_FIELD_SCOPE_DDL: str = "DEFINE FIELD IF NOT EXISTS scope ON TABLE _claret_rollout TYPE string"
+priv const ROLLOUT_FIELD_REV_DDL: str = "DEFINE FIELD IF NOT EXISTS revision ON TABLE _claret_rollout TYPE int"
+priv const ROLLOUT_FIELD_STATE_DDL: str = "DEFINE FIELD IF NOT EXISTS state_json ON TABLE _claret_rollout TYPE string"
+priv const ROLLOUT_FIELD_HASH_DDL: str = "DEFINE FIELD IF NOT EXISTS setup_hash ON TABLE _claret_rollout TYPE string"
+priv const ROLLOUT_FIELD_LEDGER_DDL: str = "DEFINE FIELD IF NOT EXISTS ledger_json ON TABLE _claret_rollout TYPE string"
+priv const ROLLOUT_FIELD_UPDATED_DDL: str = "DEFINE FIELD IF NOT EXISTS updated_at ON TABLE _claret_rollout TYPE datetime"
+priv const ROLLOUT_INDEX_SCOPE_DDL: str = "DEFINE INDEX IF NOT EXISTS _claret_rollout_scope_idx ON TABLE _claret_rollout FIELDS scope UNIQUE"
+priv const ROLLOUT_INDEX_SCOPE_OVERWRITE_DDL: str = "DEFINE INDEX OVERWRITE _claret_rollout_scope_idx ON TABLE _claret_rollout FIELDS scope UNIQUE"
+
+priv const MAX_REV_I64_AS_U64: u64 = 9_223_372_036_854_775_807
+
+priv struct StoredMetadata {
+    exists: bool,
+    revision: u64,
+    state: RolloutState,
+    setup_hash: str,
+    ledger: Vec<MigrationLedgerEntry>,
+}
+
+priv fn migrate_table_has_permissions_none(table_ddl: str) -> bool {
+    match try canonicalise_ddl(table_ddl) {
+        .Ok(canon) => canon.starts_with("DEFINE TABLE ") &&
+            canon.ends_with(" PERMISSIONS FOR create NONE, FOR delete NONE, FOR select NONE, FOR update NONE"),
+        .Err(_) => false,
+    }
+}
+
+priv fn migrate_setup_ddl_list() -> Vec<str> {
+    [
+        ROLLOUT_TABLE_DDL,
+        ROLLOUT_FIELD_SCOPE_DDL,
+        ROLLOUT_FIELD_REV_DDL,
+        ROLLOUT_FIELD_STATE_DDL,
+        ROLLOUT_FIELD_HASH_DDL,
+        ROLLOUT_FIELD_LEDGER_DDL,
+        ROLLOUT_FIELD_UPDATED_DDL,
+        ROLLOUT_INDEX_SCOPE_DDL,
+    ]
+}
+
+priv fn migrate_setup_hash() -> str {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("claret.rollout.setup.v1\n")
+    for ddl in migrate_setup_ddl_list() {
+        payload.push_u64(ddl.len())
+        payload.push_str(":")
+        payload.push_str(ddl)
+        payload.push_str("\n")
+    }
+    std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+}
+
+priv fn migrate_validate_scope(scope: str) fails { MigrationError } {
+    if !rollout_identity(scope) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+}
+
+priv fn migrate_validate_id(id: str) fails { MigrationError } {
+    if !rollout_identity(id) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+}
+
+priv fn migrate_checked_next_rev(current: u64) -> u64 fails { MigrationError } {
+    if current >= MAX_REV_I64_AS_U64 {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    current + 1
+}
+
+priv fn migrate_map_introspect_error(err: IntrospectError) -> MigrationError {
+    let kind: MigrationErrorKind = match err.kind {
+        .Denied => .Denied,
+        .Timeout | .Unavailable => .Unavailable,
+        .Unobservable | .InvalidCatalog => .Unobservable,
+    }
+    MigrationError { kind, write_state: .None }
+}
+
+priv fn migrate_map_diff_error(err: DiffError) -> MigrationError {
+    let kind: MigrationErrorKind = match err.kind {
+        .RedactedInput => .RedactedInput,
+        .InvalidSchema | .UnapprovedModification | .UnconfirmedRename |
+        .UnsafeRename | .NameCollision | .ReusedMigrationName => .InvalidInput,
+    }
+    MigrationError { kind, write_state: .None }
+}
+
+priv fn migrate_map_db_error(err: DbError, is_app_stmt: bool) -> MigrationError {
+    if err.kind == .UnknownCommit || err.write_state == .Unknown {
+        return MigrationError { kind: .UnknownCommit, write_state: .Unknown }
+    }
+    let kind: MigrationErrorKind = match err.kind {
+        .Conflict => .RevisionConflict,
+        .Denied => .Denied,
+        .Unavailable | .Timeout | .Cancelled => .Unavailable,
+        .AlreadyExists => if is_app_stmt { .DriftDetected } else { .RevisionConflict },
+        .InvalidResponse => .Unobservable,
+        .InvalidInput | .StatementFailed | .Failed | .NotFound => .InvalidInput,
+        .UnknownCommit => .UnknownCommit,
+    }
+    MigrationError { kind, write_state: err.write_state }
+}
+
+priv fn migrate_map_commit_error(err: DbError) -> MigrationError {
+    if err.kind == .UnknownCommit || err.write_state == .Unknown {
+        return MigrationError { kind: .UnknownCommit, write_state: .Unknown }
+    }
+    if err.kind == .Conflict {
+        return MigrationError { kind: .RevisionConflict, write_state: err.write_state }
+    }
+    if err.kind == .Denied {
+        return MigrationError { kind: .Denied, write_state: err.write_state }
+    }
+    MigrationError { kind: .Unavailable, write_state: err.write_state }
+}
+
+priv fn migrate_reject_redacted_sql(sql: str) fails { MigrationError } {
+    if diff_has_redacted_tokens(sql) {
+        fail MigrationError { kind: .RedactedInput }
+    }
+}
+
+priv fn migrate_validate_authored_catalog(catalog: Vec<SchemaEntity>) fails { MigrationError } {
+    for ent in catalog {
+        migrate_reject_redacted_sql(ent.define)?
+        migrate_reject_redacted_sql(ent.remove)?
+        if schema_entity_is_unknown(ent) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+    }
+    let _ = diff_parse_catalog(catalog, false) catch {
+        e => fail migrate_map_diff_error(e),
+    }
+}
+
+priv fn migrate_promote_committed_ws(err: MigrationError, committed_any: bool) -> MigrationError {
+    if committed_any && err.write_state == .None {
+        MigrationError { kind: err.kind, write_state: .Committed }
+    } else {
+        err
+    }
+}
+
+priv fn migrate_filter_expected_auto_fields(expected: Vec<SchemaEntity>) -> Vec<SchemaEntity> {
+    let tables: std.BTreeMap<str, SchemaDefinition> = std.BTreeMap.new()
+    let fields_by_table: std.BTreeMap<str, std.BTreeMap<str, SchemaDefinition>> = std.BTreeMap.new()
+    for ent in expected {
+        if ent.key.starts_with("TABLE:") {
+            if (try schema_definition(ent.define)).ok() is .Some(tdef) {
+                let _ = tables.insert(tdef.name.clone(), move tdef)
+            }
+        } else if ent.key.starts_with("FIELD:") {
+            let norm_sql = introspect_normalize_field_sql(ent.define) catch {
+                IntrospectError { .. } => ent.define.clone(),
+            }
+            if (try schema_definition(norm_sql)).ok() is .Some(fdef) {
+                let tmap: std.BTreeMap<str, SchemaDefinition> = match fields_by_table.get_view(fdef.scope) {
+                    .Some(existing) => existing.to_owned(),
+                    .None => std.BTreeMap.new(),
+                }
+                let tname = fdef.scope.clone()
+                let _ = tmap.insert(fdef.name.clone(), move fdef)
+                let _ = fields_by_table.insert(move tname, move tmap)
+            }
+        }
+    }
+    let out: Vec<SchemaEntity> = Vec.with_capacity(expected.len())
+    for ent in expected {
+        let skip = false
+        if ent.key.starts_with("FIELD:") {
+            let norm_sql = introspect_normalize_field_sql(ent.define) catch {
+                IntrospectError { .. } => ent.define.clone(),
+            }
+            if (try schema_definition(norm_sql)).ok() is .Some(fdef) {
+                if tables.get_view(fdef.scope) is .Some(tdef) {
+                    if fields_by_table.get_view(fdef.scope) is .Some(all_f) {
+                        if introspect_is_auto_field(tdef, fdef, all_f, .None) {
+                            skip = true
+                        }
+                    }
+                }
+            }
+        }
+        if !skip {
+            out.push(ent.clone())
+        }
+    }
+    out
+}
+
+priv fn migrate_norm_entity_key(key: str) -> str {
+    introspect_normalize_scope_key(key)
+}
+
+priv fn migrate_strip_if_field(ent: SchemaEntity) -> str fails { MigrationError } {
+    if ent.key.starts_with("FIELD:") {
+        schema_strip_field_migration(ent.define) catch {
+            _ => fail MigrationError { kind: .InvalidInput },
+        }
+    } else {
+        ent.define.clone()
+    }
+}
+
+priv fn migrate_normalize_table_default_type(sql: str) -> str {
+    let .Ok(def) = try schema_definition(sql) else { return sql.clone() }
+    if def.kind != "TABLE" || !def.table_kind.is_empty() {
+        return sql.clone()
+    }
+    let .Ok(tokens) = try schema_lex(sql) else { return sql.clone() }
+    let name_at: u64 = 2
+    if schema_kw(tokens, name_at, "OVERWRITE") {
+        name_at += 1
+    } else if schema_kw(tokens, name_at, "IF") && schema_kw(tokens, name_at + 1, "NOT") && schema_kw(tokens, name_at + 2, "EXISTS") {
+        name_at += 3
+    }
+    let .Ok(parsed_name) = try schema_parse_name(tokens, name_at, false, false, false) else {
+        return sql.clone()
+    }
+    if parsed_name.next == 0 || parsed_name.next - 1 >= tokens.len() {
+        return sql.clone()
+    }
+    let insert_at = tokens[parsed_name.next - 1].end
+    let prefix: view str = sql[0..insert_at]
+    let suffix: view str = sql[insert_at..sql.len()]
+    "${prefix} TYPE ANY${suffix}"
+}
+
+priv fn migrate_entities_equivalent(exp_ent: SchemaEntity, obs_ent: SchemaEntity) -> bool fails { MigrationError } {
+    if schema_entity_is_unknown(exp_ent) || schema_entity_is_unknown(obs_ent) {
+        return exp_ent == obs_ent
+    }
+    let left_sql = migrate_strip_if_field(exp_ent)?
+    let right_sql = migrate_strip_if_field(obs_ent)?
+    let eq = equivalent_ddl(left_sql, right_sql) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => false,
+    }
+    if eq {
+        return true
+    }
+    if exp_ent.key.starts_with("TABLE:") {
+        let left_any = migrate_normalize_table_default_type(left_sql)
+        let right_any = migrate_normalize_table_default_type(right_sql)
+        return equivalent_ddl(left_any, right_any) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => false,
+        }
+    }
+    false
+}
+
+priv fn migrate_catalogs_equivalent(
+    expected: Vec<SchemaEntity>,
+    observed: Vec<SchemaEntity>,
+) -> bool fails { MigrationError } {
+    let exp_map: std.BTreeMap<str, SchemaEntity> = std.BTreeMap.new()
+    for ent in expected {
+        let nk = migrate_norm_entity_key(ent.key)
+        if exp_map.contains(nk) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        let _ = exp_map.insert(move nk, ent.clone())
+    }
+    let obs_map: std.BTreeMap<str, SchemaEntity> = std.BTreeMap.new()
+    for ent in observed {
+        let nk = migrate_norm_entity_key(ent.key)
+        if obs_map.contains(nk) {
+            fail MigrationError { kind: .Unobservable }
+        }
+        let _ = obs_map.insert(move nk, ent.clone())
+    }
+    if exp_map.len() != obs_map.len() {
+        return false
+    }
+    let exp_entries: Vec<(str, SchemaEntity)> = []
+    exp_map.for_each { k, v => exp_entries.push((k.clone(), v.clone())) }
+    for pair in exp_entries {
+        let .Some(obs_ent) = obs_map.get_view(pair.0) else {
+            return false
+        }
+        if !migrate_entities_equivalent(pair.1, obs_ent)? {
+            return false
+        }
+    }
+    true
+}
+
+priv fn migrate_merge_catalog(
+    before: Vec<SchemaEntity>,
+    after: Vec<SchemaEntity>,
+) -> Vec<SchemaEntity> {
+    let after_by_norm: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..after.len() {
+        let _ = after_by_norm.insert(migrate_norm_entity_key(after[i].key), i)
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let merged: Vec<SchemaEntity> = []
+    for ent in before {
+        let nk = migrate_norm_entity_key(ent.key)
+        let _ = seen.insert(nk.clone())
+        match after_by_norm.get_cloned(nk) {
+            .Some(idx) => merged.push(after[idx].clone()),
+            .None => merged.push(ent.clone()),
+        }
+    }
+    for ent in after {
+        let nk = migrate_norm_entity_key(ent.key)
+        if !seen.contains(nk) {
+            let _ = seen.insert(move nk)
+            merged.push(ent.clone())
+        }
+    }
+    merged
+}
+
+priv fn migrate_union_scope_keys(catalogs: Vec<Vec<SchemaEntity>>) -> Vec<str> {
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    for cat in catalogs {
+        for ent in cat {
+            let _ = keys.insert(migrate_norm_entity_key(ent.key))
+        }
+    }
+    let out: Vec<str> = []
+    keys.for_each { k => out.push(k.clone()) }
+    out
+}
+
+priv fn migrate_select_stmt(scope: str) -> Statement {
+    Statement {
+        sql: "SELECT scope, revision, state_json, setup_hash, ledger_json FROM type::record('_claret_rollout', $$scope)",
+        writes: false,
+    }.bind_value("scope", .Str(scope.clone()))
+}
+
+priv fn migrate_unwrap_single_row(values: Vec<Value>) -> Option<std.BTreeMap<str, Value>> fails { MigrationError } {
+    if values.len() != 1 {
+        fail MigrationError { kind: .Unobservable }
+    }
+    match values[0] {
+        .None => .None,
+        .Array(items) => {
+            if items.is_empty() {
+                return .None
+            }
+            if items.len() != 1 {
+                fail MigrationError { kind: .Unobservable }
+            }
+            match items[0] {
+                .Object(pairs) => {
+                    let map = introspect_pairs_to_btree(pairs) catch {
+                        _ => fail MigrationError { kind: .Unobservable },
+                    }
+                    .Some(move map)
+                },
+                _ => fail MigrationError { kind: .Unobservable },
+            }
+        },
+        .Object(pairs) => {
+            let map = introspect_pairs_to_btree(pairs) catch {
+                _ => fail MigrationError { kind: .Unobservable },
+            }
+            .Some(move map)
+        },
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+}
+
+priv fn migrate_parse_metadata_values(values: Vec<Value>, expected_scope: str) -> StoredMetadata fails { MigrationError } {
+    let .Some(row) = migrate_unwrap_single_row(values)? else {
+        return StoredMetadata {
+            exists: false,
+            revision: 0,
+            state: RolloutState {},
+            setup_hash: "",
+            ledger: [],
+        }
+    }
+    let .Some(scope_val) = row.get_view("scope") else {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let row_scope = match scope_val {
+        .Str(s) => s.clone(),
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    if row_scope != expected_scope {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let .Some(rev_val) = row.get_view("revision") else {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let rev = match rev_val {
+        .Int(n) if n >= 0 => n.to_u64(),
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    let .Some(state_val) = row.get_view("state_json") else {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let state_str = match state_val {
+        .Str(s) => s.clone(),
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    let state = std.json.decode<RolloutState>(state_str) catch {
+        std.json.Bad { .. } => fail MigrationError { kind: .Unobservable },
+    }
+    if state.revision != rev {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let setup_hash = match row.get_view("setup_hash") {
+        .None => "",
+        .Some(.None) | .Some(.Null) => "",
+        .Some(.Str(s)) => s.clone(),
+        .Some(_) => fail MigrationError { kind: .Unobservable },
+    }
+    let ledger: Vec<MigrationLedgerEntry> = match row.get_view("ledger_json") {
+        .None => [],
+        .Some(.None) | .Some(.Null) => [],
+        .Some(.Str(s)) => {
+            if s.trim().is_empty() {
+                []
+            } else {
+                std.json.decode<Vec<MigrationLedgerEntry>>(s) catch {
+                    std.json.Bad { .. } => fail MigrationError { kind: .Unobservable },
+                }
+            }
+        },
+        .Some(_) => fail MigrationError { kind: .Unobservable },
+    }
+    StoredMetadata {
+        exists: true,
+        revision: rev,
+        state: move state,
+        setup_hash,
+        ledger: move ledger,
+    }
+}
+
+priv fn migrate_read_stored(
+    scope: str,
+    req_opts: RequestOptions,
+) -> StoredMetadata
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    let vals = exec_values(migrate_select_stmt(scope), req_opts) catch {
+        e => fail migrate_map_db_error(e, false),
+    }
+    migrate_parse_metadata_values(vals, scope)?
+}
+
+priv fn migrate_cas_write_stmt(
+    scope: str,
+    row_exists: bool,
+    expected_rev: u64,
+    next_rev: u64,
+    next_state: RolloutState,
+    setup_hash: str,
+    next_ledger: Vec<MigrationLedgerEntry>,
+) -> Statement fails { MigrationError } {
+    if expected_rev > MAX_REV_I64_AS_U64 || next_rev > MAX_REV_I64_AS_U64 {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let state_json = std.json.encode(next_state)
+    let ledger_json = std.json.encode(next_ledger)
+    if !row_exists {
+        if expected_rev != 0 {
+            fail MigrationError { kind: .RevisionConflict }
+        }
+        Statement {
+            sql: "CREATE type::record('_claret_rollout', $$scope) CONTENT { scope: $$scope, revision: $$next_rev, state_json: $$state_json, setup_hash: $$setup_hash, ledger_json: $$ledger_json, updated_at: time::now() } RETURN AFTER",
+            writes: true,
+        }
+        .bind_value("scope", .Str(scope.clone()))
+        .bind_value("next_rev", .Int(next_rev.to_i64()))
+        .bind_value("state_json", .Str(move state_json))
+        .bind_value("setup_hash", .Str(setup_hash.clone()))
+        .bind_value("ledger_json", .Str(move ledger_json))
+    } else {
+        Statement {
+            sql: "UPDATE type::record('_claret_rollout', $$scope) SET revision = $$next_rev, state_json = $$state_json, setup_hash = $$setup_hash, ledger_json = $$ledger_json, updated_at = time::now() WHERE revision = $$expected_rev RETURN AFTER",
+            writes: true,
+        }
+        .bind_value("scope", .Str(scope.clone()))
+        .bind_value("expected_rev", .Int(expected_rev.to_i64()))
+        .bind_value("next_rev", .Int(next_rev.to_i64()))
+        .bind_value("state_json", .Str(move state_json))
+        .bind_value("setup_hash", .Str(setup_hash.clone()))
+        .bind_value("ledger_json", .Str(move ledger_json))
+    }
+}
+
+priv fn migrate_verify_cas_result(
+    values: Vec<Value>,
+    expected_scope: str,
+    expected_next_rev: u64,
+) fails { MigrationError } {
+    let .Some(row) = migrate_unwrap_single_row(values) catch {
+        _ => fail MigrationError { kind: .RevisionConflict, write_state: .InOpenTransaction },
+    } else {
+        fail MigrationError { kind: .RevisionConflict, write_state: .InOpenTransaction }
+    }
+    let .Some(rev_val) = row.get_view("revision") else {
+        fail MigrationError { kind: .RevisionConflict, write_state: .InOpenTransaction }
+    }
+    let rev_ok = match rev_val {
+        .Int(n) if n >= 0 => n.to_u64() == expected_next_rev,
+        _ => false,
+    }
+    if !rev_ok {
+        fail MigrationError { kind: .RevisionConflict, write_state: .InOpenTransaction }
+    }
+    if row.get_view("scope") is .Some(sv) {
+        let scope_ok = match sv {
+            .Str(s) => s == expected_scope,
+            _ => false,
+        }
+        if !scope_ok {
+            fail MigrationError { kind: .RevisionConflict, write_state: .InOpenTransaction }
+        }
+    }
+}
+
+priv fn migrate_split_statements(sql: str, writes: bool) -> Vec<Statement> fails { MigrationError } {
+    migrate_reject_redacted_sql(sql)?
+    let parts = schema_split(sql) catch {
+        _ => fail MigrationError { kind: .InvalidInput },
+    }
+    if parts.is_empty() {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let out: Vec<Statement> = Vec.with_capacity(parts.len())
+    for part in parts {
+        migrate_reject_redacted_sql(part)?
+        out.push(Statement { sql: part.clone(), writes })
+    }
+    out
+}
+
+priv fn migrate_steps_to_statements(steps: Vec<DiffStep>) -> Vec<Statement> fails { MigrationError } {
+    let out: Vec<Statement> = []
+    for step in steps {
+        let split = migrate_split_statements(step.up_sql, true)?
+        for st in split {
+            out.push(st.clone())
+        }
+    }
+    out
+}
+
+priv fn migrate_append_ledger_from_catalog(
+    base_ledger: Vec<MigrationLedgerEntry>,
+    after: Vec<SchemaEntity>,
+    steps: Vec<DiffStep>,
+) -> Vec<MigrationLedgerEntry> {
+    let mig_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    for step in steps {
+        if step.migration_name.is_some() {
+            let _ = mig_keys.insert(migrate_norm_entity_key(step.key))
+        }
+    }
+    if mig_keys.is_empty() {
+        return base_ledger.clone()
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let out = base_ledger.clone()
+    for entry in out {
+        let _ = seen.insert("${entry.table.len()}:${entry.table}:${entry.name}")
+    }
+    for ent in after {
+        let nk = migrate_norm_entity_key(ent.key)
+        if !mig_keys.contains(nk) { continue }
+        if (try schema_definition(ent.define)).ok() is .Some(def) {
+            if def.kind == "FIELD" {
+                if (try schema_extract_field_migration(ent.define)).ok() is .Some(.Some(clause)) {
+                    let lk = "${def.scope.len()}:${def.scope}:${clause.name}"
+                    if seen.insert(move lk) {
+                        out.push(MigrationLedgerEntry {
+                            table: def.scope.clone(),
+                            name: clause.name.clone(),
+                            clause_hash: migration_clause_hash(clause),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn migrate_cancel_tx_and_fail(
+    move tx: ExecTx,
+    err: MigrationError,
+    wrote_in_tx: bool,
+    req_opts: RequestOptions,
+) -> MigrationError
+    needs { QueryExecutor } {
+    let ws_before_cancel: WriteState = if err.write_state == .Unknown {
+        .Unknown
+    } else if wrote_in_tx {
+        .InOpenTransaction
+    } else {
+        err.write_state
+    }
+    let cancel_db_err = exec_finish_transaction_err(
+        move tx,
+        DbError { kind: .Failed, phase: .Query, write_state: ws_before_cancel },
+        req_opts,
+    )
+    let final_ws: WriteState = if err.write_state == .Unknown {
+        .Unknown
+    } else {
+        cancel_db_err.write_state
+    }
+    let final_kind: MigrationErrorKind = if final_ws == .Unknown {
+        .UnknownCommit
+    } else {
+        err.kind
+    }
+    MigrationError { kind: final_kind, write_state: final_ws }
+}
+
+priv fn migrate_exec_atomic_cas(
+    scope: str,
+    expected_rev: u64,
+    next_rev: u64,
+    statements: Vec<Statement>,
+    next_state: RolloutState,
+    next_ledger: Vec<MigrationLedgerEntry>,
+    req_opts: RequestOptions,
+) -> u64
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    if expected_rev > MAX_REV_I64_AS_U64 || next_rev > MAX_REV_I64_AS_U64 {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    if next_state.revision != next_rev {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    for stmt in statements {
+        if stmt.sql.trim().is_empty() {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        migrate_reject_redacted_sql(stmt.sql)?
+    }
+
+    let tx = exec_begin(req_opts) catch { e => fail migrate_map_db_error(e, false) }
+    let wrote_in_tx = false
+    let body_res: Result<u64, MigrationError> = try {
+        let row_vals = exec_tx_values(tx, migrate_select_stmt(scope), req_opts) catch {
+            e => fail migrate_map_db_error(e, false),
+        }
+        let current = migrate_parse_metadata_values(row_vals, scope)?
+        if current.revision != expected_rev {
+            fail MigrationError { kind: .RevisionConflict, write_state: .None }
+        }
+        for stmt in statements {
+            if stmt.writes {
+                wrote_in_tx = true
+            }
+            let _ = exec_tx_values(tx, stmt, req_opts) catch {
+                e => fail migrate_map_db_error(e, true),
+            }
+        }
+        wrote_in_tx = true
+        let cas_stmt = migrate_cas_write_stmt(
+            scope,
+            current.exists,
+            expected_rev,
+            next_rev,
+            next_state,
+            migrate_setup_hash(),
+            next_ledger,
+        )?
+        let cas_vals = exec_tx_values(tx, cas_stmt, req_opts) catch {
+            e => {
+                if e.kind == .Conflict || e.kind == .AlreadyExists {
+                    fail MigrationError { kind: .RevisionConflict, write_state: .InOpenTransaction }
+                }
+                fail migrate_map_db_error(e, true)
+            },
+        }
+        migrate_verify_cas_result(cas_vals, scope, next_rev)?
+        next_rev
+    }
+    match move body_res {
+        .Ok(committed_rev) => {
+            exec_commit(move tx, req_opts) catch {
+                e => fail migrate_map_commit_error(e),
+            }
+            committed_rev
+        },
+        .Err(err) => {
+            fail migrate_cancel_tx_and_fail(move tx, err, wrote_in_tx, req_opts)
+        },
+    }
+}
+
+priv fn migrate_exec_info_db(req_opts: RequestOptions) -> std.BTreeMap<str, Value>
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    let vals = exec_values(Statement { sql: "INFO FOR DB;", writes: false }, req_opts) catch {
+        e => fail migrate_map_db_error(e, false),
+    }
+    if vals.len() != 1 {
+        fail MigrationError { kind: .Unobservable }
+    }
+    match vals[0] {
+        .Object(pairs) => introspect_pairs_to_btree(pairs) catch {
+            _ => fail MigrationError { kind: .Unobservable },
+        },
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+}
+
+priv fn migrate_exec_info_rollout_table(req_opts: RequestOptions) -> std.BTreeMap<str, Value>
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    let vals = exec_values(Statement { sql: "INFO FOR TABLE _claret_rollout;", writes: false }, req_opts) catch {
+        e => fail migrate_map_db_error(e, false),
+    }
+    if vals.len() != 1 {
+        fail MigrationError { kind: .Unobservable }
+    }
+    match vals[0] {
+        .Object(pairs) => introspect_pairs_to_btree(pairs) catch {
+            _ => fail MigrationError { kind: .Unobservable },
+        },
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+}
+
+priv fn migrate_find_table_entry(tables: std.BTreeMap<str, Value>, target: str) -> Option<str> fails { MigrationError } {
+    let found: Option<str> = .None
+    let invalid = false
+    tables.for_each { k, v =>
+        if schema_unquote_name(k.trim()) == target {
+            match v {
+                .Str(s) => found = .Some(s.clone()),
+                _ => invalid = true,
+            }
+        }
+    }
+    if invalid {
+        fail MigrationError { kind: .Unobservable }
+    }
+    found
+}
+
+// ============================================================================
+// 1. DurableManifest SHA-256 Forward + Reverse Integrity (M07, K22, Focus #4)
+// ============================================================================
+
+priv fn migrate_canonical_step_sql(sql: str) -> str {
+    match try canonicalise_ddl(sql) {
+        .Ok(c) => c,
+        .Err(_) => sql.trim(),
+    }
+}
+
+priv fn migrate_push_len_prefixed(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64(s.len())
+    out.push_str(":")
+    out.push_str(s)
+    out.push_str("\n")
+}
+
+priv fn migrate_hash_envelope(
+    plan: RolloutPlan,
+    forward_sha256: str,
+    reverse_sha256: str,
+) -> str {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("claret.manifest.envelope.v1\n")
+    migrate_push_len_prefixed(mut payload, plan.id)
+    payload.push_str(if plan.allow_modified { "allow_modified:1\n" } else { "allow_modified:0\n" })
+    payload.push_str("before:")
+    payload.push_u64(plan.before.len())
+    payload.push_str("\n")
+    for ent in plan.before {
+        migrate_push_len_prefixed(mut payload, ent.key)
+        migrate_push_len_prefixed(mut payload, ent.define)
+        migrate_push_len_prefixed(mut payload, ent.remove)
+    }
+    payload.push_str("after:")
+    payload.push_u64(plan.after.len())
+    payload.push_str("\n")
+    for ent in plan.after {
+        migrate_push_len_prefixed(mut payload, ent.key)
+        migrate_push_len_prefixed(mut payload, ent.define)
+        migrate_push_len_prefixed(mut payload, ent.remove)
+    }
+    payload.push_str("forward:")
+    migrate_push_len_prefixed(mut payload, forward_sha256)
+    payload.push_str("reverse:")
+    migrate_push_len_prefixed(mut payload, reverse_sha256)
+    std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+}
+
+/// Validates `plan` (rejecting redacted/unrestorable SQL, unknown kinds, invalid ID,
+/// unapproved modifications, or empty diff) and computes SHA-256 digests covering
+/// canonical forward (expand + contract) SQL, canonical reverse (revert) SQL, and the
+/// full manifest envelope.
+pub fn build_durable_manifest(plan: RolloutPlan) -> DurableManifest fails { MigrationError } {
+    migrate_validate_id(plan.id)?
+    migrate_validate_authored_catalog(plan.before)?
+    migrate_validate_authored_catalog(plan.after)?
+
+    let expand_diff = diff_catalogs(
+        plan.before,
+        plan.after,
+        DiffOptions { remove_missing: false, allow_modified: plan.allow_modified },
+    ) catch { e => fail migrate_map_diff_error(e) }
+    let merged = migrate_merge_catalog(plan.before, plan.after)
+    let contract_diff = diff_catalogs(
+        merged,
+        plan.after,
+        DiffOptions { remove_missing: true, allow_modified: plan.allow_modified },
+    ) catch { e => fail migrate_map_diff_error(e) }
+
+    if expand_diff.steps.is_empty() && contract_diff.steps.is_empty() {
+        fail MigrationError { kind: .InvalidInput }
+    }
+
+    let fwd_buf = std.bytes.Bytes.new()
+    fwd_buf.push_str("claret.manifest.forward.v1\n")
+    fwd_buf.push_str("expand:")
+    fwd_buf.push_u64(expand_diff.steps.len())
+    fwd_buf.push_str("\n")
+    for step in expand_diff.steps {
+        migrate_reject_redacted_sql(step.up_sql)?
+        migrate_push_len_prefixed(mut fwd_buf, migrate_canonical_step_sql(step.up_sql))
+    }
+    fwd_buf.push_str("contract:")
+    fwd_buf.push_u64(contract_diff.steps.len())
+    fwd_buf.push_str("\n")
+    for step in contract_diff.steps {
+        migrate_reject_redacted_sql(step.up_sql)?
+        migrate_push_len_prefixed(mut fwd_buf, migrate_canonical_step_sql(step.up_sql))
+    }
+    let forward_sha256 = std.enc.hex_32(std.crypto.sha256(fwd_buf.view_of()))
+
+    let rev_buf = std.bytes.Bytes.new()
+    rev_buf.push_str("claret.manifest.reverse.v1\n")
+    let n_exp = expand_diff.steps.len()
+    rev_buf.push_str("revert:")
+    rev_buf.push_u64(n_exp)
+    rev_buf.push_str("\n")
+    for i in 0..n_exp {
+        let step = expand_diff.steps[n_exp - 1 - i]
+        migrate_reject_redacted_sql(step.down_sql)?
+        migrate_push_len_prefixed(mut rev_buf, migrate_canonical_step_sql(step.down_sql))
+    }
+    let reverse_sha256 = std.enc.hex_32(std.crypto.sha256(rev_buf.view_of()))
+
+    let manifest_sha256 = migrate_hash_envelope(plan, forward_sha256, reverse_sha256)
+    DurableManifest {
+        plan: plan.clone(),
+        forward_sha256,
+        reverse_sha256,
+        manifest_sha256,
+    }
+}
+
+/// Verifies `manifest` integrity against its SHA-256 forward, reverse, and envelope digests.
+/// Fails `TamperedManifest` if any byte of `plan`, forward steps, reverse steps, or digests changed.
+pub fn verify_durable_manifest(manifest: DurableManifest) fails { MigrationError } {
+    let envelope = migrate_hash_envelope(manifest.plan, manifest.forward_sha256, manifest.reverse_sha256)
+    if envelope != manifest.manifest_sha256 {
+        fail MigrationError { kind: .TamperedManifest }
+    }
+    let rebuilt = build_durable_manifest(manifest.plan)?
+    if rebuilt.forward_sha256 != manifest.forward_sha256 ||
+        rebuilt.reverse_sha256 != manifest.reverse_sha256 ||
+        rebuilt.manifest_sha256 != manifest.manifest_sha256 {
+        fail MigrationError { kind: .TamperedManifest }
+    }
+}
+
+// ============================================================================
+// 2. migrate_setup (`K07`)
+// ============================================================================
+
+/// Ensures `_claret_rollout` metadata table and unique scope index exist.
+/// Skips all DDL/writes when table, fields, unique index, and `setup_hash` match;
+/// recovers a dropped `_claret_rollout_scope_idx` without touching existing rows or history.
+pub fn migrate_setup(
+    scope: str = "default",
+    req_opts: RequestOptions = RequestOptions {},
+) -> SetupResult
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    let expected_hash = migrate_setup_hash()
+
+    let db_map = migrate_exec_info_db(req_opts)?
+    let .Some(tables_map) = (introspect_expect_object_section(db_map, "tables", true) catch {
+        e => fail migrate_map_introspect_error(e),
+    }) else {
+        fail MigrationError { kind: .Unobservable }
+    }
+
+    let table_ddl_opt = migrate_find_table_entry(tables_map, "_claret_rollout")?
+    if table_ddl_opt.is_none() {
+        let tx = exec_begin(req_opts) catch { e => fail migrate_map_db_error(e, false) }
+        let wrote = false
+        let body_res: Result<(), MigrationError> = try {
+            for ddl in migrate_setup_ddl_list() {
+                wrote = true
+                let _ = exec_tx_values(tx, Statement { sql: ddl.clone(), writes: true }, req_opts) catch {
+                    e => fail migrate_map_db_error(e, false),
+                }
+            }
+            let init_stmt = migrate_cas_write_stmt(scope, false, 0, 0, RolloutState {}, expected_hash, [])?
+            let cas_vals = exec_tx_values(tx, init_stmt, req_opts) catch {
+                e => {
+                    if e.kind == .Conflict || e.kind == .AlreadyExists {
+                        fail MigrationError { kind: .RevisionConflict, write_state: .InOpenTransaction }
+                    }
+                    fail migrate_map_db_error(e, false)
+                },
+            }
+            migrate_verify_cas_result(cas_vals, scope, 0)?
+        }
+        match move body_res {
+            .Ok(()) => {
+                exec_commit(move tx, req_opts) catch {
+                    e => fail migrate_map_commit_error(e),
+                }
+                return SetupResult { applied_ddl: true, recovered_index: false, revision: 0 }
+            },
+            .Err(err) => fail migrate_cancel_tx_and_fail(move tx, err, wrote, req_opts),
+        }
+    }
+
+    let table_ddl = table_ddl_opt.unwrap_or("")
+    let table_is_schemafull = diff_table_stmt_is_schemafull(table_ddl)
+    let table_has_perm_none = migrate_table_has_permissions_none(table_ddl)
+    let tbl_map = migrate_exec_info_rollout_table(req_opts)?
+    let .Some(fields_map) = (introspect_expect_object_section(tbl_map, "fields", true) catch {
+        e => fail migrate_map_introspect_error(e),
+    }) else {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let .Some(indexes_map) = (introspect_expect_object_section(tbl_map, "indexes", true) catch {
+        e => fail migrate_map_introspect_error(e),
+    }) else {
+        fail MigrationError { kind: .Unobservable }
+    }
+
+    let required_fields: Vec<(str, str)> = [
+        ("scope", ROLLOUT_FIELD_SCOPE_DDL),
+        ("revision", ROLLOUT_FIELD_REV_DDL),
+        ("state_json", ROLLOUT_FIELD_STATE_DDL),
+        ("setup_hash", ROLLOUT_FIELD_HASH_DDL),
+        ("ledger_json", ROLLOUT_FIELD_LEDGER_DDL),
+        ("updated_at", ROLLOUT_FIELD_UPDATED_DDL),
+    ]
+    let missing_field_ddls: Vec<str> = []
+    for pair in required_fields {
+        let has_field = false
+        fields_map.for_each { fk, _ =>
+            if schema_unquote_name(fk.trim()) == pair.0 {
+                has_field = true
+            }
+        }
+        if !has_field {
+            missing_field_ddls.push(pair.1.clone())
+        }
+    }
+
+    let has_index_entry = false
+    let has_unique_scope_index = false
+    let idx_invalid = false
+    indexes_map.for_each { ik, iv =>
+        if schema_unquote_name(ik.trim()) == "_claret_rollout_scope_idx" {
+            has_index_entry = true
+            match iv {
+                .Str(isql) => {
+                    match try schema_definition(isql) {
+                        .Ok(idef) => {
+                            if idef.kind == "INDEX" && idef.index_kind == "UNIQUE" &&
+                                idef.index_fields.len() == 1 && idef.index_fields[0] == "scope" {
+                                has_unique_scope_index = true
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                },
+                _ => idx_invalid = true,
+            }
+        }
+    }
+    if idx_invalid {
+        fail MigrationError { kind: .Unobservable }
+    }
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    let needs_table_overwrite = !table_is_schemafull || !table_has_perm_none
+    let needs_table_ddl = needs_table_overwrite || !missing_field_ddls.is_empty()
+    let needs_index_recovery = !has_unique_scope_index
+    let hash_matches = stored.exists && stored.setup_hash == expected_hash
+
+    // Fast path: everything matches -> ZERO DDL, ZERO writes.
+    if !needs_table_ddl && !needs_index_recovery && hash_matches {
+        return SetupResult {
+            applied_ddl: false,
+            recovered_index: false,
+            revision: stored.revision,
+        }
+    }
+
+    // Build minimal non-destructive DDL list.
+    let ddl_stmts: Vec<str> = []
+    if needs_table_overwrite {
+        ddl_stmts.push(ROLLOUT_TABLE_OVERWRITE_DDL.clone())
+    }
+    for fddl in missing_field_ddls {
+        ddl_stmts.push(fddl.clone())
+    }
+    if needs_index_recovery {
+        ddl_stmts.push(if has_index_entry { ROLLOUT_INDEX_SCOPE_OVERWRITE_DDL.clone() } else { ROLLOUT_INDEX_SCOPE_DDL.clone() })
+    } else if stored.exists && !hash_matches && !needs_table_ddl {
+        for ddl in migrate_setup_ddl_list() {
+            ddl_stmts.push(ddl.clone())
+        }
+    }
+
+    let applied_ddl = !ddl_stmts.is_empty()
+    let needs_row_write = !stored.exists || !hash_matches
+
+    let tx = exec_begin(req_opts) catch { e => fail migrate_map_db_error(e, false) }
+    let wrote = false
+    let body_res: Result<u64, MigrationError> = try {
+        let rev_out = stored.revision
+        for ddl in ddl_stmts {
+            wrote = true
+            let _ = exec_tx_values(tx, Statement { sql: ddl.clone(), writes: true }, req_opts) catch {
+                e => fail migrate_map_db_error(e, false),
+            }
+        }
+        if needs_row_write {
+            wrote = true
+            let row_stmt = if !stored.exists {
+                migrate_cas_write_stmt(scope, false, 0, 0, RolloutState {}, expected_hash, [])?
+            } else {
+                Statement {
+                    sql: "UPDATE type::record('_claret_rollout', $$scope) SET setup_hash = $$setup_hash, updated_at = time::now() WHERE revision = $$expected_rev RETURN AFTER",
+                    writes: true,
+                }
+                .bind_value("scope", .Str(scope.clone()))
+                .bind_value("setup_hash", .Str(expected_hash.clone()))
+                .bind_value("expected_rev", .Int(stored.revision.to_i64()))
+            }
+            let cas_vals = exec_tx_values(tx, row_stmt, req_opts) catch {
+                e => {
+                    if e.kind == .Conflict || e.kind == .AlreadyExists {
+                        fail MigrationError { kind: .RevisionConflict, write_state: .InOpenTransaction }
+                    }
+                    fail migrate_map_db_error(e, false)
+                },
+            }
+            migrate_verify_cas_result(cas_vals, scope, rev_out)?
+        }
+        rev_out
+    }
+    match move body_res {
+        .Ok(rev) => {
+            exec_commit(move tx, req_opts) catch {
+                e => fail migrate_map_commit_error(e),
+            }
+            SetupResult {
+                applied_ddl,
+                recovered_index: needs_index_recovery,
+                revision: rev,
+            }
+        },
+        .Err(err) => fail migrate_cancel_tx_and_fail(move tx, err, wrote, req_opts),
+    }
+}
+
+// ============================================================================
+// 3. migrate_status (`M07`, `K25`) — STRICTLY READ-ONLY
+// ============================================================================
+
+/// Returns a strictly read-only status report for `scope` without issuing any writes.
+/// When `filter_id` is `.Some(id)`, `history` and `active_id` are filtered to entries matching `id`,
+/// and `history_count` equals `history.len()`.
+pub fn migrate_status(
+    scope: str = "default",
+    filter_id: Option<str> = .None,
+    req_opts: RequestOptions = RequestOptions {},
+) -> MigrateStatusReport
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    if filter_id is .Some(fid) {
+        migrate_validate_id(fid)?
+    }
+
+    let db_map = migrate_exec_info_db(req_opts)?
+    let compatibility = introspect_parse_compatibility(db_map) catch {
+        e => fail migrate_map_introspect_error(e),
+    }
+    let .Some(tables_map) = (introspect_expect_object_section(db_map, "tables", true) catch {
+        e => fail migrate_map_introspect_error(e),
+    }) else {
+        fail MigrationError { kind: .Unobservable }
+    }
+
+    if migrate_find_table_entry(tables_map, "_claret_rollout")?.is_none() {
+        return MigrateStatusReport {
+            scope: scope.clone(),
+            exists: false,
+            revision: 0,
+            active_id: .None,
+            history_count: 0,
+            history: [],
+            seeds_count: 0,
+            compatibility,
+        }
+    }
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    if !stored.exists {
+        return MigrateStatusReport {
+            scope: scope.clone(),
+            exists: false,
+            revision: 0,
+            active_id: .None,
+            history_count: 0,
+            history: [],
+            seeds_count: 0,
+            compatibility,
+        }
+    }
+
+    let history: Vec<(str, RolloutStatus)> = []
+    for rec in stored.state.history {
+        let include = match filter_id {
+            .None => true,
+            .Some(fid) => rec.plan.id == fid,
+        }
+        if include {
+            history.push((rec.plan.id.clone(), rec.status))
+        }
+    }
+    let active_id: Option<str> = match stored.state.active {
+        .None => .None,
+        .Some(act) => match filter_id {
+            .None => .Some(act.id.clone()),
+            .Some(fid) => if act.id == fid { .Some(act.id.clone()) } else { .None },
+        },
+    }
+    let history_count = history.len()
+    MigrateStatusReport {
+        scope: scope.clone(),
+        exists: true,
+        revision: stored.revision,
+        active_id,
+        history_count,
+        history: move history,
+        seeds_count: stored.state.seeds.len(),
+        compatibility,
+    }
+}
+
+// ============================================================================
+// 4. migrate_baseline (`K18`)
+// ============================================================================
+
+/// Verifies the live database canonically matches `expected_catalog` and atomically
+/// records initial revision `1` with zero application DDL.
+pub fn migrate_baseline(
+    scope: str,
+    expected_catalog: Vec<SchemaEntity>,
+    req_opts: RequestOptions = RequestOptions {},
+) -> u64
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    migrate_validate_authored_catalog(expected_catalog)?
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    if stored.state.active.is_some() {
+        fail MigrationError { kind: .ActiveRolloutExists }
+    }
+    if stored.revision > 0 || !stored.state.catalog.is_empty() || !stored.state.history.is_empty() {
+        fail MigrationError { kind: .InvalidInput }
+    }
+
+    // Introspect the full live database (all non-metadata tables AND all DB-level definitions)
+    // so unexpected functions/params/analyzers/accesses/tables fail DriftDetected, while
+    // allowing explicitly authored bare auto-fields (e.g. `tags[*]`) to align canonically.
+    let observed = introspect_database(IntrospectOptions {}, req_opts) catch {
+        e => fail migrate_map_introspect_error(e),
+    }
+
+    if !observed.unmanaged_tables.is_empty() {
+        fail MigrationError { kind: .DriftDetected }
+    }
+    let expected_comparable = migrate_filter_expected_auto_fields(expected_catalog)
+    if !migrate_catalogs_equivalent(expected_comparable, observed.entities)? {
+        fail MigrationError { kind: .DriftDetected }
+    }
+
+    let next_rev = migrate_checked_next_rev(stored.revision)?
+    let next_state = RolloutState {
+        revision: next_rev,
+        catalog: expected_catalog.clone(),
+        history: [],
+        active: .None,
+        seeds: stored.state.seeds.clone(),
+    }
+    migrate_exec_atomic_cas(scope, stored.revision, next_rev, [], next_state, stored.ledger, req_opts)?
+}
+
+// ============================================================================
+// 5. migrate_sync (`K08`, `M05–M06`)
+// ============================================================================
+
+/// Reconciles `desired` schema against the managed catalog in a single atomic revision-CAS
+/// transaction. Preserves unmanaged user tables, checks live managed drift, and gates pruning
+/// or destructive removals behind explicit `confirm_destructive: true`.
+pub fn migrate_sync(
+    scope: str,
+    desired: Vec<SchemaEntity>,
+    opts: SyncOptions,
+    confirm_destructive: bool = false,
+    req_opts: RequestOptions = RequestOptions {},
+) -> (u64, u64)
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    migrate_validate_authored_catalog(desired)?
+
+    // Pre-dispatch destructive gates (0 RPCs).
+    if opts.prune && !confirm_destructive {
+        fail MigrationError { kind: .UnconfirmedDestructive }
+    }
+    if desired.is_empty() && opts.prune && !opts.allow_empty {
+        fail MigrationError { kind: .UnconfirmedDestructive }
+    }
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    if stored.state.active.is_some() {
+        fail MigrationError { kind: .ActiveRolloutExists }
+    }
+
+    // Check live drift only within the managed scope (ignoring unmanaged user tables).
+    let scope_keys = migrate_union_scope_keys([stored.state.catalog.clone(), desired.clone()])
+    let observed = introspect_database(
+        IntrospectOptions { managed_scope_keys: .Some(move scope_keys) },
+        req_opts,
+    ) catch { e => fail migrate_map_introspect_error(e) }
+
+    if !migrate_catalogs_equivalent(stored.state.catalog, observed.entities)? {
+        fail MigrationError { kind: .DriftDetected }
+    }
+
+    let diff = diff_catalogs(
+        stored.state.catalog,
+        desired,
+        DiffOptions {
+            remove_missing: opts.prune,
+            allow_modified: opts.allow_modified,
+            db_compatibility: observed.compatibility ?? 4,
+        },
+        stored.ledger,
+    ) catch { e => fail migrate_map_diff_error(e) }
+
+    if diff.has_destructive && !confirm_destructive {
+        fail MigrationError { kind: .UnconfirmedDestructive }
+    }
+    if diff.steps.is_empty() {
+        return (stored.revision, 0)
+    }
+
+    let statements = migrate_steps_to_statements(diff.steps)?
+    let applied_count = statements.len()
+    let next_rev = migrate_checked_next_rev(stored.revision)?
+    let next_catalog = if opts.prune {
+        desired.clone()
+    } else {
+        migrate_merge_catalog(stored.state.catalog, desired)
+    }
+    let next_ledger = migrate_append_ledger_from_catalog(stored.ledger, desired, diff.steps)
+    let next_state = RolloutState {
+        revision: next_rev,
+        catalog: move next_catalog,
+        history: stored.state.history.clone(),
+        active: .None,
+        seeds: stored.state.seeds.clone(),
+    }
+
+    let committed_rev = migrate_exec_atomic_cas(
+        scope,
+        stored.revision,
+        next_rev,
+        statements,
+        next_state,
+        next_ledger,
+        req_opts,
+    )?
+    (committed_rev, applied_count)
+}
+
+// ============================================================================
+// 6. migrate_seed (`K10`)
+// ============================================================================
+
+/// Executes a reviewed DML seed script and records its SHA-256 digest atomically.
+/// Skips unchanged seeds when `force == false`; any failed statement cancels the transaction
+/// leaving zero partial rows and no seed marker.
+pub fn migrate_seed(
+    scope: str,
+    name: str,
+    sql: str,
+    force: bool = false,
+    req_opts: RequestOptions = RequestOptions {},
+) -> (u64, bool)
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    migrate_validate_id(name)?
+    migrate_reject_redacted_sql(sql)?
+
+    let steps = schema_split(sql) catch {
+        _ => fail MigrationError { kind: .InvalidInput },
+    }
+    if steps.is_empty() {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    let statements: Vec<Statement> = Vec.with_capacity(steps.len())
+    for step in steps {
+        migrate_reject_redacted_sql(step)?
+        let tokens = schema_lex(step) catch {
+            _ => fail MigrationError { kind: .InvalidInput },
+        }
+        if tokens.is_empty() || tokens[0].kind != .Word {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        match schema_upper(tokens[0].text) {
+            "CREATE" | "INSERT" | "UPSERT" | "UPDATE" | "RELATE" | "DELETE" | "LET" | "SELECT" => (),
+            _ => fail MigrationError { kind: .InvalidInput },
+        }
+        statements.push(Statement { sql: step.clone(), writes: true })
+    }
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    if stored.state.active.is_some() {
+        fail MigrationError { kind: .ActiveRolloutExists }
+    }
+
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(sql)))
+    let found_idx: Option<u64> = .None
+    for i in 0..stored.state.seeds.len() {
+        let prev = stored.state.seeds[i]
+        if prev.name == name {
+            if prev.sha256 == digest && !force {
+                return (stored.revision, false)
+            }
+            found_idx = .Some(i)
+            break
+        }
+    }
+
+    let next_rev = migrate_checked_next_rev(stored.revision)?
+    let next_seeds = stored.state.seeds.clone()
+    let rec = SeedRecord { name: name.clone(), sha256: digest }
+    match found_idx {
+        .Some(i) => next_seeds[i] = rec,
+        .None => next_seeds.push(move rec),
+    }
+    let next_state = RolloutState {
+        revision: next_rev,
+        catalog: stored.state.catalog.clone(),
+        history: stored.state.history.clone(),
+        active: .None,
+        seeds: move next_seeds,
+    }
+
+    let committed_rev = migrate_exec_atomic_cas(
+        scope,
+        stored.revision,
+        next_rev,
+        statements,
+        next_state,
+        stored.ledger,
+        req_opts,
+    )?
+    (committed_rev, true)
+}
+
+// ============================================================================
+// 7. migrate_start (`K22`)
+// ============================================================================
+
+/// Verifies `manifest` SHA-256 forward + reverse integrity, checks live managed drift,
+/// applies dependency-ordered expansion DDL, and records `active` atomically.
+/// Idempotent when the identical manifest is already active or completed.
+pub fn migrate_start(
+    scope: str,
+    manifest: DurableManifest,
+    req_opts: RequestOptions = RequestOptions {},
+) -> (u64, bool)
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    verify_durable_manifest(manifest)?
+
+    let plan = manifest.plan
+    let stored = migrate_read_stored(scope, req_opts)?
+
+    if stored.state.active is .Some(active) {
+        if active.id == plan.id {
+            if active == plan {
+                return (stored.revision, false)
+            }
+            fail MigrationError { kind: .TamperedManifest }
+        }
+        fail MigrationError { kind: .ActiveRolloutExists }
+    }
+
+    for rec in stored.state.history {
+        if rec.plan.id != plan.id { continue }
+        if rec.plan != plan {
+            fail MigrationError { kind: .TamperedManifest }
+        }
+        if rec.status == .Completed {
+            return (stored.revision, false)
+        }
+    }
+
+    if !migrate_catalogs_equivalent(stored.state.catalog, plan.before)? {
+        fail MigrationError { kind: .DriftDetected }
+    }
+
+    let scope_keys = migrate_union_scope_keys([
+        stored.state.catalog.clone(),
+        plan.before.clone(),
+        plan.after.clone(),
+    ])
+    let observed = introspect_database(
+        IntrospectOptions { managed_scope_keys: .Some(move scope_keys) },
+        req_opts,
+    ) catch { e => fail migrate_map_introspect_error(e) }
+
+    if !migrate_catalogs_equivalent(stored.state.catalog, observed.entities)? {
+        fail MigrationError { kind: .DriftDetected }
+    }
+
+    let expand_diff = diff_catalogs(
+        plan.before,
+        plan.after,
+        DiffOptions {
+            remove_missing: false,
+            allow_modified: plan.allow_modified,
+            db_compatibility: observed.compatibility ?? 4,
+        },
+        stored.ledger,
+    ) catch { e => fail migrate_map_diff_error(e) }
+
+    let expand_stmts = migrate_steps_to_statements(expand_diff.steps)?
+    let next_rev = migrate_checked_next_rev(stored.revision)?
+    let next_ledger = migrate_append_ledger_from_catalog(stored.ledger, plan.after, expand_diff.steps)
+    let next_state = RolloutState {
+        revision: next_rev,
+        catalog: migrate_merge_catalog(plan.before, plan.after),
+        history: stored.state.history.clone(),
+        active: .Some(plan.clone()),
+        seeds: stored.state.seeds.clone(),
+    }
+
+    let committed_rev = migrate_exec_atomic_cas(
+        scope,
+        stored.revision,
+        next_rev,
+        expand_stmts,
+        next_state,
+        next_ledger,
+        req_opts,
+    )?
+    (committed_rev, true)
+}
+
+// ============================================================================
+// 8. migrate_complete (`K23`)
+// ============================================================================
+
+/// Completes the active rollout `id`, applying contraction removals in reverse dependency
+/// order only when `confirm_destructive == true` (when removals exist). Idempotent if
+/// `id` is already `Completed`.
+pub fn migrate_complete(
+    scope: str,
+    id: str,
+    confirm_destructive: bool = false,
+    req_opts: RequestOptions = RequestOptions {},
+) -> (u64, bool)
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    migrate_validate_id(id)?
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    let .Some(active) = stored.state.active else {
+        if rollout_latest_status(stored.state, id) == .Some(.Completed) {
+            return (stored.revision, false)
+        }
+        fail MigrationError { kind: .NoActiveRollout }
+    }
+    if active.id != id {
+        fail MigrationError { kind: .ActiveRolloutExists }
+    }
+
+    let expected_expanded = migrate_merge_catalog(active.before, active.after)
+    if !migrate_catalogs_equivalent(stored.state.catalog, expected_expanded)? {
+        fail MigrationError { kind: .DriftDetected }
+    }
+
+    let contract_diff = diff_catalogs(
+        stored.state.catalog,
+        active.after,
+        DiffOptions { remove_missing: true, allow_modified: active.allow_modified },
+        stored.ledger,
+    ) catch { e => fail migrate_map_diff_error(e) }
+
+    let contract_stmts = migrate_steps_to_statements(contract_diff.steps)?
+    if !contract_stmts.is_empty() && !confirm_destructive {
+        fail MigrationError { kind: .UnconfirmedDestructive }
+    }
+
+    let next_rev = migrate_checked_next_rev(stored.revision)?
+    let next_history = stored.state.history.clone()
+    next_history.push(RolloutRecord { plan: active.clone(), status: .Completed })
+    let next_state = RolloutState {
+        revision: next_rev,
+        catalog: active.after.clone(),
+        history: move next_history,
+        active: .None,
+        seeds: stored.state.seeds.clone(),
+    }
+
+    let committed_rev = migrate_exec_atomic_cas(
+        scope,
+        stored.revision,
+        next_rev,
+        contract_stmts,
+        next_state,
+        stored.ledger,
+        req_opts,
+    )?
+    (committed_rev, true)
+}
+
+// ============================================================================
+// 9. migrate_rollback (`M08`, `K24`)
+// ============================================================================
+
+/// Rolls back the active rollout `id` in reverse dependency order after explicit `confirm: true`.
+/// Refuses completed rollouts as `TerminalRollout` and refuses redacted/unrestorable revert steps
+/// as `UnrestorableRollback` before opening any write transaction.
+pub fn migrate_rollback(
+    scope: str,
+    id: str,
+    confirm: bool = false,
+    req_opts: RequestOptions = RequestOptions {},
+) -> (u64, bool)
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    migrate_validate_id(id)?
+    if !confirm {
+        fail MigrationError { kind: .UnconfirmedDestructive }
+    }
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    let .Some(active) = stored.state.active else {
+        match rollout_latest_status(stored.state, id) {
+            .Some(.Completed) => fail MigrationError { kind: .TerminalRollout },
+            .Some(.RolledBack) => return (stored.revision, false),
+            .None => fail MigrationError { kind: .NoActiveRollout },
+        }
+    }
+    if active.id != id {
+        if rollout_latest_status(stored.state, id) == .Some(.Completed) {
+            fail MigrationError { kind: .TerminalRollout }
+        }
+        fail MigrationError { kind: .ActiveRolloutExists }
+    }
+
+    // Check for unrestorable access markers or irreversible revert steps pre-dispatch.
+    let marker_upper = schema_upper(UNRESTORABLE_ACCESS_PREFIX)
+    for ent in active.before {
+        if canon_has_unrestorable_comment(ent.define, marker_upper) ||
+            canon_has_unrestorable_comment(ent.remove, marker_upper) {
+            fail MigrationError { kind: .UnrestorableRollback }
+        }
+    }
+
+    let expand_diff = diff_catalogs(
+        active.before,
+        active.after,
+        DiffOptions { remove_missing: false, allow_modified: active.allow_modified },
+    ) catch {
+        e => {
+            if e.kind == .RedactedInput {
+                fail MigrationError { kind: .UnrestorableRollback }
+            }
+            fail migrate_map_diff_error(e)
+        },
+    }
+
+    let revert_stmts: Vec<Statement> = []
+    let n_steps = expand_diff.steps.len()
+    for i in 0..n_steps {
+        let step = expand_diff.steps[n_steps - 1 - i]
+        if !step.reversible || is_redacted_or_unrestorable_sql(step.down_sql) || diff_has_redacted_tokens(step.down_sql) {
+            fail MigrationError { kind: .UnrestorableRollback }
+        }
+        let split = migrate_split_statements(step.down_sql, true) catch {
+            e => {
+                if e.kind == .RedactedInput {
+                    fail MigrationError { kind: .UnrestorableRollback }
+                }
+                fail e
+            },
+        }
+        for st in split {
+            revert_stmts.push(st.clone())
+        }
+    }
+
+    let expected_expanded = migrate_merge_catalog(active.before, active.after)
+    if !migrate_catalogs_equivalent(stored.state.catalog, expected_expanded)? {
+        fail MigrationError { kind: .DriftDetected }
+    }
+
+    let next_rev = migrate_checked_next_rev(stored.revision)?
+    let next_history = stored.state.history.clone()
+    next_history.push(RolloutRecord { plan: active.clone(), status: .RolledBack })
+    let next_state = RolloutState {
+        revision: next_rev,
+        catalog: active.before.clone(),
+        history: move next_history,
+        active: .None,
+        seeds: stored.state.seeds.clone(),
+    }
+
+    let committed_rev = migrate_exec_atomic_cas(
+        scope,
+        stored.revision,
+        next_rev,
+        revert_stmts,
+        next_state,
+        stored.ledger,
+        req_opts,
+    )?
+    (committed_rev, true)
+}
+
+// ============================================================================
+// 10. migrate_repair (`K27`)
+// ============================================================================
+
+/// Repairs an active rollout's metadata to `outcome` (`Completed` or `RolledBack`) with
+/// zero application DDL after verifying that live `INFO` canonically matches the target
+/// snapshot (`plan.after` or `plan.before`). Refuses drift and terminal rollouts.
+pub fn migrate_repair(
+    scope: str,
+    id: str,
+    outcome: RolloutStatus,
+    req_opts: RequestOptions = RequestOptions {},
+) -> u64
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    migrate_validate_id(id)?
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    let .Some(active) = stored.state.active else {
+        if rollout_latest_status(stored.state, id).is_some() {
+            fail MigrationError { kind: .TerminalRollout }
+        }
+        fail MigrationError { kind: .NoActiveRollout }
+    }
+    if active.id != id {
+        if rollout_latest_status(stored.state, id).is_some() {
+            fail MigrationError { kind: .TerminalRollout }
+        }
+        fail MigrationError { kind: .ActiveRolloutExists }
+    }
+
+    let managed_keys = migrate_union_scope_keys([
+        active.before.clone(),
+        active.after.clone(),
+        stored.state.catalog.clone(),
+    ])
+    let observed = introspect_database(
+        IntrospectOptions { managed_scope_keys: .Some(move managed_keys) },
+        req_opts,
+    ) catch { e => fail migrate_map_introspect_error(e) }
+
+    let target_catalog = if outcome == .Completed {
+        active.after.clone()
+    } else {
+        active.before.clone()
+    }
+    if !migrate_catalogs_equivalent(target_catalog, observed.entities)? {
+        fail MigrationError { kind: .DriftDetected }
+    }
+
+    let next_rev = migrate_checked_next_rev(stored.revision)?
+    let next_history = stored.state.history.clone()
+    next_history.push(RolloutRecord { plan: active.clone(), status: outcome })
+    let next_state = RolloutState {
+        revision: next_rev,
+        catalog: move target_catalog,
+        history: move next_history,
+        active: .None,
+        seeds: stored.state.seeds.clone(),
+    }
+
+    migrate_exec_atomic_cas(scope, stored.revision, next_rev, [], next_state, stored.ledger, req_opts)?
+}
+
+// ============================================================================
+// 11. migrate_up (`K26`)
+// ============================================================================
+
+/// Validates an entire chain of `DurableManifest`s pre-dispatch (`verify_durable_manifest`,
+/// unique IDs via `std.BTreeSet`, and canonical handoff continuity), then applies pending
+/// manifests in order. Supports `from_id` and `dry_run` (0 writes), skips already-`Completed`
+/// entries, stops cleanly on a `RolledBack` history entry, and leaves the newest manifest
+/// active unless `complete_latest: true`.
+pub fn migrate_up(
+    scope: str,
+    chain: Vec<DurableManifest>,
+    opts: UpOptions = UpOptions {},
+    req_opts: RequestOptions = RequestOptions {},
+) -> UpReport
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    if opts.from_id is .Some(fid) {
+        migrate_validate_id(fid)?
+    }
+
+    // Pre-dispatch validation over the ENTIRE chain (0 RPCs on any failure).
+    let seen_ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..chain.len() {
+        let m = chain[i]
+        verify_durable_manifest(m)?
+        if !seen_ids.insert(m.plan.id.clone()) {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        if i > 0 && !migrate_catalogs_equivalent(chain[i - 1].plan.after, m.plan.before)? {
+            fail MigrationError { kind: .InvalidInput }
+        }
+    }
+
+    let start_idx: u64 = 0
+    if opts.from_id is .Some(fid) {
+        let found_start: Option<u64> = .None
+        for i in 0..chain.len() {
+            if chain[i].plan.id == fid {
+                found_start = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found_start else {
+            fail MigrationError { kind: .InvalidInput }
+        }
+        start_idx = idx
+    }
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    let current_active_id: Option<str> = match stored.state.active {
+        .Some(act) => .Some(act.id.clone()),
+        .None => .None,
+    }
+    if chain.is_empty() {
+        return UpReport {
+            planned_ids: [],
+            started_ids: [],
+            completed_ids: [],
+            active_id: current_active_id,
+            stopped_on_rolled_back: .None,
+            revision: stored.revision,
+        }
+    }
+
+    if stored.state.active is .Some(active) {
+        let matched_active = for i in start_idx..chain.len() {
+            if chain[i].plan.id == active.id {
+                if chain[i].plan != active {
+                    fail MigrationError { kind: .TamperedManifest }
+                }
+                break true
+            }
+        } else { false }
+        if !matched_active {
+            fail MigrationError { kind: .ActiveRolloutExists }
+        }
+    }
+
+    let pending_indices: Vec<u64> = []
+    let planned_ids: Vec<str> = []
+    let stopped_on_rolled_back: Option<str> = .None
+
+    for i in start_idx..chain.len() {
+        let m = chain[i]
+        let mid = m.plan.id
+        for rec in stored.state.history {
+            if rec.plan.id == mid && rec.plan != m.plan {
+                fail MigrationError { kind: .TamperedManifest }
+            }
+        }
+        let is_active = match current_active_id {
+            .Some(a) => a == mid,
+            .None => false,
+        }
+        let latest = rollout_latest_status(stored.state, mid)
+        if !is_active && latest == .Some(.Completed) {
+            continue
+        }
+        if !is_active && latest == .Some(.RolledBack) {
+            stopped_on_rolled_back = .Some(mid.clone())
+            break
+        }
+        pending_indices.push(i)
+        planned_ids.push(mid.clone())
+    }
+
+    if pending_indices.is_empty() {
+        return UpReport {
+            planned_ids: [],
+            started_ids: [],
+            completed_ids: [],
+            active_id: current_active_id,
+            stopped_on_rolled_back,
+            revision: stored.revision,
+        }
+    }
+
+    // Check catalog alignment and destructive contraction gates pre-dispatch.
+    if current_active_id.is_none() {
+        let first_plan = chain[pending_indices[0]].plan
+        if !migrate_catalogs_equivalent(stored.state.catalog, first_plan.before)? {
+            fail MigrationError { kind: .DriftDetected }
+        }
+    }
+    if !opts.dry_run {
+        for k in 0..pending_indices.len() {
+            let will_complete = (k + 1 < pending_indices.len()) || opts.complete_latest
+            if !will_complete { continue }
+            let plan = chain[pending_indices[k]].plan
+            let merged = migrate_merge_catalog(plan.before, plan.after)
+            let cdiff = diff_catalogs(
+                merged,
+                plan.after,
+                DiffOptions { remove_missing: true, allow_modified: plan.allow_modified },
+                stored.ledger,
+            ) catch { e => fail migrate_map_diff_error(e) }
+            if !cdiff.steps.is_empty() && !opts.confirm_destructive {
+                fail MigrationError { kind: .UnconfirmedDestructive }
+            }
+        }
+    }
+
+    if opts.dry_run {
+        return UpReport {
+            planned_ids,
+            started_ids: [],
+            completed_ids: [],
+            active_id: current_active_id,
+            stopped_on_rolled_back,
+            revision: stored.revision,
+        }
+    }
+
+    let started_ids: Vec<str> = []
+    let completed_ids: Vec<str> = []
+    let current_rev = stored.revision
+    let committed_any = false
+
+    for k in 0..pending_indices.len() {
+        let m = chain[pending_indices[k]]
+        let mid = m.plan.id
+        let is_last = k + 1 == pending_indices.len()
+        let already_active = match current_active_id {
+            .Some(a) => a == mid,
+            .None => false,
+        }
+        if !already_active {
+            let (rev, started) = migrate_start(scope, m, req_opts) catch {
+                e => fail migrate_promote_committed_ws(e, committed_any),
+            }
+            current_rev = rev
+            current_active_id = .Some(mid.clone())
+            if started {
+                committed_any = true
+                started_ids.push(mid.clone())
+            }
+        }
+        if !is_last || opts.complete_latest {
+            let (rev, completed) = migrate_complete(scope, mid, opts.confirm_destructive, req_opts) catch {
+                e => fail migrate_promote_committed_ws(e, committed_any),
+            }
+            current_rev = rev
+            current_active_id = .None
+            if completed {
+                committed_any = true
+                completed_ids.push(mid.clone())
+            }
+        }
+    }
+
+    UpReport {
+        planned_ids,
+        started_ids,
+        completed_ids,
+        active_id: current_active_id,
+        stopped_on_rolled_back,
+        revision: current_rev,
+    }
+}
+
+// ============================================================================
+// 12. migrate_reconcile_unknown (`Review Focus #4`, `M06`)
+// ============================================================================
+
+/// Strictly read-only fresh-observer reconciliation after an `UnknownCommit` write failure.
+/// Inspects durable `_claret_rollout` revision, active/history IDs, and optional live `INFO`
+/// to classify the outcome as `Committed`, `NotApplied`, or `Inconclusive` — never retrying.
+pub fn migrate_reconcile_unknown(
+    scope: str,
+    expected_prior_revision: u64,
+    expected_id: Option<str> = .None,
+    expected_catalog: Option<Vec<SchemaEntity>> = .None,
+    req_opts: RequestOptions = RequestOptions {},
+) -> ReconcileOutcome
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    if expected_id is .Some(eid) {
+        migrate_validate_id(eid)?
+    }
+    if expected_catalog is .Some(exp_cat) {
+        migrate_validate_authored_catalog(exp_cat)?
+    }
+
+    let vals = exec_values(migrate_select_stmt(scope), req_opts) catch {
+        e => {
+            if e.kind == .Denied {
+                fail MigrationError { kind: .Denied }
+            }
+            if e.kind == .Unavailable || e.kind == .Timeout || e.kind == .Cancelled {
+                fail MigrationError { kind: .Unavailable }
+            }
+            return .Inconclusive
+        },
+    }
+    let stored = migrate_parse_metadata_values(vals, scope) catch {
+        MigrationError { .. } => return .Inconclusive,
+    }
+
+    if stored.revision < expected_prior_revision {
+        return .Inconclusive
+    }
+
+    let live_matches_expected = false
+    let live_matches_stored = false
+    let stored_equals_expected = false
+    if expected_catalog is .Some(exp_cat) {
+        let scope_keys_opt: Option<Vec<str>> = if stored.state.catalog.is_empty() && exp_cat.is_empty() {
+            .None
+        } else {
+            .Some(migrate_union_scope_keys([stored.state.catalog.clone(), exp_cat.clone()]))
+        }
+        let observed = introspect_database(
+            IntrospectOptions { managed_scope_keys: move scope_keys_opt },
+            req_opts,
+        ) catch {
+            ie => {
+                if ie.kind == .Denied {
+                    fail MigrationError { kind: .Denied }
+                }
+                if ie.kind == .Unavailable || ie.kind == .Timeout {
+                    fail MigrationError { kind: .Unavailable }
+                }
+                return .Inconclusive
+            },
+        }
+        live_matches_expected = migrate_catalogs_equivalent(exp_cat, observed.entities) catch {
+            MigrationError { .. } => return .Inconclusive,
+        }
+        live_matches_stored = migrate_catalogs_equivalent(stored.state.catalog, observed.entities) catch {
+            MigrationError { .. } => return .Inconclusive,
+        }
+        stored_equals_expected = migrate_catalogs_equivalent(stored.state.catalog, exp_cat) catch {
+            MigrationError { .. } => return .Inconclusive,
+        }
+    }
+
+    if stored.revision > expected_prior_revision {
+        let id_ok = match expected_id {
+            .None => true,
+            .Some(eid) => {
+                let active_match = match stored.state.active {
+                    .Some(a) => a.id == eid,
+                    .None => false,
+                }
+                let hist_match = !stored.state.history.is_empty() &&
+                    stored.state.history[stored.state.history.len() - 1].plan.id == eid
+                active_match || hist_match
+            },
+        }
+        let cat_ok = match expected_catalog {
+            .None => true,
+            .Some(_) => live_matches_expected && stored_equals_expected,
+        }
+        if id_ok && cat_ok {
+            return .Committed { revision: stored.revision }
+        }
+        return .Inconclusive
+    }
+
+    // stored.revision == expected_prior_revision
+    match expected_catalog {
+        .None => .NotApplied { revision: stored.revision },
+        .Some(_) => {
+            if live_matches_expected && !stored_equals_expected {
+                // Contradictory: live schema already changed while revision stayed unchanged.
+                return .Inconclusive
+            }
+            if live_matches_stored {
+                .NotApplied { revision: stored.revision }
+            } else {
+                .Inconclusive
+            }
+        },
+    }
+}
+
+// ============================================================================
+// 13. migrate_await_table (`K29`)
+// ============================================================================
+
+priv fn migrate_sleep_ms(poll_interval_ms: u64) needs { std.sys.Clock } {
+    if poll_interval_ms == 0 {
+        return
+    }
+    let ms_i64: i64 = if poll_interval_ms > MAX_REV_I64_AS_U64 {
+        MAX_REV_I64_AS_U64.to_i64()
+    } else {
+        poll_interval_ms.to_i64()
+    }
+    std.sys.Clock.sleep(std.time.millis(ms_i64))
+}
+
+/// Polls `introspect_table_migrations` for `table` until `migration_name` reports
+/// `finished == true` or `max_polls` attempts are exhausted (`MigrationTimeout`).
+/// Skips `std.sys.Clock.sleep` when `poll_interval_ms == 0` for deterministic unit tests.
+pub fn migrate_await_table(
+    table: str,
+    migration_name: str,
+    max_polls: u64 = 60,
+    poll_interval_ms: u64 = 50,
+    req_opts: RequestOptions = RequestOptions {},
+) -> TableMigrationProgress
+    needs { QueryExecutor, std.sys.Clock }
+    fails { MigrationError } {
+    let table_bare = schema_unquote_name(table.trim())
+    let mig_bare = schema_unquote_name(migration_name.trim())
+    if table_bare.is_empty() || mig_bare.is_empty() || max_polls == 0 {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    for attempt in 0..max_polls {
+        let entries = introspect_table_migrations(table_bare, req_opts) catch {
+            e => fail migrate_map_introspect_error(e),
+        }
+        for entry in entries {
+            if entry.name == mig_bare && entry.finished {
+                if entry.failures > 0 {
+                    fail MigrationError { kind: .AssertionFailed, write_state: .None }
+                }
+                return entry.clone()
+            }
+        }
+        if attempt + 1 < max_polls {
+            migrate_sleep_ms(poll_interval_ms)
+        }
+    }
+    fail MigrationError { kind: .MigrationTimeout }
+}
+
+// ============================================================================
+// 14. Programmatic Rollout Executor & Abandon (`K30`)
+// ============================================================================
+
+priv fn migrate_validate_programmatic_spec(
+    spec: ProgrammaticRolloutSpec,
+    confirm_destructive: bool,
+) fails { MigrationError } {
+    migrate_validate_id(spec.id)?
+    migrate_validate_authored_catalog(spec.before)?
+    migrate_validate_authored_catalog(spec.after)?
+    if spec.steps.is_empty() {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    for step in spec.steps {
+        match step {
+            .ApplySchema(entities) => migrate_validate_authored_catalog(entities)?,
+            .RunSql { sql, revert_sql } => {
+                let _ = migrate_split_statements(sql, true)?
+                if revert_sql is .Some(rsql) {
+                    let _ = migrate_split_statements(rsql, true)?
+                }
+            },
+            .AssertSql { sql, .. } => {
+                let parts = migrate_split_statements(sql, false)?
+                if parts.len() != 1 {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+            },
+            .RemoveEntities(entities) => {
+                migrate_validate_authored_catalog(entities)?
+                if !entities.is_empty() && !confirm_destructive {
+                    fail MigrationError { kind: .UnconfirmedDestructive }
+                }
+            },
+            .AwaitMigrations { table, .. } => {
+                if schema_unquote_name(table.trim()).is_empty() {
+                    fail MigrationError { kind: .InvalidInput }
+                }
+            },
+        }
+    }
+}
+
+priv fn migrate_order_removals_desc(entities: Vec<SchemaEntity>) -> Vec<SchemaEntity> {
+    let sorted: std.BTreeMap<str, SchemaEntity> = std.BTreeMap.new()
+    for ent in entities {
+        let kind = schema_key_kind_prefix(ent.key) ?? ""
+        let rank = diff_kind_rank(kind)
+        let sk = "${rank}:${ent.key}"
+        let _ = sorted.insert(move sk, ent.clone())
+    }
+    let asc: Vec<SchemaEntity> = []
+    sorted.for_each { _, ent => asc.push(ent.clone()) }
+    let desc: Vec<SchemaEntity> = Vec.with_capacity(asc.len())
+    let n = asc.len()
+    for i in 0..n {
+        desc.push(asc[n - 1 - i].clone())
+    }
+    desc
+}
+
+priv fn migrate_remove_entities_from_catalog(
+    catalog: Vec<SchemaEntity>,
+    removed: Vec<SchemaEntity>,
+) -> Vec<SchemaEntity> {
+    let rem_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    for ent in removed {
+        let _ = rem_keys.insert(migrate_norm_entity_key(ent.key))
+    }
+    let out: Vec<SchemaEntity> = []
+    for ent in catalog {
+        if !rem_keys.contains(migrate_norm_entity_key(ent.key)) {
+            out.push(ent.clone())
+        }
+    }
+    out
+}
+
+priv fn migrate_await_all_table_migrations(
+    table: str,
+    timeout_ms: u64,
+    write_state_on_timeout: WriteState,
+    req_opts: RequestOptions,
+)
+    needs { QueryExecutor, std.sys.Clock }
+    fails { MigrationError } {
+    let table_bare = schema_unquote_name(table.trim())
+    let poll_interval_ms: u64 = if timeout_ms == 0 { 0 } else { 50 }
+    let max_polls: u64 = if timeout_ms == 0 {
+        1
+    } else {
+        ((timeout_ms - 1) / 50) + 1
+    }
+    for attempt in 0..max_polls {
+        let entries = introspect_table_migrations(table_bare, req_opts) catch {
+            e => {
+                let me = migrate_map_introspect_error(e)
+                fail MigrationError { kind: me.kind, write_state: write_state_on_timeout }
+            },
+        }
+        let all_done = true
+        for entry in entries {
+            if entry.finished && entry.failures > 0 {
+                fail MigrationError { kind: .AssertionFailed, write_state: write_state_on_timeout }
+            }
+            if !entry.finished {
+                all_done = false
+            }
+        }
+        if all_done {
+            return
+        }
+        if attempt + 1 < max_polls {
+            migrate_sleep_ms(poll_interval_ms)
+        }
+    }
+    fail MigrationError { kind: .MigrationTimeout, write_state: write_state_on_timeout }
+}
+
+priv fn migrate_exec_programmatic_segment(
+    scope: str,
+    spec: ProgrammaticRolloutSpec,
+    start_idx: u64,
+    end_idx: u64,
+    mark_completed: bool,
+    expected_rev: u64,
+    working_catalog: Vec<SchemaEntity>,
+    working_ledger: Vec<MigrationLedgerEntry>,
+    base_history: Vec<RolloutRecord>,
+    base_seeds: Vec<SeedRecord>,
+    req_opts: RequestOptions,
+) -> (u64, Vec<SchemaEntity>, Vec<MigrationLedgerEntry>, Vec<StepReport>)
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    let plan = RolloutPlan {
+        id: spec.id.clone(),
+        before: spec.before.clone(),
+        after: spec.after.clone(),
+        allow_modified: spec.allow_modified,
+    }
+    let next_rev = migrate_checked_next_rev(expected_rev)?
+    let tx = exec_begin(req_opts) catch { e => fail migrate_map_db_error(e, false) }
+    let wrote_in_tx = false
+    let seg_res: Result<(Vec<SchemaEntity>, Vec<MigrationLedgerEntry>, Vec<StepReport>), MigrationError> = try {
+        let row_vals = exec_tx_values(tx, migrate_select_stmt(scope), req_opts) catch {
+            e => fail migrate_map_db_error(e, false),
+        }
+        let current = migrate_parse_metadata_values(row_vals, scope)?
+        if current.revision != expected_rev {
+            fail MigrationError { kind: .RevisionConflict, write_state: .None }
+        }
+
+        let cur_catalog = working_catalog.clone()
+        let cur_ledger = working_ledger.clone()
+        let reports: Vec<StepReport> = []
+
+        for idx in start_idx..end_idx {
+            match spec.steps[idx] {
+                .ApplySchema(entities) => {
+                    let diff = diff_catalogs(
+                        cur_catalog,
+                        entities,
+                        DiffOptions { remove_missing: false, allow_modified: spec.allow_modified },
+                        cur_ledger,
+                    ) catch { e => fail migrate_map_diff_error(e) }
+                    let stmts = migrate_steps_to_statements(diff.steps)?
+                    let applied = !stmts.is_empty()
+                    for st in stmts {
+                        wrote_in_tx = true
+                        let _ = exec_tx_values(tx, st, req_opts) catch {
+                            e => fail migrate_map_db_error(e, true),
+                        }
+                    }
+                    cur_ledger = migrate_append_ledger_from_catalog(cur_ledger, entities, diff.steps)
+                    cur_catalog = migrate_merge_catalog(cur_catalog, entities)
+                    reports.push(StepReport { index: idx, kind: "apply_schema", applied })
+                },
+                .RunSql { sql, .. } => {
+                    let stmts = migrate_split_statements(sql, true)?
+                    for st in stmts {
+                        wrote_in_tx = true
+                        let _ = exec_tx_values(tx, st, req_opts) catch {
+                            e => fail migrate_map_db_error(e, true),
+                        }
+                    }
+                    reports.push(StepReport { index: idx, kind: "run_sql", applied: true })
+                },
+                .AssertSql { sql, expected } => {
+                    let stmts = migrate_split_statements(sql, false)?
+                    let rows = exec_tx_values(tx, stmts[0].clone(), req_opts) catch {
+                        e => fail migrate_map_db_error(e, true),
+                    }
+                    if rows.len() != 1 || rows[0] != expected {
+                        fail MigrationError {
+                            kind: .AssertionFailed,
+                            write_state: if wrote_in_tx { .InOpenTransaction } else { .None },
+                        }
+                    }
+                    reports.push(StepReport { index: idx, kind: "assert_sql", applied: true })
+                },
+                .RemoveEntities(entities) => {
+                    let ordered = migrate_order_removals_desc(entities)
+                    let applied = !ordered.is_empty()
+                    for ent in ordered {
+                        wrote_in_tx = true
+                        let _ = exec_tx_values(
+                            tx,
+                            Statement { sql: ent.remove.clone(), writes: true },
+                            req_opts,
+                        ) catch { e => fail migrate_map_db_error(e, true) }
+                    }
+                    cur_catalog = migrate_remove_entities_from_catalog(cur_catalog, entities)
+                    reports.push(StepReport { index: idx, kind: "remove_entities", applied })
+                },
+                .AwaitMigrations { .. } => (),
+            }
+        }
+
+        if mark_completed && !migrate_catalogs_equivalent(cur_catalog, spec.after)? {
+            fail MigrationError {
+                kind: .DriftDetected,
+                write_state: if wrote_in_tx { .InOpenTransaction } else { .None },
+            }
+        }
+
+        let next_history = base_history.clone()
+        let next_active: Option<RolloutPlan> = if mark_completed {
+            next_history.push(RolloutRecord { plan: plan.clone(), status: .Completed })
+            .None
+        } else {
+            .Some(plan.clone())
+        }
+        let persisted_catalog = if mark_completed { spec.after.clone() } else { cur_catalog.clone() }
+        let next_state = RolloutState {
+            revision: next_rev,
+            catalog: move persisted_catalog,
+            history: move next_history,
+            active: move next_active,
+            seeds: base_seeds.clone(),
+        }
+
+        wrote_in_tx = true
+        let cas_stmt = migrate_cas_write_stmt(
+            scope,
+            current.exists,
+            expected_rev,
+            next_rev,
+            next_state,
+            migrate_setup_hash(),
+            cur_ledger,
+        )?
+        let cas_vals = exec_tx_values(tx, cas_stmt, req_opts) catch {
+            e => {
+                if e.kind == .Conflict || e.kind == .AlreadyExists {
+                    fail MigrationError { kind: .RevisionConflict, write_state: .InOpenTransaction }
+                }
+                fail migrate_map_db_error(e, true)
+            },
+        }
+        migrate_verify_cas_result(cas_vals, scope, next_rev)?
+        (cur_catalog, cur_ledger, reports)
+    }
+
+    match move seg_res {
+        .Ok((next_cat, next_led, seg_reports)) => {
+            exec_commit(move tx, req_opts) catch {
+                e => fail migrate_map_commit_error(e),
+            }
+            (next_rev, next_cat, next_led, seg_reports)
+        },
+        .Err(err) => fail migrate_cancel_tx_and_fail(move tx, err, wrote_in_tx, req_opts),
+    }
+}
+
+/// Validates all programmatic steps pre-dispatch (refusing redacted SQL or unconfirmed
+/// `RemoveEntities`), executes transactional steps atomically with revision-CAS (rolling back
+/// on `AssertSql` mismatch), polls `AwaitMigrations` between transaction phases, and returns
+/// one `StepReport` per step.
+pub fn migrate_run_programmatic(
+    scope: str,
+    spec: ProgrammaticRolloutSpec,
+    confirm_destructive: bool = false,
+    req_opts: RequestOptions = RequestOptions {},
+) -> Vec<StepReport>
+    needs { QueryExecutor, std.sys.Clock }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    migrate_validate_programmatic_spec(spec, confirm_destructive)?
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    if stored.state.active.is_some() {
+        fail MigrationError { kind: .ActiveRolloutExists }
+    }
+    if rollout_latest_status(stored.state, spec.id) == .Some(.Completed) {
+        fail MigrationError { kind: .TerminalRollout }
+    }
+    if !migrate_catalogs_equivalent(stored.state.catalog, spec.before)? {
+        fail MigrationError { kind: .DriftDetected }
+    }
+
+    let await_indices: Vec<u64> = []
+    for i in 0..spec.steps.len() {
+        if spec.steps[i] is .AwaitMigrations { .. } {
+            await_indices.push(i)
+        }
+    }
+
+    if await_indices.is_empty() {
+        let (_, _, _, reports) = migrate_exec_programmatic_segment(
+            scope,
+            spec,
+            0,
+            spec.steps.len(),
+            true,
+            stored.revision,
+            stored.state.catalog,
+            stored.ledger,
+            stored.state.history,
+            stored.state.seeds,
+            req_opts,
+        )?
+        return reports
+    }
+
+    let all_reports: Vec<StepReport> = []
+    let cur_rev = stored.revision
+    let cur_catalog = stored.state.catalog
+    let cur_ledger = stored.ledger
+    let seg_start: u64 = 0
+    let committed_any = false
+
+    for aw_idx in await_indices {
+        if aw_idx > seg_start {
+            let (next_rev, next_cat, next_led, seg_reps) = migrate_exec_programmatic_segment(
+                scope,
+                spec,
+                seg_start,
+                aw_idx,
+                false,
+                cur_rev,
+                cur_catalog,
+                cur_ledger,
+                stored.state.history,
+                stored.state.seeds,
+                req_opts,
+            ) catch {
+                e => fail migrate_promote_committed_ws(e, committed_any),
+            }
+            cur_rev = next_rev
+            cur_catalog = move next_cat
+            cur_ledger = move next_led
+            committed_any = true
+            for r in seg_reps { all_reports.push(r.clone()) }
+        }
+        if spec.steps[aw_idx] is .AwaitMigrations { table, timeout_ms } {
+            let ws_on_err: WriteState = if committed_any { .Committed } else { .None }
+            migrate_await_all_table_migrations(table, timeout_ms, ws_on_err, req_opts)?
+            all_reports.push(StepReport { index: aw_idx, kind: "await_migrations", applied: true })
+        }
+        seg_start = aw_idx + 1
+    }
+
+    // Finalize remaining steps and mark rollout Completed in metadata atomically.
+    let (_, _, _, tail_reps) = migrate_exec_programmatic_segment(
+        scope,
+        spec,
+        seg_start,
+        spec.steps.len(),
+        true,
+        cur_rev,
+        cur_catalog,
+        cur_ledger,
+        stored.state.history,
+        stored.state.seeds,
+        req_opts,
+    ) catch {
+        e => fail migrate_promote_committed_ws(e, committed_any),
+    }
+    for r in tail_reps { all_reports.push(r.clone()) }
+    all_reports
+}
+
+/// Marks the active rollout `id` as abandoned (`RolledBack`) in metadata ONLY (zero app DDL)
+/// via atomic revision-CAS after explicit `confirm_metadata_only: true`.
+pub fn migrate_abandon_active(
+    scope: str,
+    id: str,
+    confirm_metadata_only: bool,
+    req_opts: RequestOptions = RequestOptions {},
+) -> u64
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    migrate_validate_id(id)?
+    if !confirm_metadata_only {
+        fail MigrationError { kind: .UnconfirmedDestructive }
+    }
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    let .Some(active) = stored.state.active else {
+        if rollout_latest_status(stored.state, id) == .Some(.Completed) {
+            fail MigrationError { kind: .TerminalRollout }
+        }
+        fail MigrationError { kind: .NoActiveRollout }
+    }
+    if active.id != id {
+        if rollout_latest_status(stored.state, id) == .Some(.Completed) {
+            fail MigrationError { kind: .TerminalRollout }
+        }
+        fail MigrationError { kind: .ActiveRolloutExists }
+    }
+
+    let next_rev = migrate_checked_next_rev(stored.revision)?
+    let next_history = stored.state.history.clone()
+    next_history.push(RolloutRecord { plan: active.clone(), status: .RolledBack })
+    let next_state = RolloutState {
+        revision: next_rev,
+        catalog: stored.state.catalog.clone(),
+        history: move next_history,
+        active: .None,
+        seeds: stored.state.seeds.clone(),
+    }
+
+    migrate_exec_atomic_cas(scope, stored.revision, next_rev, [], next_state, stored.ledger, req_opts)?
+}

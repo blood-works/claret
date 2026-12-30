@@ -1,0 +1,1233 @@
+namespace claret
+
+/// Redacted failure category returned by live SurrealDB `INFO` catalog introspection.
+@derive(Copy, Eq)
+pub enum IntrospectErrorKind {
+    Unobservable
+    Denied
+    InvalidCatalog
+    Timeout
+    Unavailable
+}
+
+/// Strictly redacted introspection error carrying only `kind` (zero SQL,
+/// table names, credentials, secrets, or raw server text).
+@derive(Copy, Eq)
+pub struct IntrospectError {
+    kind: IntrospectErrorKind,
+}
+
+/// Row-migration and verification progress observed from `INFO FOR TABLE <t>;`.
+@derive(Eq)
+pub struct TableMigrationProgress {
+    name: str,
+    field: str,
+    generation: u64,
+    lap: u64 = 0,
+    scanned: u64 = 0,
+    rewritten: u64 = 0,
+    fallbacks: u64 = 0,
+    finished: bool = false,
+    failures: u64 = 0,
+}
+
+/// Normalized, fail-closed database catalog observed from live `INFO FOR DB;`
+/// and per-table `INFO FOR TABLE <t>;` queries.
+@derive(Eq)
+pub struct ObservedCatalog {
+    compatibility: Option<u64>,
+    entities: Vec<SchemaEntity>,
+    unmanaged_tables: Vec<str>,
+    table_migrations: Vec<(str, Vec<TableMigrationProgress>)>,
+    redacted_accesses: Vec<str>,
+}
+
+/// Scope and exclusion options for `introspect_database`.
+@derive(Eq)
+pub struct IntrospectOptions {
+    exclude_tables: Vec<str> = [],
+    include_unmanaged_tables: Vec<str> = [],
+    managed_scope_keys: Option<Vec<str>> = .None,
+}
+
+/// Returns true for migration/rollout tool metadata tables excluded from user catalogs.
+pub fn is_tool_metadata_table(name: str) -> bool {
+    let bare = schema_unquote_name(name.trim())
+    bare == "_claret_rollout" ||
+        bare == "_migrations" ||
+        bare == "__entity" ||
+        bare == "__rollout" ||
+        bare == "__seed"
+}
+
+priv fn introspect_map_db_error(err: DbError) -> IntrospectError {
+    match err.kind {
+        .Denied => IntrospectError { kind: .Denied },
+        .Timeout => IntrospectError { kind: .Timeout },
+        .Unavailable => IntrospectError { kind: .Unavailable },
+        _ => IntrospectError { kind: .Unobservable },
+    }
+}
+
+priv fn introspect_pairs_to_btree(pairs: Vec<(str, Value)>) -> std.BTreeMap<str, Value> fails { IntrospectError } {
+    let map: std.BTreeMap<str, Value> = std.BTreeMap.new()
+    for pair in pairs {
+        if map.contains(pair.0) {
+            fail IntrospectError { kind: .InvalidCatalog }
+        }
+        let _ = map.insert(pair.0.clone(), pair.1.clone())
+    }
+    map
+}
+
+priv fn introspect_exec_info_object(
+    sql: str,
+    req_opts: RequestOptions,
+) -> std.BTreeMap<str, Value>
+    needs { QueryExecutor }
+    fails { IntrospectError } {
+    let rows = exec_values(Statement { sql: sql.clone(), writes: false }, req_opts) catch {
+        err => fail introspect_map_db_error(err),
+    }
+    if rows.len() != 1 {
+        fail IntrospectError { kind: .Unobservable }
+    }
+    match rows[0] {
+        .Object(pairs) => introspect_pairs_to_btree(pairs)?,
+        _ => fail IntrospectError { kind: .Unobservable },
+    }
+}
+
+priv fn introspect_expect_object_section(
+    map: std.BTreeMap<str, Value>,
+    key: str,
+    required: bool,
+) -> Option<std.BTreeMap<str, Value>> fails { IntrospectError } {
+    match map.get_view(key) {
+        .None => {
+            if required {
+                fail IntrospectError { kind: .Unobservable }
+            }
+            .None
+        },
+        .Some(v) => match v {
+            .Object(pairs) => .Some(introspect_pairs_to_btree(pairs)?),
+            _ => fail IntrospectError { kind: .Unobservable },
+        },
+    }
+}
+
+priv fn introspect_parse_u64_val(val: Value) -> u64 fails { IntrospectError } {
+    match val {
+        .Int(n) if n >= 0 => n.to_u64(),
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+}
+
+priv fn introspect_parse_compatibility(db_map: std.BTreeMap<str, Value>) -> Option<u64> fails { IntrospectError } {
+    match db_map.get_view("compatibility") {
+        .None => .None,
+        .Some(v) => match v {
+            .None | .Null => .None,
+            .Int(n) if n >= 0 => .Some(n.to_u64()),
+            _ => fail IntrospectError { kind: .InvalidCatalog },
+        },
+    }
+}
+
+priv fn introspect_expect_str(val: Value) -> str fails { IntrospectError } {
+    match val {
+        .Str(s) => s.clone(),
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+}
+
+priv fn introspect_name_token_index(tokens: Vec<SchemaToken>) -> u64 fails { IntrospectError } {
+    if tokens.len() < 3 || !schema_kw(tokens, 0, "DEFINE") {
+        fail IntrospectError { kind: .InvalidCatalog }
+    }
+    let idx: u64 = 2
+    if schema_kw(tokens, idx, "OVERWRITE") {
+        idx += 1
+    } else if schema_kw(tokens, idx, "IF") && schema_kw(tokens, idx + 1, "NOT") && schema_kw(tokens, idx + 2, "EXISTS") {
+        idx += 3
+    }
+    if idx >= tokens.len() {
+        fail IntrospectError { kind: .InvalidCatalog }
+    }
+    idx
+}
+
+priv fn introspect_escape_double_quoted(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    out.push_byte(34)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 92 || b == 34 {
+            out.push_byte(92)
+        }
+        out.push_byte(b)
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+priv fn introspect_single_stmt(raw: str) -> str fails { IntrospectError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail IntrospectError { kind: .InvalidCatalog }
+    }
+    let parts = schema_split(trimmed) catch {
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+    if parts.len() != 1 {
+        fail IntrospectError { kind: .InvalidCatalog }
+    }
+    parts[0].clone()
+}
+
+priv fn introspect_normalize_config_sql(raw: str) -> str fails { IntrospectError } {
+    let stmt = introspect_single_stmt(raw)?
+    let tokens = schema_lex(stmt) catch {
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+    if tokens.is_empty() {
+        fail IntrospectError { kind: .InvalidCatalog }
+    }
+    if schema_kw(tokens, 0, "DEFINE") {
+        stmt
+    } else {
+        "DEFINE CONFIG $stmt"
+    }
+}
+
+priv fn introspect_normalize_function_sql(raw: str) -> str fails { IntrospectError } {
+    let stmt = introspect_single_stmt(raw)?
+    let tokens = schema_lex(stmt) catch {
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+    let name_at = introspect_name_token_index(tokens)?
+    let has_fn_prefix = name_at + 1 < tokens.len() &&
+        tokens[name_at].kind == .Word &&
+        schema_upper(tokens[name_at].text) == "FN" &&
+        tokens[name_at + 1].kind == .Symbol &&
+        tokens[name_at + 1].text == "::"
+    if has_fn_prefix {
+        return stmt
+    }
+    let pos = tokens[name_at].start
+    let prefix: view str = stmt[0..pos]
+    let suffix: view str = stmt[pos..stmt.len()]
+    "${prefix}fn::${suffix}"
+}
+
+priv fn introspect_normalize_param_sql(raw: str) -> str fails { IntrospectError } {
+    let stmt = introspect_single_stmt(raw)?
+    let tokens = schema_lex(stmt) catch {
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+    let name_at = introspect_name_token_index(tokens)?
+    if tokens[name_at].kind == .Symbol && tokens[name_at].text == "$" {
+        return stmt
+    }
+    let pos = tokens[name_at].start
+    let prefix: view str = stmt[0..pos]
+    let suffix: view str = stmt[pos..stmt.len()]
+    let out = std.bytes.Bytes.with_capacity(stmt.len() + 1)
+    out.push_str(prefix)
+    out.push_byte(36)
+    out.push_str(suffix)
+    out.to_str() catch {
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+}
+
+priv fn introspect_normalize_api_sql(raw: str) -> str fails { IntrospectError } {
+    let stmt = introspect_single_stmt(raw)?
+    let tokens = schema_lex(stmt) catch {
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+    let name_at = introspect_name_token_index(tokens)?
+    let tok = tokens[name_at]
+    if tok.kind == .Quoted && tok.text.starts_with("\"") {
+        return stmt
+    }
+    if tok.kind == .Quoted && tok.text.starts_with("'") {
+        let inner = schema_unquote_string_literal(tok.text) ?? schema_unquote_name(tok.text)
+        let quoted = introspect_escape_double_quoted(inner)
+        let prefix: view str = stmt[0..tok.start]
+        let suffix: view str = stmt[tok.end..stmt.len()]
+        return "${prefix}${quoted}${suffix}"
+    }
+    if tok.kind == .Symbol && tok.text == "/" {
+        let end = name_at + 1
+        while end < tokens.len() {
+            if tokens[end].kind == .Word {
+                let up = schema_upper(tokens[end].text)
+                if up == "FOR" || up == "PERMISSIONS" || up == "THEN" || up == "COMMENT" {
+                    break
+                }
+            }
+            end += 1
+        }
+        let path_slice: view str = stmt[tok.start..tokens[end - 1].end]
+        let quoted = introspect_escape_double_quoted(path_slice.to_owned())
+        let prefix: view str = stmt[0..tok.start]
+        let suffix: view str = stmt[tokens[end - 1].end..stmt.len()]
+        return "${prefix}${quoted}${suffix}"
+    }
+    stmt
+}
+
+priv fn introspect_normalize_field_sql(raw: str) -> str fails { IntrospectError } {
+    let stmt = introspect_single_stmt(raw)?
+    let tokens = schema_lex(stmt) catch {
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+    let name_at = introspect_name_token_index(tokens)?
+    let on_idx = name_at
+    while on_idx < tokens.len() {
+        if schema_kw(tokens, on_idx, "ON") {
+            break
+        }
+        on_idx += 1
+    }
+    if on_idx >= tokens.len() {
+        return stmt
+    }
+    let out = std.bytes.Bytes.with_capacity(stmt.len())
+    let cursor: u64 = 0
+    let i = name_at
+    let changed = false
+    while i < on_idx {
+        if i + 2 < on_idx &&
+            tokens[i].kind == .Symbol && tokens[i].text == "[" &&
+            tokens[i + 1].kind == .Symbol && tokens[i + 1].text == "*" &&
+            tokens[i + 2].kind == .Symbol && tokens[i + 2].text == "]" {
+            let before: view str = stmt[cursor..tokens[i].start]
+            out.push_str(before)
+            out.push_str(".*")
+            cursor = tokens[i + 2].end
+            changed = true
+            i += 3
+            continue
+        }
+        i += 1
+    }
+    if !changed {
+        return stmt
+    }
+    let tail: view str = stmt[cursor..stmt.len()]
+    out.push_str(tail)
+    out.to_str() catch {
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+}
+
+priv fn introspect_entity_from_def(definition: SchemaDefinition) -> SchemaEntity {
+    let kind = definition.kind
+    let remove = "REMOVE $kind ${definition.name_sql}"
+    if !definition.scope_sql.is_empty() {
+        remove.push(" ON ${definition.scope_sql}")
+    }
+    SchemaEntity {
+        key: schema_entity_key(definition),
+        define: "DEFINE $kind OVERWRITE ${definition.statement[definition.name_start..definition.statement.len()]}",
+        remove,
+    }
+}
+
+priv fn introspect_parse_db_section_def(
+    section: str,
+    raw_sql: str,
+) -> (SchemaDefinition, bool) fails { IntrospectError } {
+    let is_redacted_access = false
+    let normalized = match section {
+        "configs" => introspect_normalize_config_sql(raw_sql)?,
+        "functions" => introspect_normalize_function_sql(raw_sql)?,
+        "params" => introspect_normalize_param_sql(raw_sql)?,
+        "apis" => introspect_normalize_api_sql(raw_sql)?,
+        "accesses" => {
+            let stmt = introspect_single_stmt(raw_sql)?
+            let raw_redacted = is_redacted_or_unrestorable_sql(stmt)
+            let safe = redact_ddl_secrets(stmt)
+            is_redacted_access = raw_redacted || is_redacted_or_unrestorable_sql(safe)
+            safe
+        },
+        "users" => {
+            let stmt = introspect_single_stmt(raw_sql)?
+            redact_ddl_secrets(stmt)
+        },
+        _ => introspect_single_stmt(raw_sql)?,
+    }
+    let def = schema_definition(normalized) catch {
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+    let kind_ok = match section {
+        "tables" => def.kind == "TABLE",
+        "functions" => def.kind == "FUNCTION",
+        "params" => def.kind == "PARAM",
+        "analyzers" => def.kind == "ANALYZER",
+        "accesses" => def.kind == "ACCESS" && def.scope == "DATABASE",
+        "users" => def.kind == "USER" && def.scope == "DATABASE",
+        "apis" => def.kind == "API",
+        "buckets" => def.kind == "BUCKET",
+        "configs" => def.kind == "CONFIG",
+        "sequences" => def.kind == "SEQUENCE",
+        "types" => def.kind == "TYPE",
+        "models" => def.kind == "MODEL",
+        "extensions" | "modules" => def.kind == "EXTENSION" || def.kind == "MODULE",
+        _ => false,
+    }
+    if !kind_ok {
+        fail IntrospectError { kind: .InvalidCatalog }
+    }
+    (def, is_redacted_access)
+}
+
+priv fn introspect_normalize_scope_key(key: str) -> str {
+    if key.starts_with("FIELD:") {
+        key.replace("[*]", ".*")
+    } else {
+        key.clone()
+    }
+}
+
+priv fn introspect_extract_managed_table(key: str) -> Option<str> {
+    let c1 = std.text.find_from(key, ":", 0) catch {
+        NotFound { .. } => return .None,
+    }
+    let kind: view str = key[0..c1]
+    let c2 = std.text.find_from(key, ":", c1 + 1) catch {
+        NotFound { .. } => return .None,
+    }
+    let scope_len_view: view str = key[c1 + 1..c2]
+    let scope_len = std.num.parse_u64(scope_len_view.to_owned()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let scope_start = c2 + 1
+    if scope_start + scope_len >= key.len() {
+        return .None
+    }
+    let sep_at = scope_start + scope_len
+    if key.byte(sep_at) != 58 {
+        return .None
+    }
+    if kind == "TABLE" {
+        let name_view: view str = key[sep_at + 1..key.len()]
+        if name_view.is_empty() { return .None }
+        return .Some(name_view.to_owned())
+    }
+    if kind == "FIELD" || kind == "INDEX" || kind == "EVENT" {
+        if scope_len == 0 { return .None }
+        let scope_view: view str = key[scope_start..sep_at]
+        return .Some(scope_view.to_owned())
+    }
+    .None
+}
+
+priv fn introspect_field_is_bare_default(def: SchemaDefinition) -> bool {
+    if def.read_only || def.flexible || def.has_default || def.computed || def.type_name.is_empty() {
+        return false
+    }
+    let tokens = schema_lex(def.statement) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+    }
+    let on_idx: u64 = 0
+    while on_idx < tokens.len() && !schema_kw(tokens, on_idx, "ON") {
+        on_idx += 1
+    }
+    if on_idx + 1 >= tokens.len() {
+        return false
+    }
+    let i = on_idx + 1
+    if schema_kw(tokens, i, "TABLE") {
+        i += 1
+    }
+    let tbl = schema_parse_name(tokens, i, false, false, false) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+    }
+    i = tbl.next
+    let seen_type = false
+    while i < tokens.len() {
+        if schema_kw(tokens, i, "TYPE") && !seen_type {
+            let parsed = schema_field_type_end(def.statement, tokens, i + 1) catch {
+                SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+            }
+            seen_type = true
+            i = parsed.1
+            continue
+        }
+        if schema_kw(tokens, i, "PERMISSIONS") && i + 1 < tokens.len() && schema_kw(tokens, i + 1, "FULL") {
+            i += 2
+            continue
+        }
+        return false
+    }
+    seen_type
+}
+
+priv fn introspect_relation_auto_type(tables: Vec<str>) -> Option<str> {
+    let ts = TypeSpec.Record(tables.clone())
+    (try canon_typespec_inner(ts, true, 0)).ok()
+}
+
+priv fn introspect_angle_spans_end(cur: Vec<CanonTok>) -> bool {
+    if cur.len() < 4 || !(cur[1].kind == .Symbol && cur[1].text == "<") {
+        return false
+    }
+    let depth: u64 = 0
+    for k in 1..cur.len() {
+        if cur[k].kind == .Symbol && cur[k].text == "<" {
+            depth += 1
+        } else if cur[k].kind == .Symbol && cur[k].text == ">" {
+            if depth == 0 { return false }
+            depth -= 1
+            if depth == 0 {
+                return k + 1 == cur.len()
+            }
+        }
+    }
+    false
+}
+
+priv fn introspect_tokens_have_explicit_collection_param(toks: Vec<CanonTok>, depth: u64) -> bool {
+    if depth > MAX_TYPE_DEPTH || toks.is_empty() {
+        return false
+    }
+    let arms = canon_split_top_level(toks, "|") catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+    }
+    if arms.is_empty() {
+        return false
+    }
+    let saw_collection = false
+    for arm in arms {
+        if arm.is_empty() { return false }
+        let cur = arm.clone()
+        while cur.len() >= 2 && cur[0].kind == .Symbol && cur[0].text == "(" &&
+            cur[cur.len() - 1].kind == .Symbol && cur[cur.len() - 1].text == ")" {
+            let matched_end = true
+            let d: u64 = 0
+            for k in 0..cur.len() - 1 {
+                if cur[k].kind == .Symbol && cur[k].text == "(" {
+                    d += 1
+                } else if cur[k].kind == .Symbol && cur[k].text == ")" {
+                    if d > 0 { d -= 1 }
+                    if d == 0 {
+                        matched_end = false
+                        break
+                    }
+                }
+            }
+            if !matched_end { break }
+            let inner: Vec<CanonTok> = []
+            for k in 1..cur.len() - 1 {
+                inner.push(cur[k].clone())
+            }
+            cur = inner
+        }
+        if cur.len() == 1 && cur[0].kind == .Word {
+            let up = schema_upper(cur[0].text)
+            if up == "NONE" || up == "NULL" {
+                continue
+            }
+            return false
+        }
+        if cur.len() >= 4 && cur[0].kind == .Word && schema_upper(cur[0].text) == "OPTION" && introspect_angle_spans_end(cur) {
+            let inner: Vec<CanonTok> = []
+            for k in 2..cur.len() - 1 {
+                inner.push(cur[k].clone())
+            }
+            if !introspect_tokens_have_explicit_collection_param(inner, depth + 1) {
+                return false
+            }
+            saw_collection = true
+            continue
+        }
+        if cur.len() >= 4 && cur[0].kind == .Word {
+            let head = schema_upper(cur[0].text)
+            if (head == "ARRAY" || head == "SET") && introspect_angle_spans_end(cur) {
+                saw_collection = true
+                continue
+            }
+        }
+        return false
+    }
+    saw_collection
+}
+
+priv fn introspect_raw_has_explicit_collection_param(raw_type: str) -> bool {
+    let tokens = schema_lex(raw_type) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+    }
+    let norm = canon_prepare_raw_tokens(tokens, false)
+    introspect_tokens_have_explicit_collection_param(norm, 0)
+}
+
+priv fn introspect_typespec_elem(ts: TypeSpec, explicit_collection: bool, depth: u64) -> Option<TypeSpec> {
+    if depth > MAX_TYPE_DEPTH { return .None }
+    match ts {
+        .Array { item, .. } => {
+            if explicit_collection || !(item.view() is .Any) {
+                .Some(item.view().to_owned())
+            } else {
+                .None
+            }
+        },
+        .Set { item, .. } => {
+            if explicit_collection || !(item.view() is .Any) {
+                .Some(item.view().to_owned())
+            } else {
+                .None
+            }
+        },
+        .Option(inner) => introspect_typespec_elem(inner.view(), explicit_collection, depth + 1),
+        .Union(arms) => {
+            let elems: Vec<TypeSpec> = []
+            for arm in arms {
+                if arm is .None || arm is .Null {
+                    continue
+                }
+                let .Some(el) = introspect_typespec_elem(arm, explicit_collection, depth + 1) else {
+                    return .None
+                }
+                elems.push(move el)
+            }
+            if elems.is_empty() {
+                .None
+            } else if elems.len() == 1 {
+                .Some(elems[0].clone())
+            } else {
+                .Some(.Union(move elems))
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn introspect_fallback_elem_type_str(raw_type: str) -> Option<str> {
+    let tokens = schema_lex(raw_type) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return .None,
+    }
+    let norm = canon_prepare_raw_tokens(tokens, false)
+    let arms = canon_split_top_level(norm, "|") catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return .None,
+    }
+    let elem_strs: std.BTreeSet<str> = std.BTreeSet.new()
+    for arm in arms {
+        if arm.is_empty() { return .None }
+        if arm.len() == 1 && arm[0].kind == .Word {
+            let up = schema_upper(arm[0].text)
+            if up == "NONE" || up == "NULL" {
+                continue
+            }
+            return .None
+        }
+        // Unwrap option<...>
+        let cur = arm.clone()
+        while cur.len() >= 4 && cur[0].kind == .Word && schema_upper(cur[0].text) == "OPTION" &&
+            cur[1].kind == .Symbol && cur[1].text == "<" &&
+            cur[cur.len() - 1].kind == .Symbol && cur[cur.len() - 1].text == ">" {
+            let inner: Vec<CanonTok> = []
+            for k in 2..cur.len() - 1 {
+                inner.push(cur[k].clone())
+            }
+            cur = inner
+        }
+        if cur.len() < 4 || cur[0].kind != .Word {
+            return .None
+        }
+        let head = schema_upper(cur[0].text)
+        if head != "ARRAY" && head != "SET" {
+            return .None
+        }
+        if !(cur[1].kind == .Symbol && cur[1].text == "<" &&
+            cur[cur.len() - 1].kind == .Symbol && cur[cur.len() - 1].text == ">") {
+            return .None
+        }
+        let inner: Vec<CanonTok> = []
+        for k in 2..cur.len() - 1 {
+            inner.push(cur[k].clone())
+        }
+        let args = canon_split_top_level(inner, ",") catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return .None,
+        }
+        if args.is_empty() || args[0].is_empty() {
+            return .None
+        }
+        let raw_el = canon_render_tokens(args[0], "", 0)
+        let norm_el = canon_normalise_type_str(raw_el) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return .None,
+        }
+        let _ = elem_strs.insert(move norm_el)
+    }
+    if elem_strs.is_empty() {
+        return .None
+    }
+    let ordered: Vec<str> = []
+    elem_strs.for_each { s => ordered.push(s.clone()) }
+    .Some(std.text.join(ordered, " | "))
+}
+
+priv fn introspect_implied_element_type(parent_type_raw: str) -> Option<str> {
+    match try TypeSpec.parse(parent_type_raw) {
+        .Ok(ts) => {
+            let explicit_collection = introspect_raw_has_explicit_collection_param(parent_type_raw)
+            let .Some(el) = introspect_typespec_elem(ts, explicit_collection, 0) else { return .None }
+            (try canon_typespec_inner(el, true, 0)).ok()
+        },
+        .Err(_) => introspect_fallback_elem_type_str(parent_type_raw),
+    }
+}
+
+priv fn introspect_is_auto_field(
+    table_def: SchemaDefinition,
+    field_def: SchemaDefinition,
+    all_fields: std.BTreeMap<str, SchemaDefinition>,
+    explicit_managed_keys: Option<std.BTreeSet<str>>,
+) -> bool {
+    let key = schema_entity_key(field_def)
+    if explicit_managed_keys is .Some(keys) {
+        if keys.contains(key) {
+            return false
+        }
+    }
+    // 1. Injected/system `id` field: only exclude bare default `record<table_name>` or `record`.
+    if field_def.name == "id" {
+        if !introspect_field_is_bare_default(field_def) {
+            return false
+        }
+        let actual = canon_normalise_type_str(field_def.type_name) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+        }
+        if actual == "record" {
+            return true
+        }
+        let .Some(expected_table_rec) = introspect_relation_auto_type([table_def.name.clone()]) else {
+            return false
+        }
+        return actual == expected_table_rec
+    }
+    // 2. Relation `in` / `out` endpoint fields auto-generated by `DEFINE TABLE ... TYPE RELATION`.
+    if table_def.relation && (field_def.name == "in" || field_def.name == "out") {
+        if !introspect_field_is_bare_default(field_def) {
+            return false
+        }
+        let expected_opt = if field_def.name == "in" {
+            introspect_relation_auto_type(table_def.in_tables)
+        } else {
+            introspect_relation_auto_type(table_def.out_tables)
+        }
+        let .Some(expected) = expected_opt else { return false }
+        let actual = canon_normalise_type_str(field_def.type_name) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+        }
+        return actual == expected
+    }
+    // 3. Array/set `.*` element auto-fields generated when a parent field declares `array<T>` / `set<T>`.
+    if field_def.name.ends_with(".*") && field_def.name.len() > 2 {
+        if !introspect_field_is_bare_default(field_def) {
+            return false
+        }
+        let parent_view: view str = field_def.name[0..field_def.name.len() - 2]
+        let .Some(parent_def) = all_fields.get_view(parent_view.to_owned()) else {
+            return false
+        }
+        let .Some(expected_el) = introspect_implied_element_type(parent_def.type_name) else {
+            return false
+        }
+        let actual = canon_normalise_type_str(field_def.type_name) catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => return false,
+        }
+        return actual == expected_el
+    }
+    false
+}
+
+priv fn introspect_opt_u64_field(
+    obj: std.BTreeMap<str, Value>,
+    key: str,
+    fallback: u64,
+) -> u64 fails { IntrospectError } {
+    match obj.get_view(key) {
+        .None => fallback,
+        .Some(v) => match v {
+            .None | .Null => fallback,
+            other => introspect_parse_u64_val(other.clone())?,
+        },
+    }
+}
+
+priv fn introspect_opt_bool_field(
+    obj: std.BTreeMap<str, Value>,
+    key: str,
+    fallback: bool,
+) -> bool fails { IntrospectError } {
+    match obj.get_view(key) {
+        .None => fallback,
+        .Some(v) => match v {
+            .None | .Null => fallback,
+            .Bool(b) => b,
+            _ => fail IntrospectError { kind: .InvalidCatalog },
+        },
+    }
+}
+
+priv fn introspect_opt_str_field(
+    obj: std.BTreeMap<str, Value>,
+    key: str,
+    fallback: str,
+) -> str fails { IntrospectError } {
+    match obj.get_view(key) {
+        .None => fallback.clone(),
+        .Some(v) => match v {
+            .None | .Null => fallback.clone(),
+            .Str(s) => s.clone(),
+            _ => fail IntrospectError { kind: .InvalidCatalog },
+        },
+    }
+}
+
+priv fn introspect_parse_migrations_section(
+    table_map: std.BTreeMap<str, Value>,
+) -> Vec<TableMigrationProgress> fails { IntrospectError } {
+    let .Some(mig_val) = table_map.get_view("migrations") else {
+        return []
+    }
+    let mig_map = match mig_val {
+        .None | .Null => return [],
+        .Object(pairs) => introspect_pairs_to_btree(pairs)?,
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+    let table_gen = introspect_opt_u64_field(mig_map, "generation", 0)?
+
+    let has_progress = false
+    let p_lap: u64 = 0
+    let p_scanned: u64 = 0
+    let p_rewritten: u64 = 0
+    let p_fallbacks: u64 = 0
+    if mig_map.get_view("progress") is .Some(pv) {
+        match pv {
+            .None | .Null => (),
+            .Object(pairs) => {
+                let pmap = introspect_pairs_to_btree(pairs)?
+                has_progress = true
+                p_lap = introspect_opt_u64_field(pmap, "lap", 0)?
+                p_scanned = introspect_opt_u64_field(pmap, "scanned", 0)?
+                p_rewritten = introspect_opt_u64_field(pmap, "rewritten", 0)?
+                p_fallbacks = introspect_opt_u64_field(pmap, "fallbacks", 0)?
+            },
+            _ => fail IntrospectError { kind: .InvalidCatalog },
+        }
+    }
+
+    let verif_by_field: std.BTreeMap<str, (bool, u64)> = std.BTreeMap.new()
+    let verif_order: Vec<str> = []
+    if mig_map.get_view("verification") is .Some(vv) {
+        match vv {
+            .None | .Null => (),
+            .Array(items) => {
+                for item in items {
+                    let vmap = match item {
+                        .Object(pairs) => introspect_pairs_to_btree(pairs)?,
+                        _ => fail IntrospectError { kind: .InvalidCatalog },
+                    }
+                    let vf = introspect_opt_str_field(vmap, "field", "")?
+                    if vf.is_empty() {
+                        fail IntrospectError { kind: .InvalidCatalog }
+                    }
+                    let vfin = introspect_opt_bool_field(vmap, "finished", false)?
+                    let vfail = introspect_opt_u64_field(vmap, "failures", 0)?
+                    if !verif_by_field.contains(vf) {
+                        verif_order.push(vf.clone())
+                    }
+                    let _ = verif_by_field.insert(move vf, (vfin, vfail))
+                }
+            },
+            _ => fail IntrospectError { kind: .InvalidCatalog },
+        }
+    }
+
+    let undeclared_opt: Option<(bool, u64)> = .None
+    if mig_map.get_view("undeclared") is .Some(uv) {
+        match uv {
+            .None | .Null => (),
+            .Object(pairs) => {
+                let umap = introspect_pairs_to_btree(pairs)?
+                let ufin = introspect_opt_bool_field(umap, "finished", false)?
+                let ufail = introspect_opt_u64_field(umap, "failures", 0)?
+                undeclared_opt = .Some((ufin, ufail))
+            },
+            _ => fail IntrospectError { kind: .InvalidCatalog },
+        }
+    }
+
+    let out: Vec<TableMigrationProgress> = []
+    let matched_verif: std.BTreeSet<str> = std.BTreeSet.new()
+    let applied_progress = false
+    let has_undeclared_migration = false
+
+    if mig_map.get_view("migrations") is .Some(mv) {
+        match mv {
+            .None | .Null => (),
+            .Array(items) => {
+                let n = items.len()
+                for idx in 0..n {
+                    let emap = match items[idx] {
+                        .Object(pairs) => introspect_pairs_to_btree(pairs)?,
+                        _ => fail IntrospectError { kind: .InvalidCatalog },
+                    }
+                    let mname = introspect_opt_str_field(emap, "name", "")?
+                    if mname.is_empty() {
+                        fail IntrospectError { kind: .InvalidCatalog }
+                    }
+                    let mfield = introspect_opt_str_field(emap, "field", "")?
+                    if mfield.is_empty() {
+                        has_undeclared_migration = true
+                    }
+                    let mgen = introspect_opt_u64_field(emap, "generation", table_gen)?
+                    let has_inline_counters = emap.contains("lap") || emap.contains("scanned") ||
+                        emap.contains("rewritten") || emap.contains("fallbacks")
+                    let attach_active = has_progress && !has_inline_counters && idx + 1 == n
+                    let lap = if attach_active { p_lap } else { introspect_opt_u64_field(emap, "lap", 0)? }
+                    let scanned = if attach_active { p_scanned } else { introspect_opt_u64_field(emap, "scanned", 0)? }
+                    let rewritten = if attach_active { p_rewritten } else { introspect_opt_u64_field(emap, "rewritten", 0)? }
+                    let fallbacks = if attach_active { p_fallbacks } else { introspect_opt_u64_field(emap, "fallbacks", 0)? }
+                    if attach_active {
+                        applied_progress = true
+                    }
+                    let default_finished = !attach_active
+                    let finished = introspect_opt_bool_field(emap, "finished", default_finished)?
+                    if attach_active {
+                        finished = false
+                    }
+                    let failures = introspect_opt_u64_field(emap, "failures", 0)?
+                    if !mfield.is_empty() {
+                        if verif_by_field.get_view(mfield) is .Some(vf_pair) {
+                            let _ = matched_verif.insert(mfield.clone())
+                            finished = finished && vf_pair.0 && !attach_active
+                            if vf_pair.1 > failures {
+                                failures = vf_pair.1
+                            }
+                        }
+                    } else if undeclared_opt is .Some((ufin, ufail)) {
+                        finished = finished && ufin && !attach_active
+                        if ufail > failures {
+                            failures = ufail
+                        }
+                    }
+                    out.push(TableMigrationProgress {
+                        name: move mname,
+                        field: move mfield,
+                        generation: mgen,
+                        lap,
+                        scanned,
+                        rewritten,
+                        fallbacks,
+                        finished,
+                        failures,
+                    })
+                }
+            },
+            _ => fail IntrospectError { kind: .InvalidCatalog },
+        }
+    }
+
+    if has_progress && !applied_progress {
+        out.push(TableMigrationProgress {
+            name: "",
+            field: "",
+            generation: table_gen,
+            lap: p_lap,
+            scanned: p_scanned,
+            rewritten: p_rewritten,
+            fallbacks: p_fallbacks,
+            finished: false,
+            failures: 0,
+        })
+    }
+
+    for vf in verif_order {
+        if matched_verif.contains(vf) { continue }
+        if verif_by_field.get_view(vf) is .Some(vf_pair) {
+            out.push(TableMigrationProgress {
+                name: "",
+                field: vf.clone(),
+                generation: table_gen,
+                finished: vf_pair.0,
+                failures: vf_pair.1,
+            })
+        }
+    }
+
+    if !has_undeclared_migration {
+        if undeclared_opt is .Some((ufin, ufail)) {
+            out.push(TableMigrationProgress {
+                name: "undeclared",
+                field: "",
+                generation: table_gen,
+                finished: ufin,
+                failures: ufail,
+            })
+        }
+    }
+
+    out
+}
+
+priv fn introspect_fetch_table_map(
+    table_name: str,
+    req_opts: RequestOptions,
+) -> std.BTreeMap<str, Value>
+    needs { QueryExecutor }
+    fails { IntrospectError } {
+    let quoted = schema_identifier(table_name) catch {
+        _ => fail IntrospectError { kind: .InvalidCatalog },
+    }
+    let table_map = introspect_exec_info_object("INFO FOR TABLE $quoted;", req_opts)?
+    // Fail-closed partial visibility: every table INFO MUST provide fields, indexes, and events objects.
+    let _ = introspect_expect_object_section(table_map, "fields", true)?
+    let _ = introspect_expect_object_section(table_map, "indexes", true)?
+    let _ = introspect_expect_object_section(table_map, "events", true)?
+    table_map
+}
+
+/// Queries `INFO FOR TABLE <quoted>;` and returns observed SurrealDB 4.x row-migration
+/// and verification progress entries for `table`. Fails closed on denied or partial visibility.
+pub fn introspect_table_migrations(
+    table: str,
+    req_opts: RequestOptions = RequestOptions {},
+) -> Vec<TableMigrationProgress>
+    needs { QueryExecutor }
+    fails { IntrospectError } {
+    let bare = schema_unquote_name(table.trim())
+    if bare.is_empty() {
+        fail IntrospectError { kind: .InvalidCatalog }
+    }
+    let table_map = introspect_fetch_table_map(bare, req_opts)?
+    introspect_parse_migrations_section(table_map)?
+}
+
+/// Observes the live database schema via `INFO FOR DB;` and per-table `INFO FOR TABLE <t>;`.
+/// Excludes tool metadata tables and unauthored SurrealDB auto-fields, normalizes SurrealDB
+/// 4.1.5 output, records redacted `ACCESS` names without exposing secret text, and fails closed
+/// with `IntrospectErrorKind.Denied` or `.Unobservable` on restricted/partial/malformed visibility.
+pub fn introspect_database(
+    opts: IntrospectOptions = IntrospectOptions {},
+    req_opts: RequestOptions = RequestOptions {},
+) -> ObservedCatalog
+    needs { QueryExecutor }
+    fails { IntrospectError } {
+    let db_map = introspect_exec_info_object("INFO FOR DB;", req_opts)?
+    let compatibility = introspect_parse_compatibility(db_map)?
+
+    // Required top-level section: missing or non-Object "tables" is partial visibility -> Unobservable.
+    let .Some(tables_map) = introspect_expect_object_section(db_map, "tables", true)? else {
+        fail IntrospectError { kind: .Unobservable }
+    }
+
+    // Validate every known optional DB-level section: if present, it MUST be an Object.
+    let db_sections: Vec<str> = [
+        "accesses", "analyzers", "apis", "buckets", "configs",
+        "extensions", "functions", "models", "modules", "params",
+        "sequences", "types", "users",
+    ]
+    let parsed_sections: Vec<(str, std.BTreeMap<str, Value>)> = []
+    for sec in db_sections {
+        if introspect_expect_object_section(db_map, sec, false)? is .Some(sec_map) {
+            parsed_sections.push((sec.clone(), move sec_map))
+        }
+    }
+
+    // Build scope & exclusion sets deterministically using BTreeSet.
+    let excluded_tables: std.BTreeSet<str> = std.BTreeSet.new()
+    for t in opts.exclude_tables {
+        let bare = schema_unquote_name(t.trim())
+        if !bare.is_empty() {
+            let _ = excluded_tables.insert(move bare)
+        }
+    }
+    let include_unmanaged: std.BTreeSet<str> = std.BTreeSet.new()
+    for t in opts.include_unmanaged_tables {
+        let bare = schema_unquote_name(t.trim())
+        if !bare.is_empty() {
+            let _ = include_unmanaged.insert(move bare)
+        }
+    }
+    let managed_keys_opt: Option<std.BTreeSet<str>> = .None
+    let managed_tables: std.BTreeSet<str> = std.BTreeSet.new()
+    if opts.managed_scope_keys is .Some(raw_keys) {
+        let key_set: std.BTreeSet<str> = std.BTreeSet.new()
+        for k in raw_keys {
+            let nk = introspect_normalize_scope_key(k)
+            if introspect_extract_managed_table(nk) is .Some(tbl) {
+                let _ = managed_tables.insert(move tbl)
+            }
+            let _ = key_set.insert(move nk)
+        }
+        managed_keys_opt = .Some(move key_set)
+    }
+
+    let entities: Vec<SchemaEntity> = []
+    let seen_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let redacted_access_set: std.BTreeSet<str> = std.BTreeSet.new()
+
+    // 1. Process DB-level sections deterministically.
+    for sec_pair in parsed_sections {
+        let sec_name = sec_pair.0
+        let sec_map = sec_pair.1
+        let entry_vals: Vec<Value> = []
+        sec_map.for_each { _, val =>
+            entry_vals.push(val.clone())
+        }
+        for val in entry_vals {
+            let raw_sql = introspect_expect_str(val)?
+            let (def, is_redacted_acc) = introspect_parse_db_section_def(sec_name, raw_sql)?
+            let ent = introspect_entity_from_def(def)
+            let include = match managed_keys_opt {
+                .None => true,
+                .Some(keys) => keys.contains(ent.key),
+            }
+            if !include {
+                continue
+            }
+            if !seen_keys.insert(ent.key.clone()) {
+                fail IntrospectError { kind: .InvalidCatalog }
+            }
+            if is_redacted_acc {
+                let _ = redacted_access_set.insert(def.name.clone())
+            }
+            entities.push(move ent)
+        }
+    }
+
+    // 2. Process tables and per-table INFO FOR TABLE <t>; deterministically.
+    let table_entries: Vec<(str, Value)> = []
+    tables_map.for_each { tk, val =>
+        table_entries.push((tk.clone(), val.clone()))
+    }
+    let unmanaged_set: std.BTreeSet<str> = std.BTreeSet.new()
+    let table_migrations: Vec<(str, Vec<TableMigrationProgress>)> = []
+
+    for tentry in table_entries {
+        let raw_sql = introspect_expect_str(tentry.1)?
+        let (table_def, _) = introspect_parse_db_section_def("tables", raw_sql)?
+        let tname = table_def.name.clone()
+        if schema_unquote_name(tentry.0.trim()) != tname {
+            fail IntrospectError { kind: .InvalidCatalog }
+        }
+
+        if is_tool_metadata_table(tname) || excluded_tables.contains(tname) {
+            continue
+        }
+
+        let is_included = match managed_keys_opt {
+            .Some(_) => managed_tables.contains(tname) || include_unmanaged.contains(tname),
+            .None => true,
+        }
+        if !is_included {
+            let _ = unmanaged_set.insert(move tname)
+            continue
+        }
+
+        let table_ent = introspect_entity_from_def(table_def)
+        if !seen_keys.insert(table_ent.key.clone()) {
+            fail IntrospectError { kind: .InvalidCatalog }
+        }
+        entities.push(move table_ent)
+
+        let table_map = introspect_fetch_table_map(tname, req_opts)?
+        let .Some(fields_map) = introspect_expect_object_section(table_map, "fields", true)? else {
+            fail IntrospectError { kind: .Unobservable }
+        }
+        let .Some(indexes_map) = introspect_expect_object_section(table_map, "indexes", true)? else {
+            fail IntrospectError { kind: .Unobservable }
+        }
+        let .Some(events_map) = introspect_expect_object_section(table_map, "events", true)? else {
+            fail IntrospectError { kind: .Unobservable }
+        }
+
+        // Parse all fields first so parent types are available for array/set `.*` auto-field detection.
+        let parsed_fields: std.BTreeMap<str, SchemaDefinition> = std.BTreeMap.new()
+        let field_vals: Vec<Value> = []
+        fields_map.for_each { _, fv => field_vals.push(fv.clone()) }
+        for fv in field_vals {
+            let fsql = introspect_normalize_field_sql(introspect_expect_str(fv)?)?
+            let fdef = schema_definition(fsql) catch {
+                _ => fail IntrospectError { kind: .InvalidCatalog },
+            }
+            if fdef.kind != "FIELD" || fdef.scope != tname {
+                fail IntrospectError { kind: .InvalidCatalog }
+            }
+            if parsed_fields.contains(fdef.name) {
+                fail IntrospectError { kind: .InvalidCatalog }
+            }
+            let _ = parsed_fields.insert(fdef.name.clone(), move fdef)
+        }
+        let field_defs_ordered: Vec<SchemaDefinition> = []
+        parsed_fields.for_each { _, fd => field_defs_ordered.push(fd.clone()) }
+        for fdef in field_defs_ordered {
+            if introspect_is_auto_field(table_def, fdef, parsed_fields, managed_keys_opt) {
+                continue
+            }
+            let fent = introspect_entity_from_def(fdef)
+            if !seen_keys.insert(fent.key.clone()) {
+                fail IntrospectError { kind: .InvalidCatalog }
+            }
+            entities.push(move fent)
+        }
+
+        let index_vals: Vec<Value> = []
+        indexes_map.for_each { _, iv => index_vals.push(iv.clone()) }
+        for iv in index_vals {
+            let isql = introspect_single_stmt(introspect_expect_str(iv)?)?
+            let idef = schema_definition(isql) catch {
+                _ => fail IntrospectError { kind: .InvalidCatalog },
+            }
+            if idef.kind != "INDEX" || idef.scope != tname {
+                fail IntrospectError { kind: .InvalidCatalog }
+            }
+            let ient = introspect_entity_from_def(idef)
+            if !seen_keys.insert(ient.key.clone()) {
+                fail IntrospectError { kind: .InvalidCatalog }
+            }
+            entities.push(move ient)
+        }
+
+        let event_vals: Vec<Value> = []
+        events_map.for_each { _, ev => event_vals.push(ev.clone()) }
+        for ev in event_vals {
+            let esql = introspect_single_stmt(introspect_expect_str(ev)?)?
+            let edef = schema_definition(esql) catch {
+                _ => fail IntrospectError { kind: .InvalidCatalog },
+            }
+            if edef.kind != "EVENT" || edef.scope != tname {
+                fail IntrospectError { kind: .InvalidCatalog }
+            }
+            let eent = introspect_entity_from_def(edef)
+            if !seen_keys.insert(eent.key.clone()) {
+                fail IntrospectError { kind: .InvalidCatalog }
+            }
+            entities.push(move eent)
+        }
+
+        let prog = introspect_parse_migrations_section(table_map)?
+        if !prog.is_empty() {
+            table_migrations.push((move tname, move prog))
+        }
+    }
+
+    let unmanaged_tables: Vec<str> = []
+    unmanaged_set.for_each { name => unmanaged_tables.push(name.clone()) }
+    let redacted_accesses: Vec<str> = []
+    redacted_access_set.for_each { name => redacted_accesses.push(name.clone()) }
+
+    ObservedCatalog {
+        compatibility,
+        entities: move entities,
+        unmanaged_tables: move unmanaged_tables,
+        table_migrations: move table_migrations,
+        redacted_accesses: move redacted_accesses,
+    }
+}

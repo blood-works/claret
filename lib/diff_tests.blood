@@ -1,0 +1,1246 @@
+namespace claret
+
+priv fn diff_test_find_step(steps: Vec<DiffStep>, key: str) -> Option<DiffStep> {
+    for step in steps {
+        if step.key == key {
+            return .Some(step.clone())
+        }
+    }
+    .None
+}
+
+priv fn diff_test_step_index(steps: Vec<DiffStep>, kind: DiffChangeKind, key: str) -> Option<u64> {
+    for i in 0..steps.len() {
+        if steps[i].kind == kind && steps[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "diff_catalogs orders creations in dependency order and removals in exact reverse" {
+    let scrambled_sql = """
+        DEFINE EVENT audit_doc ON TABLE doc WHEN $$event == 'CREATE' THEN { CREATE log SET ref = $$after.id; };
+        DEFINE INDEX idx_doc_title ON TABLE doc FIELDS title UNIQUE;
+        DEFINE FIELD title ON TABLE doc TYPE string;
+        DEFINE TABLE doc SCHEMAFULL;
+        DEFINE API "/health" FOR get PERMISSIONS FULL THEN { RETURN { status: 200 }; };
+        DEFINE MODEL ml::rank<1.0.0> { RETURN 1 };
+        DEFINE EXTENSION ext::demo AS 'v1';
+        DEFINE MODULE mod::legacy AS 'v1';
+        DEFINE FUNCTION fn::greet($$name: string) -> string { RETURN $$name; };
+        DEFINE BUCKET uploads BACKEND 'memory';
+        DEFINE USER viewer ON DATABASE PASSWORD 'secret-viewer-pw' ROLES VIEWER;
+        DEFINE ACCESS operators ON DATABASE TYPE BEARER FOR USER DURATION FOR TOKEN 1h;
+        DEFINE TYPE email_str AS string;
+        DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO;
+        DEFINE SEQUENCE order_num BATCH 100 START 1;
+        DEFINE PARAM $$env VALUE 'dev';
+        DEFINE ANALYZER ascii_ci TOKENIZERS blank, class FILTERS ascii, lowercase;
+    """
+    let after = schema_snapshot(scrambled_sql)?
+
+    let created = diff_catalogs([], after)?
+    assert !created.has_destructive
+    assert created.unconfirmed_renames.is_empty()
+    assert created.unrestorable_keys.is_empty()
+    assert created.steps.len() == 17
+
+    let expected_create_keys: Vec<str> = [
+        "ANALYZER:0::ascii_ci",
+        "PARAM:0::env",
+        "SEQUENCE:0::order_num",
+        "CONFIG:0::GRAPHQL",
+        "TYPE:0::email_str",
+        "ACCESS:8:DATABASE:operators",
+        "USER:8:DATABASE:viewer",
+        "BUCKET:0::uploads",
+        "FUNCTION:0::fn::greet",
+        "MODULE:0::mod::legacy",
+        "EXTENSION:0::ext::demo",
+        "MODEL:0::ml::rank<1.0.0>",
+        "API:0::/health",
+        "TABLE:0::doc",
+        "FIELD:3:doc:title",
+        "INDEX:3:doc:idx_doc_title",
+        "EVENT:3:doc:audit_doc",
+    ]
+    for i in 0..expected_create_keys.len() {
+        assert created.steps[i].kind == .Create
+        assert created.steps[i].key == expected_create_keys[i]
+        assert created.steps[i].reversible
+        assert !created.steps[i].up_sql.contains(" OVERWRITE ")
+        assert created.steps[i].down_sql.starts_with("REMOVE ")
+    }
+
+    // Secret in USER PASSWORD is kept in up_sql but redacted in display_sql.
+    let .Some(user_step) = diff_test_find_step(created.steps, "USER:8:DATABASE:viewer") else { assert false }
+    assert user_step.up_sql.contains("secret-viewer-pw")
+    assert !user_step.display_sql.contains("secret-viewer-pw")
+    assert user_step.display_sql.contains("<redacted>")
+
+    // Removing all entities with remove_missing: true runs in exact reverse dependency order.
+    let removed = diff_catalogs(after, [], DiffOptions { remove_missing: true })?
+    assert removed.has_destructive
+    assert removed.steps.len() == 17
+    for i in 0..expected_create_keys.len() {
+        let rev_idx = expected_create_keys.len() - 1 - i
+        assert removed.steps[i].kind == .Remove
+        assert removed.steps[i].key == expected_create_keys[rev_idx]
+        assert removed.steps[i].reversible
+        assert removed.steps[i].up_sql.starts_with("REMOVE ")
+        assert removed.steps[i].down_sql.starts_with("DEFINE ")
+    }
+}
+
+test "diff_catalogs treats canonically equivalent DDL as zero-step no-op" {
+    let before = schema_snapshot("""
+        DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE;
+        DEFINE FIELD email ON person TYPE none | string PERMISSIONS FULL;
+        DEFINE FIELD items.*.sku ON person TYPE array<any> PERMISSIONS FULL;
+        DEFINE INDEX idx_email ON person FIELDS email CONCURRENTLY;
+        DEFINE EVENT ev_log ON person WHEN $$event == "CREATE" THEN (CREATE log SET x = 1;);
+    """)?
+    let after = schema_snapshot("""
+        -- comment and formatting differences
+        DEFINE TABLE IF NOT EXISTS person TYPE NORMAL SCHEMAFUL;
+        DEFINE FIELD email ON TABLE person TYPE option<string>;
+        DEFINE FIELD items[*].sku ON TABLE person TYPE array;
+        DEFINE INDEX idx_email ON TABLE person COLUMNS email;
+        DEFINE EVENT ev_log ON TABLE person WHEN $$event == 'CREATE' THEN CREATE log SET x = 1;
+    """)?
+
+    let diff = diff_catalogs(before, after, DiffOptions { remove_missing: true })?
+    assert diff.steps.is_empty()
+    assert diff.unconfirmed_renames.is_empty()
+    assert diff.unrestorable_keys.is_empty()
+    assert !diff.has_destructive
+}
+
+test "diff_catalogs respects remove_missing false default and allow_modified gate" {
+    let before = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+        DEFINE FIELD bio ON person TYPE option<string>;
+    """)?
+    let after_partial = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+    """)?
+
+    // Default remove_missing: false preserves omitted entities without emitting removals.
+    let kept = diff_catalogs(before, after_partial)?
+    assert kept.steps.is_empty()
+    assert !kept.has_destructive
+
+    // Opt-in remove_missing: true emits removal and marks has_destructive.
+    let dropped = diff_catalogs(before, after_partial, DiffOptions { remove_missing: true })?
+    assert dropped.has_destructive
+    assert dropped.steps.len() == 1
+    assert dropped.steps[0].kind == .Remove
+    assert dropped.steps[0].key == "FIELD:6:person:bio"
+    assert dropped.steps[0].reversible
+
+    // Modifying a field fails when allow_modified == false.
+    let after_mod = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string COMMENT 'updated';
+        DEFINE FIELD bio ON person TYPE option<string>;
+    """)?
+    let refused = try diff_catalogs(before, after_mod, DiffOptions { allow_modified: false })
+    assert refused == .Err(DiffError { kind: .UnapprovedModification })
+
+    // Adding a new field still succeeds when allow_modified == false.
+    let after_add = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+        DEFINE FIELD bio ON person TYPE option<string>;
+        DEFINE FIELD role ON person TYPE option<string>;
+    """)?
+    let added = diff_catalogs(before, after_add, DiffOptions { allow_modified: false })?
+    assert added.steps.len() == 1
+    assert added.steps[0].kind == .Create
+    assert added.steps[0].key == "FIELD:6:person:role"
+}
+
+test "diff_catalogs plans confirmed safe renames with quoting, copy_expr, and reverse SQL" {
+    let before = schema_snapshot("""
+        DEFINE TABLE `my-user` SCHEMAFULL;
+        DEFINE FIELD `old-email` ON TABLE `my-user` TYPE option<string>;
+    """)?
+    let after = schema_snapshot("""
+        DEFINE TABLE `my-user` SCHEMAFULL;
+        DEFINE FIELD `new-email` ON TABLE `my-user` TYPE option<string>;
+    """)?
+
+    let hint = RenameHint {
+        table: "my-user",
+        from_field: "old-email",
+        to_field: "new-email",
+        confirmed: true,
+    }
+    let diff = diff_catalogs(
+        before,
+        after,
+        DiffOptions { remove_missing: true, renames: [hint], db_compatibility: 4 },
+    )?
+    assert diff.has_destructive
+    assert diff.unconfirmed_renames.is_empty()
+    assert diff.steps.len() == 1
+
+    let step = diff.steps[0]
+    assert step.kind == .Rename
+    assert step.key == "FIELD:7:my-user:new-email"
+    assert step.reversible
+    assert step.up_sql.contains("DEFINE FIELD")
+    assert step.up_sql.contains("UPDATE `my-user` SET `new-email` = `old-email` WHERE `old-email` != NONE")
+    assert step.up_sql.contains("REMOVE FIELD `old-email` ON TABLE `my-user`")
+    assert step.up_sql.contains("UPDATE `my-user` UNSET `old-email`")
+    // Verify REMOVE FIELD precedes UPDATE UNSET so SCHEMAFULL assertions do not block UNSET.
+    let rem_pos = step.up_sql.find("REMOVE FIELD `old-email` ON TABLE `my-user`")?
+    let unset_pos = step.up_sql.find("UPDATE `my-user` UNSET `old-email`")?
+    assert rem_pos < unset_pos
+    // Reverse step restores old field, copies back, removes new, unsets new.
+    assert step.down_sql.contains("DEFINE FIELD OVERWRITE `old-email`")
+    assert step.down_sql.contains("UPDATE `my-user` SET `old-email` = `new-email` WHERE `new-email` != NONE")
+    assert step.down_sql.contains("REMOVE FIELD `new-email` ON TABLE `my-user`")
+    assert step.down_sql.contains("UPDATE `my-user` UNSET `new-email`")
+
+    // Custom copy_expr works and is injected into UPDATE SET.
+    let expr_hint = RenameHint {
+        table: "my-user",
+        from_field: "old-email",
+        to_field: "new-email",
+        confirmed: true,
+        copy_expr: .Some("string::lowercase(`old-email`)"),
+    }
+    let expr_diff = diff_catalogs(
+        before,
+        after,
+        DiffOptions { remove_missing: true, renames: [expr_hint], db_compatibility: 4 },
+    )?
+    assert expr_diff.steps.len() == 1
+    assert expr_diff.steps[0].up_sql.contains("UPDATE `my-user` SET `new-email` = (string::lowercase(`old-email`)) WHERE `old-email` != NONE")
+}
+
+test "diff_catalogs refuses unconfirmed, unsafe, colliding, compat-3, and hostile renames" {
+    let before = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+        DEFINE FIELD existing ON person TYPE string;
+        DEFINE TABLE loose SCHEMALESS;
+        DEFINE FIELD tag ON loose TYPE string;
+    """)?
+    let after = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD mail ON person TYPE string;
+        DEFINE FIELD existing ON person TYPE string;
+        DEFINE TABLE loose SCHEMALESS;
+        DEFINE FIELD label ON loose TYPE string;
+    """)?
+
+    // 1. Unconfirmed hint in opts.renames -> UnconfirmedRename.
+    let r1 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "person", from_field: "email", to_field: "mail", confirmed: false }],
+    })
+    assert r1 == .Err(DiffError { kind: .UnconfirmedRename })
+
+    // 2. db_compatibility < 4 -> UnsafeRename.
+    let r2 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "person", from_field: "email", to_field: "mail", confirmed: true }],
+        db_compatibility: 3,
+    })
+    assert r2 == .Err(DiffError { kind: .UnsafeRename })
+
+    // 3. Non-SCHEMAFULL table -> UnsafeRename.
+    let r3 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "loose", from_field: "tag", to_field: "label", confirmed: true }],
+    })
+    assert r3 == .Err(DiffError { kind: .UnsafeRename })
+
+    // 4. Target field already exists in before -> NameCollision.
+    let r4 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "person", from_field: "email", to_field: "existing", confirmed: true }],
+    })
+    assert r4 == .Err(DiffError { kind: .NameCollision })
+
+    // 5. from_field == to_field -> NameCollision.
+    let r5 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "person", from_field: "email", to_field: "email", confirmed: true }],
+    })
+    assert r5 == .Err(DiffError { kind: .NameCollision })
+
+    // 6. Duplicate from_field or to_field across hints -> NameCollision.
+    let r6 = try diff_catalogs(before, after, DiffOptions {
+        renames: [
+            RenameHint { table: "person", from_field: "email", to_field: "mail", confirmed: true },
+            RenameHint { table: "person", from_field: "email", to_field: "existing", confirmed: true },
+        ],
+    })
+    assert r6 == .Err(DiffError { kind: .NameCollision })
+
+    // 7. Missing source in before or missing target in after -> UnsafeRename.
+    let r7 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "person", from_field: "ghost", to_field: "mail", confirmed: true }],
+    })
+    assert r7 == .Err(DiffError { kind: .UnsafeRename })
+    let r8 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "person", from_field: "email", to_field: "ghost", confirmed: true }],
+    })
+    assert r8 == .Err(DiffError { kind: .UnsafeRename })
+
+    // 8. Empty/invalid names -> UnsafeRename.
+    let r9 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "", from_field: "email", to_field: "mail", confirmed: true }],
+    })
+    assert r9 == .Err(DiffError { kind: .UnsafeRename })
+
+    // 9. Hostile copy_expr: empty, unbalanced, multi-statement (;), redacted.
+    let r10 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "person", from_field: "email", to_field: "mail", confirmed: true, copy_expr: .Some("   ") }],
+    })
+    assert r10 == .Err(DiffError { kind: .UnsafeRename })
+    let r11 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "person", from_field: "email", to_field: "mail", confirmed: true, copy_expr: .Some("(email") }],
+    })
+    assert r11 == .Err(DiffError { kind: .UnsafeRename })
+    let r12 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "person", from_field: "email", to_field: "mail", confirmed: true, copy_expr: .Some("email; REMOVE TABLE person") }],
+    })
+    assert r12 == .Err(DiffError { kind: .UnsafeRename })
+    let r13 = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint { table: "person", from_field: "email", to_field: "mail", confirmed: true, copy_expr: .Some("'[REDACTED]'") }],
+    })
+    assert r13 == .Err(DiffError { kind: .RedactedInput })
+}
+
+test "diff_catalogs detects unambiguous unconfirmed candidate renames on SCHEMAFULL tables" {
+    let before = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+        DEFINE FIELD age ON person TYPE int;
+        DEFINE TABLE loose SCHEMALESS;
+        DEFINE FIELD a ON loose TYPE string;
+    """)?
+    let after = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD mail ON person TYPE option<string>;
+        DEFINE FIELD years ON person TYPE int;
+        DEFINE TABLE loose SCHEMALESS;
+        DEFINE FIELD b ON loose TYPE string;
+    """)?
+
+    let diff = diff_catalogs(before, after, DiffOptions { remove_missing: true })?
+    // SCHEMAFULL table pairs (age -> years) and (email -> mail); SCHEMALESS table does NOT propose.
+    assert diff.unconfirmed_renames == [
+        RenameHint { table: "person", from_field: "age", to_field: "years", confirmed: false, copy_expr: .None },
+        RenameHint { table: "person", from_field: "email", to_field: "mail", confirmed: false, copy_expr: .None },
+    ]
+
+    // Ambiguous pairing (two dropped string fields and two added string fields) proposes nothing.
+    let amb_before = schema_snapshot("""
+        DEFINE TABLE contact SCHEMAFULL;
+        DEFINE FIELD home ON contact TYPE string;
+        DEFINE FIELD work ON contact TYPE string;
+    """)?
+    let amb_after = schema_snapshot("""
+        DEFINE TABLE contact SCHEMAFULL;
+        DEFINE FIELD private ON contact TYPE string;
+        DEFINE FIELD office ON contact TYPE string;
+    """)?
+    let amb_diff = diff_catalogs(amb_before, amb_after, DiffOptions { remove_missing: true })?
+    assert amb_diff.unconfirmed_renames.is_empty()
+
+    // Incompatible types (string vs int) propose nothing.
+    let inc_before = schema_snapshot("""
+        DEFINE TABLE item SCHEMAFULL;
+        DEFINE FIELD code ON item TYPE string;
+    """)?
+    let inc_after = schema_snapshot("""
+        DEFINE TABLE item SCHEMAFULL;
+        DEFINE FIELD sku_num ON item TYPE int;
+    """)?
+    let inc_diff = diff_catalogs(inc_before, inc_after, DiffOptions { remove_missing: true })?
+    assert inc_diff.unconfirmed_renames.is_empty()
+}
+
+test "diff_catalogs handles MIGRATE EXISTING ROWS index drop/rebuild, reversibility, and ledger guard" {
+    let before = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD stock ON product TYPE string;
+        DEFINE FIELD sku ON product TYPE string;
+        DEFINE INDEX idx_stock ON product FIELDS stock;
+        DEFINE INDEX idx_sku ON product FIELDS sku UNIQUE;
+        DEFINE INDEX idx_count_stock ON product COUNT WHERE stock != NONE;
+    """)?
+    let after = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD stock ON product TYPE int MIGRATE EXISTING ROWS AS stock_to_int USING <int> $$value FALLBACK 0;
+        DEFINE FIELD sku ON product TYPE string;
+        DEFINE INDEX idx_stock ON product FIELDS stock;
+        DEFINE INDEX idx_sku ON product FIELDS sku UNIQUE;
+        DEFINE INDEX idx_count_stock ON product COUNT WHERE stock != NONE;
+    """)?
+
+    let diff = diff_catalogs(before, after)?
+    assert !diff.has_destructive
+    assert diff.unrestorable_keys.is_empty()
+
+    let .Some(drop_stock_idx) = diff_test_step_index(diff.steps, .Remove, "INDEX:7:product:idx_stock") else { assert false }
+    let .Some(drop_count_idx) = diff_test_step_index(diff.steps, .Remove, "INDEX:7:product:idx_count_stock") else { assert false }
+    let .Some(mig_idx) = diff_test_step_index(diff.steps, .MigrateRows, "FIELD:7:product:stock") else { assert false }
+    let .Some(recreate_stock_idx) = diff_test_step_index(diff.steps, .Create, "INDEX:7:product:idx_stock") else { assert false }
+    let .Some(recreate_count_idx) = diff_test_step_index(diff.steps, .Create, "INDEX:7:product:idx_count_stock") else { assert false }
+
+    // Unrelated index idx_sku MUST NOT be touched.
+    assert diff_test_find_step(diff.steps, "INDEX:7:product:idx_sku").is_none()
+
+    // Exact ordering: index drops BEFORE MigrateRows, index recreates AFTER MigrateRows.
+    assert drop_stock_idx < mig_idx
+    assert drop_count_idx < mig_idx
+    assert mig_idx < recreate_stock_idx
+    assert mig_idx < recreate_count_idx
+
+    let mig_step = diff.steps[mig_idx]
+    assert mig_step.migration_name == .Some("stock_to_int")
+    assert mig_step.requires_index_rebuild == [
+        "INDEX:7:product:idx_count_stock",
+        "INDEX:7:product:idx_stock",
+    ]
+    // Incompatible string -> int conversion cannot be undone by restoring stripped before alone.
+    assert !mig_step.reversible
+    assert mig_step.down_sql.contains("revert_migration")
+    assert mig_step.down_sql.contains("stock_to_int_revert")
+
+    // Recording the clause_hash in ledger makes repeat diff a clean 0-step no-op!
+    let .Some(clause) = schema_extract_field_migration(after[1].define)? else { assert false }
+    let hash = migration_clause_hash(clause)
+    assert hash.len() == 64
+
+    // JSON round-trip of MigrationLedgerEntry for Task 4 persistence.
+    let entry = MigrationLedgerEntry { table: "product", name: "stock_to_int", clause_hash: hash.clone() }
+    let ledger_list: Vec<MigrationLedgerEntry> = [entry.clone()]
+    let encoded = std.json.encode(ledger_list)
+    let decoded: Vec<MigrationLedgerEntry> = std.json.decode(encoded)?
+    assert decoded == ledger_list
+
+    // Wait: if after is already converted to TYPE int in before AND ledger matches -> 0 steps!
+    let after_applied_before = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD stock ON product TYPE int;
+        DEFINE FIELD sku ON product TYPE string;
+        DEFINE INDEX idx_stock ON product FIELDS stock;
+        DEFINE INDEX idx_sku ON product FIELDS sku UNIQUE;
+        DEFINE INDEX idx_count_stock ON product COUNT WHERE stock != NONE;
+    """)?
+    let already_done = diff_catalogs(after_applied_before, after, DiffOptions {}, [entry.clone()])?
+    assert already_done.steps.is_empty()
+
+    // Same stripped definition (TYPE int -> TYPE int) with UNAPPLIED migration (empty ledger) STILL emits MigrateRows!
+    let still_pending = diff_catalogs(after_applied_before, after, DiffOptions {}, [])?
+    assert diff_test_step_index(still_pending.steps, .MigrateRows, "FIELD:7:product:stock").is_some()
+    let .Some(same_type_mig) = diff_test_find_step(still_pending.steps, "FIELD:7:product:stock") else { assert false }
+    // Same type (int -> int) is cleanly reversible back to stripped before!
+    assert same_type_mig.reversible
+    assert same_type_mig.down_sql.starts_with("DEFINE FIELD OVERWRITE stock")
+
+    // Reusing the same (table, name) with a DIFFERENT transform fails ReusedMigrationName!
+    let changed_after = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD stock ON product TYPE int MIGRATE EXISTING ROWS AS stock_to_int USING <int> $$value FALLBACK 99;
+        DEFINE FIELD sku ON product TYPE string;
+        DEFINE INDEX idx_stock ON product FIELDS stock;
+        DEFINE INDEX idx_sku ON product FIELDS sku UNIQUE;
+        DEFINE INDEX idx_count_stock ON product COUNT WHERE stock != NONE;
+    """)?
+    let reused = try diff_catalogs(after_applied_before, changed_after, DiffOptions {}, [entry.clone()])
+    assert reused == .Err(DiffError { kind: .ReusedMigrationName })
+
+    // Two fields on the same table reusing the same migration name fails ReusedMigrationName!
+    let dup_mig_after = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD stock ON product TYPE int MIGRATE EXISTING ROWS AS m1 USING <int> $$value FALLBACK 0;
+        DEFINE FIELD sku ON product TYPE string MIGRATE EXISTING ROWS AS m1 USING <string> $$value FALLBACK '';
+    """)?
+    let dup_err = try diff_catalogs(before, dup_mig_after)
+    assert dup_err == .Err(DiffError { kind: .ReusedMigrationName })
+}
+
+test "diff_catalogs handles redacted ACCESS in before, redacts display_sql, and refuses redacted after" {
+    // Observed redacted ACCESS in `before` (both '[REDACTED]' and '<redacted>' forms from introspect_database).
+    let before_redacted: Vec<SchemaEntity> = [
+        SchemaEntity {
+            key: "ACCESS:8:DATABASE:jwt_auth",
+            define: "DEFINE ACCESS OVERWRITE jwt_auth ON DATABASE TYPE JWT ALGORITHM HS256 KEY '[REDACTED]'",
+            remove: "REMOVE ACCESS jwt_auth ON DATABASE",
+        },
+        SchemaEntity {
+            key: "ACCESS:8:DATABASE:api_jwt",
+            define: "DEFINE ACCESS OVERWRITE api_jwt ON DATABASE TYPE JWT ALGORITHM HS256 KEY <redacted>",
+            remove: "REMOVE ACCESS api_jwt ON DATABASE",
+        },
+    ]
+
+    // 1. Untouched when absent from after and remove_missing: false -> 0 steps, 0 unrestorable_keys.
+    let untouched = diff_catalogs(before_redacted, [])?
+    assert untouched.steps.is_empty()
+    assert untouched.unrestorable_keys.is_empty()
+
+    // 2. Modified (after supplies a real key) + Removed (remove_missing: true).
+    let after_real = schema_snapshot("""
+        DEFINE ACCESS jwt_auth ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'super-secret-signing-key-2026';
+    """)?
+    let diff = diff_catalogs(before_redacted, after_real, DiffOptions { remove_missing: true })?
+    assert diff.has_destructive
+    assert diff.unrestorable_keys == [
+        "ACCESS:8:DATABASE:api_jwt",
+        "ACCESS:8:DATABASE:jwt_auth",
+    ]
+
+    let .Some(mod_step) = diff_test_find_step(diff.steps, "ACCESS:8:DATABASE:jwt_auth") else { assert false }
+    assert mod_step.kind == .Modify
+    assert !mod_step.reversible
+    assert mod_step.up_sql.contains("super-secret-signing-key-2026")
+    assert !mod_step.display_sql.contains("super-secret-signing-key-2026")
+    assert mod_step.display_sql.contains("<redacted>")
+    assert mod_step.down_sql == unrestorable_access_marker("jwt_auth")
+
+    let .Some(rem_step) = diff_test_find_step(diff.steps, "ACCESS:8:DATABASE:api_jwt") else { assert false }
+    assert rem_step.kind == .Remove
+    assert !rem_step.reversible
+    assert rem_step.down_sql == unrestorable_access_marker("api_jwt")
+
+    // 3. Redacted input in `after` is ALWAYS refused with RedactedInput!
+    let bad_after_1: Vec<SchemaEntity> = [
+        SchemaEntity {
+            key: "ACCESS:8:DATABASE:jwt_auth",
+            define: "DEFINE ACCESS OVERWRITE jwt_auth ON DATABASE TYPE JWT ALGORITHM HS256 KEY '[REDACTED]'",
+            remove: "REMOVE ACCESS jwt_auth ON DATABASE",
+        },
+    ]
+    assert (try diff_catalogs(before_redacted, bad_after_1)) == .Err(DiffError { kind: .RedactedInput })
+
+    let bad_after_2: Vec<SchemaEntity> = [
+        SchemaEntity {
+            key: "ACCESS:8:DATABASE:jwt_auth",
+            define: "DEFINE ACCESS OVERWRITE jwt_auth ON DATABASE TYPE JWT ALGORITHM HS256 KEY <redacted>",
+            remove: "REMOVE ACCESS jwt_auth ON DATABASE",
+        },
+    ]
+    assert (try diff_catalogs([], bad_after_2)) == .Err(DiffError { kind: .RedactedInput })
+
+    let bad_after_3: Vec<SchemaEntity> = [
+        SchemaEntity {
+            key: "ACCESS:8:DATABASE:jwt_auth",
+            define: unrestorable_access_marker("jwt_auth"),
+            remove: "REMOVE ACCESS jwt_auth ON DATABASE",
+        },
+    ]
+    assert (try diff_catalogs([], bad_after_3)) == .Err(DiffError { kind: .RedactedInput })
+}
+
+test "diff_catalogs preserves identical unknown entity kinds and rejects creating, modifying, or removing them" {
+    let unknown_v1 = SchemaEntity {
+        key: "FUTUREWIDGET:0::w1",
+        define: "DEFINE FUTUREWIDGET OVERWRITE w1 VALUE 1",
+        remove: "REMOVE FUTUREWIDGET w1",
+    }
+    let unknown_v2 = SchemaEntity {
+        key: "FUTUREWIDGET:0::w1",
+        define: "DEFINE FUTUREWIDGET OVERWRITE w1 VALUE 2",
+        remove: "REMOVE FUTUREWIDGET w1",
+    }
+
+    // Identical unknown entity preserved untouched (0 steps).
+    let same = diff_catalogs([unknown_v1.clone()], [unknown_v1.clone()])?
+    assert same.steps.is_empty()
+
+    // Omitted unknown entity with remove_missing: false preserved untouched (0 steps).
+    let kept = diff_catalogs([unknown_v1.clone()], [], DiffOptions { remove_missing: false })?
+    assert kept.steps.is_empty()
+
+    // Creating an unknown entity fails InvalidSchema.
+    assert (try diff_catalogs([], [unknown_v1.clone()])) == .Err(DiffError { kind: .InvalidSchema })
+
+    // Modifying an unknown entity fails InvalidSchema.
+    assert (try diff_catalogs([unknown_v1.clone()], [unknown_v2])) == .Err(DiffError { kind: .InvalidSchema })
+
+    // Removing an unknown entity fails InvalidSchema.
+    assert (try diff_catalogs([unknown_v1], [], DiffOptions { remove_missing: true })) == .Err(DiffError { kind: .InvalidSchema })
+}
+
+test "diff_catalogs rejects malformed, duplicate, or spoofed catalog entities" {
+    let valid = schema_snapshot("DEFINE TABLE person SCHEMAFULL;")?
+
+    // Duplicate entity in catalog.
+    let dup: Vec<SchemaEntity> = [valid[0].clone(), valid[0].clone()]
+    assert (try diff_catalogs(dup, [])) == .Err(DiffError { kind: .InvalidSchema })
+    assert (try diff_catalogs([], dup)) == .Err(DiffError { kind: .InvalidSchema })
+
+    // Spoofed key mismatch.
+    let spoofed_key: Vec<SchemaEntity> = [SchemaEntity {
+        key: "TABLE:0::other",
+        define: "DEFINE TABLE OVERWRITE person SCHEMAFULL",
+        remove: "REMOVE TABLE person",
+    }]
+    assert (try diff_catalogs([], spoofed_key)) == .Err(DiffError { kind: .InvalidSchema })
+
+    // Spoofed/injected remove statement.
+    let spoofed_remove: Vec<SchemaEntity> = [SchemaEntity {
+        key: "TABLE:0::person",
+        define: "DEFINE TABLE OVERWRITE person SCHEMAFULL",
+        remove: "REMOVE TABLE other",
+    }]
+    assert (try diff_catalogs([], spoofed_remove)) == .Err(DiffError { kind: .InvalidSchema })
+}
+
+test "diff_catalogs hardens rename copy_expr, SCHEMAFUL spelling, table transitions, and index rebuilds" {
+    let before = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFUL;
+        DEFINE FIELD email ON person TYPE string;
+        DEFINE INDEX idx_email ON person FIELDS email UNIQUE;
+        DEFINE TABLE shifting SCHEMALESS;
+        DEFINE FIELD a ON shifting TYPE string;
+    """)?
+    let after = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD mail ON person TYPE string;
+        DEFINE INDEX idx_email ON person FIELDS mail UNIQUE;
+        DEFINE TABLE shifting SCHEMAFULL;
+        DEFINE FIELD b ON shifting TYPE string;
+    """)?
+
+    // 1. Nested multi-statement / DML block in copy_expr is refused as UnsafeRename.
+    let block_inj = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+            copy_expr: .Some("{ DELETE person; RETURN email }"),
+        }],
+    })
+    assert block_inj == .Err(DiffError { kind: .UnsafeRename })
+
+    let dml_inj = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+            copy_expr: .Some("(REMOVE TABLE person)"),
+        }],
+    })
+    assert dml_inj == .Err(DiffError { kind: .UnsafeRename })
+
+    // 2. Multi-token backtick identifier rejected as UnsafeRename.
+    let bad_ident = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint {
+            table: "`person` `other`",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+        }],
+    })
+    assert bad_ident == .Err(DiffError { kind: .UnsafeRename })
+
+    // 3. Table transitioning from SCHEMALESS -> SCHEMAFULL rejects rename as UnsafeRename.
+    let shift_err = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint {
+            table: "shifting",
+            from_field: "a",
+            to_field: "b",
+            confirmed: true,
+        }],
+    })
+    assert shift_err == .Err(DiffError { kind: .UnsafeRename })
+
+    // 4. SCHEMAFUL (1 L) in before + SCHEMAFULL in after succeeds and pre-drops/rebuilds affected index!
+    let ok = diff_catalogs(before, after, DiffOptions {
+        remove_missing: true,
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+        }],
+    })?
+    let .Some(drop_idx) = diff_test_step_index(ok.steps, .Remove, "INDEX:6:person:idx_email") else { assert false }
+    let .Some(ren_idx) = diff_test_step_index(ok.steps, .Rename, "FIELD:6:person:mail") else { assert false }
+    let .Some(recreate_idx) = diff_test_step_index(ok.steps, .Create, "INDEX:6:person:idx_email") else { assert false }
+    assert drop_idx < ren_idx
+    assert ren_idx < recreate_idx
+    assert ok.steps[ren_idx].requires_index_rebuild == ["INDEX:6:person:idx_email"]
+
+    // 5. from_field still declared in after -> UnsafeRename.
+    let after_kept_old = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+        DEFINE FIELD mail ON person TYPE string;
+    """)?
+    let kept_old_err = try diff_catalogs(before, after_kept_old, DiffOptions {
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+        }],
+    })
+    assert kept_old_err == .Err(DiffError { kind: .UnsafeRename })
+
+    // 6. Unconfirmed candidate rename detection works even when remove_missing == false!
+    let cand_before = schema_snapshot("""
+        DEFINE TABLE user SCHEMAFULL;
+        DEFINE FIELD handle ON user TYPE string;
+    """)?
+    let cand_after = schema_snapshot("""
+        DEFINE TABLE user SCHEMAFULL;
+        DEFINE FIELD username ON user TYPE string;
+    """)?
+    let cand_diff = diff_catalogs(cand_before, cand_after, DiffOptions { remove_missing: false })?
+    assert cand_diff.unconfirmed_renames == [
+        RenameHint { table: "user", from_field: "handle", to_field: "username", confirmed: false, copy_expr: .None },
+    ]
+}
+
+test "diff_catalogs handles nested migration indexes, stripped post-ledger edits, and new-field migrations" {
+    // 1. Clause hash ignores comments and whitespace, changes on value/fallback/name differences.
+    let .Some(c1) = schema_extract_field_migration("DEFINE FIELD f ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING <int> $$value FALLBACK 0")? else { assert false }
+    let .Some(c2) = schema_extract_field_migration("DEFINE FIELD f ON t TYPE int MIGRATE EXISTING ROWS AS m1 -- note\n USING <int>   $$value   FALLBACK 0")? else { assert false }
+    let .Some(c3) = schema_extract_field_migration("DEFINE FIELD f ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING <int> $$value FALLBACK 1")? else { assert false }
+    let .Some(c4) = schema_extract_field_migration("DEFINE FIELD f ON t TYPE int MIGRATE EXISTING ROWS AS m1 USING <int> $$value")? else { assert false }
+    assert migration_clause_hash(c1) == migration_clause_hash(c2)
+    assert migration_clause_hash(c1) != migration_clause_hash(c3)
+    assert migration_clause_hash(c1) != migration_clause_hash(c4)
+
+    // 2. Nested index `address.city` is rebuilt when `address` migrates; permanently dropped index is NOT in rebuilds.
+    let before = schema_snapshot("""
+        DEFINE TABLE profile SCHEMAFULL;
+        DEFINE FIELD address ON profile TYPE string;
+        DEFINE INDEX idx_city ON profile FIELDS address.city;
+        DEFINE INDEX idx_drop_me ON profile FIELDS address;
+    """)?
+    let after = schema_snapshot("""
+        DEFINE TABLE profile SCHEMAFULL;
+        DEFINE FIELD address ON profile TYPE object MIGRATE EXISTING ROWS AS obj_addr USING { city: $$value } FALLBACK {};
+        DEFINE INDEX idx_city ON profile FIELDS address.city;
+    """)?
+    let diff = diff_catalogs(before, after, DiffOptions { remove_missing: true })?
+    assert diff.has_destructive
+    let .Some(drop_city) = diff_test_step_index(diff.steps, .Remove, "INDEX:7:profile:idx_city") else { assert false }
+    let .Some(drop_perm) = diff_test_step_index(diff.steps, .Remove, "INDEX:7:profile:idx_drop_me") else { assert false }
+    let .Some(mig_idx) = diff_test_step_index(diff.steps, .MigrateRows, "FIELD:7:profile:address") else { assert false }
+    let .Some(recreate_city) = diff_test_step_index(diff.steps, .Create, "INDEX:7:profile:idx_city") else { assert false }
+    assert drop_city < mig_idx
+    assert drop_perm < mig_idx
+    assert mig_idx < recreate_city
+    assert diff_test_step_index(diff.steps, .Create, "INDEX:7:profile:idx_drop_me").is_none()
+    assert diff.steps[mig_idx].requires_index_rebuild == ["INDEX:7:profile:idx_city"]
+
+    // 3. Already-applied migration in ledger + modified COMMENT -> emits Modify with stripped SQL and no index drop!
+    let .Some(addr_clause) = schema_extract_field_migration(after[1].define)? else { assert false }
+    let ledger_entry = MigrationLedgerEntry {
+        table: "profile",
+        name: "obj_addr",
+        clause_hash: migration_clause_hash(addr_clause),
+    }
+    let before_migrated = schema_snapshot("""
+        DEFINE TABLE profile SCHEMAFULL;
+        DEFINE FIELD address ON profile TYPE object;
+        DEFINE INDEX idx_city ON profile FIELDS address.city;
+    """)?
+    let after_with_comment = schema_snapshot("""
+        DEFINE TABLE profile SCHEMAFULL;
+        DEFINE FIELD address ON profile TYPE object COMMENT 'structured' MIGRATE EXISTING ROWS AS obj_addr -- already ran\n USING { city: $$value } FALLBACK {};
+        DEFINE INDEX idx_city ON profile FIELDS address.city;
+    """)?
+    let mod_diff = diff_catalogs(before_migrated, after_with_comment, DiffOptions {}, [ledger_entry])?
+    assert mod_diff.steps.len() == 1
+    assert mod_diff.steps[0].kind == .Modify
+    assert mod_diff.steps[0].key == "FIELD:7:profile:address"
+    assert mod_diff.steps[0].migration_name.is_none()
+    assert !mod_diff.steps[0].up_sql.contains("MIGRATE EXISTING ROWS")
+    assert mod_diff.steps[0].up_sql.contains("COMMENT 'structured'")
+    assert mod_diff.steps[0].reversible
+
+    // 4. Brand-new field with MIGRATE EXISTING ROWS succeeds under allow_modified: false and is reversible via REMOVE.
+    let new_field_after = schema_snapshot("""
+        DEFINE TABLE profile SCHEMAFULL;
+        DEFINE FIELD address ON profile TYPE object;
+        DEFINE FIELD tier ON profile TYPE string MIGRATE EXISTING ROWS AS init_tier USING 'free' FALLBACK 'free';
+        DEFINE INDEX idx_city ON profile FIELDS address.city;
+    """)?
+    let added_mig = diff_catalogs(before_migrated, new_field_after, DiffOptions { allow_modified: false })?
+    assert added_mig.steps.len() == 1
+    assert added_mig.steps[0].kind == .MigrateRows
+    assert added_mig.steps[0].migration_name == .Some("init_tier")
+    assert added_mig.steps[0].reversible
+    assert added_mig.steps[0].down_sql.starts_with("REMOVE FIELD")
+}
+
+test "diff_catalogs tolerates observed redacted USER in before and marks it unrestorable on modify/remove" {
+    let before_user: Vec<SchemaEntity> = [
+        SchemaEntity {
+            key: "USER:8:DATABASE:reader",
+            define: "DEFINE USER OVERWRITE reader ON DATABASE PASSHASH <redacted> ROLES VIEWER",
+            remove: "REMOVE USER reader ON DATABASE",
+        },
+    ]
+    // Untouched when absent and remove_missing: false.
+    let kept = diff_catalogs(before_user, [])?
+    assert kept.steps.is_empty()
+    assert kept.unrestorable_keys.is_empty()
+
+    // Removed when remove_missing: true -> unrestorable.
+    let removed = diff_catalogs(before_user, [], DiffOptions { remove_missing: true })?
+    assert removed.steps.len() == 1
+    assert !removed.steps[0].reversible
+    assert removed.steps[0].down_sql == unrestorable_access_marker("reader")
+    assert removed.unrestorable_keys == ["USER:8:DATABASE:reader"]
+}
+
+test "diff_catalogs review regression #1: rename + MIGRATE EXISTING ROWS copies from_field and guards non-optional rollback" {
+    let before = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD stock ON product TYPE string;
+    """)?
+    let after = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD qty ON product TYPE int MIGRATE EXISTING ROWS AS stock_to_qty USING <int> $$value FALLBACK 0;
+    """)?
+
+    // Live SurrealDB 4.1.5 enforces that MIGRATE EXISTING ROWS reads only `$value` (forbidding `$this`).
+    // Therefore a Rename whose target field carries MIGRATE EXISTING ROWS (required on populated
+    // SCHEMAFULL tables at compatibility 4 when the target type does not accept NONE) MUST still
+    // copy `from_field` via `UPDATE ... SET`, and requires `copy_expr` for incompatible types.
+
+    // 1. Incompatible string -> int rename with MIGRATE EXISTING ROWS but no copy_expr fails UnsafeRename.
+    let no_copy_err = try diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint {
+            table: "product",
+            from_field: "stock",
+            to_field: "qty",
+            confirmed: true,
+        }],
+    })
+    assert no_copy_err == .Err(DiffError { kind: .UnsafeRename })
+
+    // 2. With copy_expr + MIGRATE EXISTING ROWS, Rename defines the field with MIGRATE, copies
+    //    `from_field` via `UPDATE ... SET`, then removes and unsets `from_field`.
+    let diff = diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint {
+            table: "product",
+            from_field: "stock",
+            to_field: "qty",
+            confirmed: true,
+            copy_expr: .Some("<int> stock"),
+        }],
+    })?
+    assert diff.steps.len() == 1
+    let step = diff.steps[0]
+    assert step.kind == .Rename
+    assert step.migration_name == .Some("stock_to_qty")
+    assert step.up_sql.contains("MIGRATE EXISTING ROWS AS stock_to_qty")
+    assert step.up_sql.contains("UPDATE `product` SET `qty` = (<int> stock) WHERE `stock` != NONE")
+    assert step.up_sql.contains("REMOVE FIELD `stock` ON TABLE `product`")
+    assert step.up_sql.contains("UPDATE `product` UNSET `stock`")
+    // Incompatible int -> string reverse is non-reversible with revert_migration comment.
+    assert !step.reversible
+    assert step.down_sql.contains("-- revert_migration required")
+    assert step.down_sql.contains("DEFINE FIELD OVERWRITE stock")
+
+    // 3. Same-type non-optional rename with MIGRATE EXISTING ROWS (no copy_expr needed) emits direct
+    //    UPDATE copy, and marks rollback irreversible at compatibility 4 because re-adding non-optional
+    //    `stock` onto a populated SCHEMAFULL table requires MIGRATE EXISTING ROWS.
+    let after_same_type = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD stock_label ON product TYPE string MIGRATE EXISTING ROWS AS init_stock_label USING $$value FALLBACK '';
+    """)?
+    let same_diff = diff_catalogs(before, after_same_type, DiffOptions {
+        renames: [RenameHint {
+            table: "product",
+            from_field: "stock",
+            to_field: "stock_label",
+            confirmed: true,
+        }],
+    })?
+    assert same_diff.steps.len() == 1
+    assert same_diff.steps[0].kind == .Rename
+    assert same_diff.steps[0].migration_name == .Some("init_stock_label")
+    assert same_diff.steps[0].up_sql.contains("UPDATE `product` SET `stock_label` = `stock` WHERE `stock` != NONE")
+    assert !same_diff.steps[0].reversible
+    assert same_diff.steps[0].down_sql.starts_with("-- revert_migration required")
+    assert same_diff.steps[0].down_sql.contains("DEFINE FIELD OVERWRITE stock")
+
+    // 4. Optional field rename (option<string> -> option<string>) remains directly reversible at compatibility 4.
+    let before_opt = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD opt_note ON product TYPE option<string>;
+    """)?
+    let after_opt = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD opt_memo ON product TYPE option<string>;
+    """)?
+    let opt_diff = diff_catalogs(before_opt, after_opt, DiffOptions {
+        renames: [RenameHint {
+            table: "product",
+            from_field: "opt_note",
+            to_field: "opt_memo",
+            confirmed: true,
+        }],
+    })?
+    assert opt_diff.steps.len() == 1
+    assert opt_diff.steps[0].kind == .Rename
+    assert opt_diff.steps[0].reversible
+    assert opt_diff.steps[0].down_sql.contains("DEFINE FIELD OVERWRITE opt_note")
+    assert opt_diff.steps[0].down_sql.contains("UPDATE `product` SET `opt_note` = `opt_memo` WHERE `opt_memo` != NONE")
+}
+
+test "diff_catalogs review regression #2: rename with remove_missing false never recreates omitted from_field indexes and rejects stale after indexes" {
+    let before = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+        DEFINE INDEX idx_email ON person FIELDS email UNIQUE;
+    """)?
+    // 1. Replacing idx_email with idx_mail under default remove_missing: false drops idx_email,
+    //    renames email -> mail, creates idx_mail, and NEVER recreates idx_email!
+    let after_new_idx = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD mail ON person TYPE string;
+        DEFINE INDEX idx_mail ON person FIELDS mail UNIQUE;
+    """)?
+    let diff = diff_catalogs(before, after_new_idx, DiffOptions {
+        remove_missing: false,
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+        }],
+    })?
+    let .Some(drop_old_idx) = diff_test_step_index(diff.steps, .Remove, "INDEX:6:person:idx_email") else { assert false }
+    let .Some(ren_idx) = diff_test_step_index(diff.steps, .Rename, "FIELD:6:person:mail") else { assert false }
+    let .Some(create_new_idx) = diff_test_step_index(diff.steps, .Create, "INDEX:6:person:idx_mail") else { assert false }
+    assert drop_old_idx < ren_idx
+    assert ren_idx < create_new_idx
+    // Omitted idx_email MUST NOT be recreated and MUST NOT appear in requires_index_rebuild.
+    assert diff_test_step_index(diff.steps, .Create, "INDEX:6:person:idx_email").is_none()
+    assert diff.steps[ren_idx].requires_index_rebuild.is_empty()
+
+    // 2. An `after` index that still references the removed `from_field` is rejected as UnsafeRename.
+    let after_stale_idx = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD mail ON person TYPE string;
+        DEFINE INDEX idx_email ON person FIELDS email UNIQUE;
+    """)?
+    let stale_err = try diff_catalogs(before, after_stale_idx, DiffOptions {
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+        }],
+    })
+    assert stale_err == .Err(DiffError { kind: .UnsafeRename })
+}
+
+test "diff_catalogs review regression #3: copy_expr rejects top-level comma and UPDATE clause keywords while allowing nested function args" {
+    let before = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+    """)?
+    let after = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD mail ON person TYPE string;
+    """)?
+
+    let hostile_exprs: Vec<str> = [
+        "email, is_admin = true",
+        "email UNSET secret",
+        "email WHERE false",
+        "email SET role = 'owner'",
+        "email CONTENT { role: 'owner' }",
+        "email MERGE { role: 'owner' }",
+        "email PATCH []",
+        "email RETURN BEFORE",
+        "email TIMEOUT 1s",
+        "email PARALLEL",
+        "email EXPLAIN",
+        "email ONLY",
+        "LET $$x = 1",
+        "THROW 'boom'",
+        "SLEEP 1s",
+    ]
+    for bad in hostile_exprs {
+        let res = try diff_catalogs(before, after, DiffOptions {
+            renames: [RenameHint {
+                table: "person",
+                from_field: "email",
+                to_field: "mail",
+                confirmed: true,
+                copy_expr: .Some(bad.clone()),
+            }],
+        })
+        assert res == .Err(DiffError { kind: .UnsafeRename })
+    }
+
+    // Valid multi-arg function call (comma inside parens at depth 1) succeeds and is parenthesized!
+    let ok = diff_catalogs(before, after, DiffOptions {
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+            copy_expr: .Some("string::replace(email, '@old.example', '@new.example')"),
+        }],
+    })?
+    assert ok.steps.len() == 1
+    assert ok.steps[0].up_sql.contains("UPDATE `person` SET `mail` = (string::replace(email, '@old.example', '@new.example')) WHERE `email` != NONE")
+}
+
+test "diff_catalogs review regression #4: rename enforces forward type compatibility and reverse reversibility" {
+    let before = schema_snapshot("""
+        DEFINE TABLE item SCHEMAFULL;
+        DEFINE FIELD code ON item TYPE string;
+    """)?
+    let after_int = schema_snapshot("""
+        DEFINE TABLE item SCHEMAFULL;
+        DEFINE FIELD code_num ON item TYPE int;
+    """)?
+
+    // 1. Incompatible forward copy (string -> int) without copy_expr or MIGRATE EXISTING ROWS fails UnsafeRename.
+    let fwd_err = try diff_catalogs(before, after_int, DiffOptions {
+        renames: [RenameHint {
+            table: "item",
+            from_field: "code",
+            to_field: "code_num",
+            confirmed: true,
+        }],
+    })
+    assert fwd_err == .Err(DiffError { kind: .UnsafeRename })
+
+    // 2. With explicit copy_expr converting string -> int, forward succeeds, but reverse is marked irreversible!
+    let with_cast = diff_catalogs(before, after_int, DiffOptions {
+        renames: [RenameHint {
+            table: "item",
+            from_field: "code",
+            to_field: "code_num",
+            confirmed: true,
+            copy_expr: .Some("<int> code"),
+        }],
+    })?
+    assert with_cast.steps.len() == 1
+    assert with_cast.steps[0].kind == .Rename
+    assert !with_cast.steps[0].reversible
+    assert with_cast.steps[0].down_sql.starts_with("-- revert_migration required")
+    assert with_cast.steps[0].down_sql.contains("DEFINE FIELD OVERWRITE code")
+
+    // 3. Widening rename (string -> option<string>) without copy_expr succeeds forward, but reverse is irreversible!
+    let after_opt = schema_snapshot("""
+        DEFINE TABLE item SCHEMAFULL;
+        DEFINE FIELD label ON item TYPE option<string>;
+    """)?
+    let widened = diff_catalogs(before, after_opt, DiffOptions {
+        renames: [RenameHint {
+            table: "item",
+            from_field: "code",
+            to_field: "label",
+            confirmed: true,
+        }],
+    })?
+    assert widened.steps.len() == 1
+    assert !widened.steps[0].reversible
+    assert widened.steps[0].down_sql.starts_with("-- revert_migration required")
+}
+
+test "diff_catalogs review regression #5: rename requires SCHEMAFULL table in before and rejects tables dropped in after" {
+    // 1. Table missing in before (even if SCHEMAFULL in after) -> UnsafeRename.
+    let before_no_tbl = schema_snapshot("DEFINE FIELD email ON person TYPE string;")?
+    let after_with_tbl = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD mail ON person TYPE string;
+    """)?
+    let no_before_tbl = try diff_catalogs(before_no_tbl, after_with_tbl, DiffOptions {
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+        }],
+    })
+    assert no_before_tbl == .Err(DiffError { kind: .UnsafeRename })
+    // Also must not emit unconfirmed candidate renames when table is missing from before.
+    let cand_no_before = diff_catalogs(before_no_tbl, after_with_tbl)?
+    assert cand_no_before.unconfirmed_renames.is_empty()
+
+    // 2. Table dropped in after (omitted under remove_missing: true) -> UnsafeRename.
+    let before_with_tbl = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+    """)?
+    let after_no_tbl = schema_snapshot("DEFINE FIELD mail ON person TYPE string;")?
+    let dropped_tbl = try diff_catalogs(before_with_tbl, after_no_tbl, DiffOptions {
+        remove_missing: true,
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+        }],
+    })
+    assert dropped_tbl == .Err(DiffError { kind: .UnsafeRename })
+
+    // 3. Table omitted in after under remove_missing: false (table kept unchanged) -> succeeds!
+    let kept_tbl = diff_catalogs(before_with_tbl, after_no_tbl, DiffOptions {
+        remove_missing: false,
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+        }],
+    })?
+    assert kept_tbl.steps.len() == 1
+    assert kept_tbl.steps[0].kind == .Rename
+}
+
+test "diff_catalogs review regression #6: COUNT WHERE index detects $this.field and this.field without false positives" {
+    let before = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD stock ON product TYPE string;
+        DEFINE INDEX idx_dollar_this ON product COUNT WHERE $$this.stock != NONE;
+        DEFINE INDEX idx_bare_this ON product COUNT WHERE this.stock != NONE;
+        DEFINE INDEX idx_nested_other ON product COUNT WHERE obj.stock != NONE;
+        DEFINE INDEX idx_chained_this ON product COUNT WHERE obj.this.stock != NONE;
+    """)?
+    let after = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD stock ON product TYPE int MIGRATE EXISTING ROWS AS stock_to_int USING <int> $$value FALLBACK 0;
+        DEFINE INDEX idx_dollar_this ON product COUNT WHERE $$this.stock != NONE;
+        DEFINE INDEX idx_bare_this ON product COUNT WHERE this.stock != NONE;
+        DEFINE INDEX idx_nested_other ON product COUNT WHERE obj.stock != NONE;
+        DEFINE INDEX idx_chained_this ON product COUNT WHERE obj.this.stock != NONE;
+    """)?
+
+    let diff = diff_catalogs(before, after)?
+    let .Some(mig_idx) = diff_test_step_index(diff.steps, .MigrateRows, "FIELD:7:product:stock") else { assert false }
+    let .Some(drop_dollar) = diff_test_step_index(diff.steps, .Remove, "INDEX:7:product:idx_dollar_this") else { assert false }
+    let .Some(drop_bare) = diff_test_step_index(diff.steps, .Remove, "INDEX:7:product:idx_bare_this") else { assert false }
+    let .Some(rec_dollar) = diff_test_step_index(diff.steps, .Create, "INDEX:7:product:idx_dollar_this") else { assert false }
+    let .Some(rec_bare) = diff_test_step_index(diff.steps, .Create, "INDEX:7:product:idx_bare_this") else { assert false }
+
+    assert drop_dollar < mig_idx
+    assert drop_bare < mig_idx
+    assert mig_idx < rec_dollar
+    assert mig_idx < rec_bare
+    assert diff.steps[mig_idx].requires_index_rebuild == [
+        "INDEX:7:product:idx_bare_this",
+        "INDEX:7:product:idx_dollar_this",
+    ]
+    // Unrelated nested member accesses (`obj.stock`, `obj.this.stock`) MUST NOT be dropped or rebuilt.
+    assert diff_test_find_step(diff.steps, "INDEX:7:product:idx_nested_other").is_none()
+    assert diff_test_find_step(diff.steps, "INDEX:7:product:idx_chained_this").is_none()
+}
+
+test "diff_catalogs final review regressions: explicit rename rejects VALUE targets and parents with child fields, and Remove down_sql strips MIGRATE EXISTING ROWS" {
+    // 1. Explicit RenameHint targeting a field with VALUE clause -> UnsafeRename.
+    let before_val = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+    """)?
+    let after_val = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD mail ON person TYPE string VALUE string::lowercase($$value);
+    """)?
+    let res_val = try diff_catalogs(before_val, after_val, DiffOptions {
+        renames: [RenameHint {
+            table: "person",
+            from_field: "email",
+            to_field: "mail",
+            confirmed: true,
+        }],
+    })
+    assert res_val == .Err(DiffError { kind: .UnsafeRename })
+
+    // 2. Explicit RenameHint on a parent field with dotted or bracketed child fields -> UnsafeRename.
+    let before_dot = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD profile ON person TYPE object;
+        DEFINE FIELD profile.bio ON person TYPE string;
+    """)?
+    let after_dot = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD account ON person TYPE object;
+        DEFINE FIELD profile.bio ON person TYPE string;
+    """)?
+    assert (try diff_catalogs(before_dot, after_dot, DiffOptions {
+        renames: [RenameHint {
+            table: "person",
+            from_field: "profile",
+            to_field: "account",
+            confirmed: true,
+        }],
+    })) == .Err(DiffError { kind: .UnsafeRename })
+
+    let before_brk = schema_snapshot("""
+        DEFINE TABLE item SCHEMAFULL;
+        DEFINE FIELD tags ON item TYPE array<string>;
+        DEFINE FIELD tags[*] ON item TYPE string;
+    """)?
+    let after_brk = schema_snapshot("""
+        DEFINE TABLE item SCHEMAFULL;
+        DEFINE FIELD labels ON item TYPE array<string>;
+        DEFINE FIELD tags[*] ON item TYPE string;
+    """)?
+    assert (try diff_catalogs(before_brk, after_brk, DiffOptions {
+        renames: [RenameHint {
+            table: "item",
+            from_field: "tags",
+            to_field: "labels",
+            confirmed: true,
+        }],
+    })) == .Err(DiffError { kind: .UnsafeRename })
+
+    // Sibling with shared prefix (`profile_v2`) and child on another table do NOT block rename.
+    let before_sib = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD profile ON person TYPE string;
+        DEFINE FIELD profile_v2 ON person TYPE string;
+        DEFINE TABLE other SCHEMAFULL;
+        DEFINE FIELD profile.bio ON other TYPE string;
+    """)?
+    let after_sib = schema_snapshot("""
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD account ON person TYPE string;
+        DEFINE FIELD profile_v2 ON person TYPE string;
+        DEFINE TABLE other SCHEMAFULL;
+        DEFINE FIELD profile.bio ON other TYPE string;
+    """)?
+    let ok_sib = diff_catalogs(before_sib, after_sib, DiffOptions {
+        renames: [RenameHint {
+            table: "person",
+            from_field: "profile",
+            to_field: "account",
+            confirmed: true,
+        }],
+    })?
+    assert ok_sib.steps.len() == 1
+    assert ok_sib.steps[0].kind == .Rename
+
+    // 3. Remove step down_sql strips MIGRATE EXISTING ROWS from before entity.
+    let before_mig = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+        DEFINE FIELD legacy ON product TYPE int MIGRATE EXISTING ROWS AS leg_v1 USING <int> $$value FALLBACK 0;
+    """)?
+    let after_mig = schema_snapshot("""
+        DEFINE TABLE product SCHEMAFULL;
+    """)?
+    let rem_diff = diff_catalogs(before_mig, after_mig, DiffOptions { remove_missing: true })?
+    let .Some(rem_step) = diff_test_find_step(rem_diff.steps, "FIELD:7:product:legacy") else { assert false }
+    assert rem_step.kind == .Remove
+    assert rem_step.reversible
+    assert !rem_step.down_sql.contains("MIGRATE EXISTING ROWS")
+    assert rem_step.down_sql.contains("DEFINE FIELD OVERWRITE legacy ON product TYPE int")
+}
+
+

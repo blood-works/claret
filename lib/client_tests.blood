@@ -3338,3 +3338,825 @@ test "session_query_stream fails closed with InvalidResponse at Phase.Decode on 
         }
     }
 }
+
+// ============================================================================
+// Milestone 3 Task 2: Native gRPC ExportSurql & ImportSurql Tests (K23)
+// ============================================================================
+
+priv struct BackupMockCapture {
+    export_count: u64 = 0,
+    import_count: u64 = 0,
+    last_export_has_session: bool = false,
+    last_export_has_tx: bool = false,
+    last_export_tables_all: bool = false,
+    last_export_selected_tables: Vec<str> = [],
+    last_export_records: bool = false,
+    last_export_versions: bool = false,
+    last_export_functions: bool = false,
+    last_export_analyzers: bool = false,
+    last_export_params: bool = false,
+    last_export_accesses: bool = false,
+    last_export_users: bool = false,
+    last_import_has_session: bool = false,
+    last_import_has_tx: bool = false,
+    last_import_chunks: u64 = 0,
+    last_import_bytes: u64 = 0,
+    last_import_trailer_bytes: u64 = 0,
+    last_import_trailer_blake3: str = "",
+    last_import_body: str = "",
+    last_import_framing_ok: bool = false,
+}
+
+priv struct BackupMockState {
+    capture: std.sync.Shared<std.sync.Mutex<BackupMockCapture>>,
+    export_mode: std.sync.Atomic<u64>,
+    import_mode: std.sync.Atomic<u64>,
+    entered_export_slow: std.sync.WaitFlag,
+    entered_import_slow: std.sync.WaitFlag,
+}
+
+priv fn backup_mock_state() -> BackupMockState {
+    BackupMockState {
+        capture: std.sync.Shared.new_mutex(BackupMockCapture {}),
+        export_mode: std.sync.Atomic.new(0u64),
+        import_mode: std.sync.Atomic.new(0u64),
+        entered_export_slow: std.sync.WaitFlag.new(),
+        entered_import_slow: std.sync.WaitFlag.new(),
+    }
+}
+
+priv fn backup_mock_close(move st: BackupMockState) {
+    let BackupMockState { capture, entered_export_slow, entered_import_slow, .. } = move st
+    std.sync.Shared.release_mutex(move capture)
+    entered_export_slow.close()
+    entered_import_slow.close()
+}
+
+priv fn backup_mock_snapshot(st: BackupMockState) -> BackupMockCapture {
+    std.sync.Shared.with_mutex(st.capture) { mut c =>
+        BackupMockCapture {
+            export_count: c.export_count,
+            import_count: c.import_count,
+            last_export_has_session: c.last_export_has_session,
+            last_export_has_tx: c.last_export_has_tx,
+            last_export_tables_all: c.last_export_tables_all,
+            last_export_selected_tables: c.last_export_selected_tables.clone(),
+            last_export_records: c.last_export_records,
+            last_export_versions: c.last_export_versions,
+            last_export_functions: c.last_export_functions,
+            last_export_analyzers: c.last_export_analyzers,
+            last_export_params: c.last_export_params,
+            last_export_accesses: c.last_export_accesses,
+            last_export_users: c.last_export_users,
+            last_import_has_session: c.last_import_has_session,
+            last_import_has_tx: c.last_import_has_tx,
+            last_import_chunks: c.last_import_chunks,
+            last_import_bytes: c.last_import_bytes,
+            last_import_trailer_bytes: c.last_import_trailer_bytes,
+            last_import_trailer_blake3: c.last_import_trailer_blake3.clone(),
+            last_import_body: c.last_import_body.clone(),
+            last_import_framing_ok: c.last_import_framing_ok,
+        }
+    }
+}
+
+priv fn backup_mock_decode_all(body: Vec<u8>) -> Vec<Vec<u8>> {
+    let deframer = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits.default())
+    let msgs: Vec<Vec<u8>> = []
+    deframer.feed(body.view_of(), mut msgs) catch {
+        grpc.Status { .. } => return [],
+    }
+    msgs
+}
+
+priv fn backup_export_chunk_frame(move bytes: Vec<u8>) -> Vec<u8> {
+    let resp = surrealdb.protocol.rpc.v1.ExportSurqlResponse {
+        frame: .Some(.Chunk(surrealdb.protocol.rpc.v1.DataChunk { data: move bytes })),
+    }
+    auth_mock_frame(surrealdb.protocol.rpc.v1.ExportSurqlResponse.encode(resp))
+}
+
+priv fn backup_export_trailer_frame(bytes: u64, blake3: str) -> Vec<u8> {
+    let resp = surrealdb.protocol.rpc.v1.ExportSurqlResponse {
+        frame: .Some(.Trailer(surrealdb.protocol.rpc.v1.DataTrailer { bytes, blake3: blake3.clone() })),
+    }
+    auth_mock_frame(surrealdb.protocol.rpc.v1.ExportSurqlResponse.encode(resp))
+}
+
+priv fn backup_mock_serve_conn(
+    move fd: std.os.Fd,
+    session_seed: u8,
+    state: BackupMockState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Buffered }) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return,
+    }
+    defer socket.close()
+
+    let session_id = auth_fake_uuid(session_seed)
+    let tx_seq: u8 = 0
+    let opts = proto.Options { max_message_bytes: 4_194_304, max_unknown_bytes: 4_194_304 }
+
+    while !stop.load(.Acquire) {
+        let ev_opt: Option<http.H2Event> = try {
+            socket.next(std.sys.Clock.now() + 10_000_000u64)?
+        } catch {
+            http.FetchError.Timeout {} => continue,
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+            | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {}
+            | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => break,
+            http.H2Error { .. } => break,
+        }
+        let .Some(ev) = move ev_opt else { break }
+        let http.H2Event.Message { stream, message } = move ev else { continue }
+        let head = grpc.parse_request_headers(message.headers) catch { grpc.Status { .. } => break }
+        let path = head.path
+
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
+            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/BeginTransaction" {
+            tx_seq += 1
+            let resp = surrealdb.protocol.rpc.v1.BeginTransactionResponse {
+                transaction: .Some(surrealdb.protocol.v1.Uuid { bytes: auth_fake_uuid(220 + tx_seq) }),
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.BeginTransactionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CancelTransaction" {
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.CancelTransactionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/ExportSurql" {
+            let raw = auth_mock_decode(message.body)
+            let req = surrealdb.protocol.rpc.v1.ExportSurqlRequest.decode(raw.view_of(), opts) catch {
+                proto.Error { .. } => {
+                    auth_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad export req"))
+                    continue
+                },
+            }
+            let (has_sess, has_tx) = match req.context {
+                .Some(c) => (c.session.is_some(), c.transaction.is_some()),
+                .None => (false, false),
+            }
+            let (tables_all, sel_tables, rec, ver, fns, an, prm, acc, usr) = match req.config {
+                .Some(cfg) => {
+                    let (is_all, sel): (bool, Vec<str>) = match cfg.tables {
+                        .Some(t) => match t.selection {
+                            .Some(.All(_)) => (true, []),
+                            .Some(.Selected(st)) => (false, st.tables.clone()),
+                            _ => (false, []),
+                        },
+                        .None => (false, []),
+                    }
+                    (is_all, move sel, cfg.records, cfg.versions, cfg.functions, cfg.analyzers, cfg.params, cfg.accesses, cfg.users)
+                },
+                .None => {
+                    let empty_sel: Vec<str> = []
+                    (false, move empty_sel, false, false, false, false, false, false, false)
+                },
+            }
+            std.sync.Shared.with_mutex(state.capture) { mut c =>
+                c.export_count += 1
+                c.last_export_has_session = has_sess
+                c.last_export_has_tx = has_tx
+                c.last_export_tables_all = tables_all
+                c.last_export_selected_tables = move sel_tables
+                c.last_export_records = rec
+                c.last_export_versions = ver
+                c.last_export_functions = fns
+                c.last_export_analyzers = an
+                c.last_export_params = prm
+                c.last_export_accesses = acc
+                c.last_export_users = usr
+            }
+
+            let mode = state.export_mode.load(.SeqCst)
+            if mode == 1 { break } // TCP drop
+            if mode == 2 {
+                // Slow wait until stop
+                auth_mock_wait_slow(state.entered_export_slow, stop)
+                break
+            }
+            if mode == 3 {
+                // Empty export (0 chunks, valid trailer)
+                let empty_bytes: Vec<u8> = []
+                let h = std.enc.hex_32(std.hash.blake3(empty_bytes.view_of()))
+                auth_mock_respond_ok(mut socket, stream, backup_export_trailer_frame(0, h))
+                continue
+            }
+            if mode == 4 {
+                // Oversized payload (64 bytes split into 2 chunks of 32 bytes)
+                let p1 = std.bytes.of_str("DEFINE TABLE t1 SCHEMAFULL;     ")
+                let p2 = std.bytes.of_str("DEFINE TABLE t2 SCHEMAFULL;     ")
+                let full = std.bytes.Bytes.new()
+                full.push_bytes(p1.view_of())
+                full.push_bytes(p2.view_of())
+                let h = std.enc.hex_32(std.hash.blake3(full.view_of()))
+                let body: Vec<u8> = []
+                body.append_move(backup_export_chunk_frame(move p1))
+                body.append_move(backup_export_chunk_frame(move p2))
+                body.append_move(backup_export_trailer_frame(full.len(), h))
+                auth_mock_respond_ok(mut socket, stream, move body)
+                continue
+            }
+            if mode == 5 {
+                // Missing trailer (protocol violation)
+                let p1 = std.bytes.of_str("DEFINE TABLE t1;")
+                auth_mock_respond_ok(mut socket, stream, backup_export_chunk_frame(move p1))
+                continue
+            }
+            if mode == 6 {
+                // Bad BLAKE3 digest in trailer
+                let p1 = std.bytes.of_str("DEFINE TABLE t1;")
+                let n = p1.len()
+                let body: Vec<u8> = []
+                body.append_move(backup_export_chunk_frame(move p1))
+                body.append_move(backup_export_trailer_frame(n, "0000000000000000000000000000000000000000000000000000000000000000"))
+                auth_mock_respond_ok(mut socket, stream, move body)
+                continue
+            }
+            if mode == 7 {
+                // Byte count mismatch in trailer
+                let p1 = std.bytes.of_str("DEFINE TABLE t1;")
+                let h = std.enc.hex_32(std.hash.blake3(p1.view_of()))
+                let n = p1.len()
+                let body: Vec<u8> = []
+                body.append_move(backup_export_chunk_frame(move p1))
+                body.append_move(backup_export_trailer_frame(n + 1, h))
+                auth_mock_respond_ok(mut socket, stream, move body)
+                continue
+            }
+            if mode == 8 {
+                // Invalid UTF-8 bytes with valid trailer
+                let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x80u8]
+                let h = std.enc.hex_32(std.hash.blake3(bad_utf8.view_of()))
+                let body: Vec<u8> = []
+                body.append_move(backup_export_chunk_frame(move bad_utf8))
+                body.append_move(backup_export_trailer_frame(3, h))
+                auth_mock_respond_ok(mut socket, stream, move body)
+                continue
+            }
+            if mode == 9 {
+                // Stream-level SurrealError (NotAllowed -> Denied, channel stays healthy)
+                let err_resp = surrealdb.protocol.rpc.v1.ExportSurqlResponse {
+                    frame: .Some(.Error(surreal_err(.NotAllowed, "", false))),
+                }
+                auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.ExportSurqlResponse.encode(err_resp)))
+                continue
+            }
+            if mode == 10 {
+                // Extra chunk after trailer (protocol violation)
+                let p1 = std.bytes.of_str("DEFINE TABLE t1;")
+                let h = std.enc.hex_32(std.hash.blake3(p1.view_of()))
+                let n = p1.len()
+                let body: Vec<u8> = []
+                body.append_move(backup_export_chunk_frame(move p1))
+                body.append_move(backup_export_trailer_frame(n, h))
+                body.append_move(backup_export_chunk_frame(std.bytes.of_str("extra")))
+                auth_mock_respond_ok(mut socket, stream, move body)
+                continue
+            }
+            if mode == 11 {
+                // Empty ExportSurqlResponse (frame: .None)
+                let empty_resp = surrealdb.protocol.rpc.v1.ExportSurqlResponse { frame: .None }
+                auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.ExportSurqlResponse.encode(empty_resp)))
+                continue
+            }
+            // Mode 0: Happy path with multi-byte UTF-8 ("café") split across two chunks + valid BLAKE3 trailer
+            let payload = std.bytes.of_str("DEFINE TABLE café SCHEMAFULL;\nCREATE café:1 SET note = 'ok';\n")
+            // Split right in the middle of the 2-byte UTF-8 'é' (0xC3 0xA9 at bytes 16..18)
+            let split_at: u64 = 17
+            let c1 = payload.slice(0, split_at)
+            let c2 = payload.slice(split_at, payload.len())
+            let digest = std.enc.hex_32(std.hash.blake3(payload.view_of()))
+            let body: Vec<u8> = []
+            body.append_move(backup_export_chunk_frame(move c1))
+            body.append_move(backup_export_chunk_frame(move c2))
+            body.append_move(backup_export_trailer_frame(payload.len(), digest))
+            auth_mock_respond_ok(mut socket, stream, move body)
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/ImportSurql" {
+            let frames_raw = backup_mock_decode_all(message.body)
+            let has_sess = false
+            let has_tx = false
+            let chunks: u64 = 0
+            let buf = std.bytes.Bytes.new()
+            let trailer_bytes: u64 = 0
+            let trailer_blake3 = ""
+            let framing_ok = frames_raw.len() >= 2
+            let seen_begin = false
+            let seen_trailer = false
+            for fi in 0..frames_raw.len() {
+                let req = surrealdb.protocol.rpc.v1.ImportSurqlRequest.decode(frames_raw[fi].view_of(), opts) catch {
+                    proto.Error { .. } => {
+                        framing_ok = false
+                        break
+                    },
+                }
+                match req.frame {
+                    .Some(.Begin(b)) => {
+                        if fi != 0 || seen_begin { framing_ok = false }
+                        seen_begin = true
+                        if b.context is .Some(ctx) {
+                            has_sess = ctx.session.is_some()
+                            has_tx = ctx.transaction.is_some()
+                        }
+                    },
+                    .Some(.Chunk(ch)) => {
+                        if !seen_begin || seen_trailer || ch.data.len() > 1_048_576 { framing_ok = false }
+                        chunks += 1
+                        buf.push_bytes(ch.data.view_of())
+                    },
+                    .Some(.Trailer(tr)) => {
+                        if !seen_begin || seen_trailer || fi + 1 != frames_raw.len() { framing_ok = false }
+                        seen_trailer = true
+                        trailer_bytes = tr.bytes
+                        trailer_blake3 = tr.blake3.clone()
+                    },
+                    .None => framing_ok = false,
+                }
+            }
+            let actual_bytes = buf.len()
+            let expected_hash = std.enc.hex_32(std.hash.blake3(buf.view_of()))
+            if !seen_begin || !seen_trailer || trailer_bytes != actual_bytes || trailer_blake3 != expected_hash {
+                framing_ok = false
+            }
+            let body_text = buf.to_str() ?? ""
+            std.sync.Shared.with_mutex(state.capture) { mut c =>
+                c.import_count += 1
+                c.last_import_has_session = has_sess
+                c.last_import_has_tx = has_tx
+                c.last_import_chunks = chunks
+                c.last_import_bytes = actual_bytes
+                c.last_import_trailer_bytes = trailer_bytes
+                c.last_import_trailer_blake3 = move trailer_blake3
+                c.last_import_body = move body_text
+                c.last_import_framing_ok = framing_ok
+            }
+
+            let mode = state.import_mode.load(.SeqCst)
+            if mode == 1 { break } // TCP drop
+            if mode == 2 {
+                auth_mock_wait_slow(state.entered_import_slow, stop)
+                break
+            }
+            if mode == 3 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("import-denied"))
+                continue
+            }
+            if mode == 4 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.unavailable("import-lost"))
+                continue
+            }
+            if mode == 5 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("import-bad-sql"))
+                continue
+            }
+            if mode == 6 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.aborted("import-conflict"))
+                continue
+            }
+            if mode == 7 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.unknown("import-unknown"))
+                continue
+            }
+            if mode == 8 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.unauthenticated("import-unauth"))
+                continue
+            }
+            if mode == 9 {
+                auth_mock_respond_status(mut socket, stream, grpc.Status.unimplemented("import-unimpl"))
+                continue
+            }
+            auth_mock_respond_ok(mut socket, stream, auth_mock_frame(surrealdb.protocol.rpc.v1.ImportSurqlResponse.encode(.{})))
+            continue
+        }
+        auth_mock_respond_status(mut socket, stream, grpc.Status.unimplemented("unknown"))
+    }
+}
+
+priv fn backup_mock_serve_loop(
+    listener: std.os.Fd,
+    state: BackupMockState,
+    stop: std.sync.Atomic<bool>,
+    max_conns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for i in 0..max_conns {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        backup_mock_serve_conn(move fd, (i + 1).to_u8(), state, stop)
+    }
+}
+
+test "Session.export_surql streams chunks, verifies BLAKE3/UTF-8/max_bytes, and guards Phase.Build, cancel, and active tx" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = backup_mock_state()
+        defer backup_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { backup_mock_serve_loop(listener, state, stop, 7) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            // Connection 1: happy paths, preflight refusals, oversized, invalid UTF-8, stream Denied.
+            {
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+
+                // 1. Default ExportOptions happy path (split multi-byte UTF-8 across chunks).
+                let out1 = s.export_surql()?
+                assert out1 == "DEFINE TABLE café SCHEMAFULL;\nCREATE café:1 SET note = 'ok';\n"
+                let snap1 = backup_mock_snapshot(state)
+                assert snap1.export_count == 1
+                assert snap1.last_export_has_session
+                assert !snap1.last_export_has_tx
+                assert snap1.last_export_tables_all
+                assert snap1.last_export_records
+                assert !snap1.last_export_versions
+                assert snap1.last_export_functions
+                assert snap1.last_export_analyzers
+                assert snap1.last_export_params
+                assert snap1.last_export_accesses
+                assert snap1.last_export_users
+
+                // 2. Selected tables & custom flags forwarded accurately.
+                let opts2 = ExportOptions {
+                    tables: ["user", "post"],
+                    functions: false,
+                    analyzers: false,
+                    params: false,
+                    accesses: false,
+                    users: false,
+                    records: false,
+                    versions: true,
+                    max_bytes: 1024,
+                }
+                let _ = s.export_surql(opts2)?
+                let snap2 = backup_mock_snapshot(state)
+                assert snap2.export_count == 2
+                assert !snap2.last_export_tables_all
+                assert snap2.last_export_selected_tables == ["user", "post"]
+                assert !snap2.last_export_records
+                assert snap2.last_export_versions
+                assert !snap2.last_export_functions
+
+                // 3. Empty export (0 chunks + valid trailer) returns "".
+                state.export_mode.store(3, .SeqCst)
+                assert s.export_surql()? == ""
+                assert !s.is_broken()
+
+                // 4. Phase.Build refusals (0 RPCs!): max_bytes == 0, empty table name.
+                let before_preflight = backup_mock_snapshot(state).export_count
+                assert (try s.export_surql(ExportOptions { max_bytes: 0 })) ==
+                    .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+                assert (try s.export_surql(ExportOptions { tables: ["user", "  "] })) ==
+                    .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+                assert backup_mock_snapshot(state).export_count == before_preflight
+                assert !s.is_broken()
+
+                // 5. Pre-cancelled token refuses with Cancelled / WriteState.None and 0 RPCs.
+                let pre_src = std.tasks.CancelSource.new()
+                defer pre_src.close()
+                pre_src.cancel()
+                assert (try s.export_surql(.{}, RequestOptions { cancel: .Some(pre_src.token()) })) ==
+                    .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+                assert backup_mock_snapshot(state).export_count == before_preflight
+                assert !s.is_broken()
+
+                // 6. Active transaction refuses export_surql with 0 RPCs.
+                let tx = s.begin()?
+                assert (try s.export_surql()) ==
+                    .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+                assert backup_mock_snapshot(state).export_count == before_preflight
+                s.cancel(move tx)?
+                assert !s.is_broken()
+
+                // 7. Exact max_bytes boundary succeeds (64 bytes == 64), and 63 bytes fails with InvalidResponse / WriteState.None.
+                state.export_mode.store(4, .SeqCst)
+                let exact_res = s.export_surql(ExportOptions { max_bytes: 64 })?
+                assert exact_res.len() == 64
+                assert !s.is_broken()
+                let over_res = try s.export_surql(ExportOptions { max_bytes: 63 })
+                assert over_res == .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+                let over_chunk1 = try s.export_surql(ExportOptions { max_bytes: 20 })
+                assert over_chunk1 == .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+                assert !s.is_broken()
+
+                // 8. Invalid UTF-8 bytes with valid BLAKE3 -> InvalidResponse / Phase.Decode / WriteState.None.
+                state.export_mode.store(8, .SeqCst)
+                assert (try s.export_surql()) ==
+                    .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+
+                // 9. Stream-level SurrealError (NotAllowed) -> Denied / WriteState.None, channel healthy.
+                state.export_mode.store(9, .SeqCst)
+                assert (try s.export_surql()) ==
+                    .Err(DbError { kind: .Denied, phase: .Query, write_state: .None })
+                assert !s.is_broken()
+
+                // 10. Broken session refuses with Unavailable and 0 RPCs.
+                let before_broken = backup_mock_snapshot(state).export_count
+                session_mark_broken(mut s)
+                assert (try s.export_surql()) ==
+                    .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+                assert backup_mock_snapshot(state).export_count == before_broken
+            }
+
+            // Connections 2..6: Protocol violations (missing trailer, bad BLAKE3, byte mismatch, extra frame, empty frame) quarantine session.
+            let proto_modes: Vec<u64> = [5, 6, 7, 10, 11]
+            for pm in proto_modes {
+                state.export_mode.store(pm, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                let res = try s.export_surql()
+                assert res == .Err(DbError { kind: .InvalidResponse, phase: .Query, write_state: .None })
+                assert s.is_broken()
+            }
+
+            // Connection 7: TCP drop on read-only export -> Unavailable or InvalidResponse / WriteState.None + broken.
+            {
+                state.export_mode.store(1, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                let res = try s.export_surql()
+                assert res is .Err(e) && e.phase == .Query && e.write_state == .None &&
+                    (e.kind == .Unavailable || e.kind == .InvalidResponse)
+                assert s.is_broken()
+            }
+        }
+
+        // Slow server tests: mid-flight DeadlineExceeded (healthy) and mid-flight CancelToken (Cancelled + broken).
+        {
+            let st_slow = backup_mock_state()
+            defer backup_mock_close(move st_slow)
+            st_slow.export_mode.store(2, .SeqCst)
+            let stop_s = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { backup_mock_serve_loop(listener, st_slow, stop_s, 1) }
+                defer { stop_s.store(true, .Release); srv.join_ok() }
+
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                assert (try s.export_surql(.{}, RequestOptions { timeout_ms: .Some(40) })) ==
+                    .Err(DbError { kind: .Timeout, phase: .Query, write_state: .None })
+                assert !s.is_broken()
+            }
+        }
+        {
+            let st_cancel = backup_mock_state()
+            defer backup_mock_close(move st_cancel)
+            st_cancel.export_mode.store(2, .SeqCst)
+            let stop_c = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { backup_mock_serve_loop(listener, st_cancel, stop_c, 1) }
+                defer { stop_c.store(true, .Release); srv.join_ok() }
+
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                let src = std.tasks.CancelSource.new()
+                defer src.close()
+                let res = scope {
+                    let killer = fork {
+                        let h = src.share()
+                        defer h.close()
+                        let _ = st_cancel.entered_export_slow.wait_timeout(1_000_000_000u64)
+                        h.cancel()
+                    }
+                    let out = try s.export_surql(.{}, RequestOptions {
+                        timeout_ms: .Some(5_000),
+                        cancel: .Some(src.token()),
+                    })
+                    killer.join_ok()
+                    out
+                }
+                assert res == .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+                assert s.is_broken()
+            }
+        }
+    }
+}
+
+test "Review Focus #2 Session.import_surql chunks with BLAKE3, refuses empty/redacted/active-tx at Phase.Build, and preserves UnknownCommit on drop/timeout/cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let unknown_commit = DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+        let build_err = DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+
+        // Part A: Happy path (single + multi-chunk > 256 KiB), Phase.Build refusals, confirmed rejections, and transport failures.
+        {
+            let state = backup_mock_state()
+            defer backup_mock_close(move state)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { backup_mock_serve_loop(listener, state, stop, 4) }
+                defer { stop.store(true, .Release); srv.join_ok() }
+
+                // Connection 1: happy path + multi-chunk + preflight refusals + confirmed rejections.
+                {
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+
+                    // 1. Small SurrealQL import: verifies Begin -> Chunk -> Trailer + BLAKE3.
+                    let script = "DEFINE TABLE item SCHEMAFULL;\nCREATE item:1 SET label = 'café';\n"
+                    s.import_surql(script)?
+                    let snap1 = backup_mock_snapshot(state)
+                    assert snap1.import_count == 1
+                    assert snap1.last_import_framing_ok
+                    assert snap1.last_import_has_session
+                    assert !snap1.last_import_has_tx
+                    assert snap1.last_import_chunks == 1
+                    assert snap1.last_import_body == script
+                    assert snap1.last_import_bytes == std.bytes.of_str(script).len()
+                    assert !s.is_broken()
+
+                    // 2. Large (> 256 KiB) SurrealQL payload chunks cleanly across >= 2 DataChunks with verified BLAKE3.
+                    let big = std.bytes.Bytes.with_capacity(300_000)
+                    let line = "CREATE item SET label = '0123456789abcdef0123456789abcdef';\n"
+                    for _ in 0..5000 {
+                        big.push_str(line)
+                    }
+                    let big_sql = big.to_str()?
+                    assert big_sql.len() > 262_144
+                    s.import_surql(big_sql)?
+                    let snap2 = backup_mock_snapshot(state)
+                    assert snap2.import_count == 2
+                    assert snap2.last_import_framing_ok
+                    assert snap2.last_import_chunks >= 2
+                    assert snap2.last_import_bytes == big_sql.len()
+                    assert snap2.last_import_body == big_sql
+
+                    // 3. Phase.Build refusals (0 RPCs!): empty, whitespace, redacted/unrestorable SQL, active tx.
+                    let before_build = backup_mock_snapshot(state).import_count
+                    assert (try s.import_surql("")) == .Err(build_err)
+                    assert (try s.import_surql("   \n\t  ")) == .Err(build_err)
+                    assert (try s.import_surql("DEFINE ACCESS a ON DATABASE TYPE JWT ALGORITHM HS256 KEY '[REDACTED]';")) == .Err(build_err)
+                    assert (try s.import_surql("DEFINE USER u ON DATABASE PASSWORD <redacted> ROLES OWNER;")) == .Err(build_err)
+                    assert (try s.import_surql("-- cannot restore access jwt: its keys are not readable from the database\nDEFINE TABLE t;")) == .Err(build_err)
+
+                    let tx = s.begin()?
+                    assert (try s.import_surql("DEFINE TABLE t;")) == .Err(build_err)
+                    s.cancel(move tx)?
+
+                    // Pre-cancelled token -> Cancelled / WriteState.None, 0 RPCs.
+                    let pre_src = std.tasks.CancelSource.new()
+                    defer pre_src.close()
+                    pre_src.cancel()
+                    assert (try s.import_surql("DEFINE TABLE t;", RequestOptions { cancel: .Some(pre_src.token()) })) ==
+                        .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+                    assert backup_mock_snapshot(state).import_count == before_build
+                    assert !s.is_broken()
+
+                    // 4. Non-transactional post-dispatch server rejections preserve WriteState.Unknown (never retryable)
+                    //    while keeping the channel healthy; only pre-execution Unauthenticated/Unimplemented keep WriteState.None.
+                    state.import_mode.store(8, .SeqCst)
+                    assert (try s.import_surql("DEFINE TABLE t;")) ==
+                        .Err(DbError { kind: .Denied, phase: .Query, write_state: .None })
+                    assert !s.is_broken()
+
+                    state.import_mode.store(9, .SeqCst)
+                    assert (try s.import_surql("DEFINE TABLE t;")) ==
+                        .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+                    assert !s.is_broken()
+
+                    state.import_mode.store(3, .SeqCst)
+                    assert (try s.import_surql("DEFINE TABLE t;")) ==
+                        .Err(DbError { kind: .Denied, phase: .Query, write_state: .Unknown })
+                    assert !s.is_broken()
+
+                    state.import_mode.store(5, .SeqCst)
+                    assert (try s.import_surql("DEFINE TABLE t;")) ==
+                        .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .Unknown })
+                    assert !s.is_broken()
+
+                    state.import_mode.store(6, .SeqCst)
+                    assert (try s.import_surql("DEFINE TABLE t;")) ==
+                        .Err(DbError { kind: .Conflict, phase: .Query, write_state: .Unknown })
+                    assert !s.is_broken()
+
+                    // Negative regression: retry_on_conflict MUST NOT retry import_surql after Aborted (exact 1 RPC sent).
+                    let before_retry = backup_mock_snapshot(state).import_count
+                    let retry_res: Result<(), DbError> = try retry_on_conflict(
+                        RetryPolicy { max_attempts: 4, base_delay_ms: 1, max_delay_ms: 5 },
+                        RequestOptions {},
+                    ) {
+                        try s.import_surql("DEFINE TABLE t;")
+                    }
+                    assert retry_res == .Err(DbError { kind: .Conflict, phase: .Query, write_state: .Unknown })
+                    assert backup_mock_snapshot(state).import_count == before_retry + 1
+                    assert !s.is_broken()
+
+                    // 5. Broken session refuses import_surql with Unavailable and 0 RPCs.
+                    let before_broken = backup_mock_snapshot(state).import_count
+                    session_mark_broken(mut s)
+                    assert (try s.import_surql("DEFINE TABLE t;")) ==
+                        .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+                    assert backup_mock_snapshot(state).import_count == before_broken
+                }
+
+                // Connection 2: TCP drop -> UnknownCommit + broken channel.
+                {
+                    state.import_mode.store(1, .SeqCst)
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+                    assert (try s.import_surql("DEFINE TABLE t;")) == .Err(unknown_commit)
+                    assert s.is_broken()
+                }
+
+                // Connection 3: Unavailable -> UnknownCommit + broken channel.
+                {
+                    state.import_mode.store(4, .SeqCst)
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+                    assert (try s.import_surql("DEFINE TABLE t;")) == .Err(unknown_commit)
+                    assert s.is_broken()
+                }
+
+                // Connection 4: Unknown status -> UnknownCommit + broken channel.
+                {
+                    state.import_mode.store(7, .SeqCst)
+                    let s = Session.connect(EndpointConfig.local(port))?
+                    defer Session.close(move s)
+                    assert (try s.import_surql("DEFINE TABLE t;")) == .Err(unknown_commit)
+                    assert s.is_broken()
+                }
+            }
+        }
+
+        // Part B: Mid-flight DeadlineExceeded and mid-flight CancelToken -> UnknownCommit + broken channel.
+        {
+            let st_to = backup_mock_state()
+            defer backup_mock_close(move st_to)
+            st_to.import_mode.store(2, .SeqCst)
+            let stop_to = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { backup_mock_serve_loop(listener, st_to, stop_to, 1) }
+                defer { stop_to.store(true, .Release); srv.join_ok() }
+
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                assert (try s.import_surql("DEFINE TABLE t;", RequestOptions { timeout_ms: .Some(40) })) ==
+                    .Err(unknown_commit)
+                assert s.is_broken()
+            }
+        }
+        {
+            let st_can = backup_mock_state()
+            defer backup_mock_close(move st_can)
+            st_can.import_mode.store(2, .SeqCst)
+            let stop_can = std.sync.Atomic.new(false)
+            scope {
+                let srv = fork { backup_mock_serve_loop(listener, st_can, stop_can, 1) }
+                defer { stop_can.store(true, .Release); srv.join_ok() }
+
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                let src = std.tasks.CancelSource.new()
+                defer src.close()
+                let res = scope {
+                    let killer = fork {
+                        let h = src.share()
+                        defer h.close()
+                        let _ = st_can.entered_import_slow.wait_timeout(1_000_000_000u64)
+                        h.cancel()
+                    }
+                    let out = try s.import_surql("DEFINE TABLE t;", RequestOptions {
+                        timeout_ms: .Some(5_000),
+                        cancel: .Some(src.token()),
+                    })
+                    killer.join_ok()
+                    out
+                }
+                assert res == .Err(unknown_commit)
+                assert s.is_broken()
+            }
+        }
+    }
+}

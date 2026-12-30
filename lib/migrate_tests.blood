@@ -1,0 +1,2159 @@
+namespace claret
+
+// ============================================================================
+// Test Helpers for Deterministic FakeExecutor Migration Tests
+// ============================================================================
+
+priv fn mig_test_db_info(
+    tables: Vec<(str, Value)>,
+    compatibility: Option<u64> = .Some(4),
+) -> Value {
+    let pairs: Vec<(str, Value)> = []
+    if compatibility is .Some(c) {
+        pairs.push(("compatibility", .Int(c.to_i64())))
+    }
+    pairs.push(("tables", .Object(tables.clone())))
+    Value.Object(move pairs)
+}
+
+priv fn mig_test_table_info(
+    fields: Vec<(str, Value)> = [],
+    indexes: Vec<(str, Value)> = [],
+    events: Vec<(str, Value)> = [],
+    migrations: Option<Value> = .None,
+) -> Value {
+    let pairs: Vec<(str, Value)> = [
+        ("events", .Object(events.clone())),
+        ("fields", .Object(fields.clone())),
+        ("indexes", .Object(indexes.clone())),
+        ("lives", .Object([])),
+        ("tables", .Object([])),
+    ]
+    if migrations is .Some(m) {
+        pairs.push(("migrations", m.clone()))
+    }
+    Value.Object(move pairs)
+}
+
+priv fn mig_test_rollout_table_info(include_unique_index: bool = true) -> Value {
+    let idxs: Vec<(str, Value)> = if include_unique_index {
+        [("_claret_rollout_scope_idx", .Str("DEFINE INDEX _claret_rollout_scope_idx ON _claret_rollout FIELDS scope UNIQUE"))]
+    } else {
+        []
+    }
+    mig_test_table_info(
+        [
+            ("scope", .Str("DEFINE FIELD scope ON _claret_rollout TYPE string PERMISSIONS FULL")),
+            ("revision", .Str("DEFINE FIELD revision ON _claret_rollout TYPE int PERMISSIONS FULL")),
+            ("state_json", .Str("DEFINE FIELD state_json ON _claret_rollout TYPE string PERMISSIONS FULL")),
+            ("setup_hash", .Str("DEFINE FIELD setup_hash ON _claret_rollout TYPE string PERMISSIONS FULL")),
+            ("ledger_json", .Str("DEFINE FIELD ledger_json ON _claret_rollout TYPE string PERMISSIONS FULL")),
+            ("updated_at", .Str("DEFINE FIELD updated_at ON _claret_rollout TYPE datetime PERMISSIONS FULL")),
+        ],
+        idxs,
+    )
+}
+
+priv fn mig_test_rollout_row(
+    scope: str,
+    state: RolloutState,
+    setup_hash: str,
+    ledger: Vec<MigrationLedgerEntry> = [],
+) -> Value {
+    let row = Value.Object([
+        ("scope", .Str(scope.clone())),
+        ("revision", .Int(state.revision.to_i64())),
+        ("state_json", .Str(std.json.encode(state))),
+        ("setup_hash", .Str(setup_hash.clone())),
+        ("ledger_json", .Str(std.json.encode(ledger))),
+    ])
+    Value.Array([move row])
+}
+
+priv fn mig_test_empty_rows() -> Value {
+    Value.Array([])
+}
+
+priv fn mig_test_assert_zero_writes(fake: FakeExecutor) {
+    let calls = fake.calls()
+    for c in calls {
+        assert !c.writes
+        assert c.kind != .TxBegin
+        assert c.kind != .TxStatement
+        assert c.kind != .TxCommit
+        assert c.kind != .TxCancel
+    }
+}
+
+priv fn mig_test_assert_err(res: Result<u64, MigrationError>, expected_kind: MigrationErrorKind, expected_ws: WriteState = .None) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.kind == expected_kind
+            assert err.write_state == expected_ws
+        },
+    }
+}
+
+// ============================================================================
+// 1. DurableManifest SHA-256 Forward + Reverse Integrity (M07, K22, Focus #4)
+// ============================================================================
+
+test "build_durable_manifest and verify_durable_manifest detect forward, reverse, metadata, and digest tampering" {
+    let before = schema_snapshot("DEFINE TABLE person SCHEMAFULL; DEFINE FIELD name ON person TYPE string;")?
+    let after = schema_snapshot("DEFINE TABLE person SCHEMAFULL; DEFINE FIELD name ON person TYPE option<string>; DEFINE FIELD email ON person TYPE string;")?
+    let plan = RolloutPlan {
+        id: "001_person_v2",
+        before: before.clone(),
+        after: after.clone(),
+        allow_modified: true,
+    }
+
+    let manifest = build_durable_manifest(plan)?
+    assert !manifest.forward_sha256.is_empty()
+    assert !manifest.reverse_sha256.is_empty()
+    assert !manifest.manifest_sha256.is_empty()
+    assert manifest.forward_sha256.len() == 64
+    assert manifest.reverse_sha256.len() == 64
+    assert manifest.manifest_sha256.len() == 64
+    verify_durable_manifest(manifest)?
+
+    // JSON round-trip preserves validity
+    let decoded = std.json.decode<DurableManifest>(std.json.encode(manifest))?
+    assert decoded == manifest
+    verify_durable_manifest(decoded)?
+
+    // Tamper forward instruction (after entity define)
+    let bad_fwd = manifest.clone()
+    bad_fwd.plan.after[2].define = "DEFINE FIELD OVERWRITE email ON person TYPE int"
+    match try verify_durable_manifest(bad_fwd) {
+        .Err(e) => assert e.kind == .TamperedManifest,
+        .Ok(()) => assert false,
+    }
+
+    // Tamper reverse instruction (before entity define used to revert modified field)
+    let bad_rev_before = manifest.clone()
+    bad_rev_before.plan.before[1].define = "DEFINE FIELD OVERWRITE name ON person TYPE int"
+    match try verify_durable_manifest(bad_rev_before) {
+        .Err(e) => assert e.kind == .TamperedManifest,
+        .Ok(()) => assert false,
+    }
+
+    // Tamper reverse instruction (after entity remove used to revert added field)
+    let bad_rev_remove = manifest.clone()
+    bad_rev_remove.plan.after[2].remove = "REMOVE FIELD other ON person"
+    match try verify_durable_manifest(bad_rev_remove) {
+        .Err(e) => assert e.kind == .TamperedManifest,
+        .Ok(()) => assert false,
+    }
+
+    // Tamper forward_sha256, reverse_sha256, manifest_sha256, and plan.id
+    let bad_fwd_hash = DurableManifest { forward_sha256: "0000", ..manifest.clone() }
+    match try verify_durable_manifest(bad_fwd_hash) {
+        .Err(e) => assert e.kind == .TamperedManifest,
+        .Ok(()) => assert false,
+    }
+    let bad_rev_hash = DurableManifest { reverse_sha256: "0000", ..manifest.clone() }
+    match try verify_durable_manifest(bad_rev_hash) {
+        .Err(e) => assert e.kind == .TamperedManifest,
+        .Ok(()) => assert false,
+    }
+    let bad_man_hash = DurableManifest { manifest_sha256: "0000", ..manifest.clone() }
+    match try verify_durable_manifest(bad_man_hash) {
+        .Err(e) => assert e.kind == .TamperedManifest,
+        .Ok(()) => assert false,
+    }
+    let bad_id = manifest.clone()
+    bad_id.plan.id = "002_hijacked"
+    match try verify_durable_manifest(bad_id) {
+        .Err(e) => assert e.kind == .TamperedManifest,
+        .Ok(()) => assert false,
+    }
+
+    // Reject redacted SQL in build_durable_manifest
+    let redacted_entity = SchemaEntity {
+        key: "FIELD:6:person:secret",
+        define: "DEFINE FIELD OVERWRITE secret ON person TYPE string DEFAULT '<redacted>'",
+        remove: "REMOVE FIELD secret ON person",
+    }
+    let redacted_plan = RolloutPlan {
+        id: "002_redacted",
+        before: before.clone(),
+        after: [before[0].clone(), before[1].clone(), redacted_entity],
+        allow_modified: false,
+    }
+    match try build_durable_manifest(redacted_plan) {
+        .Err(e) => assert e.kind == .RedactedInput,
+        .Ok(_) => assert false,
+    }
+
+    // Reject empty diff and unapproved modification
+    let empty_plan = RolloutPlan { id: "003_empty", before: before.clone(), after: before.clone(), allow_modified: false }
+    match try build_durable_manifest(empty_plan) {
+        .Err(e) => assert e.kind == .InvalidInput,
+        .Ok(_) => assert false,
+    }
+    let unapproved_mod = RolloutPlan { id: "004_unapproved", before, after, allow_modified: false }
+    match try build_durable_manifest(unapproved_mod) {
+        .Err(e) => assert e.kind == .InvalidInput,
+        .Ok(_) => assert false,
+    }
+}
+
+// ============================================================================
+// 2. migrate_setup: Initial, Idempotent No-Op, and Missing Index Recovery (K07)
+// ============================================================================
+
+test "migrate_setup creates schemafull metadata table with bound params, skips unchanged DDL, and recovers dropped index without touching history" {
+    // 2a. Fresh DB: creates _claret_rollout table, fields, unique index, and initial rev-0 row
+    let fake1 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake1)
+
+    fake1.push_reply(.Ok([mig_test_db_info([])]))
+    // 8 DDL statements + 1 CREATE row
+    for _ in 0..8 {
+        fake1.push_reply(.Ok([Value.None]))
+    }
+    fake1.push_reply(.Ok([mig_test_rollout_row("app_main", RolloutState {}, "ignored_in_reply")]))
+
+    let res1 = provide { QueryExecutor.Fake(fake1.handle()) } {
+        migrate_setup("app_main")?
+    }
+    assert res1 == SetupResult { applied_ddl: true, recovered_index: false, revision: 0 }
+
+    // Inspect bound parameters on CREATE call (never interpolated)
+    let calls1 = fake1.calls()
+    let captured_hash = ""
+    let found_create = false
+    for c in calls1 {
+        if c.sql.contains("CREATE type::record('_claret_rollout',") {
+            found_create = true
+            assert !c.sql.contains("app_main")
+            assert c.var("scope") == .Some(.Str("app_main"))
+            assert c.var("next_rev") == .Some(.Int(0))
+            if c.var("setup_hash") is .Some(.Str(sh)) {
+                captured_hash = sh.clone()
+            }
+        }
+    }
+    assert found_create
+    assert captured_hash.len() == 64
+
+    // 2b. Repeat setup with matching setup_hash and intact unique index: ZERO DDL, ZERO writes!
+    let fake2 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake2)
+
+    let state_with_history = RolloutState {
+        revision: 3,
+        catalog: schema_snapshot("DEFINE TABLE note SCHEMAFULL;")?,
+        history: [RolloutRecord {
+            plan: RolloutPlan {
+                id: "001_init",
+                before: [],
+                after: schema_snapshot("DEFINE TABLE note SCHEMAFULL;")?,
+            },
+            status: .Completed,
+        }],
+        active: .None,
+        seeds: [],
+    }
+    fake2.push_reply(.Ok([mig_test_db_info([
+        ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake2.push_reply(.Ok([mig_test_rollout_table_info(true)]))
+    fake2.push_reply(.Ok([mig_test_rollout_row("app_main", state_with_history, captured_hash)]))
+
+    let res2 = provide { QueryExecutor.Fake(fake2.handle()) } {
+        migrate_setup("app_main")?
+    }
+    assert res2 == SetupResult { applied_ddl: false, recovered_index: false, revision: 3 }
+    mig_test_assert_zero_writes(fake2)
+
+    // 2c. Dropped unique index recovery: recreates ONLY the index without modifying history/rows!
+    let fake3 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake3)
+
+    fake3.push_reply(.Ok([mig_test_db_info([
+        ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake3.push_reply(.Ok([mig_test_rollout_table_info(false)]))
+    fake3.push_reply(.Ok([mig_test_rollout_row("app_main", state_with_history, captured_hash)]))
+    fake3.push_reply(.Ok([Value.None]))
+
+    let res3 = provide { QueryExecutor.Fake(fake3.handle()) } {
+        migrate_setup("app_main")?
+    }
+    assert res3 == SetupResult { applied_ddl: true, recovered_index: true, revision: 3 }
+    let calls3 = fake3.calls()
+    let write_sqls: Vec<str> = []
+    for c in calls3 {
+        if c.writes && !c.sql.is_empty() {
+            write_sqls.push(c.sql.clone())
+        }
+    }
+    assert write_sqls.len() == 1
+    assert write_sqls[0].contains("_claret_rollout_scope_idx")
+    assert write_sqls[0].contains("UNIQUE")
+
+    // 2d. Invalid scope rejected pre-dispatch with 0 RPCs
+    let fake4 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake4)
+    let bad_scope = provide { QueryExecutor.Fake(fake4.handle()) } {
+        try migrate_setup("bad scope; DROP TABLE x")
+    }
+    match bad_scope {
+        .Err(e) => assert e.kind == .InvalidInput,
+        .Ok(_) => assert false,
+    }
+    assert fake4.call_count() == 0
+}
+
+// ============================================================================
+// 3. migrate_status: Strictly Read-Only, Empty, Unfiltered, Filtered (M07, K25)
+// ============================================================================
+
+test "migrate_status is strictly read-only across missing table, unfiltered, and filtered history queries" {
+    // 3a. Missing _claret_rollout table: returns exists=false with 0 writes
+    let fake_empty = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_empty)
+    fake_empty.push_reply(.Ok([mig_test_db_info([], .Some(4))]))
+
+    let rep_empty = provide { QueryExecutor.Fake(fake_empty.handle()) } {
+        migrate_status("default")?
+    }
+    assert rep_empty == MigrateStatusReport {
+        scope: "default",
+        exists: false,
+        revision: 0,
+        active_id: .None,
+        history_count: 0,
+        history: [],
+        seeds_count: 0,
+        compatibility: .Some(4),
+    }
+    mig_test_assert_zero_writes(fake_empty)
+
+    // 3b. Populated state: unfiltered & filtered reports
+    let cat1 = schema_snapshot("DEFINE TABLE person SCHEMAFULL;")?
+    let cat2 = schema_snapshot("DEFINE TABLE person SCHEMAFULL; DEFINE FIELD name ON person TYPE string;")?
+    let cat3 = schema_snapshot("DEFINE TABLE person SCHEMAFULL; DEFINE FIELD name ON person TYPE string; DEFINE FIELD bio ON person TYPE option<string>;")?
+    let p1 = RolloutPlan { id: "001_person", before: [], after: cat1.clone() }
+    let p2 = RolloutPlan { id: "002_name", before: cat1, after: cat2.clone() }
+    let p3 = RolloutPlan { id: "003_bio", before: cat2, after: cat3.clone() }
+    let st = RolloutState {
+        revision: 5,
+        catalog: cat3,
+        history: [
+            RolloutRecord { plan: p1, status: .Completed },
+            RolloutRecord { plan: p2, status: .RolledBack },
+        ],
+        active: .Some(p3),
+        seeds: [SeedRecord { name: "seed_users", sha256: "abc" }],
+    }
+
+    let fake_full = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_full)
+    fake_full.push_reply(.Ok([mig_test_db_info([
+        ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ], .Some(4))]))
+    fake_full.push_reply(.Ok([mig_test_rollout_row("default", st, "h")]))
+
+    let full = provide { QueryExecutor.Fake(fake_full.handle()) } {
+        migrate_status("default", .None)?
+    }
+    assert full.exists
+    assert full.revision == 5
+    assert full.active_id == .Some("003_bio")
+    assert full.history_count == 2
+    assert full.history == [("001_person", .Completed), ("002_name", .RolledBack)]
+    assert full.seeds_count == 1
+    assert full.compatibility == .Some(4)
+    mig_test_assert_zero_writes(fake_full)
+
+    // Filter matching history entry
+    let fake_f1 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_f1)
+    fake_f1.push_reply(.Ok([mig_test_db_info([
+        ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ], .Some(4))]))
+    fake_f1.push_reply(.Ok([mig_test_rollout_row("default", st, "h")]))
+
+    let filtered = provide { QueryExecutor.Fake(fake_f1.handle()) } {
+        migrate_status("default", .Some("002_name"))?
+    }
+    assert filtered.exists
+    assert filtered.history_count == 1
+    assert filtered.history == [("002_name", .RolledBack)]
+    assert filtered.active_id == .None
+    mig_test_assert_zero_writes(fake_f1)
+
+    // Filter matching unknown ID
+    let fake_f2 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_f2)
+    fake_f2.push_reply(.Ok([mig_test_db_info([
+        ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ], .Some(4))]))
+    fake_f2.push_reply(.Ok([mig_test_rollout_row("default", st, "h")]))
+
+    let missing = provide { QueryExecutor.Fake(fake_f2.handle()) } {
+        migrate_status("default", .Some("999_unknown"))?
+    }
+    assert missing.exists
+    assert missing.history_count == 0
+    assert missing.history.is_empty()
+    assert missing.active_id == .None
+    mig_test_assert_zero_writes(fake_f2)
+}
+
+// ============================================================================
+// 4. migrate_baseline: Canonical Live Match vs Drift & Existing History (K18)
+// ============================================================================
+
+test "migrate_baseline matches SurrealDB 4.1.5 normalized INFO canonically with 0 app DDL and refuses drift or existing history" {
+    let authored = schema_snapshot(
+        "DEFINE TABLE person TYPE NORMAL SCHEMAFULL; DEFINE FIELD tags ON person TYPE array<string>; DEFINE FIELD tags[*] ON person TYPE string; DEFINE FIELD bio ON person TYPE option<string>;"
+    )?
+
+    // 4a. Live INFO uses SurrealDB 4.1.5 canonical output (`TYPE NORMAL`, `PERMISSIONS FULL`, `none | string`, `tags.*`)
+    let fake_ok = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_ok)
+    // Pre-tx metadata select -> empty (fresh)
+    fake_ok.push_reply(.Ok([mig_test_empty_rows()]))
+    // introspect_database: INFO FOR DB + INFO FOR TABLE person
+    fake_ok.push_reply(.Ok([mig_test_db_info([
+        ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_ok.push_reply(.Ok([mig_test_table_info([
+        ("id", .Str("DEFINE FIELD id ON person TYPE record<person> PERMISSIONS FULL")),
+        ("tags", .Str("DEFINE FIELD tags ON person TYPE array<string> PERMISSIONS FULL")),
+        ("tags.*", .Str("DEFINE FIELD tags.* ON person TYPE string PERMISSIONS FULL")),
+        ("bio", .Str("DEFINE FIELD bio ON person TYPE none | string PERMISSIONS FULL")),
+    ])]))
+    // In-tx SELECT (empty) + CREATE rev 1
+    fake_ok.push_reply(.Ok([mig_test_empty_rows()]))
+    let next_st = RolloutState { revision: 1, catalog: authored.clone() }
+    fake_ok.push_reply(.Ok([mig_test_rollout_row("default", next_st, "h")]))
+
+    let rev = provide { QueryExecutor.Fake(fake_ok.handle()) } {
+        migrate_baseline("default", authored)?
+    }
+    assert rev == 1
+
+    // Verify 0 app DDL statements were executed
+    for c in fake_ok.calls() {
+        if c.writes {
+            assert !c.sql.contains("DEFINE ")
+            assert !c.sql.contains("REMOVE ")
+        }
+    }
+
+    // 4b. Drift refusal: live DB has different field type -> DriftDetected, 0 writes
+    let fake_drift = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_drift)
+    fake_drift.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_drift.push_reply(.Ok([mig_test_db_info([
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_drift.push_reply(.Ok([mig_test_table_info([
+        ("tags", .Str("DEFINE FIELD tags ON person TYPE array<int> PERMISSIONS FULL")),
+        ("bio", .Str("DEFINE FIELD bio ON person TYPE none | string PERMISSIONS FULL")),
+    ])]))
+
+    let drift_res = provide { QueryExecutor.Fake(fake_drift.handle()) } {
+        try migrate_baseline("default", authored)
+    }
+    mig_test_assert_err(drift_res, .DriftDetected)
+    mig_test_assert_zero_writes(fake_drift)
+
+    // 4c. Existing history refusal
+    let fake_hist = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_hist)
+    let existing_st = RolloutState {
+        revision: 1,
+        catalog: schema_snapshot("DEFINE TABLE person SCHEMAFULL;")?,
+    }
+    fake_hist.push_reply(.Ok([mig_test_rollout_row("default", existing_st, "h")]))
+
+    let hist_res = provide { QueryExecutor.Fake(fake_hist.handle()) } {
+        try migrate_baseline("default", authored)
+    }
+    mig_test_assert_err(hist_res, .InvalidInput)
+    mig_test_assert_zero_writes(fake_hist)
+}
+
+// ============================================================================
+// 5. migrate_sync: Apply, Repeat No-Op, Unmanaged Preservation, Drift, Prune (K08, M05-M06)
+// ============================================================================
+
+test "migrate_sync applies once, skips repeat, ignores unmanaged tables, refuses drift, and gates destructive prune" {
+    let desired = schema_snapshot("DEFINE TABLE person TYPE NORMAL SCHEMAFULL; DEFINE FIELD name ON person TYPE string;")?
+
+    // 5a. First apply on fresh DB with an unmanaged user table present
+    let fake1 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake1)
+    fake1.push_reply(.Ok([mig_test_empty_rows()]))
+    fake1.push_reply(.Ok([mig_test_db_info([
+        ("unmanaged_logs", .Str("DEFINE TABLE unmanaged_logs TYPE NORMAL SCHEMALESS PERMISSIONS FULL")),
+    ])]))
+    // In-tx SELECT (empty) + 2 DDL statements (TABLE then FIELD) + CREATE rev 1
+    fake1.push_reply(.Ok([mig_test_empty_rows()]))
+    fake1.push_reply(.Ok([Value.None]))
+    fake1.push_reply(.Ok([Value.None]))
+    let st1 = RolloutState { revision: 1, catalog: desired.clone() }
+    fake1.push_reply(.Ok([mig_test_rollout_row("default", st1, "h")]))
+
+    let (rev1, applied1) = provide { QueryExecutor.Fake(fake1.handle()) } {
+        migrate_sync("default", desired, SyncOptions {})?
+    }
+    assert rev1 == 1
+    assert applied1 == 2
+
+    // 5b. Repeat sync with unmanaged table still present -> 0 writes, returns (1, 0)
+    let fake2 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake2)
+    fake2.push_reply(.Ok([mig_test_rollout_row("default", st1, "h")]))
+    fake2.push_reply(.Ok([mig_test_db_info([
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("unmanaged_logs", .Str("DEFINE TABLE unmanaged_logs TYPE NORMAL SCHEMALESS PERMISSIONS FULL")),
+    ])]))
+    fake2.push_reply(.Ok([mig_test_table_info([
+        ("id", .Str("DEFINE FIELD id ON person TYPE record<person> PERMISSIONS FULL")),
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+    ])]))
+
+    let (rev2, applied2) = provide { QueryExecutor.Fake(fake2.handle()) } {
+        migrate_sync("default", desired, SyncOptions {})?
+    }
+    assert rev2 == 1
+    assert applied2 == 0
+    mig_test_assert_zero_writes(fake2)
+
+    // 5c. Managed drift detected (rogue field on managed table) -> DriftDetected, 0 writes
+    let fake3 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake3)
+    fake3.push_reply(.Ok([mig_test_rollout_row("default", st1, "h")]))
+    fake3.push_reply(.Ok([mig_test_db_info([
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake3.push_reply(.Ok([mig_test_table_info([
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+        ("rogue", .Str("DEFINE FIELD rogue ON person TYPE int PERMISSIONS FULL")),
+    ])]))
+
+    let drift_res = provide { QueryExecutor.Fake(fake3.handle()) } {
+        try migrate_sync("default", desired, SyncOptions {})
+    }
+    match drift_res {
+        .Err(e) => assert e.kind == .DriftDetected,
+        .Ok(_) => assert false,
+    }
+    mig_test_assert_zero_writes(fake3)
+
+    // 5d. Unconfirmed prune refused pre-dispatch with 0 RPCs
+    let shrunk = schema_snapshot("DEFINE TABLE person TYPE NORMAL SCHEMAFULL;")?
+    let fake4 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake4)
+    let unconf = provide { QueryExecutor.Fake(fake4.handle()) } {
+        try migrate_sync("default", shrunk, SyncOptions { prune: true }, false)
+    }
+    match unconf {
+        .Err(e) => assert e.kind == .UnconfirmedDestructive,
+        .Ok(_) => assert false,
+    }
+    assert fake4.call_count() == 0
+
+    // 5e. Confirmed prune executes REMOVE FIELD + CAS update atomically
+    let fake5 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake5)
+    fake5.push_reply(.Ok([mig_test_rollout_row("default", st1, "h")]))
+    fake5.push_reply(.Ok([mig_test_db_info([
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake5.push_reply(.Ok([mig_test_table_info([
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+    ])]))
+    fake5.push_reply(.Ok([mig_test_rollout_row("default", st1, "h")]))
+    fake5.push_reply(.Ok([Value.None]))
+    let st2 = RolloutState { revision: 2, catalog: shrunk.clone() }
+    fake5.push_reply(.Ok([mig_test_rollout_row("default", st2, "h")]))
+
+    let (rev5, applied5) = provide { QueryExecutor.Fake(fake5.handle()) } {
+        migrate_sync("default", shrunk, SyncOptions { prune: true }, true)?
+    }
+    assert rev5 == 2
+    assert applied5 == 1
+}
+
+// ============================================================================
+// 6. migrate_seed: Idempotency, Force, and Failed Script Rollback (K10)
+// ============================================================================
+
+test "migrate_seed applies once, skips unchanged, supports force, and rolls back on mid-script failure with no seed marker" {
+    let sql = "CREATE item:a SET label = 'alpha'; CREATE item:b SET label = 'beta';"
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(sql)))
+    let st_after = RolloutState {
+        revision: 1,
+        seeds: [SeedRecord { name: "001_items", sha256: digest }],
+    }
+
+    // 6a. First run
+    let fake1 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake1)
+    fake1.push_reply(.Ok([mig_test_empty_rows()]))
+    fake1.push_reply(.Ok([mig_test_empty_rows()]))
+    fake1.push_reply(.Ok([Value.Array([])]))
+    fake1.push_reply(.Ok([Value.Array([])]))
+    fake1.push_reply(.Ok([mig_test_rollout_row("default", st_after, "h")]))
+
+    let (r1, ran1) = provide { QueryExecutor.Fake(fake1.handle()) } {
+        migrate_seed("default", "001_items", sql, false)?
+    }
+    assert r1 == 1
+    assert ran1
+
+    // 6b. Repeat unchanged seed -> 0 writes, ran=false
+    let fake2 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake2)
+    fake2.push_reply(.Ok([mig_test_rollout_row("default", st_after, "h")]))
+
+    let (r2, ran2) = provide { QueryExecutor.Fake(fake2.handle()) } {
+        migrate_seed("default", "001_items", sql, false)?
+    }
+    assert r2 == 1
+    assert !ran2
+    mig_test_assert_zero_writes(fake2)
+
+    // 6c. Force rerun -> executes DML + updates rev to 2
+    let fake3 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake3)
+    fake3.push_reply(.Ok([mig_test_rollout_row("default", st_after, "h")]))
+    fake3.push_reply(.Ok([mig_test_rollout_row("default", st_after, "h")]))
+    fake3.push_reply(.Ok([Value.Array([])]))
+    fake3.push_reply(.Ok([Value.Array([])]))
+    let st_forced = RolloutState { revision: 2, seeds: st_after.seeds.clone() }
+    fake3.push_reply(.Ok([mig_test_rollout_row("default", st_forced, "h")]))
+
+    let (r3, ran3) = provide { QueryExecutor.Fake(fake3.handle()) } {
+        migrate_seed("default", "001_items", sql, true)?
+    }
+    assert r3 == 2
+    assert ran3
+
+    // 6d. Mid-script failure -> rolls back tx, leaves NO seed marker
+    let fake4 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake4)
+    fake4.push_reply(.Ok([mig_test_empty_rows()]))
+    fake4.push_reply(.Ok([mig_test_empty_rows()]))
+    fake4.push_reply(.Ok([Value.Array([])]))
+    fake4.push_reply(.StatementFailed { statement_index: 0 })
+
+    let fail_res = provide { QueryExecutor.Fake(fake4.handle()) } {
+        try migrate_seed("default", "002_bad", sql, false)
+    }
+    match fail_res {
+        .Err(e) => {
+            assert e.kind == .InvalidInput
+            assert e.write_state == .None
+        },
+        .Ok(_) => assert false,
+    }
+    let saw_cancel = false
+    let saw_commit = false
+    for c in fake4.calls() {
+        if c.kind == .TxCancel { saw_cancel = true }
+        if c.kind == .TxCommit { saw_commit = true }
+        assert !c.sql.contains("UPDATE type::record('_claret_rollout'")
+        assert !c.sql.contains("CREATE type::record('_claret_rollout'")
+    }
+    assert saw_cancel
+    assert !saw_commit
+}
+
+// ============================================================================
+// 7. Rollout Lifecycle: start, complete, rollback, repair, terminal & unrestorable guards
+// ============================================================================
+
+test "migrate_start, migrate_complete, and migrate_rollback enforce verification, confirmation, terminal state, and reverse dependency order" {
+    let cat0 = schema_snapshot("DEFINE TABLE account TYPE NORMAL SCHEMAFULL; DEFINE FIELD legacy ON account TYPE string;")?
+    let cat1 = schema_snapshot(
+        "DEFINE TABLE account TYPE NORMAL SCHEMAFULL; DEFINE FIELD handle ON account TYPE string; DEFINE INDEX idx_handle ON account FIELDS handle UNIQUE; DEFINE EVENT ev_handle ON account WHEN true THEN (RETURN true);"
+    )?
+    let plan = RolloutPlan { id: "001_handle", before: cat0.clone(), after: cat1.clone() }
+    let manifest = build_durable_manifest(plan)?
+
+    let st0 = RolloutState { revision: 1, catalog: cat0.clone() }
+    let merged_cat: Vec<SchemaEntity> = [cat0[0].clone(), cat0[1].clone(), cat1[1].clone(), cat1[2].clone(), cat1[3].clone()]
+    let st_active = RolloutState {
+        revision: 2,
+        catalog: merged_cat,
+        active: .Some(plan.clone()),
+    }
+    let st_completed = RolloutState {
+        revision: 3,
+        catalog: cat1.clone(),
+        history: [RolloutRecord { plan: plan.clone(), status: .Completed }],
+        active: .None,
+    }
+
+    // 7a. migrate_start expands in dependency order (FIELD -> INDEX -> EVENT) and persists active state
+    let fake_start = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_start)
+    fake_start.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_start.push_reply(.Ok([mig_test_db_info([
+        ("account", .Str("DEFINE TABLE account TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_start.push_reply(.Ok([mig_test_table_info([
+        ("legacy", .Str("DEFINE FIELD legacy ON account TYPE string PERMISSIONS FULL")),
+    ])]))
+    fake_start.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_start.push_reply(.Ok([Value.None]))
+    fake_start.push_reply(.Ok([Value.None]))
+    fake_start.push_reply(.Ok([Value.None]))
+    fake_start.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+
+    let (srev, started) = provide { QueryExecutor.Fake(fake_start.handle()) } {
+        migrate_start("default", manifest)?
+    }
+    assert srev == 2
+    assert started
+
+    // 7b. Idempotent repeat start when already active -> 0 writes
+    let fake_start_dup = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_start_dup)
+    fake_start_dup.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    let (srev2, started2) = provide { QueryExecutor.Fake(fake_start_dup.handle()) } {
+        migrate_start("default", manifest)?
+    }
+    assert srev2 == 2
+    assert !started2
+    mig_test_assert_zero_writes(fake_start_dup)
+
+    // 7c. migrate_complete refuses unconfirmed contraction (legacy field removal)
+    let fake_comp_no = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_comp_no)
+    fake_comp_no.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    let comp_no = provide { QueryExecutor.Fake(fake_comp_no.handle()) } {
+        try migrate_complete("default", "001_handle", false)
+    }
+    match comp_no {
+        .Err(e) => assert e.kind == .UnconfirmedDestructive,
+        .Ok(_) => assert false,
+    }
+    mig_test_assert_zero_writes(fake_comp_no)
+
+    // 7d. migrate_complete succeeds with confirm_destructive=true
+    let fake_comp_ok = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_comp_ok)
+    fake_comp_ok.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    fake_comp_ok.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    fake_comp_ok.push_reply(.Ok([Value.None]))
+    fake_comp_ok.push_reply(.Ok([mig_test_rollout_row("default", st_completed, "h")]))
+
+    let (crev, completed) = provide { QueryExecutor.Fake(fake_comp_ok.handle()) } {
+        migrate_complete("default", "001_handle", true)?
+    }
+    assert crev == 3
+    assert completed
+
+    // 7e. migrate_rollback refuses without confirm=true (0 RPCs)
+    let fake_rb_no = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_rb_no)
+    let rb_no = provide { QueryExecutor.Fake(fake_rb_no.handle()) } {
+        try migrate_rollback("default", "001_handle", false)
+    }
+    match rb_no {
+        .Err(e) => assert e.kind == .UnconfirmedDestructive,
+        .Ok(_) => assert false,
+    }
+    assert fake_rb_no.call_count() == 0
+
+    // 7f. migrate_rollback refuses Completed rollout as TerminalRollout (0 writes)
+    let fake_rb_term = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_rb_term)
+    fake_rb_term.push_reply(.Ok([mig_test_rollout_row("default", st_completed, "h")]))
+    let rb_term = provide { QueryExecutor.Fake(fake_rb_term.handle()) } {
+        try migrate_rollback("default", "001_handle", true)
+    }
+    match rb_term {
+        .Err(e) => assert e.kind == .TerminalRollout,
+        .Ok(_) => assert false,
+    }
+    mig_test_assert_zero_writes(fake_rb_term)
+
+    // 7g. migrate_rollback on active rollout reverts in reverse dependency order (EVENT -> INDEX -> FIELD)
+    let fake_rb_ok = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_rb_ok)
+    fake_rb_ok.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    fake_rb_ok.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    fake_rb_ok.push_reply(.Ok([Value.None]))
+    fake_rb_ok.push_reply(.Ok([Value.None]))
+    fake_rb_ok.push_reply(.Ok([Value.None]))
+    let st_rolled = RolloutState {
+        revision: 3,
+        catalog: cat0,
+        history: [RolloutRecord { plan: plan.clone(), status: .RolledBack }],
+        active: .None,
+    }
+    fake_rb_ok.push_reply(.Ok([mig_test_rollout_row("default", st_rolled, "h")]))
+
+    let (rbrev, rolled) = provide { QueryExecutor.Fake(fake_rb_ok.handle()) } {
+        migrate_rollback("default", "001_handle", true)?
+    }
+    assert rbrev == 3
+    assert rolled
+    let ddl_order: Vec<str> = []
+    for c in fake_rb_ok.calls() {
+        if c.sql.starts_with("REMOVE ") {
+            ddl_order.push(c.sql.clone())
+        }
+    }
+    assert ddl_order.len() == 3
+    assert ddl_order[0].starts_with("REMOVE EVENT ")
+    assert ddl_order[1].starts_with("REMOVE INDEX ")
+    assert ddl_order[2].starts_with("REMOVE FIELD ")
+
+    // 7h. migrate_rollback refuses unrestorable redacted ACCESS in plan.before
+    let redacted_access = SchemaEntity {
+        key: "ACCESS:8:DATABASE:acct",
+        define: "DEFINE ACCESS OVERWRITE acct ON DATABASE TYPE JWT ALGORITHM HS256 KEY '[REDACTED]'",
+        remove: "REMOVE ACCESS acct ON DATABASE",
+    }
+    let updated_access = SchemaEntity {
+        key: "ACCESS:8:DATABASE:acct",
+        define: "DEFINE ACCESS OVERWRITE acct ON DATABASE TYPE JWT URL 'https://example.com/jwks.json'",
+        remove: "REMOVE ACCESS acct ON DATABASE",
+    }
+    let access_plan = RolloutPlan {
+        id: "002_acc",
+        before: [redacted_access],
+        after: [updated_access.clone()],
+        allow_modified: true,
+    }
+    let st_access_active = RolloutState {
+        revision: 4,
+        catalog: [updated_access],
+        active: .Some(access_plan),
+    }
+    let fake_unrest = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_unrest)
+    fake_unrest.push_reply(.Ok([mig_test_rollout_row("default", st_access_active, "h")]))
+    let unrest_res = provide { QueryExecutor.Fake(fake_unrest.handle()) } {
+        try migrate_rollback("default", "002_acc", true)
+    }
+    match unrest_res {
+        .Err(e) => assert e.kind == .UnrestorableRollback,
+        .Ok(_) => assert false,
+    }
+    mig_test_assert_zero_writes(fake_unrest)
+}
+
+// ============================================================================
+// 8. migrate_repair: Evidence-Verified Zero-DDL Metadata Repair (K27)
+// ============================================================================
+
+test "migrate_repair updates metadata with 0 app DDL when live INFO matches outcome and refuses drift or terminal state" {
+    let cat0 = schema_snapshot("DEFINE TABLE widget TYPE NORMAL SCHEMAFULL;")?
+    let cat1 = schema_snapshot("DEFINE TABLE widget TYPE NORMAL SCHEMAFULL; DEFINE FIELD color ON widget TYPE string;")?
+    let plan = RolloutPlan { id: "001_color", before: cat0.clone(), after: cat1.clone() }
+    let st_active = RolloutState {
+        revision: 2,
+        catalog: cat1.clone(),
+        active: .Some(plan.clone()),
+    }
+
+    // 8a. Repair to Completed when live DB canonically matches plan.after (0 app DDL)
+    let fake_ok = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_ok)
+    fake_ok.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    fake_ok.push_reply(.Ok([mig_test_db_info([
+        ("widget", .Str("DEFINE TABLE widget TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("unmanaged_extra", .Str("DEFINE TABLE unmanaged_extra TYPE NORMAL SCHEMALESS PERMISSIONS FULL")),
+    ])]))
+    fake_ok.push_reply(.Ok([mig_test_table_info([
+        ("color", .Str("DEFINE FIELD color ON widget TYPE string PERMISSIONS FULL")),
+    ])]))
+    fake_ok.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    let st_repaired = RolloutState {
+        revision: 3,
+        catalog: cat1.clone(),
+        history: [RolloutRecord { plan: plan.clone(), status: .Completed }],
+        active: .None,
+    }
+    fake_ok.push_reply(.Ok([mig_test_rollout_row("default", st_repaired, "h")]))
+
+    let rrev = provide { QueryExecutor.Fake(fake_ok.handle()) } {
+        migrate_repair("default", "001_color", .Completed)?
+    }
+    assert rrev == 3
+    for c in fake_ok.calls() {
+        if c.writes {
+            assert !c.sql.contains("DEFINE ")
+            assert !c.sql.contains("REMOVE ")
+        }
+    }
+
+    // 8b. Repair to RolledBack fails DriftDetected when live DB still has `color` field
+    let fake_mismatch = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_mismatch)
+    fake_mismatch.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    fake_mismatch.push_reply(.Ok([mig_test_db_info([
+        ("widget", .Str("DEFINE TABLE widget TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_mismatch.push_reply(.Ok([mig_test_table_info([
+        ("color", .Str("DEFINE FIELD color ON widget TYPE string PERMISSIONS FULL")),
+    ])]))
+
+    let mismatch_res = provide { QueryExecutor.Fake(fake_mismatch.handle()) } {
+        try migrate_repair("default", "001_color", .RolledBack)
+    }
+    mig_test_assert_err(mismatch_res, .DriftDetected)
+    mig_test_assert_zero_writes(fake_mismatch)
+
+    // 8c. Terminal state refusal
+    let fake_term = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_term)
+    fake_term.push_reply(.Ok([mig_test_rollout_row("default", st_repaired, "h")]))
+
+    let term_res = provide { QueryExecutor.Fake(fake_term.handle()) } {
+        try migrate_repair("default", "001_color", .RolledBack)
+    }
+    mig_test_assert_err(term_res, .TerminalRollout)
+    mig_test_assert_zero_writes(fake_term)
+}
+
+// ============================================================================
+// 9. migrate_up: Pre-Dispatch Chain Lint, Dry-Run, RolledBack Stop, Active Latest (K26)
+// ============================================================================
+
+test "migrate_up validates chain pre-dispatch, supports dry_run and from_id, stops on RolledBack, and leaves latest active unless complete_latest" {
+    let c0: Vec<SchemaEntity> = []
+    let c1 = schema_snapshot("DEFINE TABLE task TYPE NORMAL SCHEMAFULL;")?
+    let c2 = schema_snapshot("DEFINE TABLE task TYPE NORMAL SCHEMAFULL; DEFINE FIELD title ON task TYPE string;")?
+    let c3 = schema_snapshot("DEFINE TABLE task TYPE NORMAL SCHEMAFULL; DEFINE FIELD title ON task TYPE string; DEFINE FIELD done ON task TYPE bool;")?
+    let m1 = build_durable_manifest(RolloutPlan { id: "001_task", before: c0, after: c1.clone() })?
+    let m2 = build_durable_manifest(RolloutPlan { id: "002_title", before: c1.clone(), after: c2.clone() })?
+    let m3 = build_durable_manifest(RolloutPlan { id: "003_done", before: c2.clone(), after: c3.clone() })?
+
+    // 9a. Tampered manifest in step 2 rejected pre-dispatch with 0 RPCs
+    let bad_m2 = m2.clone()
+    bad_m2.forward_sha256 = "deadbeef"
+    let fake_tamper = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_tamper)
+    let tamper_res = provide { QueryExecutor.Fake(fake_tamper.handle()) } {
+        try migrate_up("default", [m1.clone(), bad_m2])
+    }
+    match tamper_res {
+        .Err(e) => assert e.kind == .TamperedManifest,
+        .Ok(_) => assert false,
+    }
+    assert fake_tamper.call_count() == 0
+
+    // 9b. Broken chain order rejected pre-dispatch with 0 RPCs
+    let fake_broken = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_broken)
+    let broken_res = provide { QueryExecutor.Fake(fake_broken.handle()) } {
+        try migrate_up("default", [m1.clone(), m3.clone()])
+    }
+    match broken_res {
+        .Err(e) => assert e.kind == .InvalidInput,
+        .Ok(_) => assert false,
+    }
+    assert fake_broken.call_count() == 0
+
+    // 9c. Dry-run returns planned_ids with 0 writes
+    let fake_dry = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_dry)
+    fake_dry.push_reply(.Ok([mig_test_empty_rows()]))
+    let dry_rep = provide { QueryExecutor.Fake(fake_dry.handle()) } {
+        migrate_up("default", [m1.clone(), m2.clone()], UpOptions { dry_run: true })?
+    }
+    assert dry_rep.planned_ids == ["001_task", "002_title"]
+    assert dry_rep.started_ids.is_empty()
+    assert dry_rep.completed_ids.is_empty()
+    assert dry_rep.stopped_on_rolled_back == .None
+    mig_test_assert_zero_writes(fake_dry)
+
+    // 9d. Stops cleanly on RolledBack entry in history (m1 Completed, m2 RolledBack, m3 pending)
+    let st_rb = RolloutState {
+        revision: 4,
+        catalog: c1.clone(),
+        history: [
+            RolloutRecord { plan: m1.plan.clone(), status: .Completed },
+            RolloutRecord { plan: m2.plan.clone(), status: .RolledBack },
+        ],
+        active: .None,
+    }
+    let fake_stop = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_stop)
+    fake_stop.push_reply(.Ok([mig_test_rollout_row("default", st_rb, "h")]))
+    let stop_rep = provide { QueryExecutor.Fake(fake_stop.handle()) } {
+        migrate_up("default", [m1.clone(), m2.clone(), m3.clone()])?
+    }
+    assert stop_rep.planned_ids.is_empty()
+    assert stop_rep.started_ids.is_empty()
+    assert stop_rep.completed_ids.is_empty()
+    assert stop_rep.stopped_on_rolled_back == .Some("002_title")
+    assert stop_rep.revision == 4
+    mig_test_assert_zero_writes(fake_stop)
+
+    // 9e. Execute chain [m1, m2] with complete_latest=false: completes m1, leaves m2 active
+    let st1_act = RolloutState { revision: 1, catalog: c1.clone(), active: .Some(m1.plan.clone()) }
+    let st1_done = RolloutState {
+        revision: 2,
+        catalog: c1.clone(),
+        history: [RolloutRecord { plan: m1.plan.clone(), status: .Completed }],
+        active: .None,
+    }
+    let st2_act = RolloutState {
+        revision: 3,
+        catalog: c2.clone(),
+        history: st1_done.history.clone(),
+        active: .Some(m2.plan.clone()),
+    }
+    let fake_up = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_up)
+    // Initial migrate_up read
+    fake_up.push_reply(.Ok([mig_test_empty_rows()]))
+    // migrate_start(m1): pre-tx select, introspect DB, in-tx select, DEFINE TABLE, CREATE rev 1
+    fake_up.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_up.push_reply(.Ok([mig_test_db_info([])]))
+    fake_up.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_up.push_reply(.Ok([Value.None]))
+    fake_up.push_reply(.Ok([mig_test_rollout_row("default", st1_act, "h")]))
+    // migrate_complete(m1): pre-tx select, in-tx select, UPDATE rev 2 (0 contract stmts)
+    fake_up.push_reply(.Ok([mig_test_rollout_row("default", st1_act, "h")]))
+    fake_up.push_reply(.Ok([mig_test_rollout_row("default", st1_act, "h")]))
+    fake_up.push_reply(.Ok([mig_test_rollout_row("default", st1_done, "h")]))
+    // migrate_start(m2): pre-tx select, introspect DB + TABLE task, in-tx select, DEFINE FIELD, UPDATE rev 3
+    fake_up.push_reply(.Ok([mig_test_rollout_row("default", st1_done, "h")]))
+    fake_up.push_reply(.Ok([mig_test_db_info([
+        ("task", .Str("DEFINE TABLE task TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_up.push_reply(.Ok([mig_test_table_info([])]))
+    fake_up.push_reply(.Ok([mig_test_rollout_row("default", st1_done, "h")]))
+    fake_up.push_reply(.Ok([Value.None]))
+    fake_up.push_reply(.Ok([mig_test_rollout_row("default", st2_act, "h")]))
+
+    let up_rep = provide { QueryExecutor.Fake(fake_up.handle()) } {
+        migrate_up("default", [m1, m2], UpOptions { complete_latest: false })?
+    }
+    assert up_rep.planned_ids == ["001_task", "002_title"]
+    assert up_rep.started_ids == ["001_task", "002_title"]
+    assert up_rep.completed_ids == ["001_task"]
+    assert up_rep.active_id == .Some("002_title")
+    assert up_rep.stopped_on_rolled_back == .None
+    assert up_rep.revision == 3
+}
+
+// ============================================================================
+// 10. Atomic Revision-CAS Conflict, UnknownCommit & Reconciliation (Focus #4, M06)
+// ============================================================================
+
+test "atomic revision-CAS aborts on stale in-tx revision, 0-row CAS miss, and server Conflict" {
+    let desired = schema_snapshot("DEFINE TABLE book SCHEMAFULL;")?
+    let st_v1 = RolloutState { revision: 1 }
+    let st_v2 = RolloutState { revision: 2 }
+
+    // 10a. Stale revision detected on in-tx SELECT (rev jumped 1 -> 2)
+    let fake_stale = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_stale)
+    fake_stale.push_reply(.Ok([mig_test_rollout_row("default", st_v1, "h")]))
+    fake_stale.push_reply(.Ok([mig_test_db_info([])]))
+    fake_stale.push_reply(.Ok([mig_test_rollout_row("default", st_v2, "h")]))
+
+    let stale_res = provide { QueryExecutor.Fake(fake_stale.handle()) } {
+        try migrate_sync("default", desired, SyncOptions {})
+    }
+    match stale_res {
+        .Err(e) => {
+            assert e.kind == .RevisionConflict
+            assert e.write_state == .None
+        },
+        .Ok(_) => assert false,
+    }
+    let stale_cancelled = false
+    for c in fake_stale.calls() {
+        if c.kind == .TxCancel { stale_cancelled = true }
+        assert c.kind != .TxCommit
+        assert !c.sql.contains("DEFINE TABLE")
+    }
+    assert stale_cancelled
+
+    // 10b. CAS UPDATE returns 0 rows (WHERE revision = $expected_rev matched nothing) -> cancels tx + RevisionConflict
+    let fake_cas0 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_cas0)
+    fake_cas0.push_reply(.Ok([mig_test_rollout_row("default", st_v1, "h")]))
+    fake_cas0.push_reply(.Ok([mig_test_db_info([])]))
+    fake_cas0.push_reply(.Ok([mig_test_rollout_row("default", st_v1, "h")]))
+    fake_cas0.push_reply(.Ok([Value.None]))
+    fake_cas0.push_reply(.Ok([mig_test_empty_rows()]))
+
+    let cas0_res = provide { QueryExecutor.Fake(fake_cas0.handle()) } {
+        try migrate_sync("default", desired, SyncOptions {})
+    }
+    match cas0_res {
+        .Err(e) => {
+            assert e.kind == .RevisionConflict
+            assert e.write_state == .None
+        },
+        .Ok(_) => assert false,
+    }
+    let cas0_cancelled = false
+    for c in fake_cas0.calls() {
+        if c.kind == .TxCancel { cas0_cancelled = true }
+        assert c.kind != .TxCommit
+    }
+    assert cas0_cancelled
+
+    // 10c. Server returns Conflict on CAS UPDATE -> cancels tx + RevisionConflict
+    let fake_conf = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_conf)
+    fake_conf.push_reply(.Ok([mig_test_rollout_row("default", st_v1, "h")]))
+    fake_conf.push_reply(.Ok([mig_test_db_info([])]))
+    fake_conf.push_reply(.Ok([mig_test_rollout_row("default", st_v1, "h")]))
+    fake_conf.push_reply(.Ok([Value.None]))
+    fake_conf.push_reply(.Conflict)
+
+    let conf_res = provide { QueryExecutor.Fake(fake_conf.handle()) } {
+        try migrate_sync("default", desired, SyncOptions {})
+    }
+    match conf_res {
+        .Err(e) => {
+            assert e.kind == .RevisionConflict
+            assert e.write_state == .None
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "commit Disconnect preserves UnknownCommit without retrying, and migrate_reconcile_unknown classifies Committed, NotApplied, and Inconclusive" {
+    let cat0 = schema_snapshot("DEFINE TABLE order_item TYPE NORMAL SCHEMAFULL;")?
+    let cat1 = schema_snapshot("DEFINE TABLE order_item TYPE NORMAL SCHEMAFULL; DEFINE FIELD qty ON order_item TYPE int;")?
+    let plan = RolloutPlan { id: "001_qty", before: cat0.clone(), after: cat1.clone() }
+    let manifest = build_durable_manifest(plan)?
+    let st0 = RolloutState { revision: 1, catalog: cat0.clone() }
+    let st1 = RolloutState { revision: 2, catalog: cat1.clone(), active: .Some(plan) }
+
+    // 10d. Disconnect during COMMIT -> UnknownCommit + WriteState.Unknown, never retried
+    let fake_unk = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_unk)
+    fake_unk.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_unk.push_reply(.Ok([mig_test_db_info([
+        ("order_item", .Str("DEFINE TABLE order_item TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_unk.push_reply(.Ok([mig_test_table_info([])]))
+    fake_unk.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_unk.push_reply(.Ok([Value.None]))
+    fake_unk.push_reply(.Ok([mig_test_rollout_row("default", st1, "h")]))
+    fake_unk.push_commit_reply(.Disconnect)
+
+    let unk_res = provide { QueryExecutor.Fake(fake_unk.handle()) } {
+        try migrate_start("default", manifest)
+    }
+    match unk_res {
+        .Err(e) => {
+            assert e.kind == .UnknownCommit
+            assert e.write_state == .Unknown
+        },
+        .Ok(_) => assert false,
+    }
+    let commit_count: u64 = 0
+    for c in fake_unk.calls() {
+        if c.kind == .TxCommit { commit_count += 1 }
+    }
+    assert commit_count == 1
+
+    // 10e. Fresh observer reconciles as Committed
+    let fake_rec_ok = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_rec_ok)
+    fake_rec_ok.push_reply(.Ok([mig_test_rollout_row("default", st1, "h")]))
+    fake_rec_ok.push_reply(.Ok([mig_test_db_info([
+        ("order_item", .Str("DEFINE TABLE order_item TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_rec_ok.push_reply(.Ok([mig_test_table_info([
+        ("qty", .Str("DEFINE FIELD qty ON order_item TYPE int PERMISSIONS FULL")),
+    ])]))
+
+    let out_ok = provide { QueryExecutor.Fake(fake_rec_ok.handle()) } {
+        migrate_reconcile_unknown("default", 1, .Some("001_qty"), .Some(cat1.clone()))?
+    }
+    assert out_ok == .Committed { revision: 2 }
+    mig_test_assert_zero_writes(fake_rec_ok)
+
+    // 10f. Fresh observer reconciles as NotApplied
+    let fake_rec_no = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_rec_no)
+    fake_rec_no.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_rec_no.push_reply(.Ok([mig_test_db_info([
+        ("order_item", .Str("DEFINE TABLE order_item TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_rec_no.push_reply(.Ok([mig_test_table_info([])]))
+
+    let out_no = provide { QueryExecutor.Fake(fake_rec_no.handle()) } {
+        migrate_reconcile_unknown("default", 1, .Some("001_qty"), .Some(cat1.clone()))?
+    }
+    assert out_no == .NotApplied { revision: 1 }
+    mig_test_assert_zero_writes(fake_rec_no)
+
+    // 10g. Contradictory state (revision stayed 1, but live DB already has qty field!) -> Inconclusive
+    let fake_rec_inc = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_rec_inc)
+    fake_rec_inc.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_rec_inc.push_reply(.Ok([mig_test_db_info([
+        ("order_item", .Str("DEFINE TABLE order_item TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_rec_inc.push_reply(.Ok([mig_test_table_info([
+        ("qty", .Str("DEFINE FIELD qty ON order_item TYPE int PERMISSIONS FULL")),
+    ])]))
+
+    let out_inc = provide { QueryExecutor.Fake(fake_rec_inc.handle()) } {
+        migrate_reconcile_unknown("default", 1, .Some("001_qty"), .Some(cat1))?
+    }
+    assert out_inc == .Inconclusive
+    mig_test_assert_zero_writes(fake_rec_inc)
+}
+
+// ============================================================================
+// 11. Programmatic Rollout API (K30), Abandon, and Table Migration Polling (K29)
+// ============================================================================
+
+test "migrate_run_programmatic runs steps with AssertSql rollback on mismatch, gates RemoveEntities, and migrate_abandon_active updates metadata only" {
+    let before = schema_snapshot("DEFINE TABLE job SCHEMAFULL; DEFINE FIELD old_col ON job TYPE string;")?
+    let after = schema_snapshot("DEFINE TABLE job SCHEMAFULL; DEFINE FIELD status ON job TYPE string;")?
+    let add_only = schema_snapshot("DEFINE TABLE job SCHEMAFULL; DEFINE FIELD old_col ON job TYPE string; DEFINE FIELD status ON job TYPE string;")?
+    let st0 = RolloutState { revision: 1, catalog: before.clone() }
+
+    let spec = ProgrammaticRolloutSpec {
+        id: "001_prog",
+        before: before.clone(),
+        after: after.clone(),
+        steps: [
+            .ApplySchema(add_only),
+            .RunSql { sql: "UPDATE job SET status = 'ready'" },
+            .AssertSql { sql: "SELECT count() FROM job GROUP ALL", expected: .Int(0) },
+            .RemoveEntities([before[1].clone()]),
+        ],
+    }
+
+    // 11a. Unconfirmed RemoveEntities fails pre-dispatch with 0 RPCs
+    let fake_unconf = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_unconf)
+    let unconf = provide { QueryExecutor.Fake(fake_unconf.handle()), std.sys.Clock.Fixed } {
+        try migrate_run_programmatic("default", spec, false)
+    }
+    match unconf {
+        .Err(e) => assert e.kind == .UnconfirmedDestructive,
+        .Ok(_) => assert false,
+    }
+    assert fake_unconf.call_count() == 0
+
+    // 11b. Failing AssertSql rolls back entire transaction (AssertionFailed, WriteState.None)
+    let fake_assert_fail = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_assert_fail)
+    fake_assert_fail.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_assert_fail.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_assert_fail.push_reply(.Ok([Value.None]))
+    fake_assert_fail.push_reply(.Ok([Value.Array([])]))
+    fake_assert_fail.push_reply(.Ok([Value.Int(99)]))
+
+    let fail_assert = provide { QueryExecutor.Fake(fake_assert_fail.handle()), std.sys.Clock.Fixed } {
+        try migrate_run_programmatic("default", spec, true)
+    }
+    match fail_assert {
+        .Err(e) => {
+            assert e.kind == .AssertionFailed
+            assert e.write_state == .None
+        },
+        .Ok(_) => assert false,
+    }
+    let cancelled = false
+    for c in fake_assert_fail.calls() {
+        if c.kind == .TxCancel { cancelled = true }
+        assert c.kind != .TxCommit
+    }
+    assert cancelled
+
+    // 11c. Full programmatic run succeeds and emits per-step reports
+    let fake_ok = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_ok)
+    let st_done = RolloutState {
+        revision: 2,
+        catalog: after.clone(),
+        history: [RolloutRecord {
+            plan: RolloutPlan { id: "001_prog", before: before.clone(), after: after.clone() },
+            status: .Completed,
+        }],
+        active: .None,
+    }
+    fake_ok.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_ok.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_ok.push_reply(.Ok([Value.None]))
+    fake_ok.push_reply(.Ok([Value.Array([])]))
+    fake_ok.push_reply(.Ok([Value.Int(0)]))
+    fake_ok.push_reply(.Ok([Value.None]))
+    fake_ok.push_reply(.Ok([mig_test_rollout_row("default", st_done, "h")]))
+
+    let reports = provide { QueryExecutor.Fake(fake_ok.handle()), std.sys.Clock.Fixed } {
+        migrate_run_programmatic("default", spec, true)?
+    }
+    assert reports.len() == 4
+    assert reports[0] == StepReport { index: 0, kind: "apply_schema", applied: true }
+    assert reports[1] == StepReport { index: 1, kind: "run_sql", applied: true }
+    assert reports[2] == StepReport { index: 2, kind: "assert_sql", applied: true }
+    assert reports[3] == StepReport { index: 3, kind: "remove_entities", applied: true }
+
+    // 11d. migrate_abandon_active requires explicit confirmation and executes 0 app DDL
+    let st_act = RolloutState {
+        revision: 3,
+        catalog: after.clone(),
+        active: .Some(RolloutPlan { id: "002_stuck", before, after: after.clone() }),
+    }
+    let fake_ab_no = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_ab_no)
+    let ab_no = provide { QueryExecutor.Fake(fake_ab_no.handle()) } {
+        try migrate_abandon_active("default", "002_stuck", false)
+    }
+    mig_test_assert_err(ab_no, .UnconfirmedDestructive)
+    assert fake_ab_no.call_count() == 0
+
+    let fake_ab_ok = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_ab_ok)
+    fake_ab_ok.push_reply(.Ok([mig_test_rollout_row("default", st_act, "h")]))
+    fake_ab_ok.push_reply(.Ok([mig_test_rollout_row("default", st_act, "h")]))
+    let st_abandoned = RolloutState {
+        revision: 4,
+        catalog: after,
+        history: [RolloutRecord {
+            plan: st_act.active.unwrap_or(RolloutPlan { id: "002_stuck", before: [], after: [] }),
+            status: .RolledBack,
+        }],
+        active: .None,
+    }
+    fake_ab_ok.push_reply(.Ok([mig_test_rollout_row("default", st_abandoned, "h")]))
+
+    let ab_rev = provide { QueryExecutor.Fake(fake_ab_ok.handle()) } {
+        migrate_abandon_active("default", "002_stuck", true)?
+    }
+    assert ab_rev == 4
+    for c in fake_ab_ok.calls() {
+        if c.writes {
+            assert !c.sql.contains("DEFINE ")
+            assert !c.sql.contains("REMOVE ")
+        }
+    }
+}
+
+test "migrate_await_table polls introspect_table_migrations until finished or MigrationTimeout" {
+    let pending_info = mig_test_table_info([], [], [], .Some(Value.Object([
+        ("generation", .Int(1)),
+        ("migrations", .Array([
+            Value.Object([
+                ("name", .Str("backfill_age")),
+                ("field", .Str("age")),
+                ("generation", .Int(1)),
+                ("finished", .Bool(false)),
+                ("scanned", .Int(10)),
+                ("rewritten", .Int(5)),
+            ]),
+        ])),
+    ])))
+    let finished_info = mig_test_table_info([], [], [], .Some(Value.Object([
+        ("generation", .Int(1)),
+        ("migrations", .Array([
+            Value.Object([
+                ("name", .Str("backfill_age")),
+                ("field", .Str("age")),
+                ("generation", .Int(1)),
+                ("finished", .Bool(true)),
+                ("scanned", .Int(20)),
+                ("rewritten", .Int(20)),
+                ("fallbacks", .Int(1)),
+                ("failures", .Int(0)),
+            ]),
+        ])),
+    ])))
+
+    let fake_ok = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_ok)
+    fake_ok.push_reply(.Ok([pending_info.clone()]))
+    fake_ok.push_reply(.Ok([finished_info]))
+
+    let prog = provide { QueryExecutor.Fake(fake_ok.handle()), std.sys.Clock.Fixed } {
+        migrate_await_table("person", "backfill_age", 5, 0)?
+    }
+    assert prog.name == "backfill_age"
+    assert prog.finished
+    assert prog.rewritten == 20
+    assert prog.fallbacks == 1
+    assert fake_ok.call_count() == 2
+
+    // Exhausted polls -> MigrationTimeout
+    let fake_to = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_to)
+    fake_to.push_reply(.Ok([pending_info.clone()]))
+    fake_to.push_reply(.Ok([pending_info]))
+
+    let to_res = provide { QueryExecutor.Fake(fake_to.handle()), std.sys.Clock.Fixed } {
+        try migrate_await_table("person", "backfill_age", 2, 0)
+    }
+    match to_res {
+        .Err(e) => assert e.kind == .MigrationTimeout,
+        .Ok(_) => assert false,
+    }
+    assert fake_to.call_count() == 2
+}
+
+// ============================================================================
+// 12. Additional Edge Cases: Default TYPE ANY, Empty Prune, Up from_id & complete_latest,
+//     Reconcile Mismatch/Unobservable, Programmatic AwaitMigrations & Redaction
+// ============================================================================
+
+test "migrate_baseline accepts omitted TABLE TYPE against live TYPE ANY and rejects unexpected tables or TYPE NORMAL mismatch" {
+    let authored_any = schema_snapshot("DEFINE TABLE notes SCHEMAFULL;")?
+
+    // Matches live TYPE ANY SCHEMAFULL PERMISSIONS NONE
+    let fake_any = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_any)
+    fake_any.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_any.push_reply(.Ok([mig_test_db_info([
+        ("notes", .Str("DEFINE TABLE notes TYPE ANY SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_any.push_reply(.Ok([mig_test_table_info([])]))
+    fake_any.push_reply(.Ok([mig_test_empty_rows()]))
+    let st1 = RolloutState { revision: 1, catalog: authored_any.clone() }
+    fake_any.push_reply(.Ok([mig_test_rollout_row("default", st1, "h")]))
+
+    let rev = provide { QueryExecutor.Fake(fake_any.handle()) } {
+        migrate_baseline("default", authored_any)?
+    }
+    assert rev == 1
+
+    // Rejects unexpected extra table in live DB as DriftDetected
+    let fake_extra = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_extra)
+    fake_extra.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_extra.push_reply(.Ok([mig_test_db_info([
+        ("notes", .Str("DEFINE TABLE notes TYPE ANY SCHEMAFULL PERMISSIONS NONE")),
+        ("surprise", .Str("DEFINE TABLE surprise TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_extra.push_reply(.Ok([mig_test_table_info([])]))
+    fake_extra.push_reply(.Ok([mig_test_table_info([])]))
+
+    let extra_res = provide { QueryExecutor.Fake(fake_extra.handle()) } {
+        try migrate_baseline("default", authored_any)
+    }
+    mig_test_assert_err(extra_res, .DriftDetected)
+    mig_test_assert_zero_writes(fake_extra)
+
+    // Rejects omitted TYPE vs live TYPE NORMAL (semantic difference: edges forbidden on NORMAL)
+    let fake_norm = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_norm)
+    fake_norm.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_norm.push_reply(.Ok([mig_test_db_info([
+        ("notes", .Str("DEFINE TABLE notes TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_norm.push_reply(.Ok([mig_test_table_info([])]))
+
+    let norm_res = provide { QueryExecutor.Fake(fake_norm.handle()) } {
+        try migrate_baseline("default", authored_any)
+    }
+    mig_test_assert_err(norm_res, .DriftDetected)
+    mig_test_assert_zero_writes(fake_norm)
+}
+
+test "migrate_sync enforces empty prune guard, migrate_start rejects tampered/active/drift, and migrate_complete handles additive & idempotent cases" {
+    // Empty prune guard: even with confirm_destructive=true, allow_empty=false rejects pre-dispatch
+    let fake_empty_prune = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_empty_prune)
+    let ep_res = provide { QueryExecutor.Fake(fake_empty_prune.handle()) } {
+        try migrate_sync("default", [], SyncOptions { prune: true, allow_empty: false }, true)
+    }
+    match ep_res {
+        .Err(e) => assert e.kind == .UnconfirmedDestructive,
+        .Ok(_) => assert false,
+    }
+    assert fake_empty_prune.call_count() == 0
+
+    // migrate_start rejects tampered manifest with 0 RPCs
+    let c0 = schema_snapshot("DEFINE TABLE doc TYPE NORMAL SCHEMAFULL;")?
+    let c1 = schema_snapshot("DEFINE TABLE doc TYPE NORMAL SCHEMAFULL; DEFINE FIELD title ON doc TYPE string;")?
+    let m = build_durable_manifest(RolloutPlan { id: "001_title", before: c0.clone(), after: c1.clone() })?
+    let tampered = DurableManifest { reverse_sha256: "bad", ..m.clone() }
+    let fake_t = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_t)
+    let t_res = provide { QueryExecutor.Fake(fake_t.handle()) } {
+        try migrate_start("default", tampered)
+    }
+    match t_res {
+        .Err(e) => assert e.kind == .TamperedManifest,
+        .Ok(_) => assert false,
+    }
+    assert fake_t.call_count() == 0
+
+    // migrate_complete succeeds with confirm_destructive=false for purely additive rollout
+    let st_add_act = RolloutState {
+        revision: 2,
+        catalog: c1.clone(),
+        active: .Some(m.plan.clone()),
+    }
+    let st_add_done = RolloutState {
+        revision: 3,
+        catalog: c1,
+        history: [RolloutRecord { plan: m.plan.clone(), status: .Completed }],
+        active: .None,
+    }
+    let fake_add = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_add)
+    fake_add.push_reply(.Ok([mig_test_rollout_row("default", st_add_act, "h")]))
+    fake_add.push_reply(.Ok([mig_test_rollout_row("default", st_add_act, "h")]))
+    fake_add.push_reply(.Ok([mig_test_rollout_row("default", st_add_done, "h")]))
+
+    let (crev, changed) = provide { QueryExecutor.Fake(fake_add.handle()) } {
+        migrate_complete("default", "001_title", false)?
+    }
+    assert crev == 3
+    assert changed
+
+    // Idempotent repeat migrate_complete on already Completed rollout -> 0 writes
+    let fake_idem = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_idem)
+    fake_idem.push_reply(.Ok([mig_test_rollout_row("default", st_add_done, "h")]))
+    let (irev, ichanged) = provide { QueryExecutor.Fake(fake_idem.handle()) } {
+        migrate_complete("default", "001_title", false)?
+    }
+    assert irev == 3
+    assert !ichanged
+    mig_test_assert_zero_writes(fake_idem)
+}
+
+test "migrate_up supports from_id and complete_latest=true, and rejects unknown from_id pre-dispatch" {
+    let c0: Vec<SchemaEntity> = []
+    let c1 = schema_snapshot("DEFINE TABLE tag TYPE NORMAL SCHEMAFULL;")?
+    let c2 = schema_snapshot("DEFINE TABLE tag TYPE NORMAL SCHEMAFULL; DEFINE FIELD label ON tag TYPE string;")?
+    let m1 = build_durable_manifest(RolloutPlan { id: "001_tag", before: c0, after: c1.clone() })?
+    let m2 = build_durable_manifest(RolloutPlan { id: "002_label", before: c1.clone(), after: c2.clone() })?
+
+    // Unknown from_id fails pre-dispatch with 0 RPCs
+    let fake_bad_from = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_bad_from)
+    let bad_from = provide { QueryExecutor.Fake(fake_bad_from.handle()) } {
+        try migrate_up("default", [m1.clone(), m2.clone()], UpOptions { from_id: .Some("999_missing") })
+    }
+    match bad_from {
+        .Err(e) => assert e.kind == .InvalidInput,
+        .Ok(_) => assert false,
+    }
+    assert fake_bad_from.call_count() == 0
+
+    // Resume from m2 with complete_latest=true after m1 was baselined
+    let st_base = RolloutState { revision: 1, catalog: c1.clone() }
+    let st2_act = RolloutState { revision: 2, catalog: c2.clone(), active: .Some(m2.plan.clone()) }
+    let st2_done = RolloutState {
+        revision: 3,
+        catalog: c2,
+        history: [RolloutRecord { plan: m2.plan.clone(), status: .Completed }],
+        active: .None,
+    }
+    let fake_from = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_from)
+    // Initial migrate_up read
+    fake_from.push_reply(.Ok([mig_test_rollout_row("default", st_base, "h")]))
+    // migrate_start(m2)
+    fake_from.push_reply(.Ok([mig_test_rollout_row("default", st_base, "h")]))
+    fake_from.push_reply(.Ok([mig_test_db_info([
+        ("tag", .Str("DEFINE TABLE tag TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_from.push_reply(.Ok([mig_test_table_info([])]))
+    fake_from.push_reply(.Ok([mig_test_rollout_row("default", st_base, "h")]))
+    fake_from.push_reply(.Ok([Value.None]))
+    fake_from.push_reply(.Ok([mig_test_rollout_row("default", st2_act, "h")]))
+    // migrate_complete(m2)
+    fake_from.push_reply(.Ok([mig_test_rollout_row("default", st2_act, "h")]))
+    fake_from.push_reply(.Ok([mig_test_rollout_row("default", st2_act, "h")]))
+    fake_from.push_reply(.Ok([mig_test_rollout_row("default", st2_done, "h")]))
+
+    let rep = provide { QueryExecutor.Fake(fake_from.handle()) } {
+        migrate_up("default", [m1, m2], UpOptions { from_id: .Some("002_label"), complete_latest: true })?
+    }
+    assert rep.planned_ids == ["002_label"]
+    assert rep.started_ids == ["002_label"]
+    assert rep.completed_ids == ["002_label"]
+    assert rep.active_id == .None
+    assert rep.revision == 3
+}
+
+test "migrate_reconcile_unknown returns Inconclusive on wrong rollout ID, revision regression, or partial INFO" {
+    let cat0 = schema_snapshot("DEFINE TABLE item TYPE NORMAL SCHEMAFULL;")?
+    let cat1 = schema_snapshot("DEFINE TABLE item TYPE NORMAL SCHEMAFULL; DEFINE FIELD sku ON item TYPE string;")?
+    let st_other = RolloutState {
+        revision: 2,
+        catalog: cat1.clone(),
+        active: .Some(RolloutPlan { id: "999_other", before: cat0.clone(), after: cat1.clone() }),
+    }
+
+    // Advanced revision but DIFFERENT rollout ID -> Inconclusive
+    let fake_id = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_id)
+    fake_id.push_reply(.Ok([mig_test_rollout_row("default", st_other, "h")]))
+    let r_id = provide { QueryExecutor.Fake(fake_id.handle()) } {
+        migrate_reconcile_unknown("default", 1, .Some("001_expected"), .None)?
+    }
+    assert r_id == .Inconclusive
+    mig_test_assert_zero_writes(fake_id)
+
+    // Partial/unobservable INFO FOR DB (missing `tables`) -> Inconclusive
+    let fake_unobs = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_unobs)
+    fake_unobs.push_reply(.Ok([mig_test_rollout_row("default", st_other, "h")]))
+    fake_unobs.push_reply(.Ok([Value.Object([("compatibility", .Int(4))])]))
+    let r_unobs = provide { QueryExecutor.Fake(fake_unobs.handle()) } {
+        migrate_reconcile_unknown("default", 1, .Some("999_other"), .Some(cat1))?
+    }
+    assert r_unobs == .Inconclusive
+    mig_test_assert_zero_writes(fake_unobs)
+
+    // Revision regression (stored 0 < expected prior 2) -> Inconclusive
+    let fake_reg = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_reg)
+    fake_reg.push_reply(.Ok([mig_test_empty_rows()]))
+    let r_reg = provide { QueryExecutor.Fake(fake_reg.handle()) } {
+        migrate_reconcile_unknown("default", 2, .None, .None)?
+    }
+    assert r_reg == .Inconclusive
+    mig_test_assert_zero_writes(fake_reg)
+}
+
+test "migrate_run_programmatic rejects redacted SQL pre-dispatch and executes AwaitMigrations between atomic phases" {
+    let before = schema_snapshot("DEFINE TABLE member TYPE NORMAL SCHEMAFULL;")?
+    let after = schema_snapshot("DEFINE TABLE member TYPE NORMAL SCHEMAFULL; DEFINE FIELD score ON member TYPE int;")?
+
+    // Redacted SQL refused pre-dispatch with 0 RPCs
+    let redacted_spec = ProgrammaticRolloutSpec {
+        id: "001_bad",
+        before: before.clone(),
+        after: after.clone(),
+        steps: [
+            .RunSql { sql: "UPDATE member SET token = '<redacted>'" },
+        ],
+    }
+    let fake_red = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_red)
+    let red_res = provide { QueryExecutor.Fake(fake_red.handle()), std.sys.Clock.Fixed } {
+        try migrate_run_programmatic("default", redacted_spec, false)
+    }
+    match red_res {
+        .Err(e) => assert e.kind == .RedactedInput,
+        .Ok(_) => assert false,
+    }
+    assert fake_red.call_count() == 0
+
+    // Multi-phase programmatic rollout with AwaitMigrations (timeout_ms=0 -> 0 sleep)
+    let spec_await = ProgrammaticRolloutSpec {
+        id: "001_score",
+        before: before.clone(),
+        after: after.clone(),
+        steps: [
+            .ApplySchema(after.clone()),
+            .AwaitMigrations { table: "member", timeout_ms: 0 },
+            .AssertSql { sql: "RETURN 1", expected: .Int(1) },
+        ],
+    }
+    let st0 = RolloutState { revision: 1, catalog: before.clone() }
+    let plan = RolloutPlan { id: "001_score", before, after: after.clone() }
+    let st_mid = RolloutState { revision: 2, catalog: after.clone(), active: .Some(plan.clone()) }
+    let st_done = RolloutState {
+        revision: 3,
+        catalog: after,
+        history: [RolloutRecord { plan, status: .Completed }],
+        active: .None,
+    }
+    let done_mig_info = mig_test_table_info([], [], [], .Some(Value.Object([
+        ("generation", .Int(1)),
+        ("migrations", .Array([
+            Value.Object([
+                ("name", .Str("score_fill")),
+                ("field", .Str("score")),
+                ("generation", .Int(1)),
+                ("finished", .Bool(true)),
+            ]),
+        ])),
+    ])))
+
+    let fake_aw = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_aw)
+    // Pre-read
+    fake_aw.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    // Segment 1 (ApplySchema): in-tx select, DEFINE FIELD, UPDATE rev 2
+    fake_aw.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_aw.push_reply(.Ok([Value.None]))
+    fake_aw.push_reply(.Ok([mig_test_rollout_row("default", st_mid, "h")]))
+    // AwaitMigrations: INFO FOR TABLE member (outside tx!)
+    fake_aw.push_reply(.Ok([done_mig_info]))
+    // Segment 2 (AssertSql + finalize Completed): in-tx select, AssertSql, UPDATE rev 3
+    fake_aw.push_reply(.Ok([mig_test_rollout_row("default", st_mid, "h")]))
+    fake_aw.push_reply(.Ok([Value.Int(1)]))
+    fake_aw.push_reply(.Ok([mig_test_rollout_row("default", st_done, "h")]))
+
+    let reps = provide { QueryExecutor.Fake(fake_aw.handle()), std.sys.Clock.Fixed } {
+        migrate_run_programmatic("default", spec_await, false)?
+    }
+    assert reps.len() == 3
+    assert reps[0] == StepReport { index: 0, kind: "apply_schema", applied: true }
+    assert reps[1] == StepReport { index: 1, kind: "await_migrations", applied: true }
+    assert reps[2] == StepReport { index: 2, kind: "assert_sql", applied: true }
+}
+
+// ============================================================================
+// 13. Round 1 Review Regression Tests (M3 Schemas/Seeds, Baseline DB-Level Drift,
+//     Multi-Tx WriteState.Committed, Active-ID TamperedManifest)
+// ============================================================================
+
+test "M3 schemas with DEFINE ACCESS, COMPUTED division, and d-prefixed defaults plus seeds with d-literals and division succeed across manifest, baseline, sync, seed, and up" {
+    let m3_schema = schema_snapshot("""
+        DEFINE ACCESS remote_jwt ON DATABASE TYPE JWT URL 'https://example.com/jwks.json' DURATION FOR SESSION 2h;
+        DEFINE TABLE metric TYPE NORMAL SCHEMAFULL;
+        DEFINE FIELD num ON metric TYPE float;
+        DEFINE FIELD den ON metric TYPE float;
+        DEFINE FIELD ratio ON metric TYPE float COMPUTED (num / den);
+        DEFINE FIELD created_at ON metric TYPE datetime DEFAULT d"2026-01-01T00:00:00Z";
+    """)?
+
+    // build_durable_manifest + verify_durable_manifest accept valid M3 definitions
+    let plan = RolloutPlan { id: "001_m3", before: [], after: m3_schema.clone() }
+    let manifest = build_durable_manifest(plan)?
+    verify_durable_manifest(manifest)?
+
+    // migrate_baseline accepts valid M3 schema (including DB-level ACCESS)
+    let fake_base = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_base)
+    fake_base.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_base.push_reply(.Ok([Value.Object([
+        ("compatibility", .Int(4)),
+        ("accesses", .Object([
+            ("remote_jwt", .Str("DEFINE ACCESS remote_jwt ON DATABASE TYPE JWT URL 'https://example.com/jwks.json' DURATION FOR SESSION 2h")),
+        ])),
+        ("tables", .Object([
+            ("metric", .Str("DEFINE TABLE metric TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ])),
+    ])]))
+    fake_base.push_reply(.Ok([mig_test_table_info([
+        ("num", .Str("DEFINE FIELD num ON metric TYPE float PERMISSIONS FULL")),
+        ("den", .Str("DEFINE FIELD den ON metric TYPE float PERMISSIONS FULL")),
+        ("ratio", .Str("DEFINE FIELD ratio ON metric TYPE float COMPUTED (num / den) PERMISSIONS FULL")),
+        ("created_at", .Str("DEFINE FIELD created_at ON metric TYPE datetime DEFAULT d\"2026-01-01T00:00:00Z\" PERMISSIONS FULL")),
+    ])]))
+    fake_base.push_reply(.Ok([mig_test_empty_rows()]))
+    let st_base = RolloutState { revision: 1, catalog: m3_schema.clone() }
+    fake_base.push_reply(.Ok([mig_test_rollout_row("default", st_base, "h")]))
+
+    let brev = provide { QueryExecutor.Fake(fake_base.handle()) } {
+        migrate_baseline("default", m3_schema)?
+    }
+    assert brev == 1
+
+    // migrate_seed accepts DML with d"..." datetime literal and division `/` on M3 state
+    let seed_sql = "CREATE metric:seed1 SET num = 100.0, den = 4.0, created_at = d\"2026-06-15T12:00:00Z\"; UPDATE metric:seed1 SET num = (num / 2.0);"
+    let seed_digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(seed_sql)))
+    let st_seeded = RolloutState {
+        revision: 2,
+        catalog: m3_schema.clone(),
+        seeds: [SeedRecord { name: "001_metrics", sha256: seed_digest }],
+    }
+    let fake_seed = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_seed)
+    fake_seed.push_reply(.Ok([mig_test_rollout_row("default", st_base, "h")]))
+    fake_seed.push_reply(.Ok([mig_test_rollout_row("default", st_base, "h")]))
+    fake_seed.push_reply(.Ok([Value.Array([])]))
+    fake_seed.push_reply(.Ok([Value.Array([])]))
+    fake_seed.push_reply(.Ok([mig_test_rollout_row("default", st_seeded, "h")]))
+
+    let (srev, ran) = provide { QueryExecutor.Fake(fake_seed.handle()) } {
+        migrate_seed("default", "001_metrics", seed_sql, false)?
+    }
+    assert srev == 2
+    assert ran
+
+    // migrate_up validates M3 chain using canonical handoff without review-mode refusal
+    let m3_before_alt = schema_snapshot("""
+        DEFINE ACCESS remote_jwt ON DATABASE TYPE JWT URL 'https://example.com/jwks.json' DURATION FOR SESSION 2h;
+        DEFINE TABLE metric TYPE NORMAL SCHEMAFULL PERMISSIONS NONE;
+        DEFINE FIELD num ON metric TYPE float PERMISSIONS FULL;
+        DEFINE FIELD den ON metric TYPE float PERMISSIONS FULL;
+        DEFINE FIELD ratio ON metric TYPE float COMPUTED (num / den) PERMISSIONS FULL;
+        DEFINE FIELD created_at ON metric TYPE datetime DEFAULT d"2026-01-01T00:00:00Z" PERMISSIONS FULL;
+    """)?
+    let m3_v2 = schema_snapshot("""
+        DEFINE ACCESS remote_jwt ON DATABASE TYPE JWT URL 'https://example.com/jwks.json' DURATION FOR SESSION 2h;
+        DEFINE TABLE metric TYPE NORMAL SCHEMAFULL PERMISSIONS NONE;
+        DEFINE FIELD num ON metric TYPE float PERMISSIONS FULL;
+        DEFINE FIELD den ON metric TYPE float PERMISSIONS FULL;
+        DEFINE FIELD ratio ON metric TYPE float COMPUTED (num / den) PERMISSIONS FULL;
+        DEFINE FIELD created_at ON metric TYPE datetime DEFAULT d"2026-01-01T00:00:00Z" PERMISSIONS FULL;
+        DEFINE FIELD note ON metric TYPE option<string> PERMISSIONS FULL;
+    """)?
+    let m2 = build_durable_manifest(RolloutPlan { id: "002_note", before: m3_before_alt, after: m3_v2 })?
+    let fake_up_dry = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_up_dry)
+    fake_up_dry.push_reply(.Ok([mig_test_empty_rows()]))
+    let dry = provide { QueryExecutor.Fake(fake_up_dry.handle()) } {
+        migrate_up("default", [manifest, m2], UpOptions { dry_run: true })?
+    }
+    assert dry.planned_ids == ["001_m3", "002_note"]
+    mig_test_assert_zero_writes(fake_up_dry)
+}
+
+test "migrate_baseline fails DriftDetected when live database contains unexpected DB-level DEFINE FUNCTION" {
+    let expected = schema_snapshot("DEFINE TABLE person TYPE NORMAL SCHEMAFULL;")?
+
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+    fake.push_reply(.Ok([mig_test_empty_rows()]))
+    fake.push_reply(.Ok([Value.Object([
+        ("compatibility", .Int(4)),
+        ("tables", .Object([
+            ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ])),
+        ("functions", .Object([
+            ("surprise", .Str("DEFINE FUNCTION fn::surprise() -> int { RETURN 42 } PERMISSIONS FULL")),
+        ])),
+    ])]))
+    fake.push_reply(.Ok([mig_test_table_info([])]))
+
+    let res = provide { QueryExecutor.Fake(fake.handle()) } {
+        try migrate_baseline("default", expected)
+    }
+    mig_test_assert_err(res, .DriftDetected)
+    mig_test_assert_zero_writes(fake)
+}
+
+test "migrate_up and multi-phase migrate_run_programmatic report WriteState.Committed after an earlier commit succeeds" {
+    // 1. migrate_up: m1 starts and commits (rev 1), then migrate_complete(m1) hits RevisionConflict
+    //    -> must report WriteState.Committed (not .None) because m1 already committed!
+    let c0: Vec<SchemaEntity> = []
+    let c1 = schema_snapshot("DEFINE TABLE ledger TYPE NORMAL SCHEMAFULL;")?
+    let c2 = schema_snapshot("DEFINE TABLE ledger TYPE NORMAL SCHEMAFULL; DEFINE FIELD amt ON ledger TYPE int;")?
+    let m1 = build_durable_manifest(RolloutPlan { id: "001_ledger", before: c0, after: c1.clone() })?
+    let m2 = build_durable_manifest(RolloutPlan { id: "002_amt", before: c1.clone(), after: c2.clone() })?
+
+    let st1_act = RolloutState { revision: 1, catalog: c1.clone(), active: .Some(m1.plan.clone()) }
+    let st_concurrent = RolloutState { revision: 9, catalog: c1.clone(), active: .Some(m1.plan.clone()) }
+
+    let fake_up = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_up)
+    // migrate_up initial read
+    fake_up.push_reply(.Ok([mig_test_empty_rows()]))
+    // migrate_start(m1): pre-read, introspect DB, in-tx read, DEFINE TABLE, CREATE rev 1 -> COMMITS!
+    fake_up.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_up.push_reply(.Ok([mig_test_db_info([])]))
+    fake_up.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_up.push_reply(.Ok([Value.None]))
+    fake_up.push_reply(.Ok([mig_test_rollout_row("default", st1_act, "h")]))
+    // migrate_complete(m1): pre-read sees rev 1, in-tx read sees rev 9 -> RevisionConflict!
+    fake_up.push_reply(.Ok([mig_test_rollout_row("default", st1_act, "h")]))
+    fake_up.push_reply(.Ok([mig_test_rollout_row("default", st_concurrent, "h")]))
+
+    let up_err = provide { QueryExecutor.Fake(fake_up.handle()) } {
+        try migrate_up("default", [m1, m2])
+    }
+    match up_err {
+        .Err(e) => {
+            assert e.kind == .RevisionConflict
+            assert e.write_state == .Committed
+        },
+        .Ok(_) => assert false,
+    }
+
+    // 2. Multi-phase migrate_run_programmatic: Segment 1 commits, AwaitMigrations passes,
+    //    Segment 2 AssertSql fails -> must report AssertionFailed + WriteState.Committed!
+    let spec = ProgrammaticRolloutSpec {
+        id: "001_prog_multi",
+        before: c1.clone(),
+        after: c2.clone(),
+        steps: [
+            .ApplySchema(c2.clone()),
+            .AwaitMigrations { table: "ledger", timeout_ms: 0 },
+            .AssertSql { sql: "RETURN 2", expected: .Int(1) },
+        ],
+    }
+    let st_base = RolloutState { revision: 1, catalog: c1.clone() }
+    let plan_p = RolloutPlan { id: "001_prog_multi", before: c1, after: c2.clone() }
+    let st_mid = RolloutState { revision: 2, catalog: c2, active: .Some(plan_p) }
+    let done_mig = mig_test_table_info([], [], [], .Some(Value.Object([
+        ("generation", .Int(1)),
+        ("migrations", .Array([])),
+    ])))
+
+    let fake_prog = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_prog)
+    // Pre-read
+    fake_prog.push_reply(.Ok([mig_test_rollout_row("default", st_base, "h")]))
+    // Segment 1: in-tx select, DEFINE FIELD, UPDATE rev 2 -> COMMITS!
+    fake_prog.push_reply(.Ok([mig_test_rollout_row("default", st_base, "h")]))
+    fake_prog.push_reply(.Ok([Value.None]))
+    fake_prog.push_reply(.Ok([mig_test_rollout_row("default", st_mid, "h")]))
+    // AwaitMigrations: INFO FOR TABLE ledger
+    fake_prog.push_reply(.Ok([done_mig]))
+    // Segment 2: in-tx select, AssertSql returns 2 != 1 -> cancels tx2, reports Committed!
+    fake_prog.push_reply(.Ok([mig_test_rollout_row("default", st_mid, "h")]))
+    fake_prog.push_reply(.Ok([Value.Int(2)]))
+
+    let prog_err = provide { QueryExecutor.Fake(fake_prog.handle()), std.sys.Clock.Fixed } {
+        try migrate_run_programmatic("default", spec, false)
+    }
+    match prog_err {
+        .Err(e) => {
+            assert e.kind == .AssertionFailed
+            assert e.write_state == .Committed
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "migrate_start returns TamperedManifest when active rollout shares ID with a modified manifest, and ActiveRolloutExists for a different ID" {
+    let c0 = schema_snapshot("DEFINE TABLE entry TYPE NORMAL SCHEMAFULL;")?
+    let c1 = schema_snapshot("DEFINE TABLE entry TYPE NORMAL SCHEMAFULL; DEFINE FIELD a ON entry TYPE string;")?
+    let c1_alt = schema_snapshot("DEFINE TABLE entry TYPE NORMAL SCHEMAFULL; DEFINE FIELD b ON entry TYPE string;")?
+
+    let m_orig = build_durable_manifest(RolloutPlan { id: "001_entry", before: c0.clone(), after: c1.clone() })?
+    let m_alt_same_id = build_durable_manifest(RolloutPlan { id: "001_entry", before: c0.clone(), after: c1_alt.clone() })?
+    let m_other_id = build_durable_manifest(RolloutPlan { id: "002_other", before: c0, after: c1_alt })?
+
+    let st_active = RolloutState {
+        revision: 2,
+        catalog: c1,
+        active: .Some(m_orig.plan.clone()),
+    }
+
+    // Same ID, different plan -> TamperedManifest with 0 writes
+    let fake_same = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_same)
+    fake_same.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    let res_same = provide { QueryExecutor.Fake(fake_same.handle()) } {
+        try migrate_start("default", m_alt_same_id)
+    }
+    match res_same {
+        .Err(e) => assert e.kind == .TamperedManifest,
+        .Ok(_) => assert false,
+    }
+    mig_test_assert_zero_writes(fake_same)
+
+    // Different ID -> ActiveRolloutExists with 0 writes
+    let fake_diff = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_diff)
+    fake_diff.push_reply(.Ok([mig_test_rollout_row("default", st_active, "h")]))
+    let res_diff = provide { QueryExecutor.Fake(fake_diff.handle()) } {
+        try migrate_start("default", m_other_id)
+    }
+    match res_diff {
+        .Err(e) => assert e.kind == .ActiveRolloutExists,
+        .Ok(_) => assert false,
+    }
+    mig_test_assert_zero_writes(fake_diff)
+}
+
+// ============================================================================
+// 14. Final Review Fix-Wave Regression Tests (Items 1, 4, 5)
+// ============================================================================
+
+test "migrate_run_programmatic rejects completion when steps omit spec.after and rolls back with DriftDetected" {
+    let before = schema_snapshot("DEFINE TABLE job TYPE NORMAL SCHEMAFULL;")?
+    let after = schema_snapshot("DEFINE TABLE job TYPE NORMAL SCHEMAFULL; DEFINE FIELD status ON job TYPE string;")?
+    let st0 = RolloutState { revision: 1, catalog: before.clone() }
+
+    // Steps perform RunSql but never apply spec.after -> cur_catalog != spec.after -> DriftDetected + rollback!
+    let omit_after = ProgrammaticRolloutSpec {
+        id: "001_omit_after",
+        before: before.clone(),
+        after: after.clone(),
+        steps: [
+            .RunSql { sql: "UPDATE job SET status = 'ready'" },
+        ],
+    }
+
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+    fake.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake.push_reply(.Ok([Value.Array([])]))
+
+    let res = provide { QueryExecutor.Fake(fake.handle()), std.sys.Clock.Fixed } {
+        try migrate_run_programmatic("default", omit_after, false)
+    }
+    match res {
+        .Err(e) => {
+            assert e.kind == .DriftDetected
+            assert e.write_state == .None
+        },
+        .Ok(_) => assert false,
+    }
+    let cancelled = false
+    for c in fake.calls() {
+        if c.kind == .TxCancel { cancelled = true }
+        assert c.kind != .TxCommit
+        assert !c.sql.contains("UPDATE type::record('_claret_rollout'")
+    }
+    assert cancelled
+}
+
+test "migrate_setup tightens existing _claret_rollout table when PERMISSIONS is not NONE" {
+    let fake_perm = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_perm)
+
+    let state_existing = RolloutState {
+        revision: 4,
+        catalog: schema_snapshot("DEFINE TABLE note TYPE NORMAL SCHEMAFULL;")?,
+    }
+    let expected_hash = migrate_setup_hash()
+
+    // Existing _claret_rollout is SCHEMAFULL with matching setup_hash and index, but PERMISSIONS FULL!
+    fake_perm.push_reply(.Ok([mig_test_db_info([
+        ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS FULL")),
+    ])]))
+    fake_perm.push_reply(.Ok([mig_test_rollout_table_info(true)]))
+    fake_perm.push_reply(.Ok([mig_test_rollout_row("app_main", state_existing, expected_hash)]))
+    fake_perm.push_reply(.Ok([Value.None]))
+
+    let res = provide { QueryExecutor.Fake(fake_perm.handle()) } {
+        migrate_setup("app_main")?
+    }
+    assert res == SetupResult { applied_ddl: true, recovered_index: false, revision: 4 }
+    let write_sqls: Vec<str> = []
+    for c in fake_perm.calls() {
+        if c.writes && !c.sql.is_empty() {
+            write_sqls.push(c.sql.clone())
+        }
+    }
+    assert write_sqls.len() == 1
+    assert write_sqls[0] == "DEFINE TABLE OVERWRITE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"
+
+    // Partial permissive rule (FOR select FULL) must also be tightened.
+    let fake_partial = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_partial)
+    fake_partial.push_reply(.Ok([mig_test_db_info([
+        ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select FULL, FOR create NONE, FOR update NONE, FOR delete NONE")),
+    ])]))
+    fake_partial.push_reply(.Ok([mig_test_rollout_table_info(true)]))
+    fake_partial.push_reply(.Ok([mig_test_rollout_row("app_main", state_existing, expected_hash)]))
+    fake_partial.push_reply(.Ok([Value.None]))
+
+    let res_partial = provide { QueryExecutor.Fake(fake_partial.handle()) } {
+        migrate_setup("app_main")?
+    }
+    assert res_partial == SetupResult { applied_ddl: true, recovered_index: false, revision: 4 }
+}
+
+test "migrate_await_table and AwaitMigrations handle u64.MAX timeout without overflow and fail AssertionFailed when failures > 0" {
+    let failed_mig_info = mig_test_table_info([], [], [], .Some(Value.Object([
+        ("generation", .Int(1)),
+        ("migrations", .Array([
+            Value.Object([
+                ("name", .Str("backfill_age")),
+                ("field", .Str("age")),
+                ("generation", .Int(1)),
+                ("finished", .Bool(true)),
+                ("scanned", .Int(20)),
+                ("rewritten", .Int(18)),
+                ("fallbacks", .Int(0)),
+                ("failures", .Int(2)),
+            ]),
+        ])),
+    ])))
+
+    // 1. migrate_await_table must fail AssertionFailed when finished == true && failures > 0.
+    let fake_tbl = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_tbl)
+    fake_tbl.push_reply(.Ok([failed_mig_info.clone()]))
+    let err_tbl = provide { QueryExecutor.Fake(fake_tbl.handle()), std.sys.Clock.Fixed } {
+        try migrate_await_table("person", "backfill_age", 3, 0)
+    }
+    match err_tbl {
+        .Err(e) => {
+            assert e.kind == .AssertionFailed
+            assert e.write_state == .None
+        },
+        .Ok(_) => assert false,
+    }
+
+    // 2. AwaitMigrations with timeout_ms == std.u64.MAX does not overflow u64 when entry is finished with 0 failures.
+    let before = schema_snapshot("DEFINE TABLE member TYPE NORMAL SCHEMAFULL;")?
+    let after = schema_snapshot("DEFINE TABLE member TYPE NORMAL SCHEMAFULL; DEFINE FIELD age ON member TYPE int;")?
+    let st0 = RolloutState { revision: 1, catalog: before.clone() }
+    let plan = RolloutPlan { id: "001_max_to", before: before.clone(), after: after.clone() }
+    let st_mid = RolloutState { revision: 2, catalog: after.clone(), active: .Some(plan.clone()) }
+    let st_done = RolloutState {
+        revision: 3,
+        catalog: after.clone(),
+        history: [RolloutRecord { plan: plan.clone(), status: .Completed }],
+        active: .None,
+    }
+    let ok_mig_info = mig_test_table_info([], [], [], .Some(Value.Object([
+        ("generation", .Int(1)),
+        ("migrations", .Array([
+            Value.Object([
+                ("name", .Str("backfill_age")),
+                ("field", .Str("age")),
+                ("generation", .Int(1)),
+                ("finished", .Bool(true)),
+                ("scanned", .Int(10)),
+                ("rewritten", .Int(10)),
+                ("failures", .Int(0)),
+            ]),
+        ])),
+    ])))
+    let spec_max = ProgrammaticRolloutSpec {
+        id: "001_max_to",
+        before: before.clone(),
+        after: after.clone(),
+        steps: [
+            .ApplySchema(after.clone()),
+            .AwaitMigrations { table: "member", timeout_ms: std.u64.MAX },
+        ],
+    }
+    let fake_max = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_max)
+    fake_max.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_max.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_max.push_reply(.Ok([Value.None]))
+    fake_max.push_reply(.Ok([mig_test_rollout_row("default", st_mid, "h")]))
+    fake_max.push_reply(.Ok([ok_mig_info]))
+    fake_max.push_reply(.Ok([mig_test_rollout_row("default", st_mid, "h")]))
+    fake_max.push_reply(.Ok([mig_test_rollout_row("default", st_done, "h")]))
+
+    let reps = provide { QueryExecutor.Fake(fake_max.handle()), std.sys.Clock.Fixed } {
+        migrate_run_programmatic("default", spec_max, false)?
+    }
+    assert reps.len() == 2
+    assert reps[1] == StepReport { index: 1, kind: "await_migrations", applied: true }
+
+    // 3. AwaitMigrations fails AssertionFailed (WriteState.Committed after Segment 1) when finished && failures > 0.
+    let spec_fail = ProgrammaticRolloutSpec {
+        id: "002_fail_aw",
+        before: before.clone(),
+        after: after.clone(),
+        steps: [
+            .ApplySchema(after.clone()),
+            .AwaitMigrations { table: "member", timeout_ms: std.u64.MAX },
+        ],
+    }
+    let plan2 = RolloutPlan { id: "002_fail_aw", before, after: after.clone() }
+    let st_mid2 = RolloutState { revision: 2, catalog: after, active: .Some(plan2) }
+    let fake_aw_fail = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_aw_fail)
+    fake_aw_fail.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_aw_fail.push_reply(.Ok([mig_test_rollout_row("default", st0, "h")]))
+    fake_aw_fail.push_reply(.Ok([Value.None]))
+    fake_aw_fail.push_reply(.Ok([mig_test_rollout_row("default", st_mid2, "h")]))
+    fake_aw_fail.push_reply(.Ok([failed_mig_info]))
+
+    let err_aw = provide { QueryExecutor.Fake(fake_aw_fail.handle()), std.sys.Clock.Fixed } {
+        try migrate_run_programmatic("default", spec_fail, false)
+    }
+    match err_aw {
+        .Err(e) => {
+            assert e.kind == .AssertionFailed
+            assert e.write_state == .Committed
+        },
+        .Ok(_) => assert false,
+    }
+}

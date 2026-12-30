@@ -1,0 +1,638 @@
+namespace claret
+
+test "M01 redact_ddl_secrets hides access keys, user passwords, inline auth secrets, mixed case, and escaped quotes" {
+    let tricky_keys: Vec<str> = [
+        "plain-secret-1234",
+        "it\\'s-a-secret",
+        "say \\\"hi\\\" and it\\'s fine",
+        "back\\\\slash\\\\\\\\double",
+        "ends-in-a-backslash\\\\",
+        "KEY \\'inside\\' KEY",
+        "with spaces and ; semicolons",
+        "ünï©ode-κλειδί",
+    ]
+    for raw_key in tricky_keys {
+        let sql = "DEFINE ACCESS jw ON DATABASE TYPE JWT ALGORITHM HS512 KEY '$raw_key' WITH ISSUER KEY '$raw_key';"
+        let shown = redact_ddl_secrets(sql)
+        assert shown == "DEFINE ACCESS jw ON DATABASE TYPE JWT ALGORITHM HS512 KEY <redacted> WITH ISSUER KEY <redacted>;"
+        assert !shown.contains("plain-secret")
+        assert !shown.contains("κλειδί")
+        assert is_redacted_or_unrestorable_sql(shown)
+    }
+
+    // Double-quoted keys with escaped quotes and backslashes.
+    let dbl_sql = r#"DEFINE ACCESS jw ON DATABASE TYPE JWT ALGORITHM HS512 KEY "say \"hi\" \\" WITH ISSUER KEY "issuer's-key";"#
+    let dbl_redacted = redact_ddl_secrets(dbl_sql)
+    assert dbl_redacted == "DEFINE ACCESS jw ON DATABASE TYPE JWT ALGORITHM HS512 KEY <redacted> WITH ISSUER KEY <redacted>;"
+    assert !dbl_redacted.contains("issuer's-key")
+
+    // Mixed case keywords and tight no-space syntax.
+    assert redact_ddl_secrets("dEfInE aCcEsS a ON DATABASE TYPE JWT key 'secret-mc-01';") == "dEfInE aCcEsS a ON DATABASE TYPE JWT key <redacted>;"
+    assert redact_ddl_secrets("DEFINE ACCESS a ON DATABASE TYPE JWT KEY'secret-tight-02';") == "DEFINE ACCESS a ON DATABASE TYPE JWT KEY<redacted>;"
+
+    // User credentials: PASS, PASSWORD, PASSHASH, SECRET (DEFINE and ALTER).
+    let u_pass = redact_ddl_secrets("DEFINE USER u1 ON DATABASE PASS 'synthetic-pass-01' ROLES VIEWER;")
+    assert u_pass == "DEFINE USER u1 ON DATABASE PASS <redacted> ROLES VIEWER;"
+    assert !u_pass.contains("synthetic-pass-01")
+
+    let u_password = redact_ddl_secrets("dEfInE uSeR u2 ON DATABASE pAsSwOrD 'synthetic-pw\\'02\\\\' ROLES OWNER;")
+    assert u_password == "dEfInE uSeR u2 ON DATABASE pAsSwOrD <redacted> ROLES OWNER;"
+    assert !u_password.contains("synthetic-pw")
+
+    let u_hash = redact_ddl_secrets(r#"DEFINE USER u3 ON DATABASE PASSHASH "$argon2id$v=19$m=19456$synthetic-hash-03" PASSSCRAM "synthetic-scram-03" ROLES OWNER;"#)
+    assert u_hash == "DEFINE USER u3 ON DATABASE PASSHASH <redacted> PASSSCRAM <redacted> ROLES OWNER;"
+    assert !u_hash.contains("synthetic-hash-03")
+    assert !u_hash.contains("synthetic-scram-03")
+
+    let u_secret = redact_ddl_secrets("ALTER ACCESS a1 ON DATABASE TYPE JWT SECRET 'synthetic-sec-04';")
+    assert u_secret == "ALTER ACCESS a1 ON DATABASE TYPE JWT SECRET <redacted>;"
+    assert !u_secret.contains("synthetic-sec-04")
+
+    // Record access with SIGNIN/SIGNUP inline secret literals + trailing JWT KEY, while keeping non-secret query strings.
+    let rec_safe_query = r#"DEFINE ACCESS a ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM user WHERE note = 'KEY ' AND other = 'KEY') AUTHENTICATE ($auth.note = "KEY 'x'");"#
+    assert redact_ddl_secrets(rec_safe_query) == rec_safe_query
+
+    let rec_with_key = "DEFINE ACCESS a ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM user WHERE note = 'KEY ') WITH JWT ALGORITHM HS512 KEY 'synthetic-rec-key';"
+    let rec_with_key_redacted = redact_ddl_secrets(rec_with_key)
+    assert rec_with_key_redacted == "DEFINE ACCESS a ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM user WHERE note = 'KEY ') WITH JWT ALGORITHM HS512 KEY <redacted>;"
+    assert !rec_with_key_redacted.contains("synthetic-rec-key")
+
+    let rec_inline_secret = r#"DEFINE ACCESS a ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM user WHERE email = $email AND password = 'inline-pw-05') SIGNUP (CREATE user SET pass = crypto::argon2::generate('inline-signup-06'));"#
+    let rec_inline_redacted = redact_ddl_secrets(rec_inline_secret)
+    assert !rec_inline_redacted.contains("inline-pw-05")
+    assert !rec_inline_redacted.contains("inline-signup-06")
+    assert rec_inline_redacted.contains("password = <redacted>")
+    assert rec_inline_redacted.contains("crypto::argon2::generate(<redacted>)")
+
+    // Nested sensitive DDL inside an event (including NBSP gap) is still redacted.
+    let nbsp = std.text.from_utf8_slice(b"\xc2\xa0")?
+    let nested = "DEFINE EVENT leak ON audit WHEN $$event = 'CREATE' THEN { DEFINE${nbsp}USER nested_u ON DATABASE PASSWORD 'synthetic-nested-07'; };"
+    let nested_redacted = redact_ddl_secrets(nested)
+    assert !nested_redacted.contains("synthetic-nested-07")
+    assert nested_redacted.contains("PASSWORD <redacted>")
+
+    // Unterminated secret literal at EOF still redacts without leaking raw text.
+    let unterm = redact_ddl_secrets("DEFINE USER u4 ON DATABASE PASSWORD 'synthetic-unterm-08")
+    assert !unterm.contains("synthetic-unterm-08")
+    assert unterm.contains("<redacted>")
+
+    // Non-secret statements are preserved verbatim.
+    let non_secrets: Vec<str> = [
+        "DEFINE TABLE user TYPE NORMAL SCHEMAFULL;",
+        "DEFINE FIELD note ON user TYPE string DEFAULT 'KEY secret';",
+        "DEFINE FIELD secret ON user TYPE string DEFAULT 'public-default';",
+        "REMOVE ACCESS a ON DATABASE;",
+        "DEFINE ACCESS a ON DATABASE TYPE JWT URL 'https://issuer.example/jwks';",
+        "DEFINE ACCESS a ON DATABASE TYPE BEARER FOR USER;",
+    ]
+    for s in non_secrets {
+        assert redact_ddl_secrets(s) == s
+    }
+}
+
+test "M01 unrestorable_access_marker and is_redacted_or_unrestorable_sql detect all redacted forms" {
+    assert UNRESTORABLE_ACCESS_PREFIX == "-- cannot restore access "
+    assert unrestorable_access_marker("jw") == "-- cannot restore access jw: its keys are not readable from the database"
+    assert unrestorable_access_marker("`my access`") == "-- cannot restore access `my access`: its keys are not readable from the database"
+
+    assert is_redacted_or_unrestorable_sql(unrestorable_access_marker("jw"))
+    assert is_redacted_or_unrestorable_sql("  -- CANNOT RESTORE ACCESS `my:access`: its keys are not readable from the database")
+    assert is_redacted_or_unrestorable_sql("REMOVE TABLE a;\n-- cannot restore access jw: its keys are not readable from the database")
+    assert is_redacted_or_unrestorable_sql("DEFINE ACCESS jw ON DATABASE TYPE JWT ALGORITHM HS512 KEY '[REDACTED]';")
+    assert is_redacted_or_unrestorable_sql("DEFINE ACCESS jw ON DATABASE TYPE JWT ALGORITHM HS512 KEY \"[REDACTED]\";")
+    assert is_redacted_or_unrestorable_sql("DEFINE ACCESS jw ON DATABASE TYPE JWT ALGORITHM HS512 KEY '[redacted]';")
+    assert is_redacted_or_unrestorable_sql("DEFINE ACCESS jw ON DATABASE TYPE JWT ALGORITHM HS512 KEY <redacted>;")
+    assert is_redacted_or_unrestorable_sql("DEFINE USER u ON DATABASE PASSWORD <REDACTED>;")
+    assert is_redacted_or_unrestorable_sql("DEFINE TABLE t COMMENT '[REDACTED]';")
+    assert is_redacted_or_unrestorable_sql(redact_ddl_secrets("DEFINE ACCESS a ON DATABASE TYPE JWT KEY 'k';"))
+
+    // Ordinary DDL and non-redacted strings return false.
+    assert !is_redacted_or_unrestorable_sql("DEFINE TABLE user TYPE NORMAL SCHEMAFULL;")
+    assert !is_redacted_or_unrestorable_sql("DEFINE ACCESS jw ON DATABASE TYPE JWT ALGORITHM HS512 KEY 'real-key';")
+    assert !is_redacted_or_unrestorable_sql("DEFINE ACCESS a ON DATABASE TYPE JWT ALGORITHM HS512 KEY '[REDACTED] too';")
+    assert !is_redacted_or_unrestorable_sql(r#"DEFINE TABLE t COMMENT '[\rEDACTED]';"#)
+    assert !is_redacted_or_unrestorable_sql("DEFINE ACCESS a ON DATABASE TYPE BEARER FOR USER;")
+}
+
+test "M02 canonicalise_ddl and equivalent_ddl normalize SurrealDB 4.1.5 spelling, backticks, durations, permissions, comments, events, and types" {
+    // ON TABLE, OVERWRITE, IF NOT EXISTS, trailing semicolon.
+    assert equivalent_ddl(
+        "DEFINE FIELD OVERWRITE name ON TABLE user TYPE string;",
+        "DEFINE FIELD name ON user TYPE string PERMISSIONS FULL",
+    )?
+    assert equivalent_ddl(
+        "DEFINE TABLE IF NOT EXISTS user TYPE NORMAL SCHEMAFULL;",
+        "DEFINE TABLE user TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+    )?
+
+    // Backticks stripped on simple ASCII identifiers, preserved on reserved/special names.
+    assert equivalent_ddl(
+        "DEFINE FIELD id ON TABLE doc TYPE uuid DEFAULT rand::uuid::v7();",
+        "DEFINE FIELD id ON doc TYPE uuid DEFAULT `rand`::uuid::v7() PERMISSIONS FULL",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD by ON TABLE post TYPE string;",
+        "DEFINE FIELD `by` ON post TYPE string PERMISSIONS FULL",
+    )?
+    let canon_special = canonicalise_ddl("DEFINE FIELD `odd.name` ON `my-table` TYPE string;")?
+    assert canon_special.contains("`odd.name`")
+    assert canon_special.contains("`my-table`")
+    let canon_reserved = canonicalise_ddl("DEFINE FIELD `select` ON `user` TYPE string;")?
+    assert canon_reserved.contains("`select`")
+    assert !canon_reserved.contains("`user`")
+    assert canon_reserved.contains("ON user TYPE string")
+
+    // Array wildcard [*] -> .*, CONCURRENTLY, HNSW LM, float f suffix, <set> [, quotes, whitespace/commas/braces.
+    assert equivalent_ddl(
+        "DEFINE FIELD items[*].sku ON TABLE cart TYPE string;",
+        "DEFINE FIELD items.*.sku ON cart TYPE string PERMISSIONS FULL",
+    )?
+    assert equivalent_ddl(
+        "DEFINE INDEX i ON TABLE t FIELDS a CONCURRENTLY;",
+        "DEFINE INDEX i ON t FIELDS a",
+    )?
+    assert equivalent_ddl(
+        "DEFINE INDEX v ON TABLE t FIELDS e HNSW DIMENSION 3 DIST COSINE TYPE F32 EFC 150 M 12 M0 24;",
+        "DEFINE INDEX v ON t FIELDS e HNSW DIMENSION 3 DIST COSINE TYPE F32 EFC 150 M 12 M0 24 LM 0.40242960438184466f",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD price ON TABLE t TYPE decimal DEFAULT 1.5;",
+        "DEFINE FIELD price ON t TYPE decimal DEFAULT 1.5f PERMISSIONS FULL",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD status ON TABLE t TYPE string DEFAULT \"draft\";",
+        "DEFINE FIELD status ON t TYPE string DEFAULT 'draft' PERMISSIONS FULL",
+    )?
+    assert canonicalise_ddl("DEFINE FIELD a ON t TYPE string DEFAULT \"it's\";")?.contains("\"it's\"")
+    assert canonicalise_ddl("DEFINE API \"/users\" FOR get THEN { RETURN { status: 200 }; };")?.contains("DEFINE API \"/users\"")
+    // Live SurrealDB 4.1.5 DEFINE API & DEFINE SEQUENCE canonical equivalence.
+    assert equivalent_ddl(
+        "DEFINE API '/ping' FOR get THEN { RETURN { status: 200, body: 'ok' }; };",
+        "DEFINE API OVERWRITE \"/ping\" FOR any PERMISSIONS FULL FOR get PERMISSIONS FULL THEN { RETURN { status: 200, body: 'ok' } }",
+    )?
+    assert equivalent_ddl(
+        r#"DEFINE API "/a2" FOR get, post PERMISSIONS WHERE $auth != NONE THEN { RETURN { status: 200 }; };"#,
+        r#"DEFINE API '/a2' FOR any PERMISSIONS FULL FOR get, post PERMISSIONS WHERE $auth != NONE THEN { RETURN { status: 200 } }"#,
+    )?
+    assert !equivalent_ddl(
+        "DEFINE API '/a2' FOR any PERMISSIONS NONE FOR get THEN { RETURN { status: 200 }; };",
+        "DEFINE API '/a2' FOR any PERMISSIONS FULL FOR get THEN { RETURN { status: 200 }; };",
+    )?
+    assert equivalent_ddl(
+        "DEFINE SEQUENCE seq_a;",
+        "DEFINE SEQUENCE seq_a BATCH 1000 START 0",
+    )?
+    assert equivalent_ddl(
+        "DEFINE SEQUENCE seq_b START 10;",
+        "DEFINE SEQUENCE seq_b BATCH 1000 START 10",
+    )?
+    assert equivalent_ddl(
+        "DEFINE SEQUENCE seq_c START 10 BATCH 50;",
+        "DEFINE SEQUENCE seq_c BATCH 50 START 10",
+    )?
+    assert !equivalent_ddl(
+        "DEFINE SEQUENCE seq_d BATCH 50 START 0;",
+        "DEFINE SEQUENCE seq_d BATCH 1000 START 0",
+    )?
+    assert !equivalent_ddl(
+        "DEFINE SEQUENCE seq_d START 10;",
+        "DEFINE SEQUENCE seq_d START 20",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD tags ON TABLE t TYPE set<string> DEFAULT <set>[\"a\",\"b\"];",
+        "DEFINE FIELD tags ON t TYPE set<string> DEFAULT <set> ['a', 'b'] PERMISSIONS FULL",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD meta ON TABLE t TYPE object DEFAULT {};",
+        "DEFINE FIELD meta ON t TYPE object DEFAULT {  } PERMISSIONS FULL",
+    )?
+    assert equivalent_ddl(
+        "DEFINE ANALYZER a TOKENIZERS BLANK,CLASS FILTERS LOWERCASE, ASCII;",
+        "DEFINE ANALYZER a TOKENIZERS blank, class FILTERS lowercase,ascii",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FUNCTION fn::f() { RETURN 1; };",
+        "DEFINE FUNCTION fn::f() { RETURN 1 } PERMISSIONS FULL",
+    )?
+    assert equivalent_ddl(
+        "DEFINE CONFIG OVERWRITE GRAPHQL TABLES AUTO FUNCTIONS AUTO;",
+        "GRAPHQL TABLES AUTO FUNCTIONS AUTO",
+    )?
+
+    // Canonical durations across y/w/d/h/m/s/ms/us/µs/ns.
+    let duration_pairs: Vec<(str, str)> = [
+        ("30d", "4w2d"),
+        ("7d", "1w"),
+        ("90d", "12w6d"),
+        ("90m", "1h30m"),
+        ("60s", "1m"),
+        ("3600s", "1h"),
+        ("1000ms", "1s"),
+        ("5000ms", "5s"),
+        ("400d", "1y5w"),
+        ("1000us", "1ms"),
+        ("1000µs", "1ms"),
+        ("1000ns", "1us"),
+        ("0s", "0ns"),
+    ]
+    for pair in duration_pairs {
+        assert equivalent_ddl(
+            "DEFINE ACCESS a ON DATABASE TYPE BEARER FOR USER DURATION FOR GRANT ${pair.0};",
+            "DEFINE ACCESS a ON DATABASE TYPE BEARER FOR USER DURATION FOR GRANT ${pair.1}",
+        )?
+    }
+
+    // COMMENT and PERMISSIONS lifting + expansion + operation sorting.
+    assert equivalent_ddl(
+        "DEFINE FIELD a ON TABLE t TYPE string PERMISSIONS FULL COMMENT 'x';",
+        "DEFINE FIELD a ON t TYPE string COMMENT 'x' PERMISSIONS FULL",
+    )?
+    assert equivalent_ddl(
+        "DEFINE TABLE t TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select FULL;",
+        "DEFINE TABLE t TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select FULL, FOR create, update, delete NONE",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD a ON t TYPE string PERMISSIONS FOR select, update NONE;",
+        "DEFINE FIELD a ON t TYPE string PERMISSIONS FOR update, select NONE, FOR create, delete FULL",
+    )?
+    assert equivalent_ddl(
+        r#"DEFINE FIELD a ON t TYPE string PERMISSIONS FOR select WHERE $auth.id = id;"#,
+        r#"DEFINE FIELD a ON t TYPE string PERMISSIONS FOR select WHERE $auth.id = id, FOR create, update, delete FULL"#,
+    )?
+
+    // Event THEN (...) unwrapping while keeping inner parens.
+    assert equivalent_ddl(
+        r#"DEFINE EVENT e ON TABLE t WHEN $event = "CREATE" THEN RETURN 1;"#,
+        r#"DEFINE EVENT e ON t WHEN $event = 'CREATE' THEN (RETURN 1)"#,
+    )?
+    let canon_ev = canonicalise_ddl(r#"DEFINE EVENT e ON t WHEN true THEN (UPDATE $after SET n = (1 + 2));"#)?
+    assert canon_ev.contains("(1 + 2)")
+    assert !canon_ev.contains("THEN (UPDATE")
+
+    // TYPE normalization via TypeSpec: option<T> == none | T, array<any> == array, set<any> == set, union order.
+    assert equivalent_ddl(
+        "DEFINE FIELD bio ON TABLE user TYPE option<string>;",
+        "DEFINE FIELD bio ON user TYPE none | string PERMISSIONS FULL",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD deep ON user TYPE option<array<option<record<user>>>>;",
+        "DEFINE FIELD deep ON user TYPE none | array<none | record<user>>",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD taxes ON quote TYPE array<any> DEFAULT [];",
+        "DEFINE FIELD taxes ON quote TYPE array DEFAULT []",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD flags ON quote TYPE set<any>;",
+        "DEFINE FIELD flags ON quote TYPE set",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD mixed ON quote TYPE string | int;",
+        "DEFINE FIELD mixed ON quote TYPE int | string",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD opt_union ON quote TYPE option<string | int>;",
+        "DEFINE FIELD opt_union ON quote TYPE int | none | string",
+    )?
+    assert equivalent_ddl(
+        "DEFINE FIELD link ON quote TYPE record<person | org>;",
+        "DEFINE FIELD link ON quote TYPE record<org | person>",
+    )?
+    assert equivalent_ddl(
+        "DEFINE TYPE money AS option<decimal>;",
+        "DEFINE TYPE money AS none | decimal",
+    )?
+    // Length parameter on array<any, 5> is NOT dropped.
+    assert canonicalise_ddl("DEFINE FIELD arr ON t TYPE array<any, 5>;")?.contains("TYPE array<any, 5>")
+    // option<x> inside COMMENT is NOT rewritten as a type.
+    assert canonicalise_ddl("DEFINE FIELD a ON t TYPE string COMMENT 'option<x>';")?.contains("COMMENT 'option<x>'")
+
+    // Adversarial identifier collisions: fields/tables named type, permissions, user, or member access .permissions.
+    assert equivalent_ddl(
+        "DEFINE FIELD items.type ON TABLE type TYPE option<string>;",
+        "DEFINE FIELD items.type ON type TYPE none | string PERMISSIONS FULL",
+    )?
+    let tbl_perms = canonicalise_ddl("DEFINE TABLE permissions SCHEMAFULL;")?
+    assert tbl_perms.starts_with("DEFINE TABLE permissions SCHEMAFULL PERMISSIONS FOR create NONE")
+    assert canonicalise_ddl(tbl_perms)? == tbl_perms
+    let fld_perms = canonicalise_ddl(r#"DEFINE FIELD permissions ON permissions TYPE string VALUE $this.permissions;"#)?
+    assert fld_perms.starts_with(r#"DEFINE FIELD permissions ON permissions TYPE string VALUE $this.permissions PERMISSIONS FOR create FULL"#)
+    assert canonicalise_ddl(fld_perms)? == fld_perms
+    let ev_perms = canonicalise_ddl("DEFINE EVENT e ON t WHEN true THEN (UPDATE t SET permissions = 'x');")?
+    assert ev_perms == "DEFINE EVENT e ON t WHEN true THEN UPDATE t SET permissions = 'x'"
+    assert canonicalise_ddl(ev_perms)? == ev_perms
+    let perm_user = canonicalise_ddl("DEFINE FIELD a ON t TYPE string PERMISSIONS FOR select WHERE user = 'ok';")?
+    assert perm_user.contains("FOR select WHERE user = 'ok'")
+    assert canonicalise_ddl(perm_user)? == perm_user
+}
+
+test "M02 canonicalise_ddl is strictly idempotent across all entity kinds and rejects genuine mismatches" {
+    let samples: Vec<str> = [
+        "DEFINE TABLE OVERWRITE person TYPE NORMAL SCHEMAFULL CHANGEFEED 30d COMMENT 'people' PERMISSIONS FOR select FULL;",
+        "DEFINE FIELD OVERWRITE items[*].sku ON TABLE cart TYPE option<array<any>> DEFAULT <set> [\"a\", \"b\"] COMMENT \"skus\" PERMISSIONS FOR update NONE;",
+        r#"DEFINE FIELD stock ON TABLE product TYPE int MIGRATE EXISTING ROWS AS m1 USING <int> $value FALLBACK 0;"#,
+        "DEFINE INDEX OVERWRITE v ON TABLE t FIELDS e HNSW DIMENSION 3 DIST COSINE TYPE F32 EFC 150 M 12 M0 24 LM 0.4024f CONCURRENTLY;",
+        r#"DEFINE EVENT OVERWRITE e ON TABLE t WHEN $event = "CREATE" THEN (UPDATE $after SET n = (1 + 2));"#,
+        r#"DEFINE FUNCTION OVERWRITE fn::greet($who: string) -> string { RETURN string::concat("Hi ", $who); } PERMISSIONS WHERE $auth;"#,
+        r#"DEFINE PARAM OVERWRITE $app VALUE "claret" COMMENT "app";"#,
+        "DEFINE ACCESS OVERWRITE a ON DB TYPE BEARER FOR USER DURATION FOR GRANT 30d, FOR TOKEN 60m, FOR SESSION NONE;",
+        "DEFINE USER IF NOT EXISTS admin ON DB PASSWORD 'p' ROLES OWNER DURATION FOR TOKEN 90m;",
+        "DEFINE ANALYZER a TOKENIZERS BLANK,CLASS FILTERS LOWERCASE, ASCII;",
+        r#"DEFINE API OVERWRITE "/users" FOR get, post PERMISSIONS WHERE $auth != NONE THEN { RETURN { status: 200 }; } COMMENT "users";"#,
+        "DEFINE CONFIG OVERWRITE GRAPHQL TABLES AUTO FUNCTIONS AUTO;",
+        "DEFINE CONFIG API PERMISSIONS NONE;",
+        "DEFINE BUCKET OVERWRITE files BACKEND \"memory\" PERMISSIONS FULL;",
+        "DEFINE SEQUENCE IF NOT EXISTS order_seq BATCH 1000 START 0;",
+        "DEFINE TYPE OVERWRITE money AS option<decimal>;",
+        "DEFINE MODEL OVERWRITE ml::scorer<1.0.0> COMMENT \"v1\";",
+        "DEFINE MODULE OVERWRITE mod::utils AS f\"files:/utils.surli\";",
+        "DEFINE EXTENSION OVERWRITE ext::foo AS f\"files:/foo.surli\";",
+        "DEFINE FIELD `select` ON `odd.table` TYPE record<`b` | `a`>;",
+    ]
+    for sample in samples {
+        let once = canonicalise_ddl(sample)?
+        let twice = canonicalise_ddl(once)?
+        assert once == twice
+    }
+
+    // Genuine differences MUST return false.
+    let mismatches: Vec<(str, str)> = [
+        ("DEFINE FIELD a ON t TYPE string", "DEFINE FIELD a ON t TYPE int"),
+        ("DEFINE FIELD a ON t TYPE option<string>", "DEFINE FIELD a ON t TYPE string"),
+        ("DEFINE FIELD a ON t TYPE option<string>", "DEFINE FIELD a ON t TYPE string | null"),
+        ("DEFINE FIELD a ON t TYPE array<any, 5>", "DEFINE FIELD a ON t TYPE array"),
+        ("DEFINE FIELD a ON t TYPE int DEFAULT 0", "DEFINE FIELD a ON t TYPE int DEFAULT 1"),
+        ("DEFINE FIELD a ON t TYPE set<string> DEFAULT <set>[]", "DEFINE FIELD a ON t TYPE set<string> DEFAULT []"),
+        ("DEFINE FIELD a ON t TYPE set<string> DEFAULT <set>['a']", "DEFINE FIELD a ON t TYPE set<string> DEFAULT <set> ['b']"),
+        ("DEFINE FIELD a ON t TYPE string", "DEFINE FIELD a ON t TYPE string READONLY"),
+        ("DEFINE FIELD a ON t TYPE object", "DEFINE FIELD a ON t TYPE object FLEXIBLE"),
+        ("DEFINE TABLE t SCHEMAFULL", "DEFINE TABLE t SCHEMALESS"),
+        ("DEFINE TABLE t TYPE NORMAL SCHEMAFULL CHANGEFEED 1d", "DEFINE TABLE t TYPE NORMAL SCHEMAFULL CHANGEFEED 2d"),
+        ("DEFINE FIELD a ON t TYPE string COMMENT 'one'", "DEFINE FIELD a ON t TYPE string COMMENT 'two'"),
+        ("DEFINE TABLE t TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select FULL", "DEFINE TABLE t TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select NONE"),
+        (r#"DEFINE FIELD a ON t TYPE string PERMISSIONS FOR select WHERE $auth.id = id"#, r#"DEFINE FIELD a ON t TYPE string PERMISSIONS FOR select WHERE $auth.id != id"#),
+        ("DEFINE CONFIG API PERMISSIONS FULL", "DEFINE CONFIG API PERMISSIONS NONE"),
+        ("DEFINE FUNCTION fn::f() { RETURN 1; } PERMISSIONS FULL", "DEFINE FUNCTION fn::f() { RETURN 1; } PERMISSIONS NONE"),
+        ("DEFINE FIELD a ON t1 TYPE string", "DEFINE FIELD a ON t2 TYPE string"),
+        ("DEFINE EVENT e ON t WHEN true THEN RETURN 1", "DEFINE EVENT e ON t WHEN false THEN RETURN 1"),
+    ]
+    for pair in mismatches {
+        assert !equivalent_ddl(pair.0, pair.1)?
+    }
+
+    // Invalid / empty / multi-statement inputs fail cleanly.
+    assert (try canonicalise_ddl("")) is .Err
+    assert (try canonicalise_ddl("DEFINE TABLE a; DEFINE TABLE b;")) is .Err
+    assert (try canonicalise_ddl("DEFINE EVENT e ON t WHEN true THEN (RETURN 1")) is .Err
+}
+
+test "Task 1 Round 1 regressions: unterminated quotes, redaction bypasses, model/event/permissions/index/type/slash canonicalization" {
+    // Critical #1: unterminated backtick and angle-quoted tokens never underflow, panic, or clip bytes.
+    let unterminated: Vec<str> = [
+        "`",
+        "DEFINE USER `",
+        "⟨",
+        "⟨a",
+        "⟨ab",
+        "`USER",
+        "⟨USER",
+        "DEFINE USER u ON DATABASE PASSWORD 'secret-before-eof'; `",
+    ]
+    for sample in unterminated {
+        let out = redact_ddl_secrets(sample)
+        assert !out.contains("secret-before-eof")
+    }
+    assert redact_ddl_secrets("`") == "`"
+    assert redact_ddl_secrets("⟨") == "⟨"
+    assert redact_ddl_secrets("⟨ab") == "⟨ab"
+
+    // Important #1: stray closing delimiter at depth 0 cannot leak trailing KEY; unparenthesised AUTHENTICATE and != redacted;
+    // is_redacted_or_unrestorable_sql catches backticked markers and inline -- cannot restore access comments.
+    let stray_close = redact_ddl_secrets("DEFINE ACCESS a ON DATABASE TYPE RECORD ) WITH JWT ALGORITHM HS512 KEY 'leaked-stray-01';")
+    assert !stray_close.contains("leaked-stray-01")
+    assert stray_close.contains("KEY <redacted>")
+
+    let unparen_auth = redact_ddl_secrets(r#"DEFINE ACCESS a ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'k-01' AUTHENTICATE IF $auth.pass = 'auth-inline-02' AND $auth.password != 'auth-ne-03' { RETURN $auth };"#)
+    assert !unparen_auth.contains("k-01")
+    assert !unparen_auth.contains("auth-inline-02")
+    assert !unparen_auth.contains("auth-ne-03")
+    assert unparen_auth.contains("pass = <redacted>")
+    assert unparen_auth.contains("password != <redacted>")
+
+    assert is_redacted_or_unrestorable_sql("DEFINE FIELD k ON t VALUE <`redacted`>;")
+    assert is_redacted_or_unrestorable_sql("DEFINE FIELD k ON t VALUE [`REDACTED`];")
+    assert is_redacted_or_unrestorable_sql("REMOVE TABLE a; -- cannot restore access jw: its keys are not readable from the database")
+    assert is_redacted_or_unrestorable_sql("/* note */ -- cannot restore access jw: its keys are not readable from the database")
+    assert !is_redacted_or_unrestorable_sql("DEFINE TABLE t COMMENT '-- cannot restore access not_a_comment';")
+
+    // Critical #3: `<digit` comparisons never trigger model-version glue, and spaced MODEL version matches glued.
+    assert equivalent_ddl(
+        r#"DEFINE FIELD age ON t TYPE int ASSERT $value<10 AND $value >= 0;"#,
+        r#"DEFINE FIELD age ON t TYPE int ASSERT $value < 10 AND $value >= 0;"#,
+    )?
+    let cmp_canon = canonicalise_ddl(r#"DEFINE FIELD age ON t TYPE int ASSERT $value<10 AND $value >= 0;"#)?
+    assert cmp_canon.contains(r#"ASSERT $value < 10 AND $value >= 0"#)
+    assert canonicalise_ddl(cmp_canon)? == cmp_canon
+    assert equivalent_ddl(
+        "DEFINE MODEL ml::scorer <1.0.0> COMMENT 'v1';",
+        "DEFINE MODEL ml::scorer<1.0.0> COMMENT 'v1';",
+    )?
+    assert canonicalise_ddl("DEFINE MODEL ml::scorer <1.0.0> COMMENT 'v1';")? == "DEFINE MODEL ml::scorer<1.0.0> COMMENT 'v1'"
+
+    // Critical #4: EVENT THEN (...) with multi-statement, trailing ';', or inner COMMENT/PERMISSIONS stays valid & idempotent.
+    assert equivalent_ddl(
+        "DEFINE EVENT e ON t WHEN true THEN (RETURN 1;);",
+        "DEFINE EVENT e ON t WHEN true THEN RETURN 1;",
+    )?
+    let multi_ev = canonicalise_ddl("DEFINE EVENT e ON t WHEN true THEN (UPDATE a SET x = 1; CREATE b SET y = 2);")?
+    assert multi_ev == "DEFINE EVENT e ON t WHEN true THEN (UPDATE a SET x = 1; CREATE b SET y = 2)"
+    assert canonicalise_ddl(multi_ev)? == multi_ev
+    assert equivalent_ddl(
+        "DEFINE EVENT e ON t WHEN true THEN (UPDATE a SET x = 1; CREATE b SET y = 2;);",
+        "DEFINE EVENT e ON t WHEN true THEN (UPDATE a SET x = 1; CREATE b SET y = 2);",
+    )?
+    let inner_clause_ev = canonicalise_ddl("DEFINE EVENT e ON t WHEN true THEN (DEFINE TABLE tmp PERMISSIONS FULL COMMENT 'a');")?
+    assert inner_clause_ev == "DEFINE EVENT e ON t WHEN true THEN (DEFINE TABLE tmp PERMISSIONS FULL COMMENT 'a')"
+    assert canonicalise_ddl(inner_clause_ev)? == inner_clause_ev
+
+    // Critical #5: PERMISSIONS WHERE referencing $this.comment, comment, or migrate is never truncated.
+    let perm_comment = canonicalise_ddl(r#"DEFINE FIELD a ON t TYPE string PERMISSIONS FOR select WHERE $this.comment != NONE COMMENT 'hi';"#)?
+    assert perm_comment.contains(r#"FOR select WHERE $this.comment != NONE"#)
+    assert perm_comment.contains("COMMENT 'hi'")
+    assert canonicalise_ddl(perm_comment)? == perm_comment
+    let perm_bare = canonicalise_ddl("DEFINE FIELD a ON t TYPE string PERMISSIONS FOR select WHERE comment != NONE AND migrate = false;")?
+    assert perm_bare.contains("FOR select WHERE comment != NONE AND migrate = false")
+    assert canonicalise_ddl(perm_bare)? == perm_bare
+
+    // Important #2: CONCURRENTLY and LM as index names or field names are preserved while index clauses are stripped.
+    let idx_conc = canonicalise_ddl("DEFINE INDEX concurrently ON t FIELDS a, concurrently CONCURRENTLY;")?
+    assert idx_conc == "DEFINE INDEX concurrently ON t FIELDS a, concurrently"
+    assert canonicalise_ddl(idx_conc)? == idx_conc
+    let idx_lm = canonicalise_ddl("DEFINE INDEX lm ON t FIELDS lm HNSW DIMENSION 3 LM 0.5f;")?
+    assert idx_lm == "DEFINE INDEX lm ON t FIELDS lm HNSW DIMENSION 3"
+    assert canonicalise_ddl(idx_lm)? == idx_lm
+
+    // Important #3: custom DEFINE TYPE generics and DEFINE FUNCTION generic parameter/return types normalize cleanly.
+    assert equivalent_ddl(
+        "DEFINE FIELD cost ON invoice TYPE option<money>;",
+        "DEFINE FIELD cost ON invoice TYPE none | money;",
+    )?
+    let nested_custom = canonicalise_ddl("DEFINE FIELD costs ON invoice TYPE option<array<option<money>>>;")?
+    assert nested_custom.contains("TYPE none | array<none | money>")
+    assert canonicalise_ddl(nested_custom)? == nested_custom
+    assert equivalent_ddl(
+        "DEFINE FIELD g ON geo TYPE geometry<polygon | point>;",
+        "DEFINE FIELD g ON geo TYPE geometry<point | polygon>;",
+    )?
+    assert equivalent_ddl(
+        r#"DEFINE FUNCTION fn::f($xs: option<array<record<user>>>, $c: option<money>) -> option<array<any>> { RETURN NONE; };"#,
+        r#"DEFINE FUNCTION fn::f($xs: none | array<record<user>>, $c: none | money) -> none | array { RETURN NONE }"#,
+    )?
+    let fn_generic = canonicalise_ddl(r#"DEFINE FUNCTION fn::f($xs: option<array<record<user>>>, $c: option<money>) -> option<array<any>> { RETURN NONE; };"#)?
+    assert fn_generic == r#"DEFINE FUNCTION fn::f($xs: none | array<record<user>>, $c: none | money) -> none | array { RETURN NONE }"#
+    assert canonicalise_ddl(fn_generic)? == fn_generic
+
+    // Important #4: symmetric '/' arithmetic spacing and multi-segment file: paths.
+    assert equivalent_ddl(
+        r#"DEFINE FIELD half ON t TYPE number VALUE $value/2;"#,
+        r#"DEFINE FIELD half ON t TYPE number VALUE $value / 2;"#,
+    )?
+    let mod_file = canonicalise_ddl("DEFINE MODULE mod::utils AS file:assets:/dir/sub/file.surli COMMENT 'c';")?
+    assert mod_file == "DEFINE MODULE mod::utils AS file:assets:/dir/sub/file.surli COMMENT 'c'"
+    assert canonicalise_ddl(mod_file)? == mod_file
+}
+
+test "Task 1 Round 2 regressions: event multi-semicolon/inner-kw idempotency, inline object custom types, and index wildcard paths" {
+    // 1. Critical #4: repeated trailing semicolons before ')' and inner WHEN/THEN/ON TABLE/backtick alias stay idempotent on Pass 2.
+    let ev_cases: Vec<str> = [
+        "DEFINE EVENT e ON t WHEN true THEN (RETURN 1;;);",
+        "DEFINE EVENT e ON t WHEN true THEN (UPDATE a SET x = 1; CREATE b SET y = 2;;);",
+        r#"DEFINE EVENT e ON t WHEN true THEN (if $after.ok then RETURN 1 end);"#,
+        "DEFINE EVENT e ON t WHEN true THEN (DEFINE FIELD x ON TABLE y TYPE int);",
+        "DEFINE EVENT e ON t WHEN true THEN (SELECT comment `odd.alias` FROM t);",
+    ]
+    for ev in ev_cases {
+        let once = canonicalise_ddl(ev)?
+        let twice = canonicalise_ddl(once)?
+        assert once == twice
+    }
+    assert equivalent_ddl(
+        "DEFINE EVENT e ON t WHEN true THEN (RETURN 1;;);",
+        "DEFINE EVENT e ON t WHEN true THEN RETURN 1;",
+    )?
+    assert equivalent_ddl(
+        "DEFINE EVENT e ON t WHEN true THEN (UPDATE a SET x = 1; CREATE b SET y = 2;;);",
+        "DEFINE EVENT e ON t WHEN true THEN (UPDATE a SET x = 1; CREATE b SET y = 2);",
+    )?
+    assert canonicalise_ddl(r#"DEFINE EVENT e ON t WHEN true THEN (if $after.ok then RETURN 1 end);"#)? ==
+        r#"DEFINE EVENT e ON t WHEN true THEN (if $after.ok then RETURN 1 end)"#
+    assert canonicalise_ddl("DEFINE EVENT e ON t WHEN true THEN (DEFINE FIELD x ON TABLE y TYPE int);")? ==
+        "DEFINE EVENT e ON t WHEN true THEN (DEFINE FIELD x ON TABLE y TYPE int)"
+
+    // 2. Important #3: inline object types containing custom DEFINE TYPE names sort fields and normalize generics cleanly.
+    assert equivalent_ddl(
+        "DEFINE FIELD f ON t TYPE { price: option<money>, tags: array<any> };",
+        "DEFINE FIELD f ON t TYPE { tags: array, price: none | money };",
+    )?
+    let obj_field = canonicalise_ddl("DEFINE FIELD f ON t TYPE { price: option<money> };")?
+    assert obj_field.contains("TYPE { price: none | money }")
+    assert canonicalise_ddl(obj_field)? == obj_field
+
+    let obj_type = canonicalise_ddl("DEFINE TYPE line_item AS { price: option<money>, qty: int };")?
+    assert obj_type == "DEFINE TYPE line_item AS { price: none | money, qty: int }"
+    assert canonicalise_ddl(obj_type)? == obj_type
+    assert equivalent_ddl(
+        "DEFINE TYPE line_item AS { qty: int, price: option<money> };",
+        "DEFINE TYPE line_item AS { price: none | money, qty: int };",
+    )?
+
+    let obj_fn = canonicalise_ddl(r#"DEFINE FUNCTION fn::f($x: { price: option<money> }) -> { total: option<money> } { RETURN $x; };"#)?
+    assert obj_fn == r#"DEFINE FUNCTION fn::f($x: { price: none | money }) -> { total: none | money } { RETURN $x }"#
+    assert canonicalise_ddl(obj_fn)? == obj_fn
+
+    // 3. New Important #1: index wildcard paths `tags[*]` end expect_field cleanly before CONCURRENTLY and WHERE.
+    let idx_wc_conc = canonicalise_ddl("DEFINE INDEX idx ON t FIELDS tags[*] CONCURRENTLY;")?
+    assert idx_wc_conc == "DEFINE INDEX idx ON t FIELDS tags.*"
+    assert canonicalise_ddl(idx_wc_conc)? == idx_wc_conc
+    assert equivalent_ddl(
+        "DEFINE INDEX idx ON t FIELDS tags[*] CONCURRENTLY;",
+        "DEFINE INDEX idx ON t FIELDS tags.*;",
+    )?
+
+    let idx_wc_where = canonicalise_ddl("DEFINE INDEX idx ON t FIELDS tags[*] WHERE concurrently = true;")?
+    assert idx_wc_where == "DEFINE INDEX idx ON t FIELDS tags.* WHERE concurrently = true"
+    assert canonicalise_ddl(idx_wc_where)? == idx_wc_where
+
+    let idx_wc_nested = canonicalise_ddl("DEFINE INDEX idx ON t FIELDS items[*].sku CONCURRENTLY;")?
+    assert idx_wc_nested == "DEFINE INDEX idx ON t FIELDS items.*.sku"
+    assert canonicalise_ddl(idx_wc_nested)? == idx_wc_nested
+}
+
+test "Final review regressions: raw string redaction in crypto calls and DEFINE API override/member-guard/casing invariants" {
+    // 1. redact_ddl_secrets redacts raw strings inside crypto::*::generate / compare and never parses `#` inside raw strings as a comment.
+    let gen_raw = redact_ddl_secrets(r###"DEFINE ACCESS acc ON DATABASE TYPE RECORD SIGNUP (CREATE user SET pass = crypto::argon2::generate(r#"my-secret"#));"###)
+    assert !gen_raw.contains("my-secret")
+    assert gen_raw.contains("crypto::argon2::generate(<redacted>)")
+
+    let cmp_raw = redact_ddl_secrets(r###"DEFINE ACCESS acc ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM user WHERE crypto::argon2::compare(pass, r##"hash "# secret"##));"###)
+    assert !cmp_raw.contains("secret")
+    assert cmp_raw.contains("crypto::argon2::compare(pass, <redacted>)")
+
+    let keep_raw = redact_ddl_secrets(r###"DEFINE TABLE note COMMENT r#"keep # me"#;"###)
+    assert keep_raw == r###"DEFINE TABLE note COMMENT r#"keep # me"#;"###
+
+    // `#` inside a non-secret raw string must not swallow a trailing KEY on the same line.
+    let raw_then_key = redact_ddl_secrets(r###"DEFINE ACCESS a ON DATABASE TYPE JWT ALGORITHM HS256 COMMENT r#"keep # me"# KEY 'secret-after-raw';"###)
+    assert raw_then_key.contains(r###"COMMENT r#"keep # me"#"###)
+    assert !raw_then_key.contains("secret-after-raw")
+    assert raw_then_key.contains("KEY <redacted>")
+
+    // 2. DEFINE API: explicit PERMISSIONS FULL override under non-FULL default MUST NOT compare equal to inheriting NONE/WHERE.
+    let api_override = "DEFINE API '/a2' FOR any PERMISSIONS NONE FOR get PERMISSIONS FULL THEN { RETURN { status: 200 }; };"
+    let api_inherit = "DEFINE API '/a2' FOR any PERMISSIONS NONE FOR get THEN { RETURN { status: 200 }; };"
+    assert !equivalent_ddl(api_override, api_inherit)?
+    let c_override = canonicalise_ddl(api_override)?
+    let c_inherit = canonicalise_ddl(api_inherit)?
+    assert c_override.contains("FOR get PERMISSIONS FULL THEN")
+    assert canonicalise_ddl(c_override)? == c_override
+    assert canonicalise_ddl(c_inherit)? == c_inherit
+
+    let api_prefix_override = "DEFINE API '/a3' PERMISSIONS NONE FOR get PERMISSIONS FULL THEN { RETURN { status: 200 }; };"
+    let api_prefix_inherit = "DEFINE API '/a3' PERMISSIONS NONE FOR get THEN { RETURN { status: 200 }; };"
+    assert !equivalent_ddl(api_prefix_override, api_prefix_inherit)?
+    let c_pref_ov = canonicalise_ddl(api_prefix_override)?
+    assert c_pref_ov.contains("FOR get PERMISSIONS FULL THEN")
+    assert canonicalise_ddl(c_pref_ov)? == c_pref_ov
+
+    let api_where_override = r#"DEFINE API '/a4' FOR any PERMISSIONS WHERE $auth != NONE FOR get PERMISSIONS FULL THEN { RETURN { status: 200 }; };"#
+    let api_where_inherit = r#"DEFINE API '/a4' FOR any PERMISSIONS WHERE $auth != NONE FOR get THEN { RETURN { status: 200 }; };"#
+    assert !equivalent_ddl(api_where_override, api_where_inherit)?
+    let c_wh_ov = canonicalise_ddl(api_where_override)?
+    assert canonicalise_ddl(c_wh_ov)? == c_wh_ov
+
+    // 3. DEFINE API: `$req.for` and `fn::then()` inside WHERE must never split clauses.
+    let api_member = r#"DEFINE API '/a5' FOR get PERMISSIONS WHERE $req.for = 'x' AND fn::then() = true THEN { RETURN { status: 200 }; };"#
+    let c_member = canonicalise_ddl(api_member)?
+    assert c_member == r#"DEFINE API "/a5" FOR get PERMISSIONS WHERE $req.for = 'x' AND fn::then() = true THEN { RETURN { status: 200 } }"#
+    assert canonicalise_ddl(c_member)? == c_member
+
+    // 4. DEFINE API: case-insensitive FULL / NONE / WHERE normalization is Pass-2 idempotent.
+    let api_lower_none = "DEFINE API '/a6' FOR get PERMISSIONS none THEN { RETURN { status: 200 }; };"
+    let api_upper_none = "DEFINE API '/a6' FOR get PERMISSIONS NONE THEN { RETURN { status: 200 }; };"
+    assert equivalent_ddl(api_lower_none, api_upper_none)?
+    let c_none = canonicalise_ddl(api_lower_none)?
+    assert c_none == "DEFINE API \"/a6\" FOR get PERMISSIONS NONE THEN { RETURN { status: 200 } }"
+    assert canonicalise_ddl(c_none)? == c_none
+
+    let api_lower_where = r#"DEFINE API '/a7' FOR get PERMISSIONS where $req.for != NONE THEN { RETURN { status: 200 }; };"#
+    let api_upper_where = r#"DEFINE API '/a7' FOR get PERMISSIONS WHERE $req.for != NONE THEN { RETURN { status: 200 }; };"#
+    assert equivalent_ddl(api_lower_where, api_upper_where)?
+    let c_where = canonicalise_ddl(api_lower_where)?
+    assert canonicalise_ddl(c_where)? == c_where
+
+    let api_lower_full_ov = "DEFINE API '/a8' FOR any PERMISSIONS none FOR get PERMISSIONS full THEN { RETURN { status: 200 }; };"
+    let api_upper_full_ov = "DEFINE API '/a8' FOR any PERMISSIONS NONE FOR get PERMISSIONS FULL THEN { RETURN { status: 200 }; };"
+    assert equivalent_ddl(api_lower_full_ov, api_upper_full_ov)?
+    let c_full_ov = canonicalise_ddl(api_lower_full_ov)?
+    assert canonicalise_ddl(c_full_ov)? == c_full_ov
+}

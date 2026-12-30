@@ -1,0 +1,762 @@
+namespace claret
+
+priv fn introspect_find_entity(entities: Vec<SchemaEntity>, key: str) -> Option<SchemaEntity> {
+    for e in entities {
+        if e.key == key {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn introspect_has_key(entities: Vec<SchemaEntity>, key: str) -> bool {
+    introspect_find_entity(entities, key).is_some()
+}
+
+priv fn introspect_empty_table_info() -> Value {
+    Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([])),
+        ("indexes", .Object([])),
+        ("lives", .Object([])),
+        ("tables", .Object([])),
+    ])
+}
+
+test "is_tool_metadata_table matches all five metadata tables bare or quoted and excludes user tables" {
+    assert is_tool_metadata_table("_claret_rollout")
+    assert is_tool_metadata_table("_migrations")
+    assert is_tool_metadata_table("__entity")
+    assert is_tool_metadata_table("__rollout")
+    assert is_tool_metadata_table("__seed")
+    assert is_tool_metadata_table("`_claret_rollout`")
+    assert is_tool_metadata_table("⟨_migrations⟩")
+    assert is_tool_metadata_table("  __rollout  ")
+
+    assert !is_tool_metadata_table("user")
+    assert !is_tool_metadata_table("migrations")
+    assert !is_tool_metadata_table("_custom")
+    assert !is_tool_metadata_table("__custom")
+    assert !is_tool_metadata_table("_claret_rollout_extra")
+    assert !is_tool_metadata_table("")
+}
+
+test "introspect_database parses full SurrealDB 4.1.5 INFO catalog, normalizes entities, and excludes metadata and auto-fields" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let db_info = Value.Object([
+        ("compatibility", .Int(4)),
+        ("tables", .Object([
+            ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("_migrations", .Str("DEFINE TABLE _migrations TYPE NORMAL SCHEMALESS PERMISSIONS FULL")),
+            ("__entity", .Str("DEFINE TABLE __entity TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("__rollout", .Str("DEFINE TABLE __rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("__seed", .Str("DEFINE TABLE __seed TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("doc", .Str("DEFINE TABLE doc TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("follows", .Str("DEFINE TABLE follows TYPE RELATION IN person OUT person SCHEMAFULL PERMISSIONS NONE")),
+            ("likes", .Str("DEFINE TABLE likes TYPE RELATION SCHEMALESS PERMISSIONS NONE")),
+            ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ])),
+        ("functions", .Object([
+            ("greet", .Str("DEFINE FUNCTION fn::greet($$name: string) -> string { RETURN 'hi ' + $$name } PERMISSIONS FULL")),
+            ("doc::related", .Str("DEFINE FUNCTION fn::doc::related($$d: record<doc>) -> array<record<doc>> { RETURN [$$d] } PERMISSIONS NONE")),
+            ("bare_fn", .Str("DEFINE FUNCTION bare_fn($$x: int) -> int { RETURN $$x } PERMISSIONS FULL")),
+        ])),
+        ("params", .Object([
+            ("app_name", .Str("DEFINE PARAM $$app_name VALUE 'claret' PERMISSIONS FULL")),
+            ("bare_param", .Str("DEFINE PARAM bare_param VALUE 7 PERMISSIONS FULL")),
+        ])),
+        ("configs", .Object([
+            ("API", .Str("API MIDDLEWARE api::timeout(5s) PERMISSIONS FULL")),
+            ("GraphQL", .Str("GRAPHQL TABLES AUTO FUNCTIONS AUTO")),
+        ])),
+        ("apis", .Object([
+            ("/docs", .Str("DEFINE API '/docs' FOR get PERMISSIONS FULL THEN { RETURN { status: 200 } }")),
+        ])),
+        ("analyzers", .Object([
+            ("simple", .Str("DEFINE ANALYZER simple TOKENIZERS BLANK FILTERS LOWERCASE")),
+        ])),
+        ("buckets", .Object([
+            ("avatars", .Str("DEFINE BUCKET avatars BACKEND 'memory' PERMISSIONS FULL")),
+        ])),
+        ("sequences", .Object([
+            ("order_num", .Str("DEFINE SEQUENCE order_num BATCH 100 START 1")),
+        ])),
+        ("extensions", .Object([
+            ("ext::demo", .Str("DEFINE EXTENSION ext::demo FROM f\"avatars:/demo.wasm\" UNSIGNED CAPABILITIES {} PERMISSIONS FULL")),
+        ])),
+        ("modules", .Object([
+            ("mod::legacy", .Str("DEFINE MODULE mod::legacy AS f\"avatars:/legacy.surli\"")),
+        ])),
+        ("types", .Object([
+            ("email_str", .Str("DEFINE TYPE email_str AS string")),
+        ])),
+        ("models", .Object([
+            ("ml::rank<1.0.0>", .Str("DEFINE MODEL ml::rank<1.0.0> { RETURN 1 }")),
+        ])),
+        ("accesses", .Object([
+            ("account", .Str("DEFINE ACCESS account ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM person WHERE email = $$email) WITH JWT ALGORITHM HS512 KEY '[REDACTED]' WITH ISSUER KEY '[REDACTED]' DURATION FOR TOKEN 15m")),
+            ("operators", .Str("DEFINE ACCESS operators ON DATABASE TYPE BEARER FOR USER DURATION FOR TOKEN 1h")),
+            ("remote_jwt", .Str("DEFINE ACCESS remote_jwt ON DATABASE TYPE JWT URL 'https://example.com/jwks.json' DURATION FOR SESSION 2h")),
+            ("leaked_test", .Str("DEFINE ACCESS leaked_test ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'super-secret-do-not-leak'")),
+        ])),
+        ("users", .Object([
+            ("reader", .Str("DEFINE USER reader ON DATABASE PASSHASH '[REDACTED]' PASSSCRAM '[REDACTED]' ROLES VIEWER")),
+        ])),
+    ])
+
+    let doc_info = Value.Object([
+        ("events", .Object([
+            ("on_create", .Str("DEFINE EVENT on_create ON doc WHEN $$event = 'CREATE' THEN (CREATE audit SET ref = $$after.id)")),
+        ])),
+        ("fields", .Object([
+            ("id", .Str("DEFINE FIELD id ON doc TYPE record<doc> PERMISSIONS FULL")),
+            ("title", .Str("DEFINE FIELD title ON doc TYPE string PERMISSIONS FULL")),
+            ("tags", .Str("DEFINE FIELD tags ON doc TYPE array<string> PERMISSIONS FULL")),
+            ("tags.*", .Str("DEFINE FIELD tags.* ON doc TYPE string PERMISSIONS FULL")),
+            ("matrix", .Str("DEFINE FIELD matrix ON doc TYPE array<array<float>> PERMISSIONS FULL")),
+            ("matrix.*", .Str("DEFINE FIELD matrix.* ON doc TYPE array<float> PERMISSIONS FULL")),
+            ("matrix.*.*", .Str("DEFINE FIELD matrix.*.* ON doc TYPE float PERMISSIONS FULL")),
+            ("opt_refs", .Str("DEFINE FIELD opt_refs ON doc TYPE none | array<record<person>> PERMISSIONS FULL")),
+            ("opt_refs.*", .Str("DEFINE FIELD opt_refs.* ON doc TYPE record<person> PERMISSIONS FULL")),
+            ("mixed_arr", .Str("DEFINE FIELD mixed_arr ON doc TYPE array<int, 2> | set<string> PERMISSIONS FULL")),
+            ("mixed_arr.*", .Str("DEFINE FIELD mixed_arr.* ON doc TYPE int | string PERMISSIONS FULL")),
+            ("files", .Str("DEFINE FIELD files ON doc TYPE array<file<avatars | docs>> DEFAULT [] PERMISSIONS FULL")),
+            ("files.*", .Str("DEFINE FIELD files.* ON doc TYPE file<avatars | docs> PERMISSIONS FULL")),
+            // User-authored [*] / .* fields MUST be preserved!
+            ("items[*]", .Str("DEFINE FIELD items[*] ON doc TYPE string PERMISSIONS FULL")),
+            ("guarded", .Str("DEFINE FIELD guarded ON doc TYPE array<string> PERMISSIONS FULL")),
+            ("guarded.*", .Str("DEFINE FIELD guarded.* ON doc TYPE string ASSERT string::len($$value) > 0 PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([
+            ("uniq_title", .Str("DEFINE INDEX uniq_title ON doc FIELDS title UNIQUE")),
+        ])),
+        ("migrations", .Object([
+            ("generation", .Int(3)),
+            ("guaranteed", .Array([.Str("title")])),
+            ("migrations", .Array([
+                .Object([
+                    ("name", .Str("title_v2")),
+                    ("field", .Str("title")),
+                    ("generation", .Int(3)),
+                ]),
+            ])),
+        ])),
+    ])
+
+    let follows_info = Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            // Auto-generated relation endpoints matching IN person OUT person -> excluded!
+            ("in", .Str("DEFINE FIELD in ON follows TYPE record<person> PERMISSIONS FULL")),
+            ("out", .Str("DEFINE FIELD out ON follows TYPE record<person> PERMISSIONS FULL")),
+            ("weight", .Str("DEFINE FIELD weight ON follows TYPE float PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])
+
+    let likes_info = Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            // User-authored `in` narrowing untyped TYPE RELATION -> MUST be preserved!
+            ("in", .Str("DEFINE FIELD in ON likes TYPE record<person> PERMISSIONS FULL")),
+            // Bare default `out: record` on untyped TYPE RELATION -> excluded!
+            ("out", .Str("DEFINE FIELD out ON likes TYPE record PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])
+
+    let person_info = Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("email", .Str("DEFINE FIELD email ON person TYPE string PERMISSIONS FULL")),
+            // Non-relation table field named `in` -> MUST be preserved!
+            ("in", .Str("DEFINE FIELD in ON person TYPE string PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])
+
+    fake.on_sql_contains("INFO FOR DB;", .Ok([db_info]))
+    fake.on_sql_contains("INFO FOR TABLE `doc`;", .Ok([doc_info]))
+    fake.on_sql_contains("INFO FOR TABLE `follows`;", .Ok([follows_info]))
+    fake.on_sql_contains("INFO FOR TABLE `likes`;", .Ok([likes_info]))
+    fake.on_sql_contains("INFO FOR TABLE `person`;", .Ok([person_info]))
+
+    let catalog = provide { QueryExecutor.Fake(fake.handle()) } {
+        introspect_database()?
+    }
+
+    assert catalog.compatibility == .Some(4)
+    assert catalog.unmanaged_tables == []
+
+    // Tool metadata tables were NOT queried via INFO FOR TABLE and are NOT in entities.
+    let calls = fake.calls()
+    assert calls.len() == 5 // 1 INFO FOR DB + 4 user tables
+    for c in calls {
+        assert !c.sql.contains("_claret_rollout")
+        assert !c.sql.contains("_migrations")
+        assert !c.sql.contains("__entity")
+        assert !c.sql.contains("__rollout")
+        assert !c.sql.contains("__seed")
+    }
+    assert !introspect_has_key(catalog.entities, "TABLE:0::_claret_rollout")
+    assert !introspect_has_key(catalog.entities, "TABLE:0::_migrations")
+    assert !introspect_has_key(catalog.entities, "TABLE:0::__entity")
+    assert !introspect_has_key(catalog.entities, "TABLE:0::__rollout")
+    assert !introspect_has_key(catalog.entities, "TABLE:0::__seed")
+
+    // Normalized DB-level entities present & canonically equivalent to authored DDL.
+    assert introspect_has_key(catalog.entities, "FUNCTION:0::fn::greet")
+    assert introspect_has_key(catalog.entities, "FUNCTION:0::fn::doc::related")
+    assert introspect_has_key(catalog.entities, "FUNCTION:0::fn::bare_fn")
+    assert introspect_has_key(catalog.entities, "PARAM:0::app_name")
+    assert introspect_has_key(catalog.entities, "PARAM:0::bare_param")
+    assert introspect_has_key(catalog.entities, "ANALYZER:0::simple")
+    assert introspect_has_key(catalog.entities, "BUCKET:0::avatars")
+    assert introspect_has_key(catalog.entities, "SEQUENCE:0::order_num")
+    assert introspect_has_key(catalog.entities, "EXTENSION:0::ext::demo")
+    assert introspect_has_key(catalog.entities, "MODULE:0::mod::legacy")
+    assert introspect_has_key(catalog.entities, "TYPE:0::email_str")
+    assert introspect_has_key(catalog.entities, "MODEL:0::ml::rank<1.0.0>")
+    assert introspect_has_key(catalog.entities, "USER:8:DATABASE:reader")
+
+    let .Some(gql) = introspect_find_entity(catalog.entities, "CONFIG:0::GRAPHQL") else { assert false }
+    assert gql.define.starts_with("DEFINE CONFIG OVERWRITE GRAPHQL")
+    assert equivalent_ddl(gql.define, "DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO;")?
+
+    let .Some(api_ent) = introspect_find_entity(catalog.entities, "API:0::/docs") else { assert false }
+    assert api_ent.define.starts_with("DEFINE API OVERWRITE \"/docs\"")
+    assert equivalent_ddl(api_ent.define, "DEFINE API \"/docs\" FOR get PERMISSIONS FULL THEN { RETURN { status: 200 }; };")?
+
+    // Redacted accesses recorded, present in entities with accurate key/remove, zero leaked secret, refused by schema_create!
+    assert catalog.redacted_accesses == ["account", "leaked_test"]
+    let .Some(acc) = introspect_find_entity(catalog.entities, "ACCESS:8:DATABASE:account") else { assert false }
+    assert acc.remove == "REMOVE ACCESS account ON DATABASE"
+    assert is_redacted_or_unrestorable_sql(acc.define)
+    assert (try schema_create(acc)) is .Err
+
+    let .Some(leaked) = introspect_find_entity(catalog.entities, "ACCESS:8:DATABASE:leaked_test") else { assert false }
+    assert !leaked.define.contains("super-secret-do-not-leak")
+    assert is_redacted_or_unrestorable_sql(leaked.define)
+    assert (try schema_create(leaked)) is .Err
+
+    // Non-redacted accesses are NOT in redacted_accesses and remain executable via schema_create.
+    let .Some(op_acc) = introspect_find_entity(catalog.entities, "ACCESS:8:DATABASE:operators") else { assert false }
+    assert !is_redacted_or_unrestorable_sql(op_acc.define)
+    assert (try schema_create(op_acc)) is .Ok
+
+    let .Some(jwks_acc) = introspect_find_entity(catalog.entities, "ACCESS:8:DATABASE:remote_jwt") else { assert false }
+    assert !is_redacted_or_unrestorable_sql(jwks_acc.define)
+    assert (try schema_create(jwks_acc)) is .Ok
+
+    // Auto-fields excluded (`id`, `follows.in`/`out`, `likes.out`, auto `tags.*`/`matrix.*`/`matrix.*.*`/`opt_refs.*`/`mixed_arr.*`).
+    assert !introspect_has_key(catalog.entities, "FIELD:3:doc:id")
+    assert !introspect_has_key(catalog.entities, "FIELD:3:doc:tags.*")
+    assert !introspect_has_key(catalog.entities, "FIELD:3:doc:matrix.*")
+    assert !introspect_has_key(catalog.entities, "FIELD:3:doc:matrix.*.*")
+    assert !introspect_has_key(catalog.entities, "FIELD:3:doc:opt_refs.*")
+    assert !introspect_has_key(catalog.entities, "FIELD:3:doc:mixed_arr.*")
+    assert !introspect_has_key(catalog.entities, "FIELD:3:doc:files.*")
+    assert introspect_has_key(catalog.entities, "FIELD:3:doc:files")
+    assert !introspect_has_key(catalog.entities, "FIELD:7:follows:in")
+    assert !introspect_has_key(catalog.entities, "FIELD:7:follows:out")
+    assert !introspect_has_key(catalog.entities, "FIELD:5:likes:out")
+
+    // User-authored fields preserved (including [*] -> .* normalization, asserted element, narrowed relation `in`, normal table `in`).
+    assert introspect_has_key(catalog.entities, "FIELD:3:doc:title")
+    assert introspect_has_key(catalog.entities, "FIELD:3:doc:tags")
+    let .Some(items_elem) = introspect_find_entity(catalog.entities, "FIELD:3:doc:items.*") else { assert false }
+    assert items_elem.define.starts_with("DEFINE FIELD OVERWRITE items.* ON doc")
+    assert introspect_has_key(catalog.entities, "FIELD:3:doc:guarded.*")
+    assert introspect_has_key(catalog.entities, "FIELD:7:follows:weight")
+    assert introspect_has_key(catalog.entities, "FIELD:5:likes:in")
+    assert introspect_has_key(catalog.entities, "FIELD:6:person:in")
+    assert introspect_has_key(catalog.entities, "INDEX:3:doc:uniq_title")
+    assert introspect_has_key(catalog.entities, "EVENT:3:doc:on_create")
+
+    // Table migrations collected for tables with recorded/active migrations.
+    assert catalog.table_migrations == [
+        ("doc", [
+            TableMigrationProgress {
+                name: "title_v2",
+                field: "title",
+                generation: 3,
+                finished: true,
+            },
+        ]),
+    ]
+}
+
+test "introspect_database respects exclude_tables, managed_scope_keys, and include_unmanaged_tables" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let db_info = Value.Object([
+        ("tables", .Object([
+            ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("alpha", .Str("DEFINE TABLE alpha TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("beta", .Str("DEFINE TABLE beta TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("gamma", .Str("DEFINE TABLE gamma TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("skip_me", .Str("DEFINE TABLE skip_me TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ])),
+        ("functions", .Object([
+            ("keep_fn", .Str("DEFINE FUNCTION fn::keep_fn() -> int { RETURN 1 }")),
+            ("other_fn", .Str("DEFINE FUNCTION fn::other_fn() -> int { RETURN 2 }")),
+        ])),
+    ])
+    let alpha_info = Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("id", .Str("DEFINE FIELD id ON alpha TYPE record<alpha> PERMISSIONS FULL")),
+            ("name", .Str("DEFINE FIELD name ON alpha TYPE string PERMISSIONS FULL")),
+            ("drift_col", .Str("DEFINE FIELD drift_col ON alpha TYPE int PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])
+    let gamma_info = Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("tag", .Str("DEFINE FIELD tag ON gamma TYPE string PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])
+
+    fake.on_sql_contains("INFO FOR DB;", .Ok([db_info]))
+    fake.on_sql_contains("INFO FOR TABLE `alpha`;", .Ok([alpha_info]))
+    fake.on_sql_contains("INFO FOR TABLE `beta`;", .Ok([introspect_empty_table_info()]))
+    fake.on_sql_contains("INFO FOR TABLE `gamma`;", .Ok([gamma_info]))
+
+    // 1. managed_scope_keys scopes entities to managed tables + keys (keeping drift_col & explicitly managed bare id!),
+    //    records non-managed user tables sorted in unmanaged_tables, skips exclude_tables and metadata completely.
+    let opts1 = IntrospectOptions {
+        exclude_tables: ["skip_me"],
+        managed_scope_keys: .Some([
+            "TABLE:0::alpha",
+            "FIELD:5:alpha:id",
+            "FIELD:5:alpha:name",
+            "FUNCTION:0::fn::keep_fn",
+        ]),
+    }
+    let cat1 = provide { QueryExecutor.Fake(fake.handle()) } {
+        introspect_database(opts1)?
+    }
+    assert cat1.compatibility == .None
+    assert cat1.unmanaged_tables == ["beta", "gamma"]
+    assert introspect_has_key(cat1.entities, "TABLE:0::alpha")
+    assert introspect_has_key(cat1.entities, "FIELD:5:alpha:id")
+    assert introspect_has_key(cat1.entities, "FIELD:5:alpha:name")
+    assert introspect_has_key(cat1.entities, "FIELD:5:alpha:drift_col")
+    assert introspect_has_key(cat1.entities, "FUNCTION:0::fn::keep_fn")
+    assert !introspect_has_key(cat1.entities, "FUNCTION:0::fn::other_fn")
+    assert !introspect_has_key(cat1.entities, "TABLE:0::beta")
+    assert !introspect_has_key(cat1.entities, "TABLE:0::gamma")
+    assert !introspect_has_key(cat1.entities, "TABLE:0::skip_me")
+    // Only INFO FOR DB + INFO FOR TABLE `alpha` were executed (beta/gamma/skip_me/_claret_rollout were never touched).
+    assert fake.call_count() == 2
+
+    // 2. include_unmanaged_tables opts specific unmanaged tables INTO entities & INFO FOR TABLE under managed_scope_keys,
+    //    while still respecting exclude_tables and is_tool_metadata_table.
+    fake.clear_calls()
+    let opts2 = IntrospectOptions {
+        exclude_tables: ["skip_me"],
+        include_unmanaged_tables: ["gamma", "skip_me", "_claret_rollout"],
+        managed_scope_keys: .Some(["TABLE:0::alpha"]),
+    }
+    let cat2 = provide { QueryExecutor.Fake(fake.handle()) } {
+        introspect_database(opts2)?
+    }
+    assert cat2.unmanaged_tables == ["beta"]
+    assert introspect_has_key(cat2.entities, "TABLE:0::alpha")
+    assert introspect_has_key(cat2.entities, "TABLE:0::gamma")
+    assert introspect_has_key(cat2.entities, "FIELD:5:gamma:tag")
+    assert !introspect_has_key(cat2.entities, "TABLE:0::beta")
+    assert !introspect_has_key(cat2.entities, "TABLE:0::skip_me")
+    assert !introspect_has_key(cat2.entities, "TABLE:0::_claret_rollout")
+    assert fake.call_count() == 3 // INFO FOR DB + alpha + opted-in gamma
+}
+
+test "introspect_database excludes bare default id but preserves user-authored DEFINE FIELD id under default IntrospectOptions" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let db_info = Value.Object([
+        ("tables", .Object([
+            ("auto_rec", .Str("DEFINE TABLE auto_rec TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("auto_bare", .Str("DEFINE TABLE auto_bare TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("uuid_id", .Str("DEFINE TABLE uuid_id TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("ro_id", .Str("DEFINE TABLE ro_id TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("assert_id", .Str("DEFINE TABLE assert_id TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ])),
+    ])
+
+    fake.on_sql_contains("INFO FOR DB;", .Ok([db_info]))
+    fake.on_sql_contains("INFO FOR TABLE `auto_rec`;", .Ok([Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("id", .Str("DEFINE FIELD id ON auto_rec TYPE record<auto_rec> PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])]))
+    fake.on_sql_contains("INFO FOR TABLE `auto_bare`;", .Ok([Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("id", .Str("DEFINE FIELD id ON auto_bare TYPE record PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])]))
+    fake.on_sql_contains("INFO FOR TABLE `uuid_id`;", .Ok([Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("id", .Str("DEFINE FIELD id ON uuid_id TYPE uuid PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])]))
+    fake.on_sql_contains("INFO FOR TABLE `ro_id`;", .Ok([Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("id", .Str("DEFINE FIELD id ON ro_id TYPE record<ro_id> READONLY PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])]))
+    fake.on_sql_contains("INFO FOR TABLE `assert_id`;", .Ok([Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("id", .Str("DEFINE FIELD id ON assert_id TYPE record<assert_id> ASSERT $$value != NONE PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])]))
+
+    let cat = provide { QueryExecutor.Fake(fake.handle()) } {
+        introspect_database()?
+    }
+    assert !introspect_has_key(cat.entities, "FIELD:8:auto_rec:id")
+    assert !introspect_has_key(cat.entities, "FIELD:9:auto_bare:id")
+    assert introspect_has_key(cat.entities, "FIELD:7:uuid_id:id")
+    assert introspect_has_key(cat.entities, "FIELD:5:ro_id:id")
+    assert introspect_has_key(cat.entities, "FIELD:9:assert_id:id")
+}
+
+test "introspect_table_migrations parses running progress, verification failures, undeclared checks, and quotes hostile names" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let running_info = Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([])),
+        ("indexes", .Object([])),
+        ("migrations", .Object([
+            ("generation", .Int(5)),
+            ("migrations", .Array([
+                .Object([
+                    ("name", .Str("price_to_int")),
+                    ("field", .Str("price")),
+                    ("generation", .Int(5)),
+                ]),
+            ])),
+            ("progress", .Object([
+                ("lap", .Int(2)),
+                ("scanned", .Int(100)),
+                ("rewritten", .Int(42)),
+                ("fallbacks", .Int(3)),
+            ])),
+            ("verification", .Array([
+                .Object([("field", .Str("price")), ("finished", .Bool(false)), ("failures", .Int(0))]),
+                .Object([("field", .Str("stock")), ("finished", .Bool(true)), ("failures", .Int(4))]),
+            ])),
+            ("undeclared", .Object([
+                ("finished", .Bool(true)),
+                ("failures", .Int(2)),
+            ])),
+        ])),
+    ])
+
+    let clean_schemaless = introspect_empty_table_info()
+    let named_undeclared_info = Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([])),
+        ("indexes", .Object([])),
+        ("migrations", .Object([
+            ("generation", .Int(4)),
+            ("migrations", .Array([
+                .Object([
+                    ("name", .Str("cleanup_old")),
+                    ("generation", .Int(4)),
+                ]),
+                .Object([
+                    ("name", .Str("strict_field")),
+                    ("field", .Str("score")),
+                    ("generation", .Int(4)),
+                    ("finished", .Bool(false)),
+                    ("failures", .Int(5)),
+                ]),
+            ])),
+            ("verification", .Array([
+                .Object([("field", .Str("score")), ("finished", .Bool(true)), ("failures", .Int(1))]),
+            ])),
+            ("undeclared", .Object([
+                ("finished", .Bool(false)),
+                ("failures", .Int(2)),
+            ])),
+        ])),
+    ])
+
+    fake.on_sql_contains("INFO FOR TABLE `item`;", .Ok([running_info]))
+    fake.on_sql_contains("INFO FOR TABLE `cleanup_tbl`;", .Ok([named_undeclared_info]))
+    fake.on_sql_contains("INFO FOR TABLE `notes`;", .Ok([clean_schemaless.clone()]))
+    fake.on_sql_contains("INFO FOR TABLE `odd\\`tbl; DROP TABLE x`;", .Ok([clean_schemaless]))
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let prog = introspect_table_migrations("item")?
+        assert prog.len() == 3
+        assert prog[0] == TableMigrationProgress {
+            name: "price_to_int",
+            field: "price",
+            generation: 5,
+            lap: 2,
+            scanned: 100,
+            rewritten: 42,
+            fallbacks: 3,
+            finished: false,
+            failures: 0,
+        }
+        assert prog[1] == TableMigrationProgress {
+            name: "",
+            field: "stock",
+            generation: 5,
+            finished: true,
+            failures: 4,
+        }
+        assert prog[2] == TableMigrationProgress {
+            name: "undeclared",
+            field: "",
+            generation: 5,
+            finished: true,
+            failures: 2,
+        }
+
+        // Named REMOVE UNDECLARED FIELDS migration merges undeclared status conservatively (never falsely finished: true, failures: 0),
+        // and inline unfinished/higher-failure field entries are preserved conservatively against verification.
+        let cprog = introspect_table_migrations("cleanup_tbl")?
+        assert cprog == [
+            TableMigrationProgress {
+                name: "cleanup_old",
+                field: "",
+                generation: 4,
+                finished: false,
+                failures: 2,
+            },
+            TableMigrationProgress {
+                name: "strict_field",
+                field: "score",
+                generation: 4,
+                finished: false,
+                failures: 5,
+            },
+        ]
+
+        // SCHEMALESS table without migrations section returns empty Vec.
+        assert introspect_table_migrations("notes")? == []
+
+        // Hostile table name safely quoted via backticks without injection.
+        assert introspect_table_migrations("odd`tbl; DROP TABLE x")? == []
+
+        // Empty or control-character table name fails InvalidCatalog with 0 queries.
+        let calls_before = fake.call_count()
+        assert (try introspect_table_migrations("")) == .Err(IntrospectError { kind: .InvalidCatalog })
+        assert (try introspect_table_migrations("bad\nname")) == .Err(IntrospectError { kind: .InvalidCatalog })
+        assert fake.call_count() == calls_before
+    }
+}
+
+test "Review Focus #2 introspect_database and introspect_table_migrations fail closed on denied, partial, empty, or malformed INFO" {
+    // 1. INFO FOR DB Denied / Timeout / Unavailable / Cancelled.
+    {
+        let f = FakeExecutor.new()
+        defer FakeExecutor.close(move f)
+        f.push_reply(.Denied)
+        f.push_reply(.Timeout)
+        f.push_reply(.Disconnect)
+        f.push_reply(.Cancelled)
+        provide { QueryExecutor.Fake(f.handle()) } {
+            assert (try introspect_database()) == .Err(IntrospectError { kind: .Denied })
+            assert (try introspect_database()) == .Err(IntrospectError { kind: .Timeout })
+            assert (try introspect_database()) == .Err(IntrospectError { kind: .Unavailable })
+            assert (try introspect_database()) == .Err(IntrospectError { kind: .Unobservable })
+        }
+    }
+
+    // 2. INFO FOR DB empty rows, non-Object, missing "tables", non-Object "tables", or non-Object sibling section -> Unobservable (NEVER empty!).
+    {
+        let bad_db_replies: Vec<FakeReply> = [
+            .Ok([]),
+            .Ok([.None]),
+            .Ok([.Null]),
+            .Ok([.Array([])]),
+            .Ok([.Str("restricted")]),
+            .Ok([.Object([])]),
+            .Ok([.Object([("compatibility", .Int(4))])]),
+            .Ok([.Object([("tables", .Null)])]),
+            .Ok([.Object([("tables", .Array([]))])]),
+            .Ok([.Object([("tables", .Object([])), ("functions", .Null)])]),
+            .Ok([.Object([("tables", .Object([])), ("accesses", .Str("hidden"))])]),
+        ]
+        for rep in bad_db_replies {
+            let f = FakeExecutor.new()
+            defer FakeExecutor.close(move f)
+            f.push_reply(rep)
+            provide { QueryExecutor.Fake(f.handle()) } {
+                assert (try introspect_database()) == .Err(IntrospectError { kind: .Unobservable })
+            }
+        }
+    }
+
+    // 3. Per-table INFO FOR TABLE Denied, empty, non-Object, or missing/malformed fields/indexes/events -> Denied / Unobservable!
+    {
+        let ok_db = Value.Object([
+            ("tables", .Object([
+                ("secret_tbl", .Str("DEFINE TABLE secret_tbl TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ])),
+        ])
+        let f_denied = FakeExecutor.new()
+        defer FakeExecutor.close(move f_denied)
+        f_denied.push_reply(.Ok([ok_db.clone()]))
+        f_denied.push_reply(.Denied)
+        provide { QueryExecutor.Fake(f_denied.handle()) } {
+            assert (try introspect_database()) == .Err(IntrospectError { kind: .Denied })
+        }
+
+        let bad_table_replies: Vec<FakeReply> = [
+            .Ok([]),
+            .Ok([.None]),
+            .Ok([.Null]),
+            .Ok([.Object([])]),
+            .Ok([.Object([("fields", .Object([])), ("indexes", .Object([]))])]), // missing events
+            .Ok([.Object([("fields", .Object([])), ("events", .Object([]))])]), // missing indexes
+            .Ok([.Object([("indexes", .Object([])), ("events", .Object([]))])]), // missing fields
+            .Ok([.Object([("fields", .Null), ("indexes", .Object([])), ("events", .Object([]))])]),
+            .Ok([.Object([("fields", .Object([])), ("indexes", .Array([])), ("events", .Object([]))])]),
+            .Ok([.Object([("fields", .Object([])), ("indexes", .Object([])), ("events", .None)])]),
+        ]
+        for trep in bad_table_replies {
+            let f = FakeExecutor.new()
+            defer FakeExecutor.close(move f)
+            f.push_reply(.Ok([ok_db.clone()]))
+            f.push_reply(trep.clone())
+            provide { QueryExecutor.Fake(f.handle()) } {
+                assert (try introspect_database()) == .Err(IntrospectError { kind: .Unobservable })
+            }
+
+            let fm = FakeExecutor.new()
+            defer FakeExecutor.close(move fm)
+            fm.push_reply(trep)
+            provide { QueryExecutor.Fake(fm.handle()) } {
+                assert (try introspect_table_migrations("secret_tbl")) == .Err(IntrospectError { kind: .Unobservable })
+            }
+        }
+    }
+
+    // 4. Malformed catalog entries (non-string DDL, invalid DDL, wrong kind, mismatched table key, bad compatibility) -> InvalidCatalog.
+    {
+        let bad_catalogs: Vec<Value> = [
+            Value.Object([("compatibility", .Str("4")), ("tables", .Object([]))]),
+            Value.Object([("compatibility", .Int(-1)), ("tables", .Object([]))]),
+            Value.Object([("tables", .Object([("t", .Int(123))]))]),
+            Value.Object([("tables", .Object([("t", .Str("NOT VALID DDL"))]))]),
+            Value.Object([("tables", .Object([("t", .Str("DEFINE FIELD x ON t TYPE int"))]))]),
+            Value.Object([("tables", .Object([("spoofed", .Str("DEFINE TABLE real_tbl TYPE NORMAL SCHEMAFULL"))]))]),
+        ]
+        for bad in bad_catalogs {
+            let f = FakeExecutor.new()
+            defer FakeExecutor.close(move f)
+            f.push_reply(.Ok([bad.clone()]))
+            provide { QueryExecutor.Fake(f.handle()) } {
+                assert (try introspect_database()) == .Err(IntrospectError { kind: .InvalidCatalog })
+            }
+        }
+    }
+
+    // 5. Genuinely empty observable database succeeds (distinguished from missing "tables" partial visibility),
+    //    and hyphenated/quoted table + field identifiers round-trip cleanly.
+    {
+        let f_empty = FakeExecutor.new()
+        defer FakeExecutor.close(move f_empty)
+        f_empty.push_reply(.Ok([Value.Object([
+            ("compatibility", .Int(4)),
+            ("tables", .Object([])),
+            ("functions", .Object([])),
+            ("accesses", .Object([])),
+        ])]))
+        let empty_cat = provide { QueryExecutor.Fake(f_empty.handle()) } {
+            introspect_database()?
+        }
+        assert empty_cat == ObservedCatalog {
+            compatibility: .Some(4),
+            entities: [],
+            unmanaged_tables: [],
+            table_migrations: [],
+            redacted_accesses: [],
+        }
+
+        let f_quoted = FakeExecutor.new()
+        defer FakeExecutor.close(move f_quoted)
+        f_quoted.on_sql_contains("INFO FOR DB;", .Ok([Value.Object([
+            ("tables", .Object([
+                ("odd-table", .Str("DEFINE TABLE `odd-table` TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ])),
+        ])]))
+        f_quoted.on_sql_contains("INFO FOR TABLE `odd-table`;", .Ok([Value.Object([
+            ("events", .Object([])),
+            ("fields", .Object([
+                ("my-col", .Str("DEFINE FIELD `my-col` ON `odd-table` TYPE string PERMISSIONS FULL")),
+            ])),
+            ("indexes", .Object([])),
+        ])]))
+        let qcat = provide { QueryExecutor.Fake(f_quoted.handle()) } {
+            introspect_database()?
+        }
+        assert introspect_has_key(qcat.entities, "TABLE:0::odd-table")
+        assert introspect_has_key(qcat.entities, "FIELD:9:odd-table:my-col")
+    }
+}
+
+test "introspect_database preserves explicit field.* TYPE any on option<array>/option<set> while skipping auto-fields on option<array<any>>/option<set<any>>" {
+    let f = FakeExecutor.new()
+    defer FakeExecutor.close(move f)
+
+    f.on_sql_contains("INFO FOR DB;", .Ok([Value.Object([
+        ("compatibility", .Int(4)),
+        ("tables", .Object([
+            ("bag", .Str("DEFINE TABLE bag TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ])),
+    ])]))
+    f.on_sql_contains("INFO FOR TABLE `bag`;", .Ok([Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("id", .Str("DEFINE FIELD id ON bag TYPE record<bag> PERMISSIONS FULL")),
+            // Untyped option<array> / option<set>: SurrealDB does NOT auto-generate `.*`, so explicit `.* TYPE any` MUST be kept!
+            ("opt_arr", .Str("DEFINE FIELD opt_arr ON bag TYPE option<array> PERMISSIONS FULL")),
+            ("opt_arr.*", .Str("DEFINE FIELD opt_arr.* ON bag TYPE any PERMISSIONS FULL")),
+            ("opt_set", .Str("DEFINE FIELD opt_set ON bag TYPE option<set> PERMISSIONS FULL")),
+            ("opt_set.*", .Str("DEFINE FIELD opt_set.* ON bag TYPE any PERMISSIONS FULL")),
+            // Explicitly parameterized option<array<any>> / option<set<any>>: auto-generated `.* TYPE any` IS skipped!
+            ("typed_arr", .Str("DEFINE FIELD typed_arr ON bag TYPE option<array<any>> PERMISSIONS FULL")),
+            ("typed_arr.*", .Str("DEFINE FIELD typed_arr.* ON bag TYPE any PERMISSIONS FULL")),
+            ("typed_set", .Str("DEFINE FIELD typed_set ON bag TYPE option<set<any>> PERMISSIONS FULL")),
+            ("typed_set.*", .Str("DEFINE FIELD typed_set.* ON bag TYPE any PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+    ])]))
+
+    let cat = provide { QueryExecutor.Fake(f.handle()) } {
+        introspect_database()?
+    }
+    assert introspect_has_key(cat.entities, "FIELD:3:bag:opt_arr")
+    assert introspect_has_key(cat.entities, "FIELD:3:bag:opt_arr.*")
+    assert introspect_has_key(cat.entities, "FIELD:3:bag:opt_set")
+    assert introspect_has_key(cat.entities, "FIELD:3:bag:opt_set.*")
+    assert introspect_has_key(cat.entities, "FIELD:3:bag:typed_arr")
+    assert !introspect_has_key(cat.entities, "FIELD:3:bag:typed_arr.*")
+    assert introspect_has_key(cat.entities, "FIELD:3:bag:typed_set")
+    assert !introspect_has_key(cat.entities, "FIELD:3:bag:typed_set.*")
+}
