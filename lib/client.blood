@@ -4,6 +4,7 @@ namespace claret
 @derive(Copy, Eq)
 pub enum Phase {
     Build
+    Validate
     Open
     Auth
     Use
@@ -207,6 +208,24 @@ pub fn EndpointConfig.local(port: u16) -> EndpointConfig {
     }
 }
 
+/// Server live-query delivery guarantee reported by `GetCapabilities`.
+@derive(Copy, Eq)
+pub enum LiveDeliveryMode {
+    Unspecified
+    AtMostOnce
+    AtLeastOnce
+    Unknown
+}
+
+/// Live-query capabilities reported by `GetCapabilities`.
+@derive(Copy, Eq)
+pub struct LiveQueryCaps {
+    delivery: LiveDeliveryMode = .Unspecified,
+    resumable: bool = false,
+    multiple_subscribers: bool = false,
+    retention_secs: Option<u64> = .None,
+}
+
 /// Redacted server capabilities returned by `GetCapabilities`.
 @derive(Eq)
 pub struct ServerCaps {
@@ -216,6 +235,7 @@ pub struct ServerCaps {
     max_message_bytes: u64,
     max_chunk_bytes: u64,
     max_batch_records: u32,
+    live_queries: Option<LiveQueryCaps> = .None,
 }
 
 /// Three-state namespace/database mutation for `Session.use_scope`.
@@ -256,6 +276,8 @@ pub struct Session {
     priv current_ns: Option<str> = .None,
     priv current_db: Option<str> = .None,
     priv rotated_tokens: Option<TokenPair> = .None,
+    priv auth_spec: Option<AuthSpec> = .None,
+    priv live_resumable: Option<bool> = .None,
     timeout_ms: u64 = 15000,
 }
 
@@ -287,6 +309,21 @@ priv fn wipe_rotated_tokens(mut s: Session) {
         },
         .None => (),
     }
+}
+
+priv fn wipe_auth_spec_opt(mut opt: Option<AuthSpec>) {
+    let prev = std.mem.replace(mut opt, .None)
+    match move prev {
+        .Some(auth) => {
+            let a = auth
+            a.wipe()
+        },
+        .None => (),
+    }
+}
+
+priv fn wipe_session_auth(mut s: Session) {
+    wipe_auth_spec_opt(mut s.auth_spec)
 }
 
 pub fn Session.take_rotated_tokens(mut s: Session) -> Option<TokenPair> {
@@ -1015,6 +1052,7 @@ priv enum UnaryRpc {
     RevokeTokens(surrealdb.protocol.rpc.v1.RevokeTokensRequest)
     Invalidate(surrealdb.protocol.rpc.v1.InvalidateRequest)
     Run(surrealdb.protocol.rpc.v1.RunRequest)
+    Kill(surrealdb.protocol.rpc.v1.KillRequest)
 }
 
 priv enum UnaryResp {
@@ -1032,6 +1070,7 @@ priv enum UnaryResp {
     RevokeTokens(surrealdb.protocol.rpc.v1.RevokeTokensResponse)
     Invalidate(surrealdb.protocol.rpc.v1.InvalidateResponse)
     Run(surrealdb.protocol.rpc.v1.RunResponse)
+    Kill(surrealdb.protocol.rpc.v1.KillResponse)
 }
 
 priv fn session_unary_send(
@@ -1056,6 +1095,7 @@ priv fn session_unary_send(
         .RevokeTokens(r) => .RevokeTokens(client.revoke_tokens_with(r, move call_opts)?),
         .Invalidate(r) => .Invalidate(client.invalidate_with(r, move call_opts)?),
         .Run(r) => .Run(client.run_with(r, move call_opts)?),
+        .Kill(r) => .Kill(client.kill_with(r, move call_opts)?),
     }
 }
 
@@ -1404,6 +1444,7 @@ pub fn connect_local(move config: LocalConfig) -> Session
             fail err
         },
     }
+    s.auth_spec = .Some(AuthSpec.root(user, password))
 
     let use_req = surrealdb.protocol.rpc.v1.UseRequest {
         context: .Some(session_context(s.session_id, .None)),
@@ -1425,6 +1466,33 @@ pub fn connect_local(move config: LocalConfig) -> Session
     s.current_db = if use_resp.database.is_empty() { .Some(db.clone()) } else { .Some(use_resp.database.clone()) }
     s.dirty_state = false
     s
+}
+
+priv fn live_query_caps_from_proto(
+    raw: Option<surrealdb.protocol.rpc.v1.LiveQueryCapabilities>,
+) -> Option<LiveQueryCaps> fails { DbError } {
+    let .Some(lq) = raw else { return .None }
+    let delivery: LiveDeliveryMode = match lq.delivery {
+        .Unspecified => .Unspecified,
+        .AtMostOnce => .AtMostOnce,
+        .AtLeastOnce => .AtLeastOnce,
+        .Unknown(_) => .Unknown,
+    }
+    let retention_secs: Option<u64> = match lq.retention {
+        .None => .None,
+        .Some(dur) => {
+            if dur.seconds < 0 || dur.nanos >= 1_000_000_000 {
+                fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+            }
+            .Some(dur.seconds.to_u64())
+        },
+    }
+    .Some(LiveQueryCaps {
+        delivery,
+        resumable: lq.resumable,
+        multiple_subscribers: lq.multiple_subscribers,
+        retention_secs,
+    })
 }
 
 pub fn Session.capabilities(
@@ -1466,6 +1534,10 @@ pub fn Session.capabilities(
         .Some(lim) => (lim.max_message_bytes, lim.max_chunk_bytes, lim.max_batch_records),
         .None => (0u64, 0u64, 0u32),
     }
+    let live_queries = live_query_caps_from_proto(caps.live_queries)?
+    if live_queries is .Some(lq) {
+        s.live_resumable = .Some(lq.resumable)
+    }
     ServerCaps {
         server_version: caps.server_version.clone(),
         capabilities: caps.capabilities.clone(),
@@ -1473,6 +1545,7 @@ pub fn Session.capabilities(
         max_message_bytes,
         max_chunk_bytes,
         max_batch_records,
+        live_queries,
     }
 }
 
@@ -1652,6 +1725,7 @@ pub fn Session.reset(
     s.current_ns = .None
     s.current_db = .None
     wipe_rotated_tokens(mut s)
+    wipe_session_auth(mut s)
     s.dirty_state = false
 }
 
@@ -1683,6 +1757,7 @@ priv fn session_reset_unmasked(mut s: Session, timeout_ms: u64) -> bool
     s.current_ns = .None
     s.current_db = .None
     wipe_rotated_tokens(mut s)
+    wipe_session_auth(mut s)
     s.dirty_state = false
     true
 }
@@ -1706,6 +1781,7 @@ pub fn Session.signin(
     }
     s.dirty_state = true
     wipe_rotated_tokens(mut s)
+    wipe_session_auth(mut s)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
     let req = surrealdb.protocol.rpc.v1.SigninRequest {
         context: .Some(session_context(s.session_id, .None)),
@@ -1721,6 +1797,8 @@ pub fn Session.signin(
     let UnaryResp.Signin(resp) = move raw_resp else {
         fail DbError { kind: .InvalidResponse, phase: .Auth, write_state: .None }
     }
+    wipe_session_auth(mut s)
+    s.auth_spec = .Some(auth.clone())
     match move resp.tokens {
         .None => AuthResult { tokens: .None, expires_at: .None, rotated: false },
         .Some(proto_tokens) => {
@@ -1751,6 +1829,7 @@ pub fn Session.signup(
     }
     s.dirty_state = true
     wipe_rotated_tokens(mut s)
+    wipe_session_auth(mut s)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
     let req = surrealdb.protocol.rpc.v1.SignupRequest {
         context: .Some(session_context(s.session_id, .None)),
@@ -1777,6 +1856,8 @@ pub fn Session.signup(
             fail DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }
         },
     }
+    wipe_session_auth(mut s)
+    s.auth_spec = .Some(AuthSpec.token(pair.access_token()))
     let expires_at = pair.expires_at
     AuthResult { tokens: .Some(move pair), expires_at, rotated: false }
 }
@@ -1798,6 +1879,7 @@ pub fn Session.authenticate(
     }
     s.dirty_state = true
     wipe_rotated_tokens(mut s)
+    wipe_session_auth(mut s)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
     let req = surrealdb.protocol.rpc.v1.AuthenticateRequest {
         context: .Some(session_context(s.session_id, .None)),
@@ -1817,19 +1899,27 @@ pub fn Session.authenticate(
         _ => fail DbError { kind: .InvalidResponse, phase: .Auth, write_state: .None },
     }
     match move resp.tokens {
-        .None => AuthResult { tokens: .None, expires_at: top_exp, rotated: false },
+        .None => {
+            wipe_session_auth(mut s)
+            s.auth_spec = .Some(AuthSpec.token(token))
+            AuthResult { tokens: .None, expires_at: top_exp, rotated: false }
+        },
         .Some(proto_tokens) => {
             // SurrealDB 4.1.5 emits an all-empty `Tokens {}` submessage on non-rotated Authenticate responses.
             if proto_tokens.access.is_empty()
                 && proto_tokens.refresh.is_empty()
                 && proto_tokens.expires_at.is_none()
                 && proto_tokens.refresh_expires_at.is_none() {
+                wipe_session_auth(mut s)
+                s.auth_spec = .Some(AuthSpec.token(token))
                 return AuthResult { tokens: .None, expires_at: top_exp, rotated: false }
             }
             let pair = token_pair_from_proto(proto_tokens) catch {
                 _ => fail DbError { kind: .InvalidResponse, phase: .Auth, write_state: .None },
             }
             let expires_at = if pair.expires_at.is_some() { pair.expires_at } else { top_exp }
+            wipe_session_auth(mut s)
+            s.auth_spec = .Some(AuthSpec.token(pair.access_token()))
             s.rotated_tokens = .Some(pair.clone())
             AuthResult { tokens: .Some(move pair), expires_at, rotated: true }
         },
@@ -1851,6 +1941,7 @@ pub fn Session.refresh_tokens(
     }
     s.dirty_state = true
     wipe_rotated_tokens(mut s)
+    wipe_session_auth(mut s)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
     let req = surrealdb.protocol.rpc.v1.RefreshTokensRequest {
         context: .Some(session_context(s.session_id, .None)),
@@ -1872,12 +1963,15 @@ pub fn Session.refresh_tokens(
         s.broken = true
         fail DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }
     }
-    token_pair_from_proto(proto_tokens) catch {
+    let refreshed = token_pair_from_proto(proto_tokens) catch {
         _ => {
             s.broken = true
             fail DbError { kind: .UnknownCommit, phase: .Auth, write_state: .Unknown }
         },
     }
+    wipe_session_auth(mut s)
+    s.auth_spec = .Some(AuthSpec.token(refreshed.access_token()))
+    refreshed
 }
 
 pub fn Session.revoke_tokens(
@@ -1914,6 +2008,14 @@ pub fn Session.revoke_tokens(
     if s.broken {
         fail DbError { kind: .Unavailable, phase: .Auth, write_state: .None }
     }
+    let matches_auth = match access {
+        .Some(a) => auth_spec_matches_token(s.auth_spec, a),
+        .None => false,
+    } || match refresh {
+        .Some(r) => auth_spec_matches_token(s.auth_spec, r),
+        .None => false,
+    }
+    let matches_rotated = token_pair_matches_any(s.rotated_tokens, access, refresh)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
     let req = surrealdb.protocol.rpc.v1.RevokeTokensRequest {
         context: .Some(session_context(s.session_id, .None)),
@@ -1923,9 +2025,23 @@ pub fn Session.revoke_tokens(
     let _ = session_unary_cancel_watch(mut s.client, .RevokeTokens(req), timeout_ms, options) catch {
         st => {
             let (err, quarantine) = classify_grpc_status(st, .Auth, true, false)
+            if err.write_state != .None {
+                if matches_auth {
+                    wipe_session_auth(mut s)
+                }
+                if matches_rotated {
+                    wipe_rotated_tokens(mut s)
+                }
+            }
             if quarantine || s.client.channel.failure().is_some() { s.broken = true }
             fail err
         },
+    }
+    if matches_auth {
+        wipe_session_auth(mut s)
+    }
+    if matches_rotated {
+        wipe_rotated_tokens(mut s)
     }
 }
 
@@ -1942,6 +2058,7 @@ pub fn Session.invalidate(
     }
     s.dirty_state = true
     wipe_rotated_tokens(mut s)
+    wipe_session_auth(mut s)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
     let req = surrealdb.protocol.rpc.v1.InvalidateRequest {
         context: .Some(session_context(s.session_id, .None)),
@@ -1982,7 +2099,7 @@ pub fn Session.fork(
 }
 
 pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Session { client, session_id, broken, rotated_tokens, .. } = move s
+    let Session { client, session_id, broken, rotated_tokens, auth_spec, .. } = move s
     match move rotated_tokens {
         .Some(pair) => {
             let p = pair
@@ -1990,6 +2107,8 @@ pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys
         },
         .None => (),
     }
+    let auth_tmp = move auth_spec
+    wipe_auth_spec_opt(mut auth_tmp)
     defer {
         if !broken && session_id.len() == 16 {
             let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
@@ -2014,7 +2133,7 @@ pub fn Session.close_and_detach(
     timeout_ms: u64 = 2_000,
 ) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
-    let Session { endpoint, client, session_id, broken, rotated_tokens, .. } = move s
+    let Session { endpoint, client, session_id, broken, rotated_tokens, auth_spec, .. } = move s
     match move rotated_tokens {
         .Some(pair) => {
             let p = pair
@@ -2022,6 +2141,8 @@ pub fn Session.close_and_detach(
         },
         .None => (),
     }
+    let auth_tmp = move auth_spec
+    wipe_auth_spec_opt(mut auth_tmp)
     let detached = false
     {
         defer {
@@ -2779,6 +2900,284 @@ pub fn Session.import_surql(
             statement_index: err.statement_index,
         }
     }
+}
+
+/// Terminates a live query by its UUID using SurrealDB's unary `Kill` RPC on this control
+/// session without touching any subscriber's dedicated streaming channel.
+pub fn Session.kill_live_query(
+    mut s: Session,
+    live_query_id: Uuid,
+    opts: RequestOptions = RequestOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    check_pre_cancel(opts, .Cancel)?
+    let raw_id = live_query_id.as_bytes().to_vec()
+    if raw_id.len() != 16 {
+        fail DbError { kind: .InvalidInput, phase: .Cancel, write_state: .None }
+    }
+    if s.broken || s.client.channel.failure().is_some() {
+        s.broken = true
+        fail DbError { kind: .Unavailable, phase: .Cancel, write_state: .None }
+    }
+    let timeout_ms = opts.timeout_ms ?? s.timeout_ms
+    let req = surrealdb.protocol.rpc.v1.KillRequest {
+        context: .Some(session_context(s.session_id, .None)),
+        live_query_id: .Some(surrealdb.protocol.v1.Uuid { bytes: move raw_id }),
+    }
+    let _ = session_unary_cancel_watch(mut s.client, .Kill(req), timeout_ms, opts) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Cancel, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+}
+
+priv fn open_live_client_for_endpoint(
+    endpoint: EndpointConfig,
+    connect_timeout_override_ms: Option<u64>,
+    max_queued_messages: u64,
+) -> surrealdb.protocol.rpc.v1.SurrealDBServiceClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { DbError } {
+    validate_endpoint(endpoint)?
+    let connect_timeout_ms = match connect_timeout_override_ms {
+        .Some(ms) if ms < endpoint.connect_timeout_ms => ms,
+        _ => endpoint.connect_timeout_ms,
+    }
+    let chan_cfg = grpc.ChannelConfig.cleartext(endpoint.host, endpoint.port) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None },
+    }
+    let chan_cfg = chan_cfg
+        .with_private_ips()
+        .with_connect_timeout_ms(connect_timeout_ms)
+        .without_default_timeout()
+        .with_queue_limits(max_queued_messages, 67_108_864)
+    let chan_cfg = match endpoint.max_message_bytes {
+        .Some(n) => chan_cfg.with_envelope_limits(grpc.EnvelopeLimits {
+            max_recv_message_bytes: n,
+            max_send_message_bytes: n,
+        }),
+        .None => chan_cfg,
+    }
+    let channel = provide { http.DnsLookup } {
+        grpc.Channel.open(move chan_cfg) catch {
+            st => {
+                let (err, _) = classify_grpc_status(st, .Open, false, false)
+                fail err
+            },
+        }
+    }
+    surrealdb.protocol.rpc.v1.SurrealDBServiceClient.new(move channel)
+}
+
+priv fn session_open_live_session(
+    endpoint: EndpointConfig,
+    move auth: Option<AuthSpec>,
+    scope: ScopeSelection,
+    options: RequestOptions,
+    max_queued_messages: u64,
+) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    let auth_owned = move auth
+    defer wipe_auth_spec_opt(mut auth_owned)
+    validate_endpoint(endpoint)?
+    validate_scope_selection(scope, .Use)?
+    if auth_owned is .Some(a) {
+        validate_auth_spec(a, .Auth)?
+    }
+    check_pre_cancel(options, .Open)?
+    let deadline_opt: Option<u64> = match options.timeout_ms {
+        .Some(ms) => .Some(add_ms_deadline(std.sys.Clock.now(), ms)),
+        .None => .None,
+    }
+    let open_opts = step_deadline_options(deadline_opt, options, .Open)?
+    let client = open_live_client_for_endpoint(endpoint, open_opts.timeout_ms, max_queued_messages)?
+    let s = Session {
+        endpoint: endpoint.clone(),
+        client: move client,
+        session_id: [],
+        broken: false,
+        active_tx: .None,
+        tx_seq: 0,
+        dirty_state: false,
+        current_ns: .None,
+        current_db: .None,
+        rotated_tokens: .None,
+        auth_spec: .None,
+        live_resumable: .None,
+        timeout_ms: endpoint.default_timeout_ms,
+    }
+    errdefer Session.close(move s)
+
+    let attach_opts = session_step_deadline_options(mut s, deadline_opt, options, .Open)?
+    let timeout_ms = attach_opts.timeout_ms ?? endpoint.connect_timeout_ms
+    let raw_resp = session_unary_cancel_watch(
+        mut s.client,
+        .AttachSession(surrealdb.protocol.rpc.v1.AttachSessionRequest {}),
+        timeout_ms,
+        attach_opts,
+    ) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
+            if quarantine || s.client.channel.failure().is_some() { s.broken = true }
+            fail err
+        },
+    }
+    let UnaryResp.AttachSession(attach_resp) = move raw_resp else {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+    }
+    let .Some(sid) = attach_resp.session else {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+    }
+    if sid.bytes.len() != 16 {
+        s.broken = true
+        fail DbError { kind: .InvalidResponse, phase: .Open, write_state: .None }
+    }
+    s.session_id = sid.bytes.clone()
+
+    if auth_owned is .Some(a) {
+        let auth_opts = session_step_deadline_options(mut s, deadline_opt, options, .Auth)?
+        let signin_res = try s.signin(a, auth_opts)
+        match move signin_res {
+            .Ok(res) => wipe_auth_result_tokens(move res),
+            .Err(e) => {
+                if e.kind == .Timeout { s.broken = true }
+                fail e
+            },
+        }
+    }
+
+    if scope.ns.is_some() || scope.db.is_some() {
+        let use_opts = session_step_deadline_options(mut s, deadline_opt, options, .Use)?
+        let scope_res = try session_apply_scope_and_clean(mut s, scope, use_opts)
+        if scope_res is .Err(e) {
+            if e.kind == .Timeout { s.broken = true }
+            fail e
+        }
+    }
+    s.dirty_state = false
+    s
+}
+
+priv fn session_endpoint(s: Session) -> EndpointConfig {
+    s.endpoint.clone()
+}
+
+priv fn session_clone_auth_opt(s: Session) -> Option<AuthSpec> {
+    clone_auth_opt(s.auth_spec)
+}
+
+priv fn session_live_resumable(s: Session) -> Option<bool> {
+    s.live_resumable
+}
+
+priv fn session_timeout_ms(s: Session) -> u64 {
+    s.timeout_ms
+}
+
+priv fn session_raw_id(s: Session) -> Vec<u8> {
+    s.session_id.clone()
+}
+
+priv fn session_live_request_context(s: Session) -> surrealdb.protocol.rpc.v1.RequestContext {
+    session_context(s.session_id, .None)
+}
+
+priv fn session_open_live_stream(
+    mut s: Session,
+    req: surrealdb.protocol.rpc.v1.SubscribeRequest,
+    move call_opts: grpc.CallOptions,
+) -> surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { grpc.Status } {
+    s.client.subscribe_with(req, move call_opts)?
+}
+
+priv fn session_live_stream_recv(
+    mut s: Session,
+    mut stream: surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
+) -> Option<surrealdb.protocol.rpc.v1.SubscribeResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { grpc.Status } {
+    stream.recv(mut s.client)?
+}
+
+priv fn session_live_stream_cancel_and_close(
+    mut s: Session,
+    mut stream: surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !s.broken && s.client.channel.failure().is_none() {
+        stream.cancel(mut s.client)
+    }
+    stream.close(mut s.client)
+}
+
+priv fn session_kill_live_query_unmasked(
+    mut control: Session,
+    fallback_endpoint: EndpointConfig,
+    fallback_session_id: Vec<u8>,
+    live_query_id: Uuid,
+    timeout_ms: u64,
+) -> Result<(), DbError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    let raw_id = live_query_id.as_bytes().to_vec()
+    if raw_id.len() != 16 {
+        return .Err(DbError { kind: .InvalidInput, phase: .Cancel, write_state: .None })
+    }
+    let eff_timeout = if timeout_ms == 0 { 2_000 } else { timeout_ms }
+    let out: Result<(), DbError> = .Ok(())
+    {
+        defer {
+            if !control.broken && control.client.channel.failure().is_none() {
+                let req = surrealdb.protocol.rpc.v1.KillRequest {
+                    context: .Some(session_context(control.session_id, .None)),
+                    live_query_id: .Some(surrealdb.protocol.v1.Uuid { bytes: raw_id.clone() }),
+                }
+                let call_opts = grpc.CallOptions.default().with_timeout_ms(eff_timeout)
+                let res: Result<surrealdb.protocol.rpc.v1.KillResponse, grpc.Status> =
+                    try control.client.kill_with(req, move call_opts)
+                match move res {
+                    .Ok(_) => { out = .Ok(()) },
+                    .Err(st) => {
+                        let (err, quarantine) = classify_grpc_status(st, .Cancel, false, false)
+                        if quarantine || control.client.channel.failure().is_some() {
+                            control.broken = true
+                        }
+                        out = .Err(err)
+                    },
+                }
+            } else {
+                let ctrl_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceClient, DbError> =
+                    try open_client_for_endpoint(fallback_endpoint, .Some(eff_timeout))
+                match move ctrl_res {
+                    .Ok(ctrl) => {
+                        let req = surrealdb.protocol.rpc.v1.KillRequest {
+                            context: .Some(session_context(fallback_session_id, .None)),
+                            live_query_id: .Some(surrealdb.protocol.v1.Uuid { bytes: raw_id.clone() }),
+                        }
+                        let call_opts = grpc.CallOptions.default().with_timeout_ms(eff_timeout)
+                        let res: Result<surrealdb.protocol.rpc.v1.KillResponse, grpc.Status> =
+                            try ctrl.kill_with(req, move call_opts)
+                        ctrl.close()
+                        match move res {
+                            .Ok(_) => { out = .Ok(()) },
+                            .Err(st) => {
+                                let (err, _) = classify_grpc_status(st, .Cancel, false, false)
+                                out = .Err(err)
+                            },
+                        }
+                    },
+                    .Err(err) => { out = .Err(err) },
+                }
+            }
+        }
+    }
+    out
 }
 
 priv fn compute_backoff_ms(policy: RetryPolicy, attempt: u64) -> u64 {

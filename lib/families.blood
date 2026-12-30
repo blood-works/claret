@@ -1,0 +1,766 @@
+namespace claret
+
+// ============================================================================
+// Milestone 5 Task 3: Statement Families, watch_query, & Embedded
+// Tracking-Key Parity (K36, K41, K43-K44)
+// ============================================================================
+
+/// Named group of related SurrealQL statements scoped to a logical module or domain.
+pub struct StatementFamily {
+    name: str,
+    scope: str,
+    statements: Vec<Statement>,
+}
+
+priv fn fam_statement_eq(a: Statement, b: Statement) -> bool {
+    if a.sql != b.sql || a.writes != b.writes || a.vars.len() != b.vars.len() {
+        return false
+    }
+    for k in a.vars.keys_view() {
+        let .Some(va) = a.vars.get_view(k) else { return false }
+        let .Some(vb) = b.vars.get_view(k) else { return false }
+        if va.to_owned() != vb.to_owned() {
+            return false
+        }
+    }
+    true
+}
+
+impl std.Eq for StatementFamily {
+    fn eq(a: StatementFamily, b: StatementFamily) -> bool {
+        if a.name != b.name || a.scope != b.scope || a.statements.len() != b.statements.len() {
+            return false
+        }
+        for i in 0..a.statements.len() {
+            if !fam_statement_eq(a.statements[i], b.statements[i]) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+// ============================================================================
+// 1. Pipeline Execution (K36)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct PipelineOptions {
+    wrap_each_in_tx: bool = false,
+    stop_on_error: bool = false,
+}
+
+@derive(Eq)
+pub struct PipelineItemOutcome {
+    index: u64,
+    result: Result<Vec<Value>, DbError>,
+}
+
+@derive(Eq)
+pub struct PipelineReport {
+    outcomes: Vec<PipelineItemOutcome>,
+    executed_count: u64,
+    failed_count: u64,
+}
+
+priv fn fam_exec_single_in_tx(
+    stmt: Statement,
+    req_opts: RequestOptions,
+) -> Result<Vec<Value>, DbError>
+    needs { QueryExecutor } {
+    let tx_res: Result<ExecTx, DbError> = try exec_begin(req_opts)
+    let tx = match move tx_res {
+        .Ok(t) => move t,
+        .Err(err) => return .Err(err),
+    }
+    let run_res: Result<Vec<Value>, DbError> = try exec_tx_values(tx, stmt, req_opts)
+    match move run_res {
+        .Ok(rows) => match try exec_commit(move tx, req_opts) {
+            .Ok(()) => .Ok(move rows),
+            .Err(commit_err) => .Err(commit_err),
+        },
+        .Err(primary) => .Err(exec_finish_transaction_err(move tx, primary, req_opts)),
+    }
+}
+
+/// Executes a sequence of statements in exact slot order (`outcomes[i].index == i`).
+/// Honors `wrap_each_in_tx` and `stop_on_error` and NEVER replays prior statements.
+pub fn execute_pipeline(
+    stmts: Vec<Statement>,
+    opts: PipelineOptions = PipelineOptions {},
+    req_opts: RequestOptions = RequestOptions {},
+) -> PipelineReport
+    needs { QueryExecutor } {
+    let outcomes: Vec<PipelineItemOutcome> = Vec.with_capacity(stmts.len())
+    let executed_count: u64 = 0
+    let failed_count: u64 = 0
+
+    for i in 0..stmts.len() {
+        let item_res: Result<Vec<Value>, DbError> = if opts.wrap_each_in_tx {
+            fam_exec_single_in_tx(stmts[i], req_opts)
+        } else {
+            try exec_values(stmts[i], req_opts)
+        }
+
+        let failed = item_res.is_err()
+        outcomes.push(PipelineItemOutcome {
+            index: i,
+            result: move item_res,
+        })
+        executed_count += 1
+        if failed {
+            failed_count += 1
+            if opts.stop_on_error {
+                break
+            }
+        }
+    }
+
+    PipelineReport {
+        outcomes: move outcomes,
+        executed_count,
+        failed_count,
+    }
+}
+
+// ============================================================================
+// 2. Bulk Execution with Conflict-Only Retry (K36)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct BulkOptions {
+    chunk_size: u64 = 100,
+    atomic_chunks: bool = true,
+    retry_conflicts_only: bool = true,
+    max_retries: u64 = 2,
+}
+
+@derive(Eq)
+pub struct BulkChunkOutcome {
+    chunk_index: u64,
+    item_count: u64,
+    attempts: u64,
+    outcome: Result<Vec<Value>, DbError>,
+}
+
+@derive(Eq)
+pub struct BulkReport {
+    chunks: Vec<BulkChunkOutcome>,
+    total_items: u64,
+    completed_chunks: u64,
+    failed_chunk: Option<u64> = .None,
+}
+
+priv fn fam_exec_nonatomic_chunk(
+    chunk: Vec<Statement>,
+    req_opts: RequestOptions,
+) -> Result<Vec<Value>, DbError>
+    needs { QueryExecutor } {
+    let all_values: Vec<Value> = []
+    let any_committed_write = false
+    for i in 0..chunk.len() {
+        let res: Result<Vec<Value>, DbError> = try exec_values(chunk[i], req_opts)
+        match move res {
+            .Ok(vals) => {
+                if chunk[i].writes {
+                    any_committed_write = true
+                }
+                for v in vals {
+                    all_values.push(v.clone())
+                }
+            },
+            .Err(err) => {
+                if any_committed_write && err.write_state == .None {
+                    return .Err(DbError {
+                        kind: err.kind,
+                        phase: err.phase,
+                        write_state: .Committed,
+                        statement_index: .Some(i),
+                    })
+                }
+                let stmt_idx = err.statement_index ?? i
+                return .Err(DbError {
+                    kind: err.kind,
+                    phase: err.phase,
+                    write_state: err.write_state,
+                    statement_index: .Some(stmt_idx),
+                })
+            },
+        }
+    }
+    .Ok(move all_values)
+}
+
+/// Executes statements in deterministic fixed-size chunks.
+/// Retries ONLY confirmed `ErrorKind.Conflict` with `WriteState.None` up to `opts.max_retries`.
+/// NEVER retries `UnknownCommit`, `WriteState.Committed`, or non-conflict errors, and stops
+/// cleanly on the first failed chunk without executing later chunks.
+pub fn execute_bulk(
+    items: Vec<Statement>,
+    opts: BulkOptions = BulkOptions {},
+    req_opts: RequestOptions = RequestOptions {},
+) -> BulkReport
+    needs { QueryExecutor } {
+    let total_items = items.len()
+    if opts.chunk_size == 0 {
+        return BulkReport {
+            chunks: [BulkChunkOutcome {
+                chunk_index: 0,
+                item_count: total_items,
+                attempts: 0,
+                outcome: .Err(DbError {
+                    kind: .InvalidInput,
+                    phase: .Validate,
+                    write_state: .None,
+                }),
+            }],
+            total_items,
+            completed_chunks: 0,
+            failed_chunk: .Some(0),
+        }
+    }
+    if items.is_empty() {
+        return BulkReport {
+            chunks: [],
+            total_items: 0,
+            completed_chunks: 0,
+            failed_chunk: .None,
+        }
+    }
+
+    let chunks: Vec<BulkChunkOutcome> = []
+    let completed_chunks: u64 = 0
+    let failed_chunk: Option<u64> = .None
+    let chunk_index: u64 = 0
+    let offset: u64 = 0
+
+    while offset < total_items {
+        let remaining = total_items - offset
+        let take = std.num.min(opts.chunk_size, remaining)
+        let chunk_stmts: Vec<Statement> = Vec.with_capacity(take)
+        for j in 0..take {
+            chunk_stmts.push(items[offset + j].clone())
+        }
+
+        let attempts: u64 = 0
+        let retries: u64 = 0
+        let final_outcome: Result<Vec<Value>, DbError> = loop {
+            attempts += 1
+            let res: Result<Vec<Value>, DbError> = if opts.atomic_chunks {
+                try exec_batch(chunk_stmts, req_opts)
+            } else {
+                fam_exec_nonatomic_chunk(chunk_stmts, req_opts)
+            }
+            match move res {
+                .Ok(vals) => break .Ok(move vals),
+                .Err(err) => {
+                    let retryable = opts.retry_conflicts_only
+                        && err.kind == .Conflict
+                        && err.write_state == .None
+                        && retries < opts.max_retries
+                    if !retryable {
+                        break .Err(err)
+                    }
+                    retries += 1
+                },
+            }
+        }
+
+        let ok = final_outcome.is_ok()
+        chunks.push(BulkChunkOutcome {
+            chunk_index,
+            item_count: take,
+            attempts,
+            outcome: move final_outcome,
+        })
+        if ok {
+            completed_chunks += 1
+            chunk_index += 1
+            offset += take
+        } else {
+            failed_chunk = .Some(chunk_index)
+            break
+        }
+    }
+
+    BulkReport {
+        chunks: move chunks,
+        total_items,
+        completed_chunks,
+        failed_chunk,
+    }
+}
+
+// ============================================================================
+// 3. Incremental Stream Decode Preserving WriteState (K36)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct StreamRowOutcome<T> {
+    index: u64,
+    write_state: WriteState,
+    value: Result<T, DbError>,
+}
+
+priv fn fam_unwrap_rows(raw: Vec<Value>) -> Vec<Value> {
+    if raw.len() == 1 {
+        if raw[0] is .Array(items) {
+            return items.clone()
+        }
+    }
+    raw.clone()
+}
+
+/// Executes `stmt` via `QueryExecutor` and decodes each returned row incrementally via
+/// `Value.decode_value<T>`, rejecting unsupported values and non-finite floats while
+/// preserving `WriteState.Committed` whenever `stmt.writes == true`.
+pub fn execute_stream_decode<T: FromValue>(
+    stmt: Statement,
+    req_opts: RequestOptions = RequestOptions {},
+) -> Vec<StreamRowOutcome<T>>
+    needs { QueryExecutor }
+    fails { DbError } {
+    let writes = stmt.writes
+    let raw = exec_values(stmt, req_opts)?
+    let row_ws: WriteState = if writes { .Committed } else { .None }
+    let rows = fam_unwrap_rows(raw)
+    let out: Vec<StreamRowOutcome<T>> = Vec.with_capacity(rows.len())
+
+    for i in 0..rows.len() {
+        let decoded: Result<T, DbError> = if Value.contains_unsupported(rows[i]) || Value.contains_non_finite_float(rows[i]) {
+            .Err(DbError {
+                kind: .InvalidResponse,
+                phase: .Decode,
+                write_state: row_ws,
+                statement_index: .Some(i),
+            })
+        } else {
+            match try Value.decode_value<T>(rows[i]) {
+                .Ok(val) => .Ok(move val),
+                .Err(DecodeError { .. }) => .Err(DbError {
+                    kind: .InvalidResponse,
+                    phase: .Decode,
+                    write_state: row_ws,
+                    statement_index: .Some(i),
+                }),
+            }
+        }
+        out.push(StreamRowOutcome {
+            index: i,
+            write_state: row_ws,
+            value: move decoded,
+        })
+    }
+    out
+}
+
+// ============================================================================
+// 4. Reactive watch_query Runtime (K36)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum WatchState {
+    Loading
+    Current
+    Stale
+    Closed
+}
+
+@derive(Eq)
+pub struct WatchQueryFrame<T> {
+    state: WatchState,
+    data: Vec<T>,
+    revision: u64,
+    close_reason: Option<LiveCloseReason> = .None,
+}
+
+@derive(Eq)
+pub struct WatchQueryConfig {
+    principal_id: str,
+    mode: RefreshMode = .Refetch,
+    reconcile_every_events: u64 = 64,
+}
+
+priv fn fam_decode_watch_rows<T: FromValue>(rows: Vec<Value>) -> Vec<T> fails { DbError } {
+    let out: Vec<T> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        if Value.contains_unsupported(rows[i]) || Value.contains_non_finite_float(rows[i]) {
+            fail DbError {
+                kind: .InvalidResponse,
+                phase: .Decode,
+                write_state: .None,
+                statement_index: .Some(i),
+            }
+        }
+        let val = Value.decode_value<T>(rows[i]) catch {
+            DecodeError { .. } => fail DbError {
+                kind: .InvalidResponse,
+                phase: .Decode,
+                write_state: .None,
+                statement_index: .Some(i),
+            },
+        }
+        out.push(move val)
+    }
+    out
+}
+
+priv fn fam_watch_frame_from_store<T: FromValue>(store: QueryStore<Value>) -> WatchQueryFrame<T> fails { DbError } {
+    let snap = store.snapshot()
+    if store.is_killed() {
+        let raw_rows = snap.current_data() ?? []
+        let data = fam_decode_watch_rows<T>(raw_rows)?
+        return WatchQueryFrame {
+            state: .Closed,
+            data: move data,
+            revision: store.revision(),
+            close_reason: store.last_close_reason(),
+        }
+    }
+    match move snap {
+        .Loading => WatchQueryFrame {
+            state: .Loading,
+            data: [],
+            revision: 0,
+            close_reason: .None,
+        },
+        .Success { data: raw_rows, stale, revision } => {
+            let data = fam_decode_watch_rows<T>(raw_rows)?
+            let is_stale = stale || store.is_stale()
+            let state: WatchState = if is_stale { .Stale } else { .Current }
+            let reason: Option<LiveCloseReason> = if is_stale { store.last_close_reason() } else { .None }
+            WatchQueryFrame {
+                state,
+                data: move data,
+                revision,
+                close_reason: reason,
+            }
+        },
+        .Error { previous, revision, .. } => {
+            let raw_rows = previous ?? []
+            let data = fam_decode_watch_rows<T>(raw_rows)?
+            WatchQueryFrame {
+                state: .Stale,
+                data: move data,
+                revision,
+                close_reason: store.last_close_reason(),
+            }
+        },
+    }
+}
+
+priv fn fam_validate_live_event_value(ev: LiveEvent<Value>) fails { DbError } {
+    if ev is .Message(msg) {
+        if msg.action != .Killed {
+            if msg.record is .Some(rec) {
+                if Value.contains_unsupported(rec) || Value.contains_non_finite_float(rec) {
+                    fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+                }
+            }
+        }
+    }
+}
+
+/// Deterministic offline driver for `watch_query` over `FakeLiveSource` + `QueryStore<Value>`.
+/// Emits `Loading -> Current`, transitions through `Stale -> Current` on overflow, disconnect,
+/// or periodic reconciliation, and emits `Closed` with explicit `LiveCloseReason` on terminal
+/// events (`PermissionDenied`, `Killed`, `SessionClosed`, etc.).
+pub fn step_watch_query_with_fake<T: FromValue>(
+    mut src: FakeLiveSource,
+    initial_rows: Vec<Value>,
+    cfg: WatchQueryConfig,
+    refetch_rows: Vec<Vec<Value>>,
+) -> Vec<WatchQueryFrame<T>> fails { DbError } {
+    let key = make_store_key(
+        cfg.principal_id,
+        cfg.mode,
+        Statement { sql: "WATCH", writes: false },
+    ) catch {
+        StoreError { .. } => fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+    }
+    let store = QueryStore.new<Value>(key)
+    let frames: Vec<WatchQueryFrame<T>> = []
+    let refetch_idx: u64 = 0
+    let events_since_reconcile: u64 = 0
+
+    let _ = store.begin_initial_fetch()
+    frames.push(WatchQueryFrame {
+        state: .Loading,
+        data: [],
+        revision: 0,
+        close_reason: .None,
+    })
+
+    let _ = fam_decode_watch_rows<T>(initial_rows)?
+    let _ = store.complete_initial_fetch_values(initial_rows)
+    frames.push(fam_watch_frame_from_store<T>(store)?)
+
+    if src.killed {
+        let _ = store.on_live_event(.Closed { reason: .Killed })
+        frames.push(fam_watch_frame_from_store<T>(store)?)
+        return frames
+    }
+
+    while src.next_event() is .Some(ev) {
+        fam_validate_live_event_value(ev)?
+        match ev {
+            .Closed { reason } => {
+                let _ = store.on_live_event(.Closed { reason })
+                src.kill()
+                frames.push(fam_watch_frame_from_store<T>(store)?)
+                break
+            },
+            .Message(msg) if msg.action == .Killed => {
+                let _ = store.on_live_event(.Message(msg))
+                src.kill()
+                frames.push(fam_watch_frame_from_store<T>(store)?)
+                break
+            },
+            .Stale { reason, dropped_count } => {
+                let _ = store.on_live_event(.Stale { reason, dropped_count })
+                frames.push(fam_watch_frame_from_store<T>(store)?)
+                if refetch_idx < refetch_rows.len() {
+                    let next_rows = refetch_rows[refetch_idx].clone()
+                    let _ = fam_decode_watch_rows<T>(next_rows)?
+                    src.resubscribe()
+                    let _ = store.mark_resubscribed()
+                    let _ = store.begin_refresh()
+                    let _ = store.complete_refresh_values(next_rows)
+                    refetch_idx += 1
+                    events_since_reconcile = 0
+                    frames.push(fam_watch_frame_from_store<T>(store)?)
+                }
+            },
+            .Resynced { live_query_id, resumed_cursor } => {
+                let _ = store.on_live_event(.Resynced { live_query_id, resumed_cursor })
+                if refetch_idx < refetch_rows.len() {
+                    let next_rows = refetch_rows[refetch_idx].clone()
+                    let _ = fam_decode_watch_rows<T>(next_rows)?
+                    let _ = store.begin_refresh()
+                    let _ = store.complete_refresh_values(next_rows)
+                    refetch_idx += 1
+                    events_since_reconcile = 0
+                    frames.push(fam_watch_frame_from_store<T>(store)?)
+                }
+            },
+            .Message(msg) => {
+                let changed = store.on_live_event(.Message(msg))
+                events_since_reconcile += 1
+                let due_reconcile = cfg.reconcile_every_events > 0
+                    && events_since_reconcile >= cfg.reconcile_every_events
+
+                if cfg.mode == .Direct {
+                    if changed {
+                        frames.push(fam_watch_frame_from_store<T>(store)?)
+                    }
+                    if due_reconcile {
+                        events_since_reconcile = 0
+                        let _ = store.request_refetch()
+                        let cur_raw = store.snapshot().current_data() ?? []
+                        let cur_decoded = fam_decode_watch_rows<T>(cur_raw)?
+                        frames.push(WatchQueryFrame {
+                            state: .Stale,
+                            data: move cur_decoded,
+                            revision: store.revision(),
+                            close_reason: .None,
+                        })
+                        if refetch_idx < refetch_rows.len() {
+                            let next_rows = refetch_rows[refetch_idx].clone()
+                            let _ = fam_decode_watch_rows<T>(next_rows)?
+                            let _ = store.begin_refresh()
+                            let _ = store.complete_refresh_values(next_rows)
+                            refetch_idx += 1
+                            frames.push(fam_watch_frame_from_store<T>(store)?)
+                        }
+                    }
+                } else {
+                    if due_reconcile {
+                        events_since_reconcile = 0
+                        let cur_raw = store.snapshot().current_data() ?? []
+                        let cur_decoded = fam_decode_watch_rows<T>(cur_raw)?
+                        frames.push(WatchQueryFrame {
+                            state: .Stale,
+                            data: move cur_decoded,
+                            revision: store.revision(),
+                            close_reason: .None,
+                        })
+                    }
+                    if store.needs_refetch() && refetch_idx < refetch_rows.len() {
+                        let next_rows = refetch_rows[refetch_idx].clone()
+                        let _ = fam_decode_watch_rows<T>(next_rows)?
+                        let _ = store.begin_refresh()
+                        let _ = store.complete_refresh_values(next_rows)
+                        refetch_idx += 1
+                        frames.push(fam_watch_frame_from_store<T>(store)?)
+                    }
+                }
+            },
+        }
+    }
+
+    frames
+}
+
+/// Drives a single live step of `watch_query` over `LiveSubscription` + `QueryStore<Value>`
+/// + `QueryExecutor`, refetching through `QueryExecutor` whenever initial load or
+/// `store.needs_refetch()` requires a fresh snapshot.
+pub fn run_watch_query_step<T: FromValue>(
+    mut sub: LiveSubscription,
+    mut store: QueryStore<Value>,
+    req_opts: RequestOptions = RequestOptions {},
+    refetch_stmt: Option<Statement> = .None,
+) -> WatchQueryFrame<T>
+    needs { QueryExecutor, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    let store_key = store.key()
+    let stmt: Statement = match refetch_stmt {
+        .Some(st) => {
+            if st.writes {
+                fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+            }
+            let check_key = make_store_key(store_key.principal_id, store_key.mode, st) catch {
+                StoreError { .. } => fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+            }
+            if check_key.sql != store_key.sql || check_key.bindings_digest != store_key.bindings_digest {
+                fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+            }
+            st.clone()
+        },
+        .None => Statement { sql: store_key.sql.clone(), writes: false },
+    }
+
+    let needs_initial_fetch = match store.snapshot() {
+        .Loading => true,
+        .Error { previous, .. } => previous.is_none(),
+        .Success { .. } => false,
+    }
+    if needs_initial_fetch && !store.is_killed() && !store.is_disposed() {
+        let _ = store.begin_initial_fetch()
+        let raw = exec_values(stmt, req_opts) catch {
+            err => {
+                let _ = store.fail_refresh(err)
+                fail err
+            },
+        }
+        let rows = fam_unwrap_rows(raw)
+        let _ = fam_decode_watch_rows<T>(rows) catch {
+            err => {
+                let _ = store.fail_refresh(err)
+                fail err
+            },
+        }
+        let _ = store.complete_initial_fetch_values(rows)
+        return fam_watch_frame_from_store<T>(store)?
+    }
+
+    let ev_opt = sub.next_event()?
+    let .Some(ev) = move ev_opt else {
+        let cur_raw = store.snapshot().current_data() ?? []
+        let cur_decoded = fam_decode_watch_rows<T>(cur_raw)?
+        let reason = store.last_close_reason() ?? .SessionClosed
+        return WatchQueryFrame {
+            state: .Closed,
+            data: move cur_decoded,
+            revision: store.revision(),
+            close_reason: .Some(reason),
+        }
+    }
+
+    fam_validate_live_event_value(ev)?
+    let is_stale_ev = ev is .Stale { .. }
+    let _ = store.on_live_event(ev)
+
+    if store.is_killed() || is_stale_ev {
+        return fam_watch_frame_from_store<T>(store)?
+    }
+
+    if store.needs_refetch() {
+        let _ = store.begin_refresh()
+        let raw = exec_values(stmt, req_opts) catch {
+            err => {
+                let _ = store.fail_refresh(err)
+                fail err
+            },
+        }
+        let rows = fam_unwrap_rows(raw)
+        let _ = fam_decode_watch_rows<T>(rows) catch {
+            err => {
+                let _ = store.fail_refresh(err)
+                fail err
+            },
+        }
+        let _ = store.complete_refresh_values(rows)
+    }
+
+    fam_watch_frame_from_store<T>(store)?
+}
+
+// ============================================================================
+// 5. Embedded Asset Tracking-Key Normalizer (K41)
+// ============================================================================
+
+priv fn fam_parse_rel_segments(raw: str) -> Vec<str> fails { ProjectError } {
+    if raw.is_empty() || raw.trim().is_empty() {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    if raw.starts_with("/") || raw.ends_with("/") || std.path.has_win_prefix(raw) {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    if raw.len() >= 2 && canon_is_ascii_alpha(raw.byte(0)) && raw.byte(1) == 58 {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    if compat_has_control_byte(raw) || raw.contains("\\") {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    if raw == "." || raw.ends_with("/.") {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    let parts = raw.split("/")
+    let clean: Vec<str> = []
+    for seg in parts {
+        if seg.is_empty() || seg == ".." {
+            fail ProjectError { kind: .InvalidPath }
+        }
+        if seg == "." {
+            continue
+        }
+        clean.push(seg.clone())
+    }
+    if clean.is_empty() {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    clean
+}
+
+/// Normalizes embedded schema/seed asset paths to SurrealKit's folder-relative tracking keys
+/// (`./database/schema/a.surql` -> `schema/a.surql`, `./database/modules/billing/schema/a.surql`
+/// -> `modules/billing/schema/a.surql`, `schema/a.surql` -> `schema/a.surql`).
+/// Strictly rejects `..`, absolute paths, `\`, control/null bytes, empty paths, and trailing `/`.
+pub fn normalize_embedded_tracking_key(
+    raw_path: str,
+    folder: str = "database",
+) -> str fails { ProjectError } {
+    let path_segs = fam_parse_rel_segments(raw_path)?
+    let folder_segs = fam_parse_rel_segments(folder)?
+
+    let matches_folder = path_segs.len() >= folder_segs.len() && for i in 0..folder_segs.len() {
+        if path_segs[i] != folder_segs[i] {
+            break false
+        }
+    } else {
+        true
+    }
+
+    if matches_folder {
+        if path_segs.len() == folder_segs.len() {
+            fail ProjectError { kind: .InvalidPath }
+        }
+        let stripped: Vec<str> = Vec.with_capacity(path_segs.len() - folder_segs.len())
+        for i in folder_segs.len()..path_segs.len() {
+            stripped.push(path_segs[i].clone())
+        }
+        return std.text.join(stripped, "/")
+    }
+
+    std.text.join(path_segs, "/")
+}

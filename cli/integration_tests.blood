@@ -7355,6 +7355,1649 @@ DEFINE FIELD summary ON TABLE sq_item TYPE option<string>;
     }
 }
 
+// ============================================================================
+// Milestone 5 Live SurrealDB 4.1.5 Integration Matrix
+// (C16-C18, C19-C22, K04, K36/K41/K43/K44, K40)
+// ============================================================================
+
+@derive(Eq)
+priv struct M5LiveItem {
+    title: str,
+    score: i64,
+}
+
+impl claret.FromValue for M5LiveItem {
+    fn from_value(v: claret.Value) -> M5LiveItem fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        M5LiveItem {
+            title: r.require<str>("title")?,
+            score: r.require<i64>("score")?,
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct M5IncompatibleRow {
+    required_missing_flag: bool,
+    required_missing_num: i64,
+}
+
+impl claret.FromValue for M5IncompatibleRow {
+    fn from_value(v: claret.Value) -> M5IncompatibleRow fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        M5IncompatibleRow {
+            required_missing_flag: r.require<bool>("required_missing_flag")?,
+            required_missing_num: r.require<i64>("required_missing_num")?,
+        }
+    }
+}
+
+priv struct M5TcpProxyCtrl {
+    drop_conn_index: u64,
+    drop_trigger: std.sync.Atomic<bool>,
+    done: std.sync.Atomic<bool>,
+    accepted: std.sync.Atomic<u64>,
+    dropped: std.sync.Atomic<u64>,
+}
+
+priv fn m5_tcp_write_all_nb(
+    fd: std.os.Fd,
+    data: std.bytes.Bytes,
+    done: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let off: u64 = 0u64
+    let n = data.len()
+    while off < n {
+        if done.load(.Acquire) {
+            return false
+        }
+        match try std.sys.Net.send_from(fd, data, off) {
+            .Ok(0u64) => return false,
+            .Ok(wrote) => { off += wrote },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+priv fn m5_tcp_forward_one_conn(
+    move client_fd: std.os.Fd,
+    upstream_port: u16,
+    conn_idx: u64,
+    ctrl: M5TcpProxyCtrl,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move client_fd)
+    let up_addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: upstream_port,
+    }
+    let up_res = try std.sys.Net.connect(up_addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    let .Ok(up_fd) = move up_res else { return }
+    defer std.sys.Net.close_quiet(move up_fd)
+    if (try std.sys.Net.set_nonblocking(client_fd, true)).is_err() { return }
+    if (try std.sys.Net.set_nonblocking(up_fd, true)).is_err() { return }
+
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = move poller_res else { return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if (try std.sys.Poll.register_fd(mut poller, client_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() {
+        return
+    }
+    if (try std.sys.Poll.register_fd(mut poller, up_fd.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))).is_err() {
+        return
+    }
+
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(16_384u64)
+    while !ctrl.done.load(.Acquire) {
+        if ctrl.drop_conn_index > 0u64 && conn_idx == ctrl.drop_conn_index && ctrl.drop_trigger.load(.Acquire) {
+            let _ = ctrl.dropped.fetch_add(1u64, .SeqCst)
+            break
+        }
+        let n_ev = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64)) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n_ev == 0u64 {
+            continue
+        }
+        let closed = false
+        for ev in events {
+            buf.clear()
+            if ev.token.raw == 1u64 {
+                match try std.sys.Net.recv_upto(client_fd, mut buf, 16_384u64) {
+                    .Ok(0u64) => { closed = true; break },
+                    .Ok(_) => {
+                        if !m5_tcp_write_all_nb(up_fd, buf, ctrl.done) { closed = true; break }
+                    },
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+                    .Err(_) => { closed = true; break },
+                }
+            } else if ev.token.raw == 2u64 {
+                match try std.sys.Net.recv_upto(up_fd, mut buf, 16_384u64) {
+                    .Ok(0u64) => { closed = true; break },
+                    .Ok(_) => {
+                        if !m5_tcp_write_all_nb(client_fd, buf, ctrl.done) { closed = true; break }
+                    },
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+                    .Err(_) => { closed = true; break },
+                }
+            }
+        }
+        if closed {
+            break
+        }
+    }
+}
+
+priv fn m5_tcp_proxy_worker(
+    listener: std.os.Fd,
+    upstream_port: u16,
+    move accept_mu: std.sync.Shared<std.sync.Mutex<u64>>,
+    ctrl: M5TcpProxyCtrl,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sync.Shared.release_mutex(move accept_mu)
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = move poller_res else { return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() {
+        return
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while !ctrl.done.load(.Acquire) {
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64)) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0u64 {
+            continue
+        }
+        let next_pair: Option<(u64, std.os.Fd)> = std.sync.Shared.with_mutex(accept_mu) { mut seq =>
+            match try std.sys.Net.accept(listener) {
+                .Ok(fd) => {
+                    seq += 1u64
+                    let _ = ctrl.accepted.fetch_add(1u64, .SeqCst)
+                    .Some((seq, move fd))
+                },
+                .Err(_) => .None,
+            }
+        }
+        if move next_pair is .Some((conn_idx, client_fd)) {
+            m5_tcp_forward_one_conn(move client_fd, upstream_port, conn_idx, ctrl)
+        }
+    }
+}
+
+priv fn m5_run_claret_bin(
+    args: Vec<str>,
+    env_pairs: Vec<(str, str)>,
+) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError } {
+    let cmd = std.sys.command("./build/claret")
+    cmd.args = args.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.env = .Some(adapter_build_env([], env_pairs))
+    std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => move output,
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+}
+
+priv fn m5_mcp_extract_line(mut pending: std.bytes.Bytes) -> Option<str> {
+    let view_b = pending.view_of()
+    let nl_pos: Option<u64> = for i in 0..view_b.len {
+        if view_b[i] == '\n' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(pos) = nl_pos else { return .None }
+    let line_bytes: Vec<u8> = Vec.with_capacity(pos)
+    for i in 0..pos {
+        if i + 1 == pos && view_b[i] == '\r' {
+            continue
+        }
+        line_bytes.push(view_b[i])
+    }
+    let rest: Vec<u8> = Vec.with_capacity(view_b.len - (pos + 1u64))
+    for i in (pos + 1u64)..view_b.len {
+        rest.push(view_b[i])
+    }
+    pending.clear()
+    pending.push_bytes(rest.view_of())
+    let text = std.text.from_utf8(line_bytes) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(move text)
+}
+
+priv fn m5_mcp_read_response_line(
+    mut child: std.sys.IoChild,
+    mut stdout_buf: std.bytes.Bytes,
+    mut stderr_buf: std.bytes.Bytes,
+    timeout_ms: u64,
+) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop () {
+        if m5_mcp_extract_line(mut stdout_buf) is .Some(line) {
+            return move line
+        }
+        let _ = child.read_stderr_within(mut stderr_buf, 0u64) catch { std.sys.IoError { .. } => 0u64 }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail std.sys.IoError { kind: .TimedOut, path: "claret mcp stdout" }
+        }
+        let slice = std.num.min(25_000_000u64, deadline - now)
+        match try child.read_stdout_within(mut stdout_buf, slice) {
+            .Ok(0u64) => {
+                if m5_mcp_extract_line(mut stdout_buf) is .Some(line) {
+                    return move line
+                }
+                fail std.sys.IoError { kind: .UnexpectedEof, path: "claret mcp stdout" }
+            },
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => (),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn m5_mcp_send_line(mut child: std.sys.IoChild, json_line: str) fails { std.sys.IoError } {
+    let wire = std.bytes.of_str("$json_line\n")
+    child.write_all(wire.view_of())?
+}
+
+priv fn m5_mcp_tool_text(resp: std.json.Value) -> str {
+    let .Some(res) = resp.get_view("result") else { return "" }
+    let .Some(content) = res.get_view("content") else { return "" }
+    let parts: Vec<str> = []
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(blk) {
+            if blk.get_view("text") is .Some(tv) {
+                if tv.as_str() is .Some(s) {
+                    parts.push(move s)
+                }
+            }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn m5_mcp_is_tool_error(resp: std.json.Value) -> bool {
+    let .Some(res) = resp.get_view("result") else { return true }
+    match res.get_view("isError") {
+        .Some(v) => v.as_bool() == .Some(true),
+        .None => false,
+    }
+}
+
+test "live SurrealDB C16 C17 C18 live query Subscribe/Kill, live-filter refusal, concurrent subscriptions, cursor/reconnect resync, bounded overflow, and permission change" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = m4_open_isolated_ns_fixture("m5_c16_c18")? else { return }
+        defer m4_close_isolated_ns_fixture(move f)
+
+        // 1. ServerCaps.live_queries from GetCapabilities on real SurrealDB 4.1.5
+        let caps = f.actor.capabilities()?
+        assert caps.server_version.contains("4.1.5")
+        assert caps.live_queries == .Some(claret.LiveQueryCaps {
+            delivery: .AtMostOnce,
+            resumable: false,
+            multiple_subscribers: false,
+            retention_secs: .None,
+        })
+
+        // 2. Pre-dispatch C16 live-filter refusal (@@ full-text and <| KNN) before touching network
+        let bad_fts = claret.LiveQuery.table("m5_item")
+            .where_expr(claret.trusted_read_expression<bool>("title @@ 'rust'"))
+        assert (try bad_fts.build()).err() == .Some(claret.DbError {
+            kind: .InvalidInput,
+            phase: .Validate,
+            write_state: .None,
+        })
+        let bad_knn = claret.LiveQuery.table("m5_item")
+            .where_expr(claret.trusted_read_expression<bool>("vec <|2|> [1.0, 0.0]"))
+        assert (try bad_knn.build()).err() == .Some(claret.DbError {
+            kind: .InvalidInput,
+            phase: .Validate,
+            write_state: .None,
+        })
+        let sub_bad_res = try claret.LiveSubscription.subscribe(mut f.actor, bad_fts)
+        match move sub_bad_res {
+            .Ok(s) => {
+                claret.LiveSubscription.close(move s)
+                assert false
+            },
+            .Err(err) => assert err == claret.DbError {
+                kind: .InvalidInput,
+                phase: .Validate,
+                write_state: .None,
+            },
+        }
+        assert !f.actor.is_broken()
+
+        // 3. Setup tables and open two concurrent live subscriptions on distinct tables (C16/C17)
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+DEFINE TABLE m5_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE m5_item TYPE string;
+DEFINE FIELD score ON TABLE m5_item TYPE int;
+DEFINE TABLE m5_other TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE m5_other TYPE string;
+DEFINE FIELD score ON TABLE m5_other TYPE int;
+""",
+            writes: true,
+        })?
+
+        let sub_a = claret.LiveSubscription.subscribe(
+            mut f.actor,
+            claret.LiveQuery.table("m5_item"),
+            claret.LiveQueueConfig { capacity: 1_024, auto_reconnect: true, max_reconnect_attempts: 2 },
+        )?
+        let sub_work: Result<(), claret.DbError> = try {
+            let sub_b = claret.LiveSubscription.subscribe(
+                mut f.actor,
+                claret.LiveQuery.table("m5_other"),
+                claret.LiveQueueConfig { capacity: 1_024, auto_reconnect: false, max_reconnect_attempts: 0 },
+            )?
+            defer claret.LiveSubscription.close(move sub_b)
+
+            assert sub_a.is_alive()
+            assert sub_a.is_managed()
+            assert sub_b.is_alive()
+            assert !sub_b.is_managed()
+            assert sub_a.id() != sub_b.id()
+
+            // Emit Created, Updated, Deleted on m5_item and Created on m5_other from independent observer
+            let _ = f.observer.execute(claret.Statement {
+                sql: "CREATE m5_item:one SET title = 'alpha', score = 10;",
+                writes: true,
+            })?
+            let _ = f.observer.execute(claret.Statement {
+                sql: "CREATE m5_other:one SET title = 'beta', score = 20;",
+                writes: true,
+            })?
+            let _ = f.observer.execute(claret.Statement {
+                sql: "UPDATE m5_item:one SET title = 'alpha2', score = 15;",
+                writes: true,
+            })?
+            let _ = f.observer.execute(claret.Statement {
+                sql: "DELETE m5_item:one;",
+                writes: true,
+            })?
+
+            // Verify independent typed delivery on sub_a (Created -> Updated -> Deleted)
+            let ev_a1 = sub_a.next_typed<M5LiveItem>()?
+            assert ev_a1 is .Some(.Message(m))
+                && m.action == .Created
+                && m.record == .Some(M5LiveItem { title: "alpha", score: 10 })
+                && m.record_id.is_some()
+            let ev_a2 = sub_a.next_typed<M5LiveItem>()?
+            assert ev_a2 is .Some(.Message(m))
+                && m.action == .Updated
+                && m.record == .Some(M5LiveItem { title: "alpha2", score: 15 })
+            let ev_a3 = sub_a.next_typed<M5LiveItem>()?
+            assert ev_a3 is .Some(.Message(m))
+                && m.action == .Deleted
+                && m.record_id.is_some()
+
+            // Verify sub_b received only m5_other event (zero crosstalk from m5_item)
+            let ev_b1 = sub_b.next_typed<M5LiveItem>()?
+            assert ev_b1 is .Some(.Message(m))
+                && m.action == .Created
+                && m.record == .Some(M5LiveItem { title: "beta", score: 20 })
+
+            // 4. Control-channel Kill stops sub_b, yields Killed with record: .None, and stops later events
+            f.actor.kill_live_query(sub_b.id())?
+            let kill_ev = sub_b.next_event()?
+            assert kill_ev is .Some(.Message(m))
+                && m.action == .Killed
+                && m.record_id.is_none()
+                && m.record.is_none()
+            let closed_ev = sub_b.next_event()?
+            assert closed_ev == .Some(.Closed { reason: .Killed })
+            assert !sub_b.is_alive()
+            let _ = f.observer.execute(claret.Statement {
+                sql: "CREATE m5_other:two SET title = 'after_kill', score = 99;",
+                writes: true,
+            })?
+            assert sub_b.next_event()?.is_none()
+            ()
+        }
+        match move sub_work {
+            .Ok(()) => claret.LiveSubscription.kill(move sub_a, mut f.actor)?,
+            .Err(err) => {
+                claret.LiveSubscription.close(move sub_a)
+                fail err
+            },
+        }
+
+        // 5. Bounded LiveQueue overflow check on real live-delivered messages (capacity = 2, 3rd triggers Stale)
+        let sub_q = claret.LiveSubscription.subscribe(
+            mut f.actor,
+            claret.LiveQuery.table("m5_item"),
+            claret.LiveQueueConfig { capacity: 16, auto_reconnect: false, max_reconnect_attempts: 0 },
+        )?
+        defer claret.LiveSubscription.close(move sub_q)
+
+        let _ = f.observer.execute(claret.Statement {
+            sql: """
+CREATE m5_item:q1 SET title = 'q1', score = 1;
+CREATE m5_item:q2 SET title = 'q2', score = 2;
+CREATE m5_item:q3 SET title = 'q3', score = 3;
+""",
+            writes: true,
+        })?
+        let bq = claret.LiveQueue.new<claret.Value>(2u64)?
+        for _ in 0..3 {
+            let ev = sub_q.next_event()?
+            let .Some(.Message(msg)) = move ev else {
+                assert false
+                return
+            }
+            let _ = bq.push(move msg)
+        }
+        assert bq.is_overflowed()
+        assert bq.dropped_count() == 1u64
+        let drained = bq.drain_events()
+        assert drained.len() == 3u64
+        assert drained[0] is .Message(_)
+        assert drained[1] is .Message(_)
+        assert drained[2] == .Stale { reason: .TransportLost, dropped_count: 1u64 }
+
+        // 6. Forced transport disconnect through loopback TCP proxy -> automatic managed reconnect & resync (C18)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let proxy_port = std.sys.Net.local_port(listener)?
+
+        let accept_mu = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move accept_mu)
+        let ctrl = M5TcpProxyCtrl {
+            drop_conn_index: 2u64,
+            drop_trigger: std.sync.Atomic.new(false),
+            done: std.sync.Atomic.new(false),
+            accepted: std.sync.Atomic.new(0u64),
+            dropped: std.sync.Atomic.new(0u64),
+        }
+
+        let upstream_port = f.port
+        scope {
+            let w1 = fork { m5_tcp_proxy_worker(listener, upstream_port, accept_mu.share(), ctrl) }
+            let w2 = fork { m5_tcp_proxy_worker(listener, upstream_port, accept_mu.share(), ctrl) }
+            let w3 = fork { m5_tcp_proxy_worker(listener, upstream_port, accept_mu.share(), ctrl) }
+            defer {
+                ctrl.done.store(true, .Release)
+                std.tasks.Task.join_ok(move w1)
+                std.tasks.Task.join_ok(move w2)
+                std.tasks.Task.join_ok(move w3)
+            }
+
+            // Connection #1: control session through proxy
+            let proxy_ctrl = live_fixture_connect_port(f, proxy_port)?
+            defer claret.Session.close(move proxy_ctrl)
+
+            // Connection #2: LiveSubscription forked stream through proxy
+            let sub_rec = claret.LiveSubscription.subscribe(
+                mut proxy_ctrl,
+                claret.LiveQuery.table("m5_item"),
+                claret.LiveQueueConfig { capacity: 64, auto_reconnect: true, max_reconnect_attempts: 3 },
+            )?
+            defer claret.LiveSubscription.close(move sub_rec)
+            let orig_id = sub_rec.id()
+
+            let _ = f.observer.execute(claret.Statement {
+                sql: "CREATE m5_item:pre_drop SET title = 'before', score = 100;",
+                writes: true,
+            })?
+            let pre_ev = sub_rec.next_typed<M5LiveItem>()?
+            assert pre_ev is .Some(.Message(m)) && m.record == .Some(M5LiveItem { title: "before", score: 100 })
+
+            // Force abrupt TCP drop on Connection #2; sub_rec must reconnect on Connection #3 and emit Resynced
+            ctrl.drop_trigger.store(true, .Release)
+            let resync_ev = sub_rec.next_event()?
+            let .Some(.Resynced { live_query_id: new_id, resumed_cursor }) = move resync_ev else {
+                assert false
+                return
+            }
+            // SurrealDB 4.1.5 advertises resumable=false, so managed reconnect re-registers a fresh live query ID
+            assert !resumed_cursor
+            assert new_id != orig_id
+            assert sub_rec.is_alive()
+            assert ctrl.dropped.load(.SeqCst) >= 1u64
+            assert ctrl.accepted.load(.SeqCst) >= 3u64
+
+            // Live delivery must be restored after reconnect
+            let _ = f.observer.execute(claret.Statement {
+                sql: "CREATE m5_item:post_drop SET title = 'after', score = 200;",
+                writes: true,
+            })?
+            let post_ev = sub_rec.next_typed<M5LiveItem>()?
+            assert post_ev is .Some(.Message(m))
+                && m.action == .Created
+                && m.record == .Some(M5LiveItem { title: "after", score: 200 })
+        }
+
+        // 7. Permission denial / live auth boundary: record user with denied table permission
+        let denied_pw = "m5_denied_pw_987"
+        let _ = f.actor.execute(
+            claret.Statement {
+                sql: """
+DEFINE TABLE m5_user SCHEMALESS PERMISSIONS NONE;
+DEFINE ACCESS m5_acc ON DATABASE TYPE RECORD
+    SIGNIN (SELECT * FROM m5_user WHERE email = $$email AND crypto::argon2::compare(password, $$password))
+    DURATION FOR TOKEN 1h, FOR SESSION 1h;
+CREATE m5_user:u1 SET email = 'u1@example.test', password = crypto::argon2::generate($$pw);
+DEFINE TABLE m5_secret TYPE NORMAL SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD body ON TABLE m5_secret TYPE string;
+DEFINE TABLE m5_gated TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select WHERE visible = true;
+DEFINE FIELD body ON TABLE m5_gated TYPE string;
+DEFINE FIELD visible ON TABLE m5_gated TYPE bool;
+""",
+                writes: true,
+            }.bind_value("pw", .Str(denied_pw.clone())),
+        )?
+
+        let u1_auth = claret.AuthSpec.record(f.ns, f.db, "m5_acc", record_vars_email_pw("u1@example.test", denied_pw))
+        let u1_sess = claret.connect_with(
+            live_fixture_endpoint(f),
+            .Some(u1_auth),
+            live_fixture_scope(f),
+        )?
+        defer claret.Session.close(move u1_sess)
+
+        // 7a. Unauthenticated session subscribing to a table fails cleanly with ErrorKind.Denied
+        let anon_sess = claret.connect_with(
+            live_fixture_endpoint(f),
+            .None,
+            live_fixture_scope(f),
+        )?
+        defer claret.Session.close(move anon_sess)
+        let anon_sub = try claret.LiveSubscription.subscribe(
+            mut anon_sess,
+            claret.LiveQuery.table("m5_secret"),
+            claret.LiveQueueConfig { capacity: 16, auto_reconnect: false, max_reconnect_attempts: 0 },
+        )
+        match move anon_sub {
+            .Ok(s) => {
+                claret.LiveSubscription.close(move s)
+                assert false
+            },
+            .Err(err) => {
+                assert err.kind == .Denied
+                assert err.write_state == .None
+            },
+        }
+        assert !anon_sess.is_broken()
+
+        // 7b. Row-level live PERMISSIONS filtering (`PERMISSIONS FOR select WHERE visible = true`):
+        //     create hidden row first, then permitted sentinel row, and assert next_event() delivers ONLY sentinel!
+        let gated_sub = claret.LiveSubscription.subscribe(
+            mut u1_sess,
+            claret.LiveQuery.table("m5_gated"),
+            claret.LiveQueueConfig { capacity: 16, auto_reconnect: false, max_reconnect_attempts: 0 },
+        )?
+        defer claret.LiveSubscription.close(move gated_sub)
+        let _ = f.observer.execute(claret.Statement {
+            sql: """
+CREATE m5_gated:hidden SET body = 'top_secret', visible = false;
+CREATE m5_gated:sentinel SET body = 'public_ok', visible = true;
+""",
+            writes: true,
+        })?
+        let gated_ev = gated_sub.next_event()?
+        let expected_sentinel_rid = claret.RecordId.new("m5_gated", .Str("sentinel"))?
+        assert gated_ev is .Some(.Message(m))
+            && m.action == .Created
+            && m.record_id == .Some(expected_sentinel_rid)
+            && m.record is .Some(rec)
+            && value_obj_field(rec, "body") == .Some(.Str("public_ok"))
+        let gated_direct = u1_sess.execute(claret.Statement { sql: "SELECT * FROM m5_gated;", writes: false })?
+        assert gated_direct.len() == 1u64
+        assert gated_direct[0] is .Array(rows)
+            && rows.len() == 1u64
+            && value_obj_field(rows[0], "body") == .Some(.Str("public_ok"))
+
+        // 7c. Table-level `PERMISSIONS NONE`: either upfront Denied OR zero notifications before Kill
+        let perm_sub = try claret.LiveSubscription.subscribe(
+            mut u1_sess,
+            claret.LiveQuery.table("m5_secret"),
+            claret.LiveQueueConfig { capacity: 16, auto_reconnect: false, max_reconnect_attempts: 0 },
+        )
+        match move perm_sub {
+            .Err(err) => {
+                assert err.kind == .Denied
+            },
+            .Ok(s) => {
+                defer claret.LiveSubscription.close(move s)
+                let _ = f.observer.execute(claret.Statement {
+                    sql: "CREATE m5_secret:hidden SET body = 'top_secret';",
+                    writes: true,
+                })?
+                // Kill the live query after the hidden write and assert the FIRST frame received is Killed
+                // (proving m5_secret:hidden was never delivered on the live stream).
+                f.actor.kill_live_query(s.id())?
+                let first_ev = s.next_event()?
+                assert first_ev is .Some(.Message(m))
+                    && m.action == .Killed
+                    && m.record_id.is_none()
+                    && m.record.is_none()
+                let direct_read = u1_sess.execute(claret.Statement { sql: "SELECT * FROM m5_secret;", writes: false })?
+                assert direct_read == [claret.Value.Array([])]
+                assert !u1_sess.is_broken()
+            },
+        }
+        assert !f.actor.is_broken()
+    }
+}
+
+test "live SurrealDB C19 C20 C21 C22 two-principal QueryStore isolation, direct/refetch modes, optimistic rollback, and UnknownCommit-safe Outbox" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = m4_open_isolated_ns_fixture("m5_c19_c22")? else { return }
+        defer m4_close_isolated_ns_fixture(move f)
+
+        let td = std.r#test.TempDir.with_prefix("claret_m5_outbox_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Setup two-principal schema: Alice and Bob each see/write ONLY their own secret_note rows
+        let alice_pw = "m5_alice_pw_001"
+        let bob_pw = "m5_bob_pw_002"
+        let _ = f.actor.execute(
+            claret.Statement {
+                sql: """
+DEFINE TABLE acct_user SCHEMALESS PERMISSIONS FOR select WHERE id = $$auth.id, FOR create NONE, FOR update NONE, FOR delete NONE;
+DEFINE ACCESS account ON DATABASE TYPE RECORD
+    SIGNIN (SELECT * FROM acct_user WHERE email = $$email AND crypto::argon2::compare(password, $$password))
+    DURATION FOR TOKEN 1h, FOR SESSION 1h;
+CREATE acct_user:alice SET email = 'alice@example.test', password = crypto::argon2::generate($$alice_pw);
+CREATE acct_user:bob SET email = 'bob@example.test', password = crypto::argon2::generate($$bob_pw);
+DEFINE TABLE secret_note TYPE NORMAL SCHEMAFULL
+    PERMISSIONS
+        FOR select WHERE owner = $$auth.id
+        FOR create WHERE owner = $$auth.id
+        FOR update WHERE owner = $$auth.id
+        FOR delete WHERE owner = $$auth.id;
+DEFINE FIELD owner ON TABLE secret_note TYPE record<acct_user>;
+DEFINE FIELD title ON TABLE secret_note TYPE string ASSERT string::len($$value) > 0;
+CREATE secret_note:a1 SET owner = acct_user:alice, title = 'Alice Initial';
+CREATE secret_note:b1 SET owner = acct_user:bob, title = 'Bob Private';
+DEFINE TABLE outbox_counter TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD count ON TABLE outbox_counter TYPE int;
+DEFINE TABLE outbox_marker TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD op ON TABLE outbox_marker TYPE string;
+CREATE outbox_counter:one SET count = 0;
+""",
+                writes: true,
+            }
+            .bind_value("alice_pw", .Str(alice_pw.clone()))
+            .bind_value("bob_pw", .Str(bob_pw.clone())),
+        )?
+
+        let alice_sess = claret.connect_with(
+            live_fixture_endpoint(f),
+            .Some(claret.AuthSpec.record(f.ns, f.db, "account", record_vars_email_pw("alice@example.test", alice_pw))),
+            live_fixture_scope(f),
+        )?
+        defer claret.Session.close(move alice_sess)
+
+        let bob_sess = claret.connect_with(
+            live_fixture_endpoint(f),
+            .Some(claret.AuthSpec.record(f.ns, f.db, "account", record_vars_email_pw("bob@example.test", bob_pw))),
+            live_fixture_scope(f),
+        )?
+        defer claret.Session.close(move bob_sess)
+
+        // C19: Identical SQL statement executed by Alice and Bob -> strictly isolated StoreKeys & StoreRegistry
+        let shared_stmt = claret.Statement {
+            sql: "SELECT * FROM secret_note ORDER BY id;",
+            writes: false,
+        }
+        let alice_key = claret.make_store_key("record:account:alice", .Direct, shared_stmt)?
+        let bob_key = claret.make_store_key("record:account:bob", .Direct, shared_stmt)?
+        assert alice_key != bob_key
+
+        let reg = claret.StoreRegistry.new()
+        let _ = reg.get_or_create(alice_key)?
+        let _ = reg.get_or_create(bob_key)?
+
+        // Cross-principal lookup MUST fail PrincipalMismatch
+        assert (try reg.get_snapshot_for_principal("record:account:alice", bob_key)) == .Err(claret.StoreError {
+            kind: .PrincipalMismatch,
+        })
+
+        // Initial fetches for Alice and Bob return strictly their own rows
+        let alice_raw = alice_sess.execute(shared_stmt)?
+        let .Array(alice_rows) = alice_raw[0] else { assert false; return }
+        assert alice_rows.len() == 1u64
+        assert value_obj_field(alice_rows[0], "title") == .Some(.Str("Alice Initial"))
+
+        let bob_raw = bob_sess.execute(shared_stmt)?
+        let .Array(bob_rows) = bob_raw[0] else { assert false; return }
+        assert bob_rows.len() == 1u64
+        assert value_obj_field(bob_rows[0], "title") == .Some(.Str("Bob Private"))
+
+        let _ = reg.with_store(alice_key) { mut st =>
+            let _ = st.begin_initial_fetch()
+            let _ = st.complete_initial_fetch_values(alice_rows)
+        }
+        let _ = reg.with_store(bob_key) { mut st =>
+            let _ = st.begin_initial_fetch()
+            let _ = st.complete_initial_fetch_values(bob_rows)
+        }
+
+        // Confirm zero cross-principal leakage in snapshots
+        let .Some(.Success { data: alice_snap_rows, .. }) = reg.get_snapshot_for_principal("record:account:alice", alice_key)? else {
+            assert false
+            return
+        }
+        let .Some(.Success { data: bob_snap_rows, .. }) = reg.get_snapshot_for_principal("record:account:bob", bob_key)? else {
+            assert false
+            return
+        }
+        assert alice_snap_rows.len() == 1u64
+        assert value_obj_field(alice_snap_rows[0], "title") == .Some(.Str("Alice Initial"))
+        assert bob_snap_rows.len() == 1u64
+        assert value_obj_field(bob_snap_rows[0], "title") == .Some(.Str("Bob Private"))
+
+        // C20: Direct & Refetch modes driven by real live SurrealDB 4.1.5 notifications
+        let alice_refetch_key = claret.make_store_key("record:account:alice", .Refetch, shared_stmt)?
+        let _ = reg.get_or_create(alice_refetch_key)?
+        let _ = reg.with_store(alice_refetch_key) { mut st =>
+            let _ = st.begin_initial_fetch()
+            let _ = st.complete_initial_fetch_values(alice_rows)
+        }
+
+        let alice_sub = claret.LiveSubscription.subscribe(
+            mut alice_sess,
+            claret.LiveQuery.table("secret_note"),
+            claret.LiveQueueConfig { capacity: 32, auto_reconnect: false, max_reconnect_attempts: 0 },
+        )?
+        defer claret.LiveSubscription.close(move alice_sub)
+
+        // Alice creates a second note -> Direct store applies immediately, Refetch store marks needs_refetch
+        let _ = alice_sess.execute(claret.Statement {
+            sql: "CREATE secret_note:a2 SET owner = acct_user:alice, title = 'Alice Second';",
+            writes: true,
+        })?
+        let .Some(live_ev) = alice_sub.next_event()? else { assert false; return }
+        assert live_ev is .Message(m) && m.action == .Created
+
+        let _ = reg.with_store(alice_key) { mut st =>
+            let changed = st.on_live_event(live_ev)
+            assert changed
+        }
+        let _ = reg.with_store(alice_refetch_key) { mut st =>
+            let _ = st.on_live_event(live_ev)
+            assert st.needs_refetch()
+        }
+
+        let .Some(.Success { data: direct_after, .. }) = reg.get_snapshot(alice_key) else { assert false; return }
+        assert direct_after.len() == 2u64
+        // Bob's store is still untouched (1 row)
+        let .Some(.Success { data: bob_still, .. }) = reg.get_snapshot(bob_key) else { assert false; return }
+        assert bob_still.len() == 1u64
+
+        // Complete Refetch against live 4.1.5
+        let refreshed_raw = alice_sess.execute(shared_stmt)?
+        let .Array(refreshed_rows) = refreshed_raw[0] else { assert false; return }
+        let _ = reg.with_store(alice_refetch_key) { mut st =>
+            let _ = st.begin_refresh()
+            let _ = st.complete_refresh_values(refreshed_rows)
+            assert !st.needs_refetch()
+        }
+        let .Some(.Success { data: refetch_after, .. }) = reg.get_snapshot(alice_refetch_key) else { assert false; return }
+        assert refetch_after.len() == 2u64
+
+        // C21: Optimistic create/update/delete with single-change rejection preserving sibling pending write
+        let writer = claret.TableWriter.new("record:account:alice", "secret_note")?
+        writer.set_base_rows(refreshed_rows)
+        let rid_bad = claret.RecordId.new("secret_note", .Str("a_bad"))?
+        let rid_good = claret.RecordId.new("secret_note", .Str("a_good"))?
+        let _ = writer.enqueue_create(
+            "op_bad",
+            rid_bad,
+            .Object([("owner", .RecordId(claret.RecordId.new("acct_user", .Str("alice"))?)), ("title", .Str(""))]),
+        )?
+        let _ = writer.enqueue_create(
+            "op_good",
+            rid_good.clone(),
+            .Object([("owner", .RecordId(claret.RecordId.new("acct_user", .Str("alice"))?)), ("title", .Str("Alice Optimistic"))]),
+        )?
+        assert writer.visible_rows().len() == 4u64
+
+        // Dispatch op_bad -> violates ASSERT string::len($value) > 0 -> reject ONLY op_bad
+        let bad_res = try alice_sess.execute(claret.Statement {
+            sql: "CREATE secret_note:a_bad SET owner = acct_user:alice, title = '';",
+            writes: true,
+        })
+        assert bad_res.is_err()
+        assert writer.reject_write("op_bad").is_some()
+        // op_good MUST remain optimistically visible (2 base + 1 pending = 3)
+        assert writer.visible_rows().len() == 3u64
+        assert writer.pending_writes().len() == 1u64
+
+        // Dispatch op_good -> commits cleanly -> acknowledge without flicker
+        let good_res = alice_sess.execute(claret.Statement {
+            sql: "CREATE ONLY secret_note:a_good SET owner = acct_user:alice, title = 'Alice Optimistic' RETURN AFTER;",
+            writes: true,
+        })?
+        assert good_res.len() == 1u64
+        assert writer.acknowledge_write("op_good", .Some(good_res[0].clone()))
+        assert writer.pending_writes().is_empty()
+        assert writer.visible_rows().len() == 3u64
+        // Independent observer verifies a_good persisted and a_bad did not
+        let obs_good = f.observer.execute(claret.select_from(rid_good.target()).build()?)?
+        assert obs_good[0] is .Array(arr) && arr.len() == 1u64
+        let obs_bad = f.observer.execute(claret.select_from(claret.record("secret_note", "a_bad")?).build()?)?
+        assert obs_bad == [claret.Value.Array([])]
+
+        // Optimistic update: reject ASSERT-violating update while sibling valid update remains overlaid, commits, and acknowledges
+        let rid_a1 = claret.RecordId.new("secret_note", .Str("a1"))?
+        let _ = writer.enqueue_update("op_upd_bad", rid_a1, .Object([("title", .Str(""))]))?
+        let _ = writer.enqueue_update("op_upd_good", rid_good, .Object([("title", .Str("Alice Updated"))]))?
+        assert writer.pending_writes().len() == 2u64
+        let vis_both_upd = writer.visible_rows()
+        let saw_opt_bad_title = false
+        let saw_opt_good_title = false
+        for row in vis_both_upd {
+            if claret.store_value_record_id(row) == .Some(rid_a1.clone()) {
+                saw_opt_bad_title = value_obj_field(row, "title") == .Some(.Str(""))
+            } else if claret.store_value_record_id(row) == .Some(rid_good.clone()) {
+                saw_opt_good_title = value_obj_field(row, "title") == .Some(.Str("Alice Updated"))
+            }
+        }
+        assert saw_opt_bad_title && saw_opt_good_title
+
+        let bad_upd_res = try alice_sess.execute(claret.Statement {
+            sql: "UPDATE secret_note:a1 SET title = '';",
+            writes: true,
+        })
+        assert bad_upd_res.is_err()
+        assert writer.reject_write("op_upd_bad").is_some()
+        assert writer.pending_writes().len() == 1u64
+        let vis_after_rej = writer.visible_rows()
+        let a1_reverted = false
+        let agood_still_pending = false
+        for row in vis_after_rej {
+            if claret.store_value_record_id(row) == .Some(rid_a1.clone()) {
+                a1_reverted = value_obj_field(row, "title") == .Some(.Str("Alice Initial"))
+            } else if claret.store_value_record_id(row) == .Some(rid_good.clone()) {
+                agood_still_pending = value_obj_field(row, "title") == .Some(.Str("Alice Updated"))
+            }
+        }
+        assert a1_reverted && agood_still_pending
+
+        let good_upd_res = alice_sess.execute(claret.Statement {
+            sql: "UPDATE ONLY secret_note:a_good SET title = 'Alice Updated' RETURN AFTER;",
+            writes: true,
+        })?
+        assert good_upd_res.len() == 1u64
+        assert writer.acknowledge_write("op_upd_good", .Some(good_upd_res[0].clone()))
+        assert writer.pending_writes().is_empty()
+        let vis_after_ack = writer.visible_rows()
+        let agood_acked = false
+        for row in vis_after_ack {
+            if claret.store_value_record_id(row) == .Some(rid_good.clone()) {
+                agood_acked = value_obj_field(row, "title") == .Some(.Str("Alice Updated"))
+            }
+        }
+        assert agood_acked
+        let obs_a1_after = f.observer.execute(claret.select_from(rid_a1.target()).only().build()?)?
+        assert value_obj_field(obs_a1_after[0], "title") == .Some(.Str("Alice Initial"))
+        let obs_agood_after = f.observer.execute(claret.select_from(rid_good.target()).only().build()?)?
+        assert value_obj_field(obs_agood_after[0], "title") == .Some(.Str("Alice Updated"))
+
+        // Optimistic delete confirmed against live 4.1.5
+        let _ = writer.enqueue_delete("op_del_a2", claret.RecordId.new("secret_note", .Str("a2"))?)?
+        assert writer.visible_rows().len() == 2u64
+        let _ = alice_sess.execute(claret.Statement { sql: "DELETE secret_note:a2;", writes: true })?
+        assert writer.acknowledge_write("op_del_a2", .None)
+        assert writer.visible_rows().len() == 2u64
+
+        // C22: Outbox persist-before-display, principal-scoped replay, & UnknownCommit suspension over commit_relay
+        let mem_fail = claret.OutboxStorageMem.new()
+        mem_fail.fail_next_write = true
+        let ob_mem = claret.Outbox.new()
+        let fail_pw = claret.PendingWrite {
+            op_id: "op_storage_fail",
+            principal_id: "record:account:alice",
+            table: "outbox_counter",
+            record_id: .Some(claret.RecordId.new("outbox_counter", .Str("one"))?),
+            kind: .Update,
+            payload: .Object([("count", .Int(1))]),
+        }
+        assert (try ob_mem.enqueue_with_mem(mut mem_fail, fail_pw)) == .Err(claret.StoreError {
+            kind: .StorageFailed,
+        })
+        assert ob_mem.is_empty()
+
+        let outbox_path = td.join("outbox.json")?
+        let file_store = claret.OutboxStorageFile.new(outbox_path)?
+        let outbox = claret.Outbox.new()
+        let unk_op = claret.PendingWrite {
+            op_id: "op_c22_unknown_commit",
+            principal_id: "record:account:alice",
+            table: "outbox_marker",
+            record_id: .Some(claret.RecordId.new("outbox_marker", .Str("op_c22_unknown_commit"))?),
+            kind: .Create,
+            payload: .Object([("op", .Str("op_c22_unknown_commit"))]),
+        }
+        let _ = outbox.enqueue_with_file(file_store, unk_op)?
+
+        // Reload after simulated restart: wrong principal drains 0 ops; Alice drains 1 op
+        let reloaded = claret.Outbox.load_from_file(file_store)?
+        assert reloaded.drain_for_principal_with_file(file_store, "record:account:bob")?.is_empty()
+        let batch = reloaded.drain_for_principal_with_file(file_store, "record:account:alice")?
+        assert batch.len() == 1u64
+        assert batch[0].op_id == "op_c22_unknown_commit"
+
+        // Dispatch through loopback commit_relay dropping COMMIT reply AFTER upstream commits!
+        let (relay_res, relay_stats) = run_with_grpc_relay(f.port, .DropAfterCommitForward) { proxy_port =>
+            let s = live_fixture_connect_port(f, proxy_port)?
+            defer claret.Session.close(move s)
+            try s.transaction(claret.RequestOptions {}) { mut ts, sc =>
+                try {
+                    let _ = ts.scope_execute(sc, claret.Statement {
+                        sql: "UPDATE outbox_counter:one SET count += 1;",
+                        writes: true,
+                    })?
+                    let _ = ts.scope_execute(sc, claret.Statement {
+                        sql: "CREATE outbox_marker:op_c22_unknown_commit SET op = 'op_c22_unknown_commit';",
+                        writes: true,
+                    })?
+                    claret.Value.Bool(true)
+                }
+            }
+        }?
+        assert relay_stats.commit_attempts == 1u64
+        assert relay_stats.cancel_attempts == 0u64
+        assert relay_stats.upstream_commit_ok
+        let .Err(unk_err) = move relay_res else { assert false; return }
+        assert unk_err.kind == .UnknownCommit
+        assert unk_err.write_state == .Unknown
+
+        // Report UnknownCommit to Outbox -> MUST suspend into NeedsReconciliation (ZERO blind replay!)
+        let disp_out = reloaded.on_dispatch_result_with_file(file_store, "op_c22_unknown_commit", .Err(unk_err))?
+        assert disp_out == .SuspendedForReconciliation { op_id: "op_c22_unknown_commit", error: unk_err }
+        assert reloaded.needs_reconciliation().len() == 1u64
+        assert (try reloaded.verify_dispatchable("record:account:alice", "op_c22_unknown_commit")) == .Err(claret.StoreError {
+            kind: .UnknownCommitSuspended,
+        })
+        // Re-draining MUST return empty (no blind replay!)
+        assert reloaded.drain_for_principal_with_file(file_store, "record:account:alice")?.is_empty()
+
+        // Persisted NeedsReconciliation survives restart too
+        let after_restart = claret.Outbox.load_from_file(file_store)?
+        assert after_restart.needs_reconciliation().len() == 1u64
+        assert after_restart.drain_for_principal_with_file(file_store, "record:account:alice")?.is_empty()
+
+        // Independent observer reconciles live state (proves exactly 1 durable commit), then resolves outbox
+        let obs_cnt = f.observer.execute(claret.Statement { sql: "SELECT * FROM ONLY outbox_counter:one;", writes: false })?
+        assert value_obj_field(obs_cnt[0], "count") == .Some(.Int(1))
+        let obs_mk = f.observer.execute(claret.Statement { sql: "SELECT * FROM outbox_marker:op_c22_unknown_commit;", writes: false })?
+        assert obs_mk[0] is .Array(arr) && arr.len() == 1u64
+
+        assert after_restart.reconcile_resolved_with_file(file_store, "op_c22_unknown_commit", true)?
+        assert after_restart.is_empty()
+        assert after_restart.reconciled_committed_count() == 1u64
+    }
+}
+
+test "live SurrealDB K04 multi-target sync and seed preflight-before-connect and partial failure reporting" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = m4_open_isolated_ns_fixture("m5_k04")? else { return }
+        defer m4_close_isolated_ns_fixture(move f)
+
+        let td = std.r#test.TempDir.with_prefix("claret_m5_k04_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let proj = td.join("k04_proj")?
+        std.sys.Fs.make_dir_all(std.path.join(proj, "database/schema"))?
+        std.sys.Fs.make_dir_all(std.path.join(proj, "database/seed"))?
+
+        let db_t1 = "dev_claret_smoke_k04_t1"
+        let db_t2 = "dev_claret_smoke_k04_t2"
+        let bad_pass = "wrong_pass_for_k04_target2_999"
+
+        let toml_cfg = """
+folder = "database"
+
+[target.t1]
+host = "http://127.0.0.1:${f.port}"
+ns = "${f.ns}"
+db = "$db_t1"
+user = "${f.user}"
+pass_env = "CLARET_K04_GOOD_PASS"
+primary = true
+
+[target.t2]
+host = "http://127.0.0.1:${f.port}"
+ns = "${f.ns}"
+db = "$db_t2"
+user = "${f.user}"
+pass_env = "CLARET_K04_BAD_PASS"
+"""
+        std.sys.write_text(std.path.join(proj, "surrealkit.toml"), toml_cfg)?
+        std.sys.write_text(
+            std.path.join(proj, "database/schema/01_item.surql"),
+            """
+DEFINE TABLE k04_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD label ON TABLE k04_item TYPE string;
+""",
+        )?
+        // Seed initially references an undefined variable to prove preflight aborts BEFORE connecting to t1
+        std.sys.write_text(
+            std.path.join(proj, "database/seed/01_seed.surql"),
+            "CREATE k04_item:seeded SET label = '$${MISSING_K04_SEED_VAR}';\n",
+        )?
+
+        let env_pairs: Vec<(str, str)> = [
+            ("CLARET_K04_GOOD_PASS", f.password.clone()),
+            ("CLARET_K04_BAD_PASS", bad_pass.clone()),
+        ]
+
+        // 1. Single-target guards: setup --all and compat --all status must fail with EXIT_USAGE (2)
+        let setup_all = m5_run_claret_bin(["--root", proj.clone(), "--all", "setup"], env_pairs)?
+        assert setup_all.status == .Code { code: EXIT_USAGE }
+        let compat_all = m5_run_claret_bin(["--root", proj.clone(), "--all", "compat", "status"], env_pairs)?
+        assert compat_all.status == .Code { code: EXIT_USAGE }
+
+        // 2. Multi-target `seed --all --keep-going` preflight aborts BEFORE connecting to Target 1
+        let preflight_seed = m5_run_claret_bin(
+            ["--root", proj.clone(), "--all", "--keep-going", "--json", "seed"],
+            env_pairs,
+        )?
+        assert preflight_seed.status == .Code { code: EXIT_EXEC }
+        // Connect independently to db_t1 and prove ZERO tables/seeds were created by preflight failure
+        let obs_t1 = claret.connect_local(.{
+            port: f.port,
+            ns: f.ns.clone(),
+            db: db_t1.clone(),
+            user: f.user.clone(),
+            password: f.password.clone(),
+        })?
+        defer claret.Session.close(move obs_t1)
+        let obs_t2 = claret.connect_local(.{
+            port: f.port,
+            ns: f.ns.clone(),
+            db: db_t2.clone(),
+            user: f.user.clone(),
+            password: f.password.clone(),
+        })?
+        defer claret.Session.close(move obs_t2)
+        assert m3_info_db_tables(mut obs_t1)?.is_empty()
+        assert m3_info_db_tables(mut obs_t2)?.is_empty()
+
+        // 3. Multi-target `sync --all --keep-going --json`: t1 succeeds, t2 fails auth -> partial JSON report
+        let sync_json_out = m5_run_claret_bin(
+            ["--root", proj.clone(), "--all", "--keep-going", "--json", "sync"],
+            env_pairs,
+        )?
+        assert sync_json_out.status == .Code { code: EXIT_EXEC }
+        assert !sync_json_out.stdout.contains(f.password)
+        assert !sync_json_out.stdout.contains(bad_pass)
+        assert !sync_json_out.stderr.contains(f.password)
+        assert !sync_json_out.stderr.contains(bad_pass)
+        let parsed_sync = std.json.Value.parse(sync_json_out.stdout.trim())?
+        assert parsed_sync.get_view("command") == .Some(std.json.Value.Str { value: "sync" })
+        assert parsed_sync.get_view("succeeded") == .Some(std.json.Value.from_u64(1u64))
+        assert parsed_sync.get_view("failed") == .Some(std.json.Value.from_u64(1u64))
+        let .Some(sync_pairs) = parsed_sync.get_view("pairs") else { assert false; return }
+        assert sync_pairs.len() == 2u64
+        assert sync_pairs.at_view(0u64) is .Some(p0)
+            && p0.get_view("target") == .Some(std.json.Value.Str { value: "t1" })
+            && p0.get_view("ok") == .Some(std.json.Value.Bool { value: true })
+        assert sync_pairs.at_view(1u64) is .Some(p1)
+            && p1.get_view("target") == .Some(std.json.Value.Str { value: "t2" })
+            && p1.get_view("ok") == .Some(std.json.Value.Bool { value: false })
+
+        // Verify live DB state: t1 has k04_item, t2 still empty
+        assert vec_str_contains(m3_info_db_tables(mut obs_t1)?, "k04_item")
+        assert m3_info_db_tables(mut obs_t2)?.is_empty()
+
+        // 4. Multi-target `sync --all --keep-going` in human mode reports per-pair partial outcomes cleanly
+        let sync_human_out = m5_run_claret_bin(
+            ["--root", proj.clone(), "--all", "--keep-going", "sync"],
+            env_pairs,
+        )?
+        assert sync_human_out.status == .Code { code: EXIT_EXEC }
+        assert sync_human_out.stdout.contains("sync [t1/default]: ok")
+        assert sync_human_out.stdout.contains("sync [t2/default]: failed")
+        assert sync_human_out.stdout.contains("sync: 1 succeeded, 1 failed")
+        assert !sync_human_out.stdout.contains(f.password)
+        assert !sync_human_out.stdout.contains(bad_pass)
+
+        // 5. Fix seed var and run `seed --all --keep-going --json`: t1 seeds row, t2 fails auth cleanly
+        let seed_json_out = m5_run_claret_bin(
+            [
+                "--root", proj, "--all", "--keep-going", "--json",
+                "--var", "MISSING_K04_SEED_VAR=hello_k04",
+                "seed",
+            ],
+            env_pairs,
+        )?
+        assert seed_json_out.status == .Code { code: EXIT_EXEC }
+        let parsed_seed = std.json.Value.parse(seed_json_out.stdout.trim())?
+        assert parsed_seed.get_view("command") == .Some(std.json.Value.Str { value: "seed" })
+        assert parsed_seed.get_view("succeeded") == .Some(std.json.Value.from_u64(1u64))
+        assert parsed_seed.get_view("failed") == .Some(std.json.Value.from_u64(1u64))
+
+        let seeded_row = obs_t1.execute(claret.Statement { sql: "SELECT * FROM ONLY k04_item:seeded;", writes: false })?
+        assert value_obj_field(seeded_row[0], "label") == .Some(.Str("hello_k04"))
+        assert m3_info_db_tables(mut obs_t2)?.is_empty()
+    }
+}
+
+test "live SurrealDB K36 K43 K44 statement families pipeline/bulk/stream and watch_query" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = m4_open_isolated_ns_fixture("m5_k36_k44")? else { return }
+        defer m4_close_isolated_ns_fixture(move f)
+
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+DEFINE TABLE fam_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE fam_item TYPE string;
+DEFINE FIELD score ON TABLE fam_item TYPE int;
+DEFINE TABLE bulk_counter TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD count ON TABLE bulk_counter TYPE int;
+CREATE bulk_counter:one SET count = 0;
+CREATE bulk_counter:unk SET count = 0;
+""",
+            writes: true,
+        })?
+
+        // 1. execute_pipeline: slot alignment, partial error (stop_on_error: false), stop_on_error: true, and wrap_each_in_tx: true
+        let pipe_s = live_fixture_fresh_observer(f)?
+        let pipe_h = claret.LiveSessionHandle.new(move pipe_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move pipe_h)) } {
+            let pipe_stmts: Vec<claret.Statement> = [
+                claret.Statement { sql: "CREATE fam_item:p0 SET title = 'p0', score = 10;", writes: true },
+                claret.Statement { sql: "THROW 'pipe_mid_fail';", writes: true },
+                claret.Statement { sql: "CREATE fam_item:p2 SET title = 'p2', score = 30;", writes: true },
+            ]
+            let rep_cont = claret.execute_pipeline(pipe_stmts, claret.PipelineOptions { wrap_each_in_tx: true, stop_on_error: false })
+            assert rep_cont.executed_count == 3u64
+            assert rep_cont.failed_count == 1u64
+            assert rep_cont.outcomes.len() == 3u64
+            assert rep_cont.outcomes[0].index == 0u64 && rep_cont.outcomes[0].result.is_ok()
+            assert rep_cont.outcomes[1].index == 1u64 && rep_cont.outcomes[1].result.is_err()
+            assert rep_cont.outcomes[2].index == 2u64 && rep_cont.outcomes[2].result.is_ok()
+
+            let stop_stmts: Vec<claret.Statement> = [
+                claret.Statement { sql: "CREATE fam_item:s0 SET title = 's0', score = 1;", writes: true },
+                claret.Statement { sql: "THROW 'stop_here';", writes: true },
+                claret.Statement { sql: "CREATE fam_item:s2 SET title = 's2', score = 2;", writes: true },
+            ]
+            let rep_stop = claret.execute_pipeline(stop_stmts, claret.PipelineOptions { wrap_each_in_tx: true, stop_on_error: true })
+            assert rep_stop.executed_count == 2u64
+            assert rep_stop.failed_count == 1u64
+            assert rep_stop.outcomes.len() == 2u64
+
+            // 2. execute_bulk: chunked atomic inserts (5 rows across chunk_size 2 -> 3 chunks)
+            let bulk_stmts: Vec<claret.Statement> = [
+                claret.Statement { sql: "CREATE fam_item:b1 SET title = 'b1', score = 1;", writes: true },
+                claret.Statement { sql: "CREATE fam_item:b2 SET title = 'b2', score = 2;", writes: true },
+                claret.Statement { sql: "CREATE fam_item:b3 SET title = 'b3', score = 3;", writes: true },
+                claret.Statement { sql: "CREATE fam_item:b4 SET title = 'b4', score = 4;", writes: true },
+                claret.Statement { sql: "CREATE fam_item:b5 SET title = 'b5', score = 5;", writes: true },
+            ]
+            let bulk_rep = claret.execute_bulk(
+                bulk_stmts,
+                claret.BulkOptions { chunk_size: 2, atomic_chunks: true, retry_conflicts_only: true, max_retries: 2 },
+            )
+            assert bulk_rep.total_items == 5u64
+            assert bulk_rep.completed_chunks == 3u64
+            assert bulk_rep.failed_chunk.is_none()
+            assert bulk_rep.chunks.len() == 3u64
+            assert bulk_rep.chunks[0].item_count == 2u64 && bulk_rep.chunks[0].attempts == 1u64
+            assert bulk_rep.chunks[1].item_count == 2u64 && bulk_rep.chunks[1].attempts == 1u64
+            assert bulk_rep.chunks[2].item_count == 1u64 && bulk_rep.chunks[2].attempts == 1u64
+
+            // 3. execute_stream_decode: reads return WriteState.None; post-write decode error preserves WriteState.Committed!
+            let read_stream = claret.execute_stream_decode<M5LiveItem>(claret.Statement {
+                sql: "SELECT title, score FROM fam_item WHERE title = 'p0' OR title = 'p2' ORDER BY score;",
+                writes: false,
+            })?
+            assert read_stream.len() == 2u64
+            assert read_stream[0] == claret.StreamRowOutcome {
+                index: 0u64,
+                write_state: .None,
+                value: .Ok(M5LiveItem { title: "p0", score: 10 }),
+            }
+            assert read_stream[1] == claret.StreamRowOutcome {
+                index: 1u64,
+                write_state: .None,
+                value: .Ok(M5LiveItem { title: "p2", score: 30 }),
+            }
+
+            let bad_write_stream = claret.execute_stream_decode<M5IncompatibleRow>(claret.Statement {
+                sql: "CREATE fam_item:stream_committed SET title = 'committed_ok', score = 77 RETURN AFTER;",
+                writes: true,
+            })?
+            assert bad_write_stream.len() == 1u64
+            assert bad_write_stream[0].write_state == .Committed
+            assert bad_write_stream[0].value == .Err(claret.DbError {
+                kind: .InvalidResponse,
+                phase: .Decode,
+                write_state: .Committed,
+                statement_index: .Some(0u64),
+            })
+
+            // 4. K41 tracking-key parity cross-check against live migrate_seed
+            let k1 = claret.normalize_embedded_tracking_key("./database/seed/01_fam.surql")?
+            let k2 = claret.normalize_embedded_tracking_key("database/seed/01_fam.surql")?
+            assert k1 == "seed/01_fam.surql"
+            assert k1 == k2
+            assert claret.normalize_embedded_tracking_key("./database/modules/billing/seed/02_bill.surql")? == "modules/billing/seed/02_bill.surql"
+            let _ = claret.migrate_setup("fam_k41")?
+            let (_, applied_first) = claret.migrate_seed("fam_k41", k1, "CREATE fam_item:seeded SET title = 'k41', score = 41;", false)?
+            let (_, applied_second) = claret.migrate_seed("fam_k41", k2, "CREATE fam_item:seeded SET title = 'k41', score = 41;", false)?
+            assert applied_first
+            assert !applied_second
+        }
+
+        // Verify pipeline s2 was NOT created, while stream_committed and bulk b1..b5 persisted
+        assert f.observer.execute(claret.Statement { sql: "SELECT * FROM fam_item:s2;", writes: false })? == [claret.Value.Array([])]
+        let committed_obs = f.observer.execute(claret.Statement { sql: "SELECT * FROM ONLY fam_item:stream_committed;", writes: false })?
+        assert value_obj_field(committed_obs[0], "title") == .Some(.Str("committed_ok"))
+        assert count_table_rows(mut f.observer, "fam_item")? == 10u64
+
+        // 5. execute_bulk real live MVCC conflict retry on SurrealDB 4.1.5
+        let bulk_conflict_rep = scope {
+            let racer_port = f.port
+            let racer_ns = f.ns.clone()
+            let racer_db = f.db.clone()
+            let racer_user = f.user.clone()
+            let racer_pw = f.password.clone()
+            let ready_flag = std.sync.WaitFlag.new()
+            defer ready_flag.close()
+            let go_flag = std.sync.WaitFlag.new()
+            defer go_flag.close()
+            let racer = fork {
+                let cont_res = try claret.connect_local(.{
+                    port: racer_port,
+                    ns: racer_ns.clone(),
+                    db: racer_db.clone(),
+                    user: racer_user.clone(),
+                    password: racer_pw.clone(),
+                })
+                ready_flag.notify_all()
+                if move cont_res is .Ok(contender) {
+                    defer claret.Session.close(move contender)
+                    if go_flag.wait_timeout(2_000_000_000u64) {
+                        let delay_flag = std.sync.WaitFlag.new()
+                        defer delay_flag.close()
+                        let _ = delay_flag.wait_timeout(40_000_000u64)
+                        let _ = try contender.execute(claret.Statement {
+                            sql: "UPDATE bulk_counter:one SET count += 10;",
+                            writes: true,
+                        })
+                    }
+                }
+            }
+            defer {
+                go_flag.notify_all()
+                std.tasks.Task.join_ok(move racer)
+            }
+            let _ = ready_flag.wait_timeout(5_000_000_000u64)
+            let bulk_conflict_s = live_fixture_fresh_observer(f)?
+            let bulk_conflict_h = claret.LiveSessionHandle.new(move bulk_conflict_s)
+            go_flag.notify_all()
+            provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move bulk_conflict_h)) } {
+                claret.execute_bulk(
+                    [
+                        claret.Statement { sql: "UPDATE bulk_counter:one SET count += 1", writes: true },
+                        claret.Statement { sql: "SLEEP 150ms", writes: false },
+                    ],
+                    claret.BulkOptions { chunk_size: 2, atomic_chunks: true, retry_conflicts_only: true, max_retries: 3 },
+                )
+            }
+        }
+        assert bulk_conflict_rep.completed_chunks == 1u64
+        assert bulk_conflict_rep.failed_chunk.is_none()
+        assert bulk_conflict_rep.chunks[0].attempts >= 2u64
+        let bc_row = f.observer.execute(claret.Statement { sql: "SELECT * FROM ONLY bulk_counter:one;", writes: false })?
+        assert value_obj_field(bc_row[0], "count") == .Some(.Int(11))
+
+        // 6. execute_bulk MUST NEVER retry UnknownCommit (verified via commit_relay DropAfterWritingQueryForward)
+        let (unk_bulk_rep, _) = run_with_grpc_relay(f.port, .DropAfterWritingQueryForward) { proxy_port =>
+            let s = live_fixture_connect_port(f, proxy_port)?
+            let h = claret.LiveSessionHandle.new(move s)
+            provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h)) } {
+                claret.execute_bulk(
+                    [claret.Statement { sql: "UPDATE bulk_counter:unk SET count += 1;", writes: true }],
+                    claret.BulkOptions { chunk_size: 1, atomic_chunks: true, retry_conflicts_only: true, max_retries: 3 },
+                )
+            }
+        }?
+        assert unk_bulk_rep.completed_chunks == 0u64
+        assert unk_bulk_rep.failed_chunk == .Some(0u64)
+        assert unk_bulk_rep.chunks[0].attempts == 1u64
+        assert unk_bulk_rep.chunks[0].outcome is .Err(e) && e.kind == .UnknownCommit && e.write_state == .Unknown
+        let unk_obs = f.observer.execute(claret.Statement { sql: "SELECT * FROM ONLY bulk_counter:unk;", writes: false })?
+        assert value_obj_field(unk_obs[0], "count") == .Some(.Int(1))
+
+        // 7. Live watch_query transitions: Loading -> Current -> Stale -> Current -> Closed
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+DEFINE TABLE wq_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE wq_item TYPE string;
+DEFINE FIELD score ON TABLE wq_item TYPE int;
+CREATE wq_item:one SET title = 'init', score = 1;
+""",
+            writes: true,
+        })?
+
+        let wq_stmt = claret.Statement {
+            sql: "SELECT title, score FROM wq_item ORDER BY score;",
+            writes: false,
+        }
+        let wq_key = claret.make_store_key("root:wq", .Refetch, wq_stmt)?
+        let wq_store = claret.QueryStore.new<claret.Value>(wq_key)
+        assert wq_store.snapshot() is .Loading
+
+        let wq_sub = claret.LiveSubscription.subscribe(
+            mut f.actor,
+            claret.LiveQuery.table("wq_item"),
+            claret.LiveQueueConfig { capacity: 16, auto_reconnect: false, max_reconnect_attempts: 0 },
+        )?
+        defer claret.LiveSubscription.close(move wq_sub)
+
+        let wq_exec_s = live_fixture_fresh_observer(f)?
+        let wq_exec_h = claret.LiveSessionHandle.new(move wq_exec_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move wq_exec_h)) } {
+            // Loading -> Current
+            let f1 = claret.run_watch_query_step<M5LiveItem>(mut wq_sub, mut wq_store, claret.RequestOptions {}, .Some(wq_stmt.clone()))?
+            assert f1.state == .Current
+            assert f1.data == [M5LiveItem { title: "init", score: 1 }]
+
+            // Live mutation -> Current (revision increments)
+            let _ = f.observer.execute(claret.Statement {
+                sql: "CREATE wq_item:two SET title = 'second', score = 2;",
+                writes: true,
+            })?
+            let f2 = claret.run_watch_query_step<M5LiveItem>(mut wq_sub, mut wq_store, claret.RequestOptions {}, .Some(wq_stmt.clone()))?
+            assert f2.state == .Current
+            assert f2.revision > f1.revision
+            assert f2.data == [
+                M5LiveItem { title: "init", score: 1 },
+                M5LiveItem { title: "second", score: 2 },
+            ]
+
+            // Stale -> Current recovery via live refetch after gap signal
+            let _ = wq_store.on_live_event(.Stale { reason: .TransportLost, dropped_count: 1u64 })
+            assert wq_store.is_stale()
+            let _ = f.observer.execute(claret.Statement {
+                sql: "CREATE wq_item:three SET title = 'recovered', score = 3;",
+                writes: true,
+            })?
+            let f3 = claret.run_watch_query_step<M5LiveItem>(mut wq_sub, mut wq_store, claret.RequestOptions {}, .Some(wq_stmt.clone()))?
+            assert f3.state == .Current
+            assert !wq_store.is_stale()
+            assert f3.data.len() == 3u64
+
+            // Kill -> Closed with explicit LiveCloseReason.Killed
+            f.actor.kill_live_query(wq_sub.id())?
+            let f4 = claret.run_watch_query_step<M5LiveItem>(mut wq_sub, mut wq_store, claret.RequestOptions {}, .Some(wq_stmt))?
+            assert f4.state == .Closed
+            assert f4.close_reason == .Some(.Killed)
+        }
+    }
+}
+
+test "live SurrealDB K40 claret mcp stdio end-to-end tool calls, confirmation refusal, redaction, and stdout purity" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = m4_open_isolated_ns_fixture("m5_k40_mcp")? else { return }
+        defer m4_close_isolated_ns_fixture(move f)
+
+        let td = std.r#test.TempDir.with_prefix("claret_m5_mcp_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let proj = td.join("mcp_live_proj")?
+        std.sys.Fs.make_dir_all(std.path.join(proj, "database/schema"))?
+        std.sys.Fs.make_dir_all(std.path.join(proj, "database/seed"))?
+
+        let secret_api_key = "sk-mcp-live-secret-999"
+        let dotenv_secret = "mcp-dotenv-secret-888"
+
+        std.sys.write_text(
+            std.path.join(proj, "surrealkit.toml"),
+            """
+folder = "database"
+
+[variables]
+env_tag = "smoke"
+api_key = "$secret_api_key"
+
+[target.live]
+host = "http://127.0.0.1:${f.port}"
+ns = "${f.ns}"
+db = "${f.db}"
+user = "${f.user}"
+pass_env = "CLARET_MCP_LIVE_PASS"
+primary = true
+""",
+        )?
+        std.sys.write_text(
+            std.path.join(proj, ".env"),
+            "SURREALDB_PASSWORD=$dotenv_secret\n",
+        )?
+        std.sys.write_text(
+            std.path.join(proj, "database/schema/01_item.surql"),
+            """
+DEFINE TABLE mcp_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE mcp_item TYPE string;
+""",
+        )?
+
+        // Spawn the real compiled `./build/claret mcp --root <proj>` binary over stdio pipes
+        let cmd = std.sys.command("./build/claret")
+        cmd.args = ["mcp", "--root", proj.clone()]
+        cmd.env = .Some(adapter_build_env([], [("CLARET_MCP_LIVE_PASS", f.password.clone())]))
+
+        let child = std.sys.spawn_io(
+            cmd,
+            std.sys.SpawnOptions {
+                stdin: .Pipe,
+                stdout: .Capture,
+                stderr: .Capture,
+                own_group: true,
+                reset_sigpipe: true,
+            },
+        )?
+
+        let stdout_buf = std.bytes.Bytes.new()
+        let stderr_buf = std.bytes.Bytes.new()
+        let all_stdout_lines: Vec<str> = []
+
+        let proto_res: Result<(), std.sys.IoError> = try {
+            // 1. initialize + notifications/initialized
+            m5_mcp_send_line(
+                mut child,
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claret-live-test","version":"0.1.0"}}}"#,
+            )?
+            let line1 = m5_mcp_read_response_line(mut child, mut stdout_buf, mut stderr_buf, 10_000u64)?
+            all_stdout_lines.push(line1.clone())
+            m5_mcp_send_line(mut child, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?
+
+            // 2. tools/list -> exact 21 tools
+            m5_mcp_send_line(mut child, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)?
+            let line2 = m5_mcp_read_response_line(mut child, mut stdout_buf, mut stderr_buf, 10_000u64)?
+            all_stdout_lines.push(line2.clone())
+
+            // 3. project_info -> target `live`, api_key redacted
+            m5_mcp_send_line(
+                mut child,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"project_info","arguments":{}}}"#,
+            )?
+            let line3 = m5_mcp_read_response_line(mut child, mut stdout_buf, mut stderr_buf, 10_000u64)?
+            all_stdout_lines.push(line3.clone())
+
+            // 4. setup -> initializes _claret_rollout on live SurrealDB 4.1.5
+            m5_mcp_send_line(
+                mut child,
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"setup","arguments":{"target":["live"]}}}"#,
+            )?
+            let line4 = m5_mcp_read_response_line(mut child, mut stdout_buf, mut stderr_buf, 15_000u64)?
+            all_stdout_lines.push(line4.clone())
+
+            // 5. sync WITHOUT confirm -> refused with zero side effects
+            m5_mcp_send_line(
+                mut child,
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sync","arguments":{"target":["live"]}}}"#,
+            )?
+            let line5 = m5_mcp_read_response_line(mut child, mut stdout_buf, mut stderr_buf, 15_000u64)?
+            all_stdout_lines.push(line5.clone())
+
+            // Verify live DB still does NOT have mcp_item before confirmation (never swallow observer errors)
+            let pre_tables = match try m3_info_db_tables(mut f.observer) {
+                .Ok(t) => move t,
+                .Err(_) => fail std.sys.IoError {
+                    kind: .Other { code: 1i32 },
+                    path: "m3_info_db_tables failed before confirmed sync",
+                },
+            }
+            if vec_str_contains(pre_tables, "mcp_item") {
+                fail std.sys.IoError { kind: .Invalid, path: "unconfirmed sync mutated live DB" }
+            }
+
+            // 6. sync WITH confirm: true -> succeeds and creates mcp_item
+            m5_mcp_send_line(
+                mut child,
+                r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sync","arguments":{"target":["live"],"confirm":true}}}"#,
+            )?
+            let line6 = m5_mcp_read_response_line(mut child, mut stdout_buf, mut stderr_buf, 15_000u64)?
+            all_stdout_lines.push(line6.clone())
+
+            // 7. compat_status -> reports live SurrealDB 4.1.5 level
+            m5_mcp_send_line(
+                mut child,
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"compat_status","arguments":{"target":["live"]}}}"#,
+            )?
+            let line7 = m5_mcp_read_response_line(mut child, mut stdout_buf, mut stderr_buf, 15_000u64)?
+            all_stdout_lines.push(line7.clone())
+
+            // 8. compat_raise WITHOUT confirm -> refused
+            m5_mcp_send_line(
+                mut child,
+                r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"compat_raise","arguments":{"target":["live"]}}}"#,
+            )?
+            let line8 = m5_mcp_read_response_line(mut child, mut stdout_buf, mut stderr_buf, 15_000u64)?
+            all_stdout_lines.push(line8.clone())
+
+            // 9. resources/read surrealkit://config -> redacted TOML preserving pass_env
+            m5_mcp_send_line(
+                mut child,
+                r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"surrealkit://config"}}"#,
+            )?
+            let line9 = m5_mcp_read_response_line(mut child, mut stdout_buf, mut stderr_buf, 10_000u64)?
+            all_stdout_lines.push(line9.clone())
+
+            // 10. Close stdin (EOF) -> child drains cleanly and exits 0 with ZERO trailing stdout bytes
+            child.close_stdin()
+            let eof_deadline = std.sys.Clock.now() + 10_000_000_000u64
+            loop () {
+                let _ = child.read_stderr_within(mut stderr_buf, 0u64) catch { std.sys.IoError { .. } => 0u64 }
+                let now = std.sys.Clock.now()
+                if now >= eof_deadline {
+                    fail std.sys.IoError { kind: .TimedOut, path: "claret mcp EOF shutdown" }
+                }
+                match try child.read_stdout_within(mut stdout_buf, 25_000_000u64) {
+                    .Ok(0u64) => break,
+                    .Ok(_) => (),
+                    .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => (),
+                    .Err(e) => fail e,
+                }
+            }
+            ()
+        }
+
+        let exit_status = match move proto_res {
+            .Ok(()) => std.sys.IoChild.close_exit(move child)?,
+            .Err(err) => {
+                std.sys.IoChild.abort(move child)
+                fail err
+            },
+        }
+        assert exit_status == .Code { code: 0u8 }
+
+        // Stdout purity: ZERO trailing non-JSON bytes, exact 9 JSON-RPC 2.0 lines, ZERO leaked secrets
+        assert stdout_buf.is_empty()
+        assert all_stdout_lines.len() == 9u64
+        let stderr_text = stderr_buf.to_str() ?? ""
+        assert !stderr_text.contains(f.password)
+        assert !stderr_text.contains(secret_api_key)
+        assert !stderr_text.contains(dotenv_secret)
+
+        for i in 0..all_stdout_lines.len() {
+            let line = all_stdout_lines[i]
+            assert !line.contains(f.password)
+            assert !line.contains(secret_api_key)
+            assert !line.contains(dotenv_secret)
+            let frame = std.json.Value.parse(line)?
+            assert frame.get_view("jsonrpc") == .Some(std.json.Value.Str { value: "2.0" })
+            assert frame.get_view("id") == .Some(std.json.Value.from_u64(i + 1u64))
+        }
+
+        // Verify exact semantic responses for each call
+        let r1 = std.json.Value.parse(all_stdout_lines[0])?
+        assert r1.get_view("result").is_some()
+
+        let r2 = std.json.Value.parse(all_stdout_lines[1])?
+        let .Some(r2_res) = r2.get_view("result") else { assert false; return }
+        let .Some(r2_tools) = r2_res.get_view("tools") else { assert false; return }
+        assert r2_tools.len() == 21u64
+
+        let r3 = std.json.Value.parse(all_stdout_lines[2])?
+        assert !m5_mcp_is_tool_error(r3)
+        let r3_txt = m5_mcp_tool_text(r3)
+        assert r3_txt.contains("live")
+        assert r3_txt.contains("<redacted>")
+
+        let r4 = std.json.Value.parse(all_stdout_lines[3])?
+        assert !m5_mcp_is_tool_error(r4)
+
+        let r5 = std.json.Value.parse(all_stdout_lines[4])?
+        assert m5_mcp_is_tool_error(r5)
+        let r5_txt = m5_mcp_tool_text(r5)
+        assert r5_txt.contains("confirm")
+        assert r5_txt.contains("Destination:")
+
+        let r6 = std.json.Value.parse(all_stdout_lines[5])?
+        assert !m5_mcp_is_tool_error(r6)
+        // Independent observer verifies confirmed `sync` applied `mcp_item` in live 4.1.5
+        assert vec_str_contains(m3_info_db_tables(mut f.observer)?, "mcp_item")
+
+        let r7 = std.json.Value.parse(all_stdout_lines[6])?
+        assert !m5_mcp_is_tool_error(r7)
+        let r7_txt = m5_mcp_tool_text(r7)
+        assert r7_txt.contains("level=4") || r7_txt.contains("\"level\": 4") || r7_txt.contains("\"level\":4")
+
+        let r8 = std.json.Value.parse(all_stdout_lines[7])?
+        assert m5_mcp_is_tool_error(r8)
+        let r8_txt = m5_mcp_tool_text(r8)
+        assert r8_txt.contains("confirm")
+        assert r8_txt.contains("compat_raise")
+
+        let r9 = std.json.Value.parse(all_stdout_lines[8])?
+        let .Some(r9_res) = r9.get_view("result") else { assert false; return }
+        let .Some(r9_contents) = r9_res.get_view("contents") else { assert false; return }
+        let .Some(r9_item) = r9_contents.at_view(0u64) else { assert false; return }
+        let .Some(r9_text_v) = r9_item.get_view("text") else { assert false; return }
+        let .Some(r9_text) = r9_text_v.as_str() else { assert false; return }
+        assert r9_text.contains("pass_env = \"CLARET_MCP_LIVE_PASS\"")
+        assert !r9_text.contains(secret_api_key)
+        assert r9_text.contains("<redacted>")
+    }
+}
+
+
 
 
 

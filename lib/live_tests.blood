@@ -1,0 +1,1967 @@
+namespace claret
+
+// ============================================================================
+// Milestone 5 Task 1: Native gRPC Live Queries, Control-Channel Kill,
+// Bounded Queue, & Managed Reconnect Tests (C16-C18, Review Focus #1)
+// ============================================================================
+
+@derive(Eq)
+priv struct LiveTestUser {
+    name: str,
+    age: i64,
+}
+
+impl FromValue for LiveTestUser {
+    fn from_value(v: Value) -> LiveTestUser fails { DecodeError } {
+        let .Object(pairs) = v else { fail DecodeError { kind: .TypeMismatch } }
+        let name: Option<str> = .None
+        let age: Option<i64> = .None
+        for pair in pairs {
+            if pair.0 == "name" {
+                name = .Some(Value.decode_value<str>(pair.1)?)
+            } else if pair.0 == "age" {
+                age = .Some(Value.decode_value<i64>(pair.1)?)
+            }
+        }
+        let .Some(n) = name else { fail DecodeError { kind: .MissingField, path: "name" } }
+        let .Some(a) = age else { fail DecodeError { kind: .MissingField, path: "age" } }
+        LiveTestUser { name: move n, age: a }
+    }
+}
+
+priv fn live_test_uuid(seed: u8) -> Uuid {
+    let raw: Vec<u8> = [
+        seed, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, seed,
+    ]
+    Uuid.from_bytes(raw) catch {
+        DecodeError { .. } => Uuid.parse("00000000-0000-0000-0000-000000000000") catch {
+            DecodeError { .. } => Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+        },
+    }
+}
+
+priv fn live_test_proto_uuid(seed: u8) -> surrealdb.protocol.v1.Uuid {
+    surrealdb.protocol.v1.Uuid {
+        bytes: [
+            seed, 1, 2, 3, 4, 5, 6, 7,
+            8, 9, 10, 11, 12, 13, 14, seed,
+        ],
+    }
+}
+
+priv fn live_test_proto_record_id(table: str, key: str) -> surrealdb.protocol.v1.RecordId {
+    surrealdb.protocol.v1.RecordId {
+        table: table.clone(),
+        id: .Some(surrealdb.protocol.v1.RecordIdKey {
+            id: .Some(.r#String(key.clone())),
+        }),
+    }
+}
+
+priv fn live_test_proto_user_value(name: str, age: i64) -> surrealdb.protocol.v1.Value {
+    surrealdb.protocol.v1.Value {
+        value: .Some(.Object(surrealdb.protocol.v1.Object {
+            items: [
+                surrealdb.protocol.v1.KeyValue {
+                    key: "age",
+                    value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(age)) }),
+                },
+                surrealdb.protocol.v1.KeyValue {
+                    key: "name",
+                    value: .Some(surrealdb.protocol.v1.Value { value: .Some(.r#String(name.clone())) }),
+                },
+            ],
+        })),
+    }
+}
+
+priv fn live_test_frame(wire: Vec<u8>) -> Vec<u8> {
+    grpc.frame_message(wire.view_of(), .Identity, grpc.EnvelopeLimits.default()) catch {
+        grpc.Status { .. } => [],
+    }
+}
+
+priv fn live_test_decode_req(body: Vec<u8>) -> Vec<u8> {
+    let deframer = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits.default())
+    let msgs: Vec<Vec<u8>> = []
+    deframer.feed(body.view_of(), mut msgs) catch {
+        grpc.Status { .. } => return [],
+    }
+    if msgs.len() >= 1 { msgs[0].clone() } else { [] }
+}
+
+priv fn sub_mock_respond_ok(
+    mut socket: http.H2Socket,
+    stream: u32,
+    move framed_body: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
+    if !framed_body.is_empty() {
+        let _ = try socket.send_data(stream, framed_body.view_of(), false)
+    }
+    let _ = try socket.send_trailers(stream, grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()))
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv fn sub_mock_respond_status(
+    mut socket: http.H2Socket,
+    stream: u32,
+    status: grpc.Status,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try socket.send_headers(stream, grpc.trailers_only_headers(status, grpc.Metadata.new()), true)
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv fn sub_mock_send_frame(
+    mut socket: http.H2Socket,
+    stream: u32,
+    resp: surrealdb.protocol.rpc.v1.SubscribeResponse,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let framed = live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(resp))
+    let _ = try socket.send_data(stream, framed.view_of(), false)
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv fn sub_mock_finish_ok(
+    mut socket: http.H2Socket,
+    stream: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try socket.send_trailers(stream, grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()))
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv struct LiveMockCapture {
+    subscribe_queries: Vec<str> = [],
+    subscribe_attach_ids: Vec<Vec<u8>> = [],
+    subscribe_resumes: Vec<Option<LiveCursor>> = [],
+    subscribe_session_seeds: Vec<u8> = [],
+    kill_ids: Vec<Vec<u8>> = [],
+    kill_session_seeds: Vec<u8> = [],
+    signin_count: u64 = 0,
+    authenticate_count: u64 = 0,
+    use_ns: str = "",
+    use_db: str = "",
+    health_count: u64 = 0,
+}
+
+priv struct LiveMockState {
+    capture: std.sync.Shared<std.sync.Mutex<LiveMockCapture>>,
+    caps_mode: std.sync.Atomic<u64>,
+    // Subscribe modes:
+    //   0 = Begin -> Created -> dup Created -> Updated -> Deleted -> Unsupported -> End(Killed)
+    //   1 = Concurrent alpha/beta streaming (inspects query text for `alpha` vs `beta`)
+    //   2 = Stay open after Begin until stop or Kill arrives (for control-channel Kill & CancelToken tests)
+    //   3 = Reconnect NodeReassigned (call 1: Begin+Created+End(NodeReassigned); call 2: Begin+Updated+End(Killed))
+    //   4 = Reconnect CursorTooOld (call 1: Begin+End(CursorTooOld); call 2: Begin+Created+End(Killed))
+    //   5 = PermissionDenied via SubscribeResponse.Error(NotAllowed) on first call (must NOT retry)
+    //   6 = PermissionDenied via gRPC Status on reconnect (call 1: NodeReassigned; call 2: PermissionDenied -> must stop!)
+    //   7 = Always Unavailable on reconnect (call 1: Begin+End(NodeReassigned); calls 2+: gRPC Unavailable -> exhausts retries)
+    //   8 = AttachId happy path (Begin -> Created -> End(Killed))
+    //   9 = NodeReassigned -> resume_from rejected with CursorTooOld -> fresh fallback succeeds
+    //   10 = Delayed SubscribeBegin (55ms) for shared handshake deadline enforcement
+    subscribe_mode: std.sync.Atomic<u64>,
+    subscribe_call_seq: std.sync.Atomic<u64>,
+    kill_mode: std.sync.Atomic<u64>,
+    attach_delay_ms: std.sync.Atomic<u64>,
+    alpha_ready: std.sync.WaitFlag,
+    beta_ready: std.sync.WaitFlag,
+    release_streams: std.sync.WaitFlag,
+    entered_idle_stream: std.sync.WaitFlag,
+    kill_received: std.sync.WaitFlag,
+}
+
+priv fn sub_mock_state() -> LiveMockState {
+    LiveMockState {
+        capture: std.sync.Shared.new_mutex(LiveMockCapture {}),
+        caps_mode: std.sync.Atomic.new(0u64),
+        subscribe_mode: std.sync.Atomic.new(0u64),
+        subscribe_call_seq: std.sync.Atomic.new(0u64),
+        kill_mode: std.sync.Atomic.new(0u64),
+        attach_delay_ms: std.sync.Atomic.new(0u64),
+        alpha_ready: std.sync.WaitFlag.new(),
+        beta_ready: std.sync.WaitFlag.new(),
+        release_streams: std.sync.WaitFlag.new(),
+        entered_idle_stream: std.sync.WaitFlag.new(),
+        kill_received: std.sync.WaitFlag.new(),
+    }
+}
+
+priv fn sub_mock_close(move st: LiveMockState) {
+    let LiveMockState {
+        capture,
+        alpha_ready,
+        beta_ready,
+        release_streams,
+        entered_idle_stream,
+        kill_received,
+        ..
+    } = move st
+    std.sync.Shared.release_mutex(move capture)
+    alpha_ready.close()
+    beta_ready.close()
+    release_streams.close()
+    entered_idle_stream.close()
+    kill_received.close()
+}
+
+priv fn sub_mock_snapshot(st: LiveMockState) -> LiveMockCapture {
+    std.sync.Shared.with_mutex(st.capture) { mut c =>
+        LiveMockCapture {
+            subscribe_queries: c.subscribe_queries.clone(),
+            subscribe_attach_ids: c.subscribe_attach_ids.clone(),
+            subscribe_resumes: c.subscribe_resumes.clone(),
+            subscribe_session_seeds: c.subscribe_session_seeds.clone(),
+            kill_ids: c.kill_ids.clone(),
+            kill_session_seeds: c.kill_session_seeds.clone(),
+            signin_count: c.signin_count,
+            authenticate_count: c.authenticate_count,
+            use_ns: c.use_ns.clone(),
+            use_db: c.use_db.clone(),
+            health_count: c.health_count,
+        }
+    }
+}
+
+priv struct SubMockPendingReq {
+    headers: Vec<http.H2Field> = [],
+    body: Vec<u8> = [],
+}
+
+priv fn sub_mock_next_req(
+    mut socket: http.H2Socket,
+    mut pending: Map<u32, SubMockPendingReq>,
+    stop: std.sync.Atomic<bool>,
+) -> Option<(u32, Vec<http.H2Field>, Vec<u8>)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !stop.load(.Acquire) {
+        let ev_opt: Option<http.H2StreamEvent> = try {
+            socket.next_stream(std.sys.Clock.now() + 10_000_000u64)?
+        } catch {
+            http.FetchError.Timeout {} => continue,
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+            | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {}
+            | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return .None,
+            http.H2Error { .. } => return .None,
+        }
+        let .Some(ev) = move ev_opt else { return .None }
+        match move ev {
+            .Headers { stream, headers, end_stream } => {
+                if end_stream {
+                    return .Some((stream, move headers, []))
+                }
+                pending.insert(stream, SubMockPendingReq { headers: move headers, body: [] })
+            },
+            .Data { stream, bytes, end_stream } => {
+                let entry = pending.remove(stream) ?? SubMockPendingReq {}
+                entry.body.append_move(move bytes)
+                if end_stream {
+                    return .Some((stream, move entry.headers, move entry.body))
+                }
+                pending.insert(stream, move entry)
+            },
+            .Trailers { stream, .. } => {
+                if pending.remove(stream) is .Some(entry) {
+                    return .Some((stream, move entry.headers, move entry.body))
+                }
+            },
+            .Reset { stream, .. } => {
+                let _ = pending.remove(stream)
+            },
+            .GoAway { .. } => return .None,
+            .Informational { .. } => (),
+        }
+    }
+    .None
+}
+
+priv fn sub_mock_serve_conn(
+    move fd: std.os.Fd,
+    session_seed: u8,
+    state: LiveMockState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Streaming }) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return,
+    }
+    defer socket.close()
+
+    let session_id = live_test_proto_uuid(session_seed).bytes
+    let opts = proto.Options { max_message_bytes: 4_194_304, max_unknown_bytes: 4_194_304 }
+    let pending: Map<u32, SubMockPendingReq> = Map.new()
+
+    while !stop.load(.Acquire) {
+        let req_opt = sub_mock_next_req(mut socket, mut pending, stop)
+        let .Some((stream, req_headers, req_body)) = move req_opt else { break }
+        let head = grpc.parse_request_headers(req_headers) catch { grpc.Status { .. } => break }
+        let path = head.path
+        let message = http.H2Message { headers: [], body: move req_body, trailers: [] }
+
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
+            let delay_ms = state.attach_delay_ms.load(.SeqCst)
+            if delay_ms > 0 {
+                let wf = std.sync.WaitFlag.new()
+                defer wf.close()
+                let _ = wf.wait_timeout(delay_ms * 1_000_000u64)
+            }
+            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
+            }
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Health" {
+            std.sync.Shared.with_mutex(state.capture) { mut c => c.health_count += 1 }
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.HealthResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin" {
+            std.sync.Shared.with_mutex(state.capture) { mut c => c.signin_count += 1 }
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.SigninResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Authenticate" {
+            std.sync.Shared.with_mutex(state.capture) { mut c => c.authenticate_count += 1 }
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.AuthenticateResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/RevokeTokens" {
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.RevokeTokensResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Use" {
+            let raw = live_test_decode_req(message.body)
+            let req = surrealdb.protocol.rpc.v1.UseRequest.decode(raw.view_of(), opts) catch {
+                proto.Error { .. } => {
+                    sub_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad use"))
+                    continue
+                },
+            }
+            let ns = match req.r#namespace {
+                .Some(n) => match n.value { .Some(.Some(s)) => s.clone(), _ => "" },
+                .None => "",
+            }
+            let db = match req.database {
+                .Some(d) => match d.value { .Some(.Some(s)) => s.clone(), _ => "" },
+                .None => "",
+            }
+            std.sync.Shared.with_mutex(state.capture) { mut c =>
+                c.use_ns = ns.clone()
+                c.use_db = db.clone()
+            }
+            let resp = surrealdb.protocol.rpc.v1.UseResponse { r#namespace: move ns, database: move db }
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.UseResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/GetCapabilities" {
+            let cm = state.caps_mode.load(.SeqCst)
+            let lq: Option<surrealdb.protocol.rpc.v1.LiveQueryCapabilities> = if cm == 1 {
+                .Some(surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
+                    delivery: .AtLeastOnce,
+                    resumable: true,
+                    multiple_subscribers: true,
+                    retention: .Some(surrealdb.protocol.v1.Duration { seconds: 300, nanos: 0 }),
+                })
+            } else if cm == 2 {
+                .Some(surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
+                    delivery: .AtMostOnce,
+                    resumable: false,
+                    multiple_subscribers: false,
+                    retention: .None,
+                })
+            } else if cm == 3 {
+                .Some(surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
+                    delivery: .Unknown(77),
+                    resumable: false,
+                    multiple_subscribers: false,
+                    retention: .Some(surrealdb.protocol.v1.Duration { seconds: -5, nanos: 0 }),
+                })
+            } else if cm == 4 {
+                .Some(surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
+                    delivery: .Unknown(77),
+                    resumable: false,
+                    multiple_subscribers: true,
+                    retention: .Some(surrealdb.protocol.v1.Duration { seconds: 60, nanos: 0 }),
+                })
+            } else {
+                .None
+            }
+            let resp = surrealdb.protocol.rpc.v1.GetCapabilitiesResponse {
+                capabilities: .Some(surrealdb.protocol.rpc.v1.ServerCapabilities {
+                    server_version: "4.1.5",
+                    capabilities: ["SESSIONS", "LIVE_QUERIES"],
+                    live_queries: move lq,
+                }),
+            }
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.GetCapabilitiesResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Kill" {
+            let raw = live_test_decode_req(message.body)
+            let req = surrealdb.protocol.rpc.v1.KillRequest.decode(raw.view_of(), opts) catch {
+                proto.Error { .. } => {
+                    sub_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad kill"))
+                    continue
+                },
+            }
+            let kid: Vec<u8> = match req.live_query_id {
+                .Some(u) => u.bytes.clone(),
+                .None => [],
+            }
+            let kseed: u8 = match req.context {
+                .Some(ctx) => match ctx.session {
+                    .Some(s) if !s.bytes.is_empty() => s.bytes[0],
+                    _ => 0u8,
+                },
+                .None => 0u8,
+            }
+            std.sync.Shared.with_mutex(state.capture) { mut c =>
+                c.kill_ids.push(move kid)
+                c.kill_session_seeds.push(kseed)
+            }
+            state.kill_received.notify_all()
+            let km = state.kill_mode.load(.SeqCst)
+            if km == 1 {
+                sub_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("kill denied"))
+                continue
+            }
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.KillResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Subscribe" {
+            let raw = live_test_decode_req(message.body)
+            let req = surrealdb.protocol.rpc.v1.SubscribeRequest.decode(raw.view_of(), opts) catch {
+                proto.Error { .. } => {
+                    sub_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad subscribe"))
+                    continue
+                },
+            }
+            let seq = state.subscribe_call_seq.fetch_add(1, .SeqCst)
+            let qsql = match req.subscribe_to {
+                .Some(.Query(reg)) => reg.query.clone(),
+                _ => "",
+            }
+            let attach_bytes: Vec<u8> = match req.subscribe_to {
+                .Some(.LiveQueryId(u)) => u.bytes.clone(),
+                _ => [],
+            }
+            let resume_opt: Option<LiveCursor> = match req.resume_from {
+                .Some(cur) => .Some(LiveCursor { versionstamp: cur.versionstamp, sequence: cur.sequence }),
+                .None => .None,
+            }
+            let req_seed: u8 = match req.context {
+                .Some(ctx) => match ctx.session {
+                    .Some(s) if !s.bytes.is_empty() => s.bytes[0],
+                    _ => 0u8,
+                },
+                .None => 0u8,
+            }
+            std.sync.Shared.with_mutex(state.capture) { mut c =>
+                if !qsql.is_empty() { c.subscribe_queries.push(qsql.clone()) }
+                if !attach_bytes.is_empty() { c.subscribe_attach_ids.push(move attach_bytes) }
+                c.subscribe_resumes.push(resume_opt)
+                c.subscribe_session_seeds.push(req_seed)
+            }
+
+            let mode = state.subscribe_mode.load(.SeqCst)
+            if mode == 0 {
+                // Begin -> Created -> dup Created -> Updated -> Deleted -> Unsupported -> End(Killed)
+                let lqid = live_test_proto_uuid(70)
+                let body: Vec<u8> = []
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                        subscription_id: .Some(live_test_proto_uuid(71)),
+                        live_query_id: .Some(lqid.clone()),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
+                    })),
+                })))
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                        live_query_id: .Some(lqid.clone()),
+                        action: .Created,
+                        record_id: .Some(live_test_proto_record_id("user", "u1")),
+                        value: .Some(live_test_proto_user_value("Ada", 36)),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
+                    })),
+                })))
+                // Duplicate cursor under at-least-once must be deduped!
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                        live_query_id: .Some(lqid.clone()),
+                        action: .Created,
+                        record_id: .Some(live_test_proto_record_id("user", "u1")),
+                        value: .Some(live_test_proto_user_value("Ada", 36)),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
+                    })),
+                })))
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                        live_query_id: .Some(lqid.clone()),
+                        action: .Updated,
+                        record_id: .Some(live_test_proto_record_id("user", "u1")),
+                        value: .Some(live_test_proto_user_value("Ada", 37)),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 12, sequence: 0 }),
+                    })),
+                })))
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                        live_query_id: .Some(lqid.clone()),
+                        action: .Deleted,
+                        record_id: .Some(live_test_proto_record_id("user", "u1")),
+                        value: .None,
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 13, sequence: 0 }),
+                    })),
+                })))
+                // Unsupported wire value (`StringRecordId`) must be explicitly refused by next_typed<T>
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                        live_query_id: .Some(lqid.clone()),
+                        action: .Updated,
+                        record_id: .Some(live_test_proto_record_id("user", "u2")),
+                        value: .Some(surrealdb.protocol.v1.Value { value: .Some(.StringRecordId("user:u2")) }),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 14, sequence: 0 }),
+                    })),
+                })))
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                        reason: .Killed,
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 14, sequence: 0 }),
+                    })),
+                })))
+                sub_mock_respond_ok(mut socket, stream, move body)
+                continue
+            }
+            if mode == 1 {
+                // Two concurrent independent subscriptions: `alpha` vs `beta`
+                let is_alpha = qsql.contains("alpha")
+                let lqid = live_test_proto_uuid(if is_alpha { 81 } else { 82 })
+                let tbl = if is_alpha { "alpha" } else { "beta" }
+                let _ = try socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
+                sub_mock_send_frame(mut socket, stream, .{
+                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                        subscription_id: .Some(live_test_proto_uuid(if is_alpha { 83 } else { 84 })),
+                        live_query_id: .Some(lqid.clone()),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                    })),
+                })
+                if is_alpha { state.alpha_ready.notify_all() } else { state.beta_ready.notify_all() }
+                let _ = state.release_streams.wait_timeout(2_000_000_000u64)
+                sub_mock_send_frame(mut socket, stream, .{
+                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                        live_query_id: .Some(lqid.clone()),
+                        action: .Created,
+                        record_id: .Some(live_test_proto_record_id(tbl, "r1")),
+                        value: .Some(live_test_proto_user_value(tbl, if is_alpha { 1 } else { 2 })),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 2, sequence: 0 }),
+                    })),
+                })
+                sub_mock_send_frame(mut socket, stream, .{
+                    frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                        reason: .Killed,
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 2, sequence: 0 }),
+                    })),
+                })
+                sub_mock_finish_ok(mut socket, stream)
+                continue
+            }
+            if mode == 2 {
+                // Send SubscribeBegin immediately, then stay idle until stop or kill_received
+                let lqid = live_test_proto_uuid(91)
+                let _ = try socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
+                sub_mock_send_frame(mut socket, stream, .{
+                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                        subscription_id: .Some(live_test_proto_uuid(92)),
+                        live_query_id: .Some(lqid.clone()),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                    })),
+                })
+                state.entered_idle_stream.notify_all()
+                let wf = std.sync.WaitFlag.new()
+                defer wf.close()
+                while !stop.load(.Acquire) {
+                    if state.kill_received.wait_timeout(10_000_000u64) {
+                        sub_mock_send_frame(mut socket, stream, .{
+                            frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                                reason: .Killed,
+                                cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                            })),
+                        })
+                        sub_mock_finish_ok(mut socket, stream)
+                        break
+                    }
+                    let _ = wf.wait_timeout(5_000_000u64)
+                }
+                continue
+            }
+            if mode == 3 {
+                // Reconnect on NodeReassigned (with cursor resume!)
+                if seq == 0 {
+                    let lqid = live_test_proto_uuid(101)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(102)),
+                            live_query_id: .Some(lqid.clone()),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                            live_query_id: .Some(lqid.clone()),
+                            action: .Created,
+                            record_id: .Some(live_test_proto_record_id("item", "i1")),
+                            value: .Some(live_test_proto_user_value("before", 1)),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                            reason: .NodeReassigned,
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
+                        })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                } else {
+                    let lqid = live_test_proto_uuid(103)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(104)),
+                            live_query_id: .Some(lqid.clone()),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                            live_query_id: .Some(lqid.clone()),
+                            action: .Updated,
+                            record_id: .Some(live_test_proto_record_id("item", "i1")),
+                            value: .Some(live_test_proto_user_value("after", 2)),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 12, sequence: 0 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                            reason: .Killed,
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 12, sequence: 0 }),
+                        })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                }
+                continue
+            }
+            if mode == 4 {
+                // Reconnect on CursorTooOld (must re-register fresh WITHOUT resume_from!)
+                if seq == 0 {
+                    let lqid = live_test_proto_uuid(111)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(112)),
+                            live_query_id: .Some(lqid.clone()),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 5, sequence: 0 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                            reason: .CursorTooOld,
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 5, sequence: 0 }),
+                        })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                } else {
+                    let lqid = live_test_proto_uuid(113)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(114)),
+                            live_query_id: .Some(lqid.clone()),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 20, sequence: 0 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                            live_query_id: .Some(lqid.clone()),
+                            action: .Created,
+                            record_id: .Some(live_test_proto_record_id("item", "fresh")),
+                            value: .Some(live_test_proto_user_value("fresh", 9)),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 21, sequence: 0 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                            reason: .Killed,
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 21, sequence: 0 }),
+                        })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                }
+                continue
+            }
+            if mode == 5 {
+                // Mid-stream SurrealError(NotAllowed) -> PermissionDenied without blind retry!
+                let lqid = live_test_proto_uuid(121)
+                let body: Vec<u8> = []
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                        subscription_id: .Some(live_test_proto_uuid(122)),
+                        live_query_id: .Some(lqid.clone()),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                    })),
+                })))
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Error(surrealdb.protocol.v1.SurrealError {
+                        kind: .NotAllowed,
+                        message: "revoked",
+                    })),
+                })))
+                sub_mock_respond_ok(mut socket, stream, move body)
+                continue
+            }
+            if mode == 6 {
+                // Call 0: NodeReassigned; Call 1: gRPC PermissionDenied -> stop immediately, no 3rd attempt!
+                if seq == 0 {
+                    let lqid = live_test_proto_uuid(125)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(126)),
+                            live_query_id: .Some(lqid.clone()),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .NodeReassigned })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                } else {
+                    sub_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("denied on reconnect"))
+                }
+                continue
+            }
+            if mode == 7 {
+                // Call 0: Begin + End(ServerShutdown); Calls 1+: gRPC Unavailable -> exhaust retries -> Stale + Closed
+                if seq == 0 {
+                    let lqid = live_test_proto_uuid(131)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(132)),
+                            live_query_id: .Some(lqid.clone()),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .ServerShutdown })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                } else {
+                    sub_mock_respond_status(mut socket, stream, grpc.Status.unavailable("still restarting"))
+                }
+                continue
+            }
+            if mode == 8 {
+                // AttachId happy path
+                let lqid = match req.subscribe_to {
+                    .Some(.LiveQueryId(u)) => u.clone(),
+                    _ => live_test_proto_uuid(141),
+                }
+                let body: Vec<u8> = []
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                        subscription_id: .Some(live_test_proto_uuid(142)),
+                        live_query_id: .Some(lqid.clone()),
+                    })),
+                })))
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                        live_query_id: .Some(lqid.clone()),
+                        action: .Created,
+                        record_id: .Some(live_test_proto_record_id("note", "n1")),
+                        value: .Some(live_test_proto_user_value("attached", 42)),
+                    })),
+                })))
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .Killed })),
+                })))
+                sub_mock_respond_ok(mut socket, stream, move body)
+                continue
+            }
+            if mode == 9 {
+                // Call 0: Begin + Created + End(NodeReassigned);
+                // Call 1 (resume_from set): immediately End(CursorTooOld);
+                // Call 2 (fresh resume_from == None): Begin + Updated + End(Killed)
+                if seq == 0 {
+                    let lqid = live_test_proto_uuid(151)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(152)),
+                            live_query_id: .Some(lqid.clone()),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                            live_query_id: .Some(lqid.clone()),
+                            action: .Created,
+                            record_id: .Some(live_test_proto_record_id("item", "fb1")),
+                            value: .Some(live_test_proto_user_value("first", 1)),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                            reason: .NodeReassigned,
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
+                        })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                } else if seq == 1 {
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .CursorTooOld })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                } else {
+                    let lqid = live_test_proto_uuid(153)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(154)),
+                            live_query_id: .Some(lqid.clone()),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 30, sequence: 0 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                            live_query_id: .Some(lqid.clone()),
+                            action: .Updated,
+                            record_id: .Some(live_test_proto_record_id("item", "fb1")),
+                            value: .Some(live_test_proto_user_value("fallback_ok", 2)),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 31, sequence: 0 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                            reason: .Killed,
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 31, sequence: 0 }),
+                        })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                }
+                continue
+            }
+            if mode == 11 {
+                // Finding #8: Call 0 yields cursor (11, 0) + End(CursorTooOld);
+                // Call 1 (fresh reconnect) yields Begin(cursor: None) + End(NodeReassigned);
+                // Call 2 (subsequent reconnect) must receive resume_from == None (stale cursor was cleared!).
+                if seq == 0 {
+                    let lqid = live_test_proto_uuid(171)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(172)),
+                            live_query_id: .Some(lqid.clone()),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                            live_query_id: .Some(lqid.clone()),
+                            action: .Created,
+                            record_id: .Some(live_test_proto_record_id("item", "c1")),
+                            value: .Some(live_test_proto_user_value("before_clear", 1)),
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                            reason: .CursorTooOld,
+                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
+                        })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                } else if seq == 1 {
+                    let lqid = live_test_proto_uuid(173)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(174)),
+                            live_query_id: .Some(lqid.clone()),
+                            cursor: .None,
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                            reason: .NodeReassigned,
+                            cursor: .None,
+                        })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                } else {
+                    let lqid = live_test_proto_uuid(175)
+                    let body: Vec<u8> = []
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                            subscription_id: .Some(live_test_proto_uuid(176)),
+                            live_query_id: .Some(lqid.clone()),
+                            cursor: .None,
+                        })),
+                    })))
+                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                            reason: .Killed,
+                            cursor: .None,
+                        })),
+                    })))
+                    sub_mock_respond_ok(mut socket, stream, move body)
+                }
+                continue
+            }
+            if mode == 10 {
+                // Slow SubscribeBegin (55ms) for shared handshake deadline test
+                let wf = std.sync.WaitFlag.new()
+                defer wf.close()
+                let _ = wf.wait_timeout(55_000_000u64)
+                let lqid = live_test_proto_uuid(161)
+                let body: Vec<u8> = []
+                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                        subscription_id: .Some(live_test_proto_uuid(162)),
+                        live_query_id: .Some(lqid.clone()),
+                    })),
+                })))
+                sub_mock_respond_ok(mut socket, stream, move body)
+                continue
+            }
+            sub_mock_respond_status(mut socket, stream, grpc.Status.unimplemented("unknown mode"))
+            continue
+        }
+        sub_mock_respond_status(mut socket, stream, grpc.Status.unimplemented("unknown path"))
+    }
+}
+
+priv fn sub_mock_serve_one(
+    listener: std.os.Fd,
+    seed: u8,
+    state: LiveMockState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+    sub_mock_serve_conn(move fd, seed, state, stop)
+}
+
+test "LiveQuery builds table, record, where, fetch, diff, and return_fields SQL with separate bindings and metadata" {
+    let q_tbl = LiveQuery.table("user")
+    assert !q_tbl.has_filter()
+    assert !q_tbl.has_projection()
+    assert !q_tbl.is_diff()
+    let st_tbl = q_tbl.build()?
+    assert st_tbl.sql == "LIVE SELECT * FROM `user`"
+    assert st_tbl.vars.len() == 0
+    assert !st_tbl.writes
+
+    let user_table = Table.named("user")?
+    let rid = RecordId.text(user_table, "ada")
+    let q_rec = LiveQuery.record(rid)
+        .where_expr(field<i64>("age")?.gte(18))
+        .where_filter(ObjectFilter.eq("active", true))
+        .fetch(["profile", "profile.org"])
+    assert q_rec.has_filter()
+    assert !q_rec.has_projection()
+    assert !q_rec.is_diff()
+    let st_rec = q_rec.build()?
+    assert st_rec.sql == "LIVE SELECT * FROM `user` WHERE `id` = $$lq0 AND ((`age` >= $$lq1)) AND ((`active` = $$lq2)) FETCH `profile`, `profile`.`org`"
+    assert st_rec.vars.len() == 3
+    assert st_rec.vars.get("lq0")? == .RecordId(rid.clone())
+    assert st_rec.vars.get("lq1")? == .Int(18)
+    assert st_rec.vars.get("lq2")? == .Bool(true)
+    assert !st_rec.writes
+
+    let q_cleared = q_rec.clear_where()
+    assert !q_cleared.has_filter()
+    let st_cleared = q_cleared.build()?
+    assert st_cleared.sql == "LIVE SELECT * FROM `user` WHERE `id` = $$lq0 FETCH `profile`, `profile`.`org`"
+    assert st_cleared.vars.len() == 1
+
+    let q_diff = LiveQuery.table("user").diff()
+    assert q_diff.is_diff()
+    assert !q_diff.has_projection()
+    assert q_diff.build()?.sql == "LIVE SELECT DIFF FROM `user`"
+
+    let q_proj = LiveQuery.table("user").return_fields(["name", "profile.email"])
+    assert q_proj.has_projection()
+    assert !q_proj.is_diff()
+    assert q_proj.build()?.sql == "LIVE SELECT `name`, `profile`.`email` FROM `user`"
+}
+
+test "Review Focus #1 LiveQuery refuses invalid targets, diff+projection conflict, and full-text/KNN live filters outside quotes/identifiers" {
+    let expected = DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+
+    // Empty / invalid targets and clauses
+    assert (try LiveQuery.table("").build()).err() == .Some(expected)
+    assert (try LiveQuery.table("user; DROP").build()).err() == .Some(expected)
+    assert (try LiveQuery.table("123bad").build()).err() == .Some(expected)
+    assert (try LiveQuery.table("user").fetch([]).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("user").fetch(["bad path"]).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("user").return_fields([]).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("user").return_fields(["bad-col"]).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("user").diff().return_fields(["name"]).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("user").where_filter(ObjectFilter.eq("bad-col", 1i64)).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("user").where_expr(param_value<str>(.Unsupported { kind_tag: "x" }).eq_expr(field<str>("body")?)).build()).err() == .Some(expected)
+
+    // Full-text operators: @@, @N@, @N,AND@, @N,OR@ (top-level, boolean-nested, and subquery-nested)
+    assert (try LiveQuery.table("doc").where_expr(field<str>("body")?.search("rust")).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(field<str>("body")?.matches(1, "rust")).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`body` @2,AND@ 'rust'")).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`body` @3,or@ 'rust'")).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(and(field<str>("title")?.eq("ok"), field<str>("body")?.search("rust"))).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(or(field<str>("title")?.eq("ok"), field<str>("body")?.matches(0, "rust"))).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(negate(field<str>("body")?.search("rust"))).build()).err() == .Some(expected)
+
+    let sub_fts = select("doc")?.where(field<str>("body")?.search("rust")).value(field<RecordId>("id")?).subquery<Vec<RecordId>>()
+    assert (try LiveQuery.table("doc").where_expr(field<RecordId>("id")?.inside_expr(sub_fts)).build()).err() == .Some(expected)
+
+    // KNN operators: <|K|>, <|K,EF|>, nested and in subquery
+    let knn1 = field<Vec<f64>>("emb")?.knn(2, .None, [1.0, 0.0])?
+    let knn2 = field<Vec<f64>>("emb")?.knn(4, .Some(40), [1.0, 0.0])?
+    assert (try LiveQuery.table("doc").where_expr(knn1).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(knn2).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(and(field<str>("title")?.eq("ok"), knn1)).build()).err() == .Some(expected)
+    let sub_knn = select("doc")?.where(field<Vec<f64>>("emb")?.knn(2, .Some(16), [1.0, 0.0])?).value(field<RecordId>("id")?).subquery<Vec<RecordId>>()
+    assert (try LiveQuery.table("doc").where_expr(field<RecordId>("id")?.inside_expr(sub_knn)).build()).err() == .Some(expected)
+
+    // ALLOWED: @@, @N@, <| inside quoted string literals, backtick/angle identifiers, or bound params!
+    let ok1 = LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`title` = 'foo @@ bar'")).build()?
+    assert ok1.sql.contains("'foo @@ bar'")
+    let ok2 = LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`title` = 'a <|2|> b @1,AND@ c'")).build()?
+    assert ok2.sql.contains("'a <|2|> b @1,AND@ c'")
+    let ok3 = LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`title` = 'it\\'s @@ <|2|>'")).build()?
+    assert ok3.sql.contains("it\\'s")
+    let ok4 = LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`title` = \"double @@ <|4,40|>\"")).build()?
+    assert ok4.sql.contains("double @@")
+    let ok5 = LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`a@@b` = 'x' AND ⟨c<|d⟩ = 'y'")).build()?
+    assert ok5.sql.contains("`a@@b`")
+    let ok6 = LiveQuery.table("doc").where_expr(field<str>("body")?.eq("bound @@ @1,AND@ <|2|>")).build()?
+    assert ok6.vars.get("lq0")? == .Str("bound @@ @1,AND@ <|2|>")
+
+    // Round 1 fix #1: clear_where must NOT erase invalid fetch([]) or return_fields([]) errors,
+    // while still clearing an invalid where_filter!
+    assert (try LiveQuery.table("user").fetch([]).clear_where().build()).err() == .Some(expected)
+    assert (try LiveQuery.table("user").return_fields([]).clear_where().build()).err() == .Some(expected)
+    let cleared_bad_where = LiveQuery.table("user").where_filter(ObjectFilter.eq("bad-col", 1i64)).clear_where().build()?
+    assert cleared_bad_where.sql == "LIVE SELECT * FROM `user`"
+
+    // Round 1 fix #2: SurrealQL comments (--, //, #, slash-star block comments, and bare \r)
+    // containing quotes MUST NOT mask @@, @N@, or <| operators, and unterminated block comments fail closed!
+    assert (try LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`a` = 1 -- don't\n AND `body` @@ 'rust'")).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`a` = 1 // don't\r AND `body` @1@ 'rust'")).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`a` = 1 # don't\n AND `emb` <|2|> [1.0]")).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("/* ' */ `emb` <|2|> [1.0]")).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("/* unterminated comment")).build()).err() == .Some(expected)
+    assert (try LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`a` = 'unterminated string")).build()).err() == .Some(expected)
+    // Comments inside string literals remain literal strings (allowed)
+    let ok_comment_in_str = LiveQuery.table("doc").where_expr(trusted_read_expression<bool>("`title` = '-- not a comment @@ /* <|2|> */'")).build()?
+    assert ok_comment_in_str.sql.contains("-- not a comment")
+}
+
+test "Review Focus #1 LiveQueue enforces exact 1_024 bound vs 1_025 overflow and emits explicit Stale" {
+    assert (try LiveQueue.new<Value>(0)).err() == .Some(DbError {
+        kind: .InvalidInput,
+        phase: .Validate,
+        write_state: .None,
+    })
+
+    let lqid = live_test_uuid(1)
+    let default_cfg = LiveQueueConfig {}
+    assert default_cfg.capacity == 1_024
+    assert default_cfg.auto_reconnect
+    assert default_cfg.max_reconnect_attempts == 3
+
+    // Exact capacity (1_024): zero overflow, zero Stale, FIFO preserved
+    let q_exact = LiveQueue.new<Value>(default_cfg.capacity)?
+    assert q_exact.capacity() == 1_024
+    for i in 0..1_024u64 {
+        let accepted = q_exact.push(LiveMessage {
+            live_query_id: lqid.clone(),
+            action: .Created,
+            record_id: .None,
+            record: .Some(.Uint(i)),
+            cursor: .Some(LiveCursor { versionstamp: i + 1, sequence: 0 }),
+        })
+        assert accepted
+    }
+    assert q_exact.len() == 1_024
+    assert !q_exact.is_overflowed()
+    assert q_exact.dropped_count() == 0
+
+    let drained_exact = q_exact.drain_events()
+    assert drained_exact.len() == 1_024
+    for i in 0..1_024u64 {
+        assert drained_exact[i] is .Message(m) && m.record == .Some(.Uint(i))
+    }
+    assert q_exact.is_empty()
+    assert q_exact.pop_event().is_none()
+
+    // Capacity + 1 (1_025): sets overflowed, tracks dropped_count, never accepts post-gap frames before Stale
+    let q_over = LiveQueue.new<Value>(1_024)?
+    for i in 0..1_024u64 {
+        assert q_over.push(LiveMessage {
+            live_query_id: lqid.clone(),
+            action: .Updated,
+            record_id: .None,
+            record: .Some(.Uint(i)),
+            cursor: .None,
+        })
+    }
+    assert !q_over.push(LiveMessage {
+        live_query_id: lqid.clone(),
+        action: .Updated,
+        record_id: .None,
+        record: .Some(.Uint(1_024)),
+        cursor: .None,
+    })
+    assert q_over.len() == 1_024
+    assert q_over.is_overflowed()
+    assert q_over.dropped_count() == 1
+
+    // Even after popping 1 intact frame, pushing while overflowed must still reject so no post-gap frame precedes Stale
+    let first = q_over.pop_event()
+    assert first is .Some(.Message(m)) && m.record == .Some(.Uint(0))
+    assert !q_over.push(LiveMessage {
+        live_query_id: lqid.clone(),
+        action: .Updated,
+        record_id: .None,
+        record: .Some(.Uint(1_025)),
+        cursor: .None,
+    })
+    assert q_over.dropped_count() == 2
+
+    let rest = q_over.drain_events()
+    assert rest.len() == 1_024 // 1_023 remaining intact messages + 1 explicit Stale
+    assert rest[1_023] == .Stale { reason: .TransportLost, dropped_count: 2 }
+    assert !q_over.is_overflowed()
+    assert q_over.dropped_count() == 0
+    assert q_over.pop_event().is_none()
+}
+
+test "LiveCloseReason mapping and decode_live_event enforce Killed shape and explicit unsupported value refusal" {
+    assert live_close_reason_from_proto(.Killed) == .Killed
+    assert live_close_reason_from_proto(.SessionClosed) == .SessionClosed
+    assert live_close_reason_from_proto(.ServerShutdown) == .ServerShutdown
+    assert live_close_reason_from_proto(.NodeReassigned) == .NodeReassigned
+    assert live_close_reason_from_proto(.CursorTooOld) == .CursorTooOld
+    assert live_close_reason_from_proto(.Unspecified) == .Unknown
+    assert live_close_reason_from_proto(.Unknown(99)) == .Unknown
+
+    let lqid = live_test_uuid(5)
+    let killed_raw: LiveEvent<Value> = .Message(LiveMessage {
+        live_query_id: lqid.clone(),
+        action: .Killed,
+        record_id: .None,
+        record: .None,
+        cursor: .Some(LiveCursor { versionstamp: 9, sequence: 1 }),
+    })
+    let killed_typed = decode_live_event<LiveTestUser>(killed_raw)?
+    assert killed_typed == .Message(LiveMessage {
+        live_query_id: lqid.clone(),
+        action: .Killed,
+        record_id: .None,
+        record: .None,
+        cursor: .Some(LiveCursor { versionstamp: 9, sequence: 1 }),
+    })
+
+    let bad_raw: LiveEvent<Value> = .Message(LiveMessage {
+        live_query_id: lqid.clone(),
+        action: .Updated,
+        record_id: .None,
+        record: .Some(.Unsupported { kind_tag: "string_record_id" }),
+        cursor: .None,
+    })
+    assert (try decode_live_event<LiveTestUser>(bad_raw)).err() == .Some(DbError {
+        kind: .InvalidResponse,
+        phase: .Decode,
+        write_state: .None,
+    })
+}
+
+test "ServerCaps.live_queries parses AtLeastOnce, AtMostOnce, None, and fails closed on invalid retention duration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = sub_mock_state()
+        defer sub_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { sub_mock_serve_one(listener, 1, state, stop) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            let s = Session.connect(EndpointConfig.local(port))?
+            defer Session.close(move s)
+
+            // Mode 0: absent live_queries -> .None
+            let c0 = s.capabilities()?
+            assert c0.live_queries == .None
+
+            // Mode 1: AtLeastOnce + resumable + multiple_subscribers + 300s retention
+            state.caps_mode.store(1, .SeqCst)
+            let c1 = s.capabilities()?
+            assert c1.live_queries == .Some(LiveQueryCaps {
+                delivery: .AtLeastOnce,
+                resumable: true,
+                multiple_subscribers: true,
+                retention_secs: .Some(300),
+            })
+
+            // Mode 2: AtMostOnce + non-resumable + no retention
+            state.caps_mode.store(2, .SeqCst)
+            let c2 = s.capabilities()?
+            assert c2.live_queries == .Some(LiveQueryCaps {
+                delivery: .AtMostOnce,
+                resumable: false,
+                multiple_subscribers: false,
+                retention_secs: .None,
+            })
+
+            // Mode 3: negative Duration retention fails closed with InvalidResponse at Phase.Open
+            state.caps_mode.store(3, .SeqCst)
+            assert (try s.capabilities()).err() == .Some(DbError {
+                kind: .InvalidResponse,
+                phase: .Open,
+                write_state: .None,
+            })
+
+            // Mode 4: unknown delivery enum maps cleanly to LiveDeliveryMode.Unknown
+            state.caps_mode.store(4, .SeqCst)
+            let c4 = s.capabilities()?
+            assert c4.live_queries == .Some(LiveQueryCaps {
+                delivery: .Unknown,
+                resumable: false,
+                multiple_subscribers: true,
+                retention_secs: .Some(60),
+            })
+        }
+    }
+}
+
+test "Review Focus #1 LiveSubscription streams typed Created/Updated/Deleted/Killed, dedupes cursors, refuses unsupported decode, and supports attach_id" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = sub_mock_state()
+        defer sub_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv1 = fork { sub_mock_serve_one(listener, 10, state, stop) }
+            let srv2 = fork { sub_mock_serve_one(listener, 11, state, stop) }
+            let srv3 = fork { sub_mock_serve_one(listener, 12, state, stop) }
+            defer { stop.store(true, .Release); srv1.join_ok(); srv2.join_ok(); srv3.join_ok() }
+
+            let ctrl = connect_with(
+                EndpointConfig.local(port),
+                .Some(AuthSpec.root("root", "secret")),
+                ScopeSelection { ns: .Some("ns_live"), db: .Some("db_live") },
+            )?
+            defer Session.close(move ctrl)
+
+            // 1. LiveSubscription.subscribe forks dedicated session (seed != 10), signs in, selects scope, streams typed events
+            let q = LiveQuery.table("user").where_expr(field<i64>("age")?.gte(18))
+            let sub = LiveSubscription.subscribe(mut ctrl, q)?
+            defer LiveSubscription.close(move sub)
+
+            assert sub.id() == live_test_uuid(70)
+            assert sub.is_alive()
+            assert sub.is_managed()
+            assert sub.cursor() == .Some(LiveCursor { versionstamp: 10, sequence: 0 })
+
+            let ev1 = sub.next_typed<LiveTestUser>()?
+            let expected_u1 = RecordId.text(Table.named("user")?, "u1")
+            assert ev1 == .Some(.Message(LiveMessage {
+                live_query_id: live_test_uuid(70),
+                action: .Created,
+                record_id: .Some(expected_u1.clone()),
+                record: .Some(LiveTestUser { name: "Ada", age: 36 }),
+                cursor: .Some(LiveCursor { versionstamp: 11, sequence: 0 }),
+            }))
+
+            // Duplicate cursor (11, 0) was deduped; next event is Updated at cursor (12, 0)
+            let ev2 = sub.next_typed<LiveTestUser>()?
+            assert ev2 == .Some(.Message(LiveMessage {
+                live_query_id: live_test_uuid(70),
+                action: .Updated,
+                record_id: .Some(expected_u1.clone()),
+                record: .Some(LiveTestUser { name: "Ada", age: 37 }),
+                cursor: .Some(LiveCursor { versionstamp: 12, sequence: 0 }),
+            }))
+
+            // Deleted carries record: .None
+            let ev3 = sub.next_typed<LiveTestUser>()?
+            assert ev3 == .Some(.Message(LiveMessage {
+                live_query_id: live_test_uuid(70),
+                action: .Deleted,
+                record_id: .Some(expected_u1.clone()),
+                record: .None,
+                cursor: .Some(LiveCursor { versionstamp: 13, sequence: 0 }),
+            }))
+
+            // Unsupported StringRecordId value fails decode explicitly without killing stream
+            assert (try sub.next_typed<LiveTestUser>()).err() == .Some(DbError {
+                kind: .InvalidResponse,
+                phase: .Decode,
+                write_state: .None,
+            })
+
+            // End(Killed) emits Killed message (record_id: .None, record: .None) then Closed(.Killed) then .None
+            let ev4 = sub.next_typed<LiveTestUser>()?
+            assert ev4 == .Some(.Message(LiveMessage {
+                live_query_id: live_test_uuid(70),
+                action: .Killed,
+                record_id: .None,
+                record: .None,
+                cursor: .Some(LiveCursor { versionstamp: 14, sequence: 0 }),
+            }))
+            let ev5 = sub.next_typed<LiveTestUser>()?
+            assert ev5 == .Some(.Closed { reason: .Killed })
+            assert !sub.is_alive()
+            assert (sub.next_typed<LiveTestUser>()?).is_none()
+
+            // Verify dedicated forked session carried auth + scope and differed from control session
+            let ctrl_seed = session_raw_id(ctrl)[0]
+            let snap1 = sub_mock_snapshot(state)
+            assert snap1.signin_count == 2
+            assert snap1.use_ns == "ns_live"
+            assert snap1.use_db == "db_live"
+            assert snap1.subscribe_session_seeds.len() == 1
+            assert snap1.subscribe_session_seeds[0] != ctrl_seed
+
+            // 2. LiveSubscription.attach_id attaches by UUID (unmanaged)
+            state.subscribe_mode.store(8, .SeqCst)
+            let existing_id = live_test_uuid(141)
+            let sub2 = LiveSubscription.attach_id(mut ctrl, existing_id.clone())?
+            defer LiveSubscription.close(move sub2)
+            assert sub2.id() == existing_id
+            assert !sub2.is_managed()
+            let a1 = sub2.next_typed<LiveTestUser>()?
+            assert a1 is .Some(.Message(m)) && m.action == .Created && m.record == .Some(LiveTestUser { name: "attached", age: 42 })
+            let a2 = sub2.next_event()?
+            assert a2 is .Some(.Message(m)) && m.action == .Killed && m.record_id.is_none() && m.record.is_none()
+            assert sub2.next_event()? == .Some(.Closed { reason: .Killed })
+            let snap2 = sub_mock_snapshot(state)
+            assert snap2.subscribe_attach_ids.len() == 1
+            assert snap2.subscribe_attach_ids[0] == existing_id.as_bytes().to_vec()
+        }
+    }
+}
+
+test "Review Focus #1 two concurrent independent LiveSubscriptions receive isolated events while control stays usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = sub_mock_state()
+        defer sub_mock_close(move state)
+        state.subscribe_mode.store(1, .SeqCst)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv1 = fork { sub_mock_serve_one(listener, 20, state, stop) }
+            let srv2 = fork { sub_mock_serve_one(listener, 21, state, stop) }
+            let srv3 = fork { sub_mock_serve_one(listener, 22, state, stop) }
+            defer {
+                state.release_streams.notify_all()
+                stop.store(true, .Release)
+                srv1.join_ok()
+                srv2.join_ok()
+                srv3.join_ok()
+            }
+
+            let ctrl = Session.connect(EndpointConfig.local(port))?
+            defer Session.close(move ctrl)
+
+            let sub_a = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("alpha"))?
+            defer LiveSubscription.close(move sub_a)
+            let sub_b = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("beta"))?
+            defer LiveSubscription.close(move sub_b)
+
+            assert sub_a.id() == live_test_uuid(81)
+            assert sub_b.id() == live_test_uuid(82)
+
+            // Control session stays completely unblocked while both subscriptions are open
+            ctrl.health()?
+            assert sub_mock_snapshot(state).health_count == 1
+
+            let _ = state.alpha_ready.wait_timeout(1_000_000_000u64)
+            let _ = state.beta_ready.wait_timeout(1_000_000_000u64)
+            state.release_streams.notify_all()
+
+            let ev_a = sub_a.next_typed<LiveTestUser>()?
+            let ev_b = sub_b.next_typed<LiveTestUser>()?
+            assert ev_a is .Some(.Message(ma))
+                && ma.live_query_id == live_test_uuid(81)
+                && ma.record == .Some(LiveTestUser { name: "alpha", age: 1 })
+            assert ev_b is .Some(.Message(mb))
+                && mb.live_query_id == live_test_uuid(82)
+                && mb.record == .Some(LiveTestUser { name: "beta", age: 2 })
+        }
+    }
+}
+
+test "Review Focus #1 LiveSubscription.kill sends defer-masked control-channel Kill with exact live_query_id even under cancellation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = sub_mock_state()
+        defer sub_mock_close(move state)
+        state.subscribe_mode.store(2, .SeqCst)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv1 = fork { sub_mock_serve_one(listener, 30, state, stop) }
+            let srv2 = fork { sub_mock_serve_one(listener, 31, state, stop) }
+            defer { stop.store(true, .Release); srv1.join_ok(); srv2.join_ok() }
+
+            let ctrl = Session.connect(EndpointConfig.local(port))?
+            defer Session.close(move ctrl)
+
+            // Pre-cancelled Session.kill_live_query sends 0 RPCs
+            let pre_src = std.tasks.CancelSource.new()
+            defer pre_src.close()
+            pre_src.cancel()
+            assert (try ctrl.kill_live_query(live_test_uuid(91), RequestOptions { cancel: .Some(pre_src.token()) })).err() == .Some(DbError {
+                kind: .Cancelled,
+                phase: .Cancel,
+                write_state: .None,
+            })
+            assert sub_mock_snapshot(state).kill_ids.is_empty()
+
+            // Pre-dispatch refusals execute 0 Subscribe RPCs
+            let pre_subs = state.subscribe_call_seq.load(.SeqCst)
+            match try LiveSubscription.subscribe(mut ctrl, LiveQuery.table("orders"), LiveQueueConfig { capacity: 0 }) {
+                .Ok(bad_s) => { LiveSubscription.close(move bad_s); assert false },
+                .Err(e) => assert e == DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+            }
+            match try LiveSubscription.subscribe(mut ctrl, LiveQuery.table("orders").where_expr(field<str>("body")?.search("x"))) {
+                .Ok(bad_s) => { LiveSubscription.close(move bad_s); assert false },
+                .Err(e) => assert e == DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+            }
+            assert state.subscribe_call_seq.load(.SeqCst) == pre_subs
+
+            // Direct Session.kill_live_query happy path
+            ctrl.kill_live_query(live_test_uuid(90))?
+            assert sub_mock_snapshot(state).kill_ids.len() == 1
+
+            // Subscribe and wait until stream is open and idle
+            let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("orders"))?
+            let expected_id = sub.id()
+            assert expected_id == live_test_uuid(91)
+            let _ = state.entered_idle_stream.wait_timeout(1_000_000_000u64)
+
+            // Execute LiveSubscription.kill inside an ALREADY-CANCELLED ambient scope -> defer-masking still delivers Kill!
+            let kill_outcome: Result<(), DbError> = scope {
+                std.tasks.scope_token().cancel()
+                assert std.tasks.scope_cancelled()
+                try LiveSubscription.kill(move sub, mut ctrl)
+            }
+            assert kill_outcome == .Ok(())
+
+            let ctrl_seed = session_raw_id(ctrl)[0]
+            let snap = sub_mock_snapshot(state)
+            assert snap.kill_ids.len() == 2
+            assert snap.kill_ids[1] == expected_id.as_bytes().to_vec()
+            assert snap.kill_session_seeds.len() == 2
+            assert snap.kill_session_seeds[1] == ctrl_seed // Sent on control channel, NOT subscriber's stream channel!
+            assert snap.subscribe_session_seeds.len() == 1
+            assert snap.subscribe_session_seeds[0] != ctrl_seed
+            assert !ctrl.is_broken()
+        }
+    }
+}
+
+test "Review Focus #1 managed reconnect handles NodeReassigned cursor resume, CursorTooOld fresh resync, PermissionDenied no-retry, and retry exhaustion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        // 1. NodeReassigned with resumable server passes resume_from cursor and emits Resynced { resumed_cursor: true }
+        {
+            let st1 = sub_mock_state()
+            defer sub_mock_close(move st1)
+            st1.caps_mode.store(1, .SeqCst)
+            st1.subscribe_mode.store(3, .SeqCst)
+            let stop1 = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 40, st1, stop1) }
+                let s2 = fork { sub_mock_serve_one(listener, 41, st1, stop1) }
+                let s3 = fork { sub_mock_serve_one(listener, 42, st1, stop1) }
+                defer { stop1.store(true, .Release); s1.join_ok(); s2.join_ok(); s3.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+                let _ = ctrl.capabilities()?
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+                defer LiveSubscription.close(move sub)
+                assert sub.id() == live_test_uuid(101)
+
+                let e1 = sub.next_typed<LiveTestUser>()?
+                assert e1 is .Some(.Message(m)) && m.action == .Created && m.record == .Some(LiveTestUser { name: "before", age: 1 })
+                let e2 = sub.next_typed<LiveTestUser>()?
+                assert e2 == .Some(.Resynced { live_query_id: live_test_uuid(103), resumed_cursor: true })
+                assert sub.id() == live_test_uuid(103)
+                let e3 = sub.next_typed<LiveTestUser>()?
+                assert e3 is .Some(.Message(m)) && m.action == .Updated && m.record == .Some(LiveTestUser { name: "after", age: 2 })
+                assert sub.next_event()? is .Some(.Message(m)) && m.action == .Killed
+                assert sub.next_event()? == .Some(.Closed { reason: .Killed })
+
+                let snap = sub_mock_snapshot(st1)
+                assert snap.subscribe_resumes.len() == 2
+                assert snap.subscribe_resumes[0] == .None
+                assert snap.subscribe_resumes[1] == .Some(LiveCursor { versionstamp: 11, sequence: 2 })
+            }
+        }
+
+        // 2. CursorTooOld re-registers fresh WITHOUT resume_from and emits Resynced { resumed_cursor: false }
+        {
+            let st2 = sub_mock_state()
+            defer sub_mock_close(move st2)
+            st2.caps_mode.store(1, .SeqCst)
+            st2.subscribe_mode.store(4, .SeqCst)
+            let stop2 = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 50, st2, stop2) }
+                let s2 = fork { sub_mock_serve_one(listener, 51, st2, stop2) }
+                let s3 = fork { sub_mock_serve_one(listener, 52, st2, stop2) }
+                defer { stop2.store(true, .Release); s1.join_ok(); s2.join_ok(); s3.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+                let _ = ctrl.capabilities()?
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+                defer LiveSubscription.close(move sub)
+
+                let e1 = sub.next_event()?
+                assert e1 == .Some(.Resynced { live_query_id: live_test_uuid(113), resumed_cursor: false })
+                let e2 = sub.next_typed<LiveTestUser>()?
+                assert e2 is .Some(.Message(m)) && m.action == .Created && m.record == .Some(LiveTestUser { name: "fresh", age: 9 })
+
+                let snap = sub_mock_snapshot(st2)
+                assert snap.subscribe_resumes.len() == 2
+                assert snap.subscribe_resumes[1] == .None
+            }
+        }
+
+        // 3. PermissionDenied via mid-stream Error(NotAllowed) closes immediately with 0 retries
+        {
+            let st3 = sub_mock_state()
+            defer sub_mock_close(move st3)
+            st3.subscribe_mode.store(5, .SeqCst)
+            let stop3 = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 60, st3, stop3) }
+                let s2 = fork { sub_mock_serve_one(listener, 61, st3, stop3) }
+                defer { stop3.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("secret"))?
+                defer LiveSubscription.close(move sub)
+                assert sub.next_event()? == .Some(.Closed { reason: .PermissionDenied })
+                assert !sub.is_alive()
+                assert (sub.next_event()?).is_none()
+                assert st3.subscribe_call_seq.load(.SeqCst) == 1
+            }
+        }
+
+        // 4. PermissionDenied during reconnect stops immediately (no blind retries!)
+        {
+            let st4 = sub_mock_state()
+            defer sub_mock_close(move st4)
+            st4.subscribe_mode.store(6, .SeqCst)
+            let stop4 = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 64, st4, stop4) }
+                let s2 = fork { sub_mock_serve_one(listener, 65, st4, stop4) }
+                let s3 = fork { sub_mock_serve_one(listener, 66, st4, stop4) }
+                defer { stop4.store(true, .Release); s1.join_ok(); s2.join_ok(); s3.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("secret"), LiveQueueConfig { max_reconnect_attempts: 3 })?
+                defer LiveSubscription.close(move sub)
+                assert sub.next_event()? == .Some(.Closed { reason: .PermissionDenied })
+                assert !sub.is_alive()
+                assert st4.subscribe_call_seq.load(.SeqCst) == 2 // 1 initial + 1 denied reconnect, NEVER 3rd!
+            }
+        }
+
+        // 5. Exhausted reconnect attempts emit explicit Stale + Closed
+        {
+            let st5 = sub_mock_state()
+            defer sub_mock_close(move st5)
+            st5.subscribe_mode.store(7, .SeqCst)
+            let stop5 = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 70, st5, stop5) }
+                let s2 = fork { sub_mock_serve_one(listener, 71, st5, stop5) }
+                let s3 = fork { sub_mock_serve_one(listener, 72, st5, stop5) }
+                let s4 = fork { sub_mock_serve_one(listener, 73, st5, stop5) }
+                defer { stop5.store(true, .Release); s1.join_ok(); s2.join_ok(); s3.join_ok(); s4.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("orders"), LiveQueueConfig { max_reconnect_attempts: 2 })?
+                defer LiveSubscription.close(move sub)
+                assert sub.next_event()? == .Some(.Stale { reason: .ServerShutdown, dropped_count: 0 })
+                assert sub.next_event()? == .Some(.Closed { reason: .ServerShutdown })
+                assert !sub.is_alive()
+                assert (sub.next_event()?).is_none()
+                assert st5.subscribe_call_seq.load(.SeqCst) == 3 // 1 initial + 2 failed reconnect attempts
+            }
+        }
+    }
+}
+
+test "Review Focus #1 explicit non-resumable capability and auto_reconnect false disable cursor resume and reconnect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        // 1. Explicit resumable: false from ServerCaps forces fresh re-registration (no resume_from!)
+        {
+            let st6 = sub_mock_state()
+            defer sub_mock_close(move st6)
+            st6.caps_mode.store(2, .SeqCst) // AtMostOnce, resumable: false
+            st6.subscribe_mode.store(3, .SeqCst) // NodeReassigned with cursor present on frames
+            let stop6 = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 74, st6, stop6) }
+                let s2 = fork { sub_mock_serve_one(listener, 75, st6, stop6) }
+                let s3 = fork { sub_mock_serve_one(listener, 76, st6, stop6) }
+                defer { stop6.store(true, .Release); s1.join_ok(); s2.join_ok(); s3.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+                let caps = ctrl.capabilities()?
+                assert caps.live_queries == .Some(LiveQueryCaps {
+                    delivery: .AtMostOnce,
+                    resumable: false,
+                    multiple_subscribers: false,
+                    retention_secs: .None,
+                })
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+                defer LiveSubscription.close(move sub)
+                assert sub.next_event()? is .Some(.Message(m)) && m.action == .Created
+                assert sub.next_event()? == .Some(.Resynced { live_query_id: live_test_uuid(103), resumed_cursor: false })
+                let snap6 = sub_mock_snapshot(st6)
+                assert snap6.subscribe_resumes.len() == 2
+                assert snap6.subscribe_resumes[1] == .None
+            }
+        }
+
+        // 2. auto_reconnect: false marks unmanaged and emits Stale + Closed without reconnecting
+        {
+            let st7 = sub_mock_state()
+            defer sub_mock_close(move st7)
+            st7.subscribe_mode.store(3, .SeqCst)
+            let stop7 = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 77, st7, stop7) }
+                let s2 = fork { sub_mock_serve_one(listener, 78, st7, stop7) }
+                defer { stop7.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"), LiveQueueConfig { auto_reconnect: false })?
+                defer LiveSubscription.close(move sub)
+                assert !sub.is_managed()
+                assert sub.next_event()? is .Some(.Message(m)) && m.action == .Created
+                assert sub.next_event()? == .Some(.Stale { reason: .NodeReassigned, dropped_count: 0 })
+                assert sub.next_event()? == .Some(.Closed { reason: .NodeReassigned })
+                assert !sub.is_alive()
+                assert st7.subscribe_call_seq.load(.SeqCst) == 1
+            }
+        }
+    }
+}
+
+test "Review Focus #1 mid-flight CancelToken wakes blocked next_event cleanly without hanging" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = sub_mock_state()
+        defer sub_mock_close(move state)
+        state.subscribe_mode.store(2, .SeqCst)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv1 = fork { sub_mock_serve_one(listener, 80, state, stop) }
+            let srv2 = fork { sub_mock_serve_one(listener, 81, state, stop) }
+            defer { stop.store(true, .Release); srv1.join_ok(); srv2.join_ok() }
+
+            let ctrl = Session.connect(EndpointConfig.local(port))?
+            defer Session.close(move ctrl)
+
+            let cancel_src = std.tasks.CancelSource.new()
+            defer cancel_src.close()
+
+            let sub = LiveSubscription.subscribe(
+                mut ctrl,
+                LiveQuery.table("events"),
+                LiveQueueConfig {},
+                RequestOptions { cancel: .Some(cancel_src.token()) },
+            )?
+            defer LiveSubscription.close(move sub)
+
+            let _ = state.entered_idle_stream.wait_timeout(1_000_000_000u64)
+            let start_ns = std.sys.Clock.now()
+            let res: Result<Option<LiveEvent<Value>>, DbError> = scope {
+                let canceller = fork {
+                    let h = cancel_src.share()
+                    defer h.close()
+                    let pace = std.sync.WaitFlag.new()
+                    defer pace.close()
+                    let _ = pace.wait_timeout(20_000_000u64)
+                    h.cancel()
+                }
+                let out = try sub.next_event()
+                canceller.join_ok()
+                out
+            }
+            let elapsed_ns = std.sys.Clock.now() - start_ns
+            assert res == .Ok(.Some(.Closed { reason: .Cancelled }))
+            assert !sub.is_alive()
+            assert elapsed_ns < 2_000_000_000u64
+            assert (sub.next_event()?).is_none()
+        }
+    }
+}
+
+test "Round 1 regressions: resume_from fallback works at max_reconnect_attempts 1 and handshake shares single deadline" {
+    // 1. Pure unit test for shared handshake remaining-budget calculation
+    let ok_rem = live_remaining_handshake_opts(10_000_000_000u64, 9_950_000_000u64, .None)?
+    assert ok_rem.timeout_ms == .Some(50)
+    let sub_ms = live_remaining_handshake_opts(10_000_000_000u64, 9_999_999_500u64, .None)?
+    assert sub_ms.timeout_ms == .Some(1)
+    assert (try live_remaining_handshake_opts(10_000_000_000u64, 10_000_000_000u64, .None)).err() == .Some(DbError {
+        kind: .Timeout,
+        phase: .Open,
+        write_state: .None,
+    })
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        // 2. max_reconnect_attempts == 1 still falls back from rejected resume_from (CursorTooOld) to fresh registration!
+        {
+            let st_fb = sub_mock_state()
+            defer sub_mock_close(move st_fb)
+            st_fb.caps_mode.store(1, .SeqCst) // resumable: true
+            st_fb.subscribe_mode.store(9, .SeqCst)
+            let stop_fb = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 90, st_fb, stop_fb) }
+                let s2 = fork { sub_mock_serve_one(listener, 91, st_fb, stop_fb) }
+                let s3 = fork { sub_mock_serve_one(listener, 92, st_fb, stop_fb) }
+                let s4 = fork { sub_mock_serve_one(listener, 93, st_fb, stop_fb) }
+                defer { stop_fb.store(true, .Release); s1.join_ok(); s2.join_ok(); s3.join_ok(); s4.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+                let _ = ctrl.capabilities()?
+
+                let sub = LiveSubscription.subscribe(
+                    mut ctrl,
+                    LiveQuery.table("item"),
+                    LiveQueueConfig { max_reconnect_attempts: 1 },
+                )?
+                defer LiveSubscription.close(move sub)
+
+                assert sub.next_typed<LiveTestUser>()? is .Some(.Message(m))
+                    && m.action == .Created
+                    && m.record == .Some(LiveTestUser { name: "first", age: 1 })
+                assert sub.next_event()? == .Some(.Resynced {
+                    live_query_id: live_test_uuid(153),
+                    resumed_cursor: false,
+                })
+                assert sub.next_typed<LiveTestUser>()? is .Some(.Message(m))
+                    && m.action == .Updated
+                    && m.record == .Some(LiveTestUser { name: "fallback_ok", age: 2 })
+
+                let snap_fb = sub_mock_snapshot(st_fb)
+                assert snap_fb.subscribe_resumes.len() == 3
+                assert snap_fb.subscribe_resumes[0] == .None
+                assert snap_fb.subscribe_resumes[1] == .Some(LiveCursor { versionstamp: 11, sequence: 2 })
+                assert snap_fb.subscribe_resumes[2] == .None
+            }
+        }
+
+        // 3. Shared handshake deadline: 55ms AttachSession + 55ms SubscribeBegin = 110ms > 80ms budget -> Timeout!
+        {
+            let st_dl = sub_mock_state()
+            defer sub_mock_close(move st_dl)
+            st_dl.subscribe_mode.store(10, .SeqCst)
+            let stop_dl = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 95, st_dl, stop_dl) }
+                let s2 = fork { sub_mock_serve_one(listener, 96, st_dl, stop_dl) }
+                defer { stop_dl.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+                // Delay AttachSession ONLY for the forked LiveSubscription session (after ctrl connected)
+                st_dl.attach_delay_ms.store(55, .SeqCst)
+
+                let start_ns = std.sys.Clock.now()
+                let res = try LiveSubscription.subscribe(
+                    mut ctrl,
+                    LiveQuery.table("slow"),
+                    LiveQueueConfig {},
+                    RequestOptions { timeout_ms: .Some(80) },
+                )
+                let elapsed_ns = std.sys.Clock.now() - start_ns
+                match move res {
+                    .Ok(bad_s) => { LiveSubscription.close(move bad_s); assert false },
+                    .Err(e) => assert e == DbError { kind: .Timeout, phase: .Open, write_state: .None },
+                }
+                assert elapsed_ns < 500_000_000u64
+            }
+        }
+    }
+}
+
+test "M5 Final Review Findings #7 & #8: fresh reconnect clears stale cursor when server omits cursor, and revoke_tokens prevents subscription token reuse" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        // 1. Finding #8: fresh reconnect returning new_cursor == .None clears stale s.cursor
+        {
+            let st = sub_mock_state()
+            defer sub_mock_close(move st)
+            st.caps_mode.store(1, .SeqCst) // resumable: true
+            st.subscribe_mode.store(11, .SeqCst)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 101, st, stop) }
+                let s2 = fork { sub_mock_serve_one(listener, 102, st, stop) }
+                let s3 = fork { sub_mock_serve_one(listener, 103, st, stop) }
+                let s4 = fork { sub_mock_serve_one(listener, 104, st, stop) }
+                defer { stop.store(true, .Release); s1.join_ok(); s2.join_ok(); s3.join_ok(); s4.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+                let _ = ctrl.capabilities()?
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+                defer LiveSubscription.close(move sub)
+
+                assert sub.next_typed<LiveTestUser>()? is .Some(.Message(m))
+                    && m.record == .Some(LiveTestUser { name: "before_clear", age: 1 })
+                assert sub.cursor() == .Some(LiveCursor { versionstamp: 11, sequence: 0 })
+
+                // Fresh reconnect (CursorTooOld) where server omits cursor -> s.cursor MUST be cleared to .None
+                assert sub.next_event()? == .Some(.Resynced {
+                    live_query_id: live_test_uuid(173),
+                    resumed_cursor: false,
+                })
+                assert sub.cursor().is_none()
+
+                // Second reconnect (NodeReassigned) must NOT reuse stale (11, 0) cursor!
+                assert sub.next_event()? == .Some(.Resynced {
+                    live_query_id: live_test_uuid(175),
+                    resumed_cursor: false,
+                })
+                assert sub.cursor().is_none()
+
+                let snap = sub_mock_snapshot(st)
+                assert snap.subscribe_resumes.len() == 3
+                assert snap.subscribe_resumes[0] == .None
+                assert snap.subscribe_resumes[1] == .None
+                assert snap.subscribe_resumes[2] == .None
+            }
+        }
+
+        // 2. Finding #7 end-to-end: after revoke_tokens revokes the active token, LiveSubscription.subscribe
+        //    must NOT replay Authenticate with the revoked token on the forked stream session.
+        {
+            let st_rev = sub_mock_state()
+            defer sub_mock_close(move st_rev)
+            st_rev.subscribe_mode.store(8, .SeqCst)
+            let stop_rev = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 111, st_rev, stop_rev) }
+                let s2 = fork { sub_mock_serve_one(listener, 112, st_rev, stop_rev) }
+                defer { stop_rev.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+                let _ = ctrl.authenticate("revoked-live-token")?
+                assert sub_mock_snapshot(st_rev).authenticate_count == 1
+                ctrl.revoke_tokens(.Some("revoked-live-token"), .None)?
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("note"))?
+                defer LiveSubscription.close(move sub)
+                assert sub_mock_snapshot(st_rev).authenticate_count == 1
+                assert sub_mock_snapshot(st_rev).signin_count == 0
+            }
+        }
+    }
+}

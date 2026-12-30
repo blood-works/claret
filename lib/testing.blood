@@ -1986,3 +1986,60 @@ pub fn verify_sql_live(
     }
     verify_statements_live(mut session, orm, named, options)?
 }
+
+// ============================================================================
+// Scripted FakeLiveSource (C17-C22, K36)
+// ============================================================================
+
+/// Deterministic, zero-socket scripted live-event source for offline testing of
+/// `QueryStore`, `watch_query`, and `C17-C22` / `K36` reconnect & termination flows.
+@derive(Eq)
+pub struct FakeLiveSource {
+    priv events: Vec<LiveEvent<Value>> = [],
+    priv head: u64 = 0,
+    killed: bool = false,
+    resubscribe_count: u64 = 0,
+}
+
+pub fn FakeLiveSource.new(events: Vec<LiveEvent<Value>> = []) -> FakeLiveSource {
+    FakeLiveSource { events: events.clone() }
+}
+
+pub fn FakeLiveSource.push(mut src: FakeLiveSource, ev: LiveEvent<Value>) {
+    src.events.push(ev.clone())
+}
+
+pub fn FakeLiveSource.remaining(src: FakeLiveSource) -> u64 {
+    if src.killed || src.head >= src.events.len() {
+        0
+    } else {
+        src.events.len() - src.head
+    }
+}
+
+pub fn FakeLiveSource.next_event(mut src: FakeLiveSource) -> Option<LiveEvent<Value>> {
+    if src.killed || src.head >= src.events.len() {
+        return .None
+    }
+    let ev = src.events[src.head].clone()
+    src.head += 1
+    if src.head == src.events.len() {
+        src.events = []
+        src.head = 0
+    }
+    .Some(move ev)
+}
+
+pub fn FakeLiveSource.kill(mut src: FakeLiveSource) {
+    src.killed = true
+    src.events = []
+    src.head = 0
+}
+
+pub fn FakeLiveSource.resubscribe(mut src: FakeLiveSource, new_events: Vec<LiveEvent<Value>> = []) {
+    src.resubscribe_count += 1
+    src.killed = false
+    for ev in new_events {
+        src.events.push(ev.clone())
+    }
+}

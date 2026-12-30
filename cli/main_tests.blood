@@ -1744,5 +1744,638 @@ test "M4 final review fix #9: external emitter handles >100 KiB multibyte UTF-8 
     }
 }
 
+// ============================================================================
+// Milestone 5 Task 4 Tests: K04 Multi-Target Execution Parity & K42 Watch Filter
+// ============================================================================
+
+test "M5 K04 single-target refusal on setup and compat exits EXIT_USAGE (2) before connecting" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        // `setup` refuses `--all` and multiple `-t`/`--target` flags with EXIT_USAGE (2)
+        assert run_cli_args(["setup", "--all"]) == EXIT_USAGE
+        assert run_cli_args(["--all", "setup"]) == EXIT_USAGE
+        assert run_cli_args(["setup", "-t", "alpha", "-t", "beta"]) == EXIT_USAGE
+        assert run_cli_args(["--json", "setup", "--all"]) == EXIT_USAGE
+        assert run_cli_args(["--json", "setup", "--target=alpha", "--target=beta"]) == EXIT_USAGE
+
+        let setup_all_err = try run_cli_inner(["setup", "--all"], "claret", false)
+        assert setup_all_err == .Err(usage_fail("setup accepts at most one target", "claret", "setup"))
+        let setup_multi_err = try run_cli_inner(["setup", "-t", "a", "-t", "b"], "claret", false)
+        assert setup_multi_err == .Err(usage_fail("setup accepts at most one target", "claret", "setup"))
+
+        // `compat` refuses `--all` and multiple `-t`/`--target` flags across both `status` and `raise`
+        assert run_cli_args(["compat", "status", "--all"]) == EXIT_USAGE
+        assert run_cli_args(["--all", "compat", "status"]) == EXIT_USAGE
+        assert run_cli_args(["compat", "status", "-t", "alpha", "-t", "beta"]) == EXIT_USAGE
+        assert run_cli_args(["compat", "raise", "--all", "--yes"]) == EXIT_USAGE
+        assert run_cli_args(["compat", "raise", "-t", "alpha", "-t", "beta", "--yes"]) == EXIT_USAGE
+        assert run_cli_args(["--json", "compat", "status", "-t", "alpha", "-t", "beta"]) == EXIT_USAGE
+
+        let compat_all_err = try run_cli_inner(["compat", "status", "--all"], "claret", false)
+        assert compat_all_err == .Err(usage_fail("compat accepts at most one target", "claret", "compat"))
+        let compat_multi_err = try run_cli_inner(["compat", "raise", "-t", "a", "-t", "b", "--yes"], "claret", false)
+        assert compat_multi_err == .Err(usage_fail("compat accepts at most one target", "claret", "compat"))
+    }
+}
+
+test "M5 K04 cmd_seed preflights all modules before opening any DB connection" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_m5_seed_preflight_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Bind a real non-blocking loopback listener to prove ZERO TCP connect attempts occur
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let listen_port = std.sys.Net.local_port(listener)?
+
+        let proj = td.join("proj")?
+        let core_seed_dir = std.path.join(proj, "database/modules/core/seed")
+        let billing_seed_dir = std.path.join(proj, "database/modules/billing/seed")
+        std.sys.Fs.make_dir_all(core_seed_dir)?
+        std.sys.Fs.make_dir_all(billing_seed_dir)?
+
+        std.sys.write_text(
+            std.path.join(proj, "surrealkit.toml"),
+            """
+[schema.core]
+
+[schema.billing]
+depends_on = ["core"]
+
+[target.alpha]
+host = "127.0.0.1:$listen_port"
+ns = "ns_alpha"
+db = "dev_alpha"
+user = "root"
+pass_env = "CLARET_M5_UNSET_ALPHA_PASS"
+
+[target.beta]
+host = "127.0.0.1:$listen_port"
+ns = "ns_beta"
+db = "dev_beta"
+user = "root"
+pass_env = "CLARET_M5_UNSET_BETA_PASS"
+""",
+        )?
+        // Module 1 (`core`) is valid; Module 2 (`billing`) references an unset template variable
+        std.sys.write_text(std.path.join(core_seed_dir, "01_core.surql"), "CREATE core_item:1 SET tag = 'ok';\n")?
+        let billing_seed_file = std.path.join(billing_seed_dir, "01_billing.surql")
+        std.sys.write_text(billing_seed_file, "CREATE bill:1 SET env = '$${MISSING_SEED_VAR}';\n")?
+
+        // 1. CLI `seed` with explicit credentials pointing at our live TCP listener MUST fail
+        //    with `undefined template variable` from module 2 without touching the listener!
+        let seed_err = try run_cli_inner(
+            [
+                "--root", proj.clone(),
+                "--all",
+                "--pass", "dummy_pw",
+                "seed",
+                "--keep-going",
+            ],
+            "claret",
+            false,
+        )
+        assert seed_err == .Err(exec_fail("undefined template variable"))
+        assert run_cli_args([
+            "--root", proj.clone(),
+            "--all",
+            "--pass", "dummy_pw",
+            "seed",
+            "--keep-going",
+        ]) == EXIT_EXEC
+
+        // Also fails with `undefined template variable` even when target pass_env is unset,
+        // proving preflight runs strictly BEFORE target credential/connection resolution!
+        let pre_conn_err = try run_cli_inner(
+            ["--root", proj.clone(), "--all", "seed"],
+            "claret",
+            false,
+        )
+        assert pre_conn_err == .Err(exec_fail("undefined template variable"))
+
+        // OS-level proof: zero incoming connections were queued on the loopback TCP listener
+        match try std.sys.Net.accept(listener) {
+            .Ok(conn_fd) => {
+                std.sys.Net.close_quiet(move conn_fd)
+                assert false
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+            .Err(_) => assert false,
+        }
+
+        // 2. Direct preflight_seed_pairs succeeds once MISSING_SEED_VAR is supplied
+        let cfg = claret.discover_project_config(proj)? ?? claret.ProjectConfig { root: proj.clone() }
+        let pairs: Vec<(str, str)> = [("alpha", "core"), ("alpha", "billing"), ("beta", "core"), ("beta", "billing")]
+        assert (try preflight_seed_pairs(cfg, pairs, [])) == .Err(exec_fail("undefined template variable"))
+        let preflighted = preflight_seed_pairs(cfg, pairs, [("MISSING_SEED_VAR", "staging")])?
+        assert preflighted.get_cloned("core") == .Some([("01_core.surql", "CREATE core_item:1 SET tag = 'ok';\n")])
+        assert preflighted.get_cloned("billing") == .Some([("01_billing.surql", "CREATE bill:1 SET env = 'staging';\n")])
+
+        // 3. Symlink escape in 2nd module seed_dir fails preflight cleanly before any connect
+        std.sys.Fs.remove(billing_seed_file)?
+        std.sys.Fs.remove(billing_seed_dir)?
+        let outside_dir = td.join("outside_seeds")?
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.write_text(std.path.join(outside_dir, "01_evil.surql"), "CREATE evil:1;\n")?
+        std.sys.Fs.symlink(outside_dir, billing_seed_dir)?
+
+        let esc_err = try run_cli_inner(
+            ["--root", proj.clone(), "--all", "--pass", "dummy_pw", "seed"],
+            "claret",
+            false,
+        )
+        assert esc_err == .Err(exec_fail("symlink escape refused"))
+        match try std.sys.Net.accept(listener) {
+            .Ok(conn_fd) => {
+                std.sys.Net.close_quiet(move conn_fd)
+                assert false
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
+            .Err(_) => assert false,
+        }
+
+        // 4. Unexpected seed flag exits EXIT_USAGE (2)
+        assert run_cli_args(["seed", "--unknown-seed-flag"]) == EXIT_USAGE
+    }
+}
+
+test "M5 K04 MultiTargetBatchReport JSON/human formatting and keep-going vs fail-fast batch execution" {
+    let mixed = MultiTargetBatchReport {
+        command: "seed",
+        pairs: [
+            MultiTargetPairOutcome {
+                target: "alpha",
+                module: "core",
+                ok: true,
+                detail: "applied 2 of 2 seed file(s)",
+            },
+            MultiTargetPairOutcome {
+                target: "beta",
+                module: "core",
+                ok: false,
+                detail: "connection unavailable",
+            },
+            MultiTargetPairOutcome {
+                target: "beta",
+                module: "billing",
+                ok: true,
+                detail: "applied 1 of 1 seed file(s)",
+            },
+        ],
+        succeeded: 2u64,
+        failed: 1u64,
+    }
+
+    // Pure JSON encoding preserves all keys and pair outcomes cleanly
+    let json_out = format_multi_target_report_json(mixed)
+    let parsed = std.json.Value.parse(json_out)?
+    assert parsed.is_object()
+    assert parsed.get_view("command") == .Some(std.json.Value.Str { value: "seed" })
+    assert parsed.get_view("succeeded") == .Some(std.json.Value.Number { value: std.json.Number { text: "2" } })
+    assert parsed.get_view("failed") == .Some(std.json.Value.Number { value: std.json.Number { text: "1" } })
+    let .Some(pairs_val) = parsed.get_view("pairs") else { assert false; return }
+    assert pairs_val.is_array()
+    assert pairs_val.len() == 3u64
+    let .Some(p0) = pairs_val.at_view(0u64) else { assert false; return }
+    assert p0.get_view("target") == .Some(std.json.Value.Str { value: "alpha" })
+    assert p0.get_view("module") == .Some(std.json.Value.Str { value: "core" })
+    assert p0.get_view("ok") == .Some(std.json.Value.Bool { value: true })
+    assert p0.get_view("detail") == .Some(std.json.Value.Str { value: "applied 2 of 2 seed file(s)" })
+    let .Some(p1) = pairs_val.at_view(1u64) else { assert false; return }
+    assert p1.get_view("target") == .Some(std.json.Value.Str { value: "beta" })
+    assert p1.get_view("ok") == .Some(std.json.Value.Bool { value: false })
+    assert p1.get_view("detail") == .Some(std.json.Value.Str { value: "connection unavailable" })
+
+    // Human formatting clearly reports every pair and summary totals
+    let human_out = format_multi_target_report_human(mixed)
+    assert human_out.contains("seed [alpha/core]: ok (applied 2 of 2 seed file(s))")
+    assert human_out.contains("seed [beta/core]: failed (connection unavailable)")
+    assert human_out.contains("seed [beta/billing]: ok (applied 1 of 1 seed file(s))")
+    assert human_out.contains("seed: 2 succeeded, 1 failed")
+
+    // run_multi_target_pairs: fail-fast stops on first error
+    let pairs_in: Vec<(str, str)> = [("alpha", "core"), ("beta", "core"), ("gamma", "core")]
+    let visited_ff: u64 = 0u64
+    let rep_ff = run_multi_target_pairs("sync", pairs_in.clone(), false) { target, _ =>
+        visited_ff += 1u64
+        if target == "beta" {
+            .Err("connection unavailable")
+        } else {
+            .Ok("revision=1, applied=1")
+        }
+    }
+    assert visited_ff == 2u64
+    assert rep_ff.command == "sync"
+    assert rep_ff.pairs.len() == 2u64
+    assert rep_ff.succeeded == 1u64
+    assert rep_ff.failed == 1u64
+    assert rep_ff.pairs[0].ok
+    assert !rep_ff.pairs[1].ok
+
+    // run_multi_target_pairs: --keep-going continues past failures and records every pair
+    let visited_kg: u64 = 0u64
+    let rep_kg = run_multi_target_pairs("sync", pairs_in, true) { target, _ =>
+        visited_kg += 1u64
+        if target == "beta" {
+            .Err("connection unavailable")
+        } else {
+            .Ok("revision=1, applied=1")
+        }
+    }
+    assert visited_kg == 3u64
+    assert rep_kg.pairs.len() == 3u64
+    assert rep_kg.succeeded == 2u64
+    assert rep_kg.failed == 1u64
+    assert rep_kg.pairs[0].ok
+    assert !rep_kg.pairs[1].ok
+    assert rep_kg.pairs[2].ok
+
+    // End-to-end CLI stdout/stderr capture verifying pure JSON stdout and human output
+    // for multi-target `seed` and `sync` under fail-fast vs `--keep-going`
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_m5_mt_cli_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let proj = td.join("proj")?
+        let schema_dir = std.path.join(proj, "database/schema")
+        let seed_dir = std.path.join(proj, "database/seed")
+        std.sys.Fs.make_dir_all(schema_dir)?
+        std.sys.Fs.make_dir_all(seed_dir)?
+        std.sys.write_text(std.path.join(schema_dir, "app.surql"), "DEFINE TABLE note SCHEMAFULL;\n")?
+        std.sys.write_text(std.path.join(seed_dir, "01_init.surql"), "CREATE note:1 SET title = 'hi';\n")?
+        std.sys.write_text(
+            std.path.join(proj, "surrealkit.toml"),
+            """
+[target.alpha]
+host = "127.0.0.1:1"
+ns = "ns_a"
+db = "dev_alpha"
+user = "root"
+pass_env = "CLARET_M5_MT_UNSET_PASS"
+
+[target.beta]
+host = "127.0.0.1:1"
+ns = "ns_b"
+db = "prod_forbidden"
+user = "root"
+""",
+        )?
+
+        provide { std.sys.Stdio.Capture } {
+            // 1. `seed --all --json` WITHOUT `--keep-going`: stops after first pair (alpha)
+            assert run_cli_args(["--root", proj.clone(), "--all", "--json", "seed"]) == EXIT_EXEC
+            let seed_ff_out = std.sys.Stdio.Capture.stdout_text()?
+            let seed_ff_err = std.sys.Stdio.Capture.stderr_text()?
+            let seed_ff_json = std.json.Value.parse(seed_ff_out)?
+            assert seed_ff_json.get_view("command") == .Some(std.json.Value.Str { value: "seed" })
+            assert seed_ff_json.get_view("succeeded") == .Some(std.json.Value.Number { value: std.json.Number { text: "0" } })
+            assert seed_ff_json.get_view("failed") == .Some(std.json.Value.Number { value: std.json.Number { text: "1" } })
+            let .Some(sff_pairs) = seed_ff_json.get_view("pairs") else { assert false; return }
+            assert sff_pairs.len() == 1u64
+            let seed_ff_env = std.json.Value.parse(seed_ff_err)?
+            assert seed_ff_env.get_view("exit_code") == .Some(std.json.Value.Number { value: std.json.Number { text: "1" } })
+
+            // 2. `seed --all --json --keep-going`: runs BOTH targets and reports distinct redacted errors
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(["--root", proj.clone(), "--all", "--json", "seed", "--keep-going"]) == EXIT_EXEC
+            let seed_kg_out = std.sys.Stdio.Capture.stdout_text()?
+            let seed_kg_json = std.json.Value.parse(seed_kg_out)?
+            assert seed_kg_json.get_view("command") == .Some(std.json.Value.Str { value: "seed" })
+            assert seed_kg_json.get_view("failed") == .Some(std.json.Value.Number { value: std.json.Number { text: "2" } })
+            let .Some(skg_pairs) = seed_kg_json.get_view("pairs") else { assert false; return }
+            assert skg_pairs.len() == 2u64
+            let .Some(skg0) = skg_pairs.at_view(0u64) else { assert false; return }
+            let .Some(skg1) = skg_pairs.at_view(1u64) else { assert false; return }
+            assert skg0.get_view("target") == .Some(std.json.Value.Str { value: "alpha" })
+            assert skg0.get_view("detail") == .Some(std.json.Value.Str { value: "required environment variable is not set" })
+            assert skg1.get_view("target") == .Some(std.json.Value.Str { value: "beta" })
+            assert skg1.get_view("detail") == .Some(std.json.Value.Str { value: "invalid connection configuration" })
+
+            // 3. `sync --all --json --keep-going`: emits the exact same pure JSON MultiTargetBatchReport
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(["--root", proj.clone(), "--all", "--json", "--keep-going", "sync"]) == EXIT_EXEC
+            let sync_kg_out = std.sys.Stdio.Capture.stdout_text()?
+            let sync_kg_json = std.json.Value.parse(sync_kg_out)?
+            assert sync_kg_json.get_view("command") == .Some(std.json.Value.Str { value: "sync" })
+            assert sync_kg_json.get_view("succeeded") == .Some(std.json.Value.Number { value: std.json.Number { text: "0" } })
+            assert sync_kg_json.get_view("failed") == .Some(std.json.Value.Number { value: std.json.Number { text: "2" } })
+            let .Some(ykg_pairs) = sync_kg_json.get_view("pairs") else { assert false; return }
+            assert ykg_pairs.len() == 2u64
+
+            // 4. `sync --all --keep-going` in human mode prints per-pair outcomes & totals
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(["--root", proj, "--all", "--keep-going", "sync"]) == EXIT_EXEC
+            let sync_human = std.sys.Stdio.Capture.stdout_text()?
+            assert sync_human.contains("sync [alpha/default]: failed (required environment variable is not set)")
+            assert sync_human.contains("sync [beta/default]: failed (invalid connection configuration)")
+            assert sync_human.contains("sync: 0 succeeded, 2 failed")
+
+            // 5. `setup --all --json` and `compat status -t a -t b --json` keep stdout empty & stderr valid 10-key JSON
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(["--json", "setup", "--all"]) == EXIT_USAGE
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            let setup_err_json = std.json.Value.parse(std.sys.Stdio.Capture.stderr_text()?)?
+            assert setup_err_json.get_view("kind") == .Some(std.json.Value.Str { value: "usage" })
+            assert setup_err_json.get_view("exit_code") == .Some(std.json.Value.Number { value: std.json.Number { text: "2" } })
+        }
+    }
+}
+
+test "M5 K42 watch_path_is_ignored boundary matching, collect_watch_ignored_dirs, and TempDir output-dir suppression" {
+    // 1. Strict path-segment boundary matching (trailing slashes, normalized paths, sibling non-match)
+    assert watch_path_is_ignored("/proj/generated", ["/proj/generated"])
+    assert watch_path_is_ignored("/proj/generated/", ["/proj/generated"])
+    assert watch_path_is_ignored("/proj/generated/types.ts", ["/proj/generated"])
+    assert watch_path_is_ignored("/proj/generated/nested/models.blood", ["/proj/generated/"])
+    assert watch_path_is_ignored("/proj/generated///types.ts", ["/proj/generated///"])
+    assert watch_path_is_ignored("/proj/schema/../generated/types.ts", ["/proj/generated"])
+    assert !watch_path_is_ignored("/proj/generated_extra/schema.surql", ["/proj/generated"])
+    assert !watch_path_is_ignored("/proj/generated_extra", ["/proj/generated"])
+    assert !watch_path_is_ignored("/proj/generated2/types.ts", ["/proj/generated/"])
+    assert !watch_path_is_ignored("/proj/gen/types.ts", ["/proj/generated"])
+    assert !watch_path_is_ignored("/proj/schema/app.surql", ["/proj/generated"])
+    assert !watch_path_is_ignored("/proj/schema/app.surql", ["", "   "])
+    assert !watch_path_is_ignored("", ["/proj/generated"])
+
+    // 2. collect_watch_ignored_dirs gathers configured json_out/ts_out/blood_out parents & emitter outs
+    provide { std.sys.Host, std.os.Libc } {
+        let cfg = claret.ProjectConfig {
+            root: "/proj",
+            folder: "database",
+            typegen: claret.TypegenConfig {
+                json_out: .Some("database/types/schema.json"),
+                ts_out: .Some("generated/models.ts"),
+                blood_out: .Some("database/schema/gen/models.blood"),
+                emitters: [
+                    claret.EmitterConfig {
+                        name: "effect",
+                        command: ["node", "emit.js"],
+                        out: "database/schema/emitted",
+                    },
+                ],
+            },
+        }
+        let ignored = collect_watch_ignored_dirs(cfg, ["/proj/database/schema"])
+        assert ignored.contains("/proj/database/types")
+        assert ignored.contains("/proj/generated")
+        assert ignored.contains("/proj/database/schema/gen")
+        assert ignored.contains("/proj/database/schema/emitted")
+        assert !watch_path_is_ignored("/proj/database/schema/app.surql", ignored)
+        assert watch_path_is_ignored("/proj/database/schema/gen/models.blood", ignored)
+        assert watch_path_is_ignored("/proj/database/schema/emitted/index.ts", ignored)
+
+        // Generated file placed directly in root or watched dir ignores the file, NOT the whole watched dir!
+        let cfg_root_file = claret.ProjectConfig {
+            root: "/proj",
+            folder: "database",
+            typegen: claret.TypegenConfig {
+                ts_out: .Some("models.ts"),
+                blood_out: .Some("database/schema/models.blood"),
+            },
+        }
+        let ignored_safe = collect_watch_ignored_dirs(cfg_root_file, ["/proj/database/schema"])
+        assert !watch_path_is_ignored("/proj/database/schema/app.surql", ignored_safe)
+        assert watch_path_is_ignored("/proj/models.ts", ignored_safe)
+        assert watch_path_is_ignored("/proj/database/schema/models.blood", ignored_safe)
+
+        // 3. Real TempDir watch test: edit inside ignored generated dir does NOT fire on_change,
+        //    while subsequent edit inside schema/ DOES fire on_change!
+        let td = std.r#test.TempDir.with_prefix("claret_m5_watch_ignore_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let schema_dir = td.join("schema")?
+        let generated_dir = td.join("generated")?
+        std.sys.Fs.make_dir_all(schema_dir)?
+        std.sys.Fs.make_dir_all(generated_dir)?
+
+        let gen_file = std.path.join(generated_dir, "types.ts")
+        let schema_file = std.path.join(schema_dir, "app.surql")
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = [
+            "-c",
+            r#"/bin/sleep 0.35 && printf 'export type Generated = {};\n' > "$1" && /bin/sleep 0.65 && printf 'DEFINE TABLE person SCHEMAFULL;\n' > "$2""#,
+            "watch_filter_probe",
+            gen_file.clone(),
+            schema_file.clone(),
+        ]
+        let writer = std.sys.spawn_io(
+            cmd,
+            std.sys.SpawnOptions {
+                stdin: .Null,
+                stdout: .Null,
+                stderr: .Null,
+                own_group: true,
+                reset_sigpipe: true,
+            },
+        )?
+        defer std.sys.IoChild.abort(move writer)
+
+        let saw_schema_file = false
+        let fired_on_ignored_only = false
+        let summary = run_sync_watch_loop_with(
+            WatchLoopOptions {
+                roots: [td.path()],
+                ignored_dirs: [generated_dir],
+                debounce_ms: 250u64,
+                max_cycles: .Some(4u64),
+            },
+        ) {
+            let has_schema = (try std.sys.Fs.exists(schema_file)).ok() == .Some(true)
+            let has_gen = (try std.sys.Fs.exists(gen_file)).ok() == .Some(true)
+            if has_schema {
+                saw_schema_file = true
+                false
+            } else {
+                if has_gen {
+                    fired_on_ignored_only = true
+                }
+                true
+            }
+        }?
+        assert saw_schema_file
+        assert !fired_on_ignored_only || summary.overflows_handled > 0u64
+        assert summary.cycles_run >= 1u64
+        assert summary.stopped_by_callback
+        assert !summary.stopped_by_signal
+        assert summary.ignored_events >= 1u64
+
+        // 4. Ignored directory that does NOT exist yet when watch starts (ancestor canonicalization)
+        let future_gen_dir = td.join("future_generated")?
+        let future_gen_file = std.path.join(future_gen_dir, "models.blood")
+        let schema_file2 = std.path.join(schema_dir, "app2.surql")
+        let cmd2 = std.sys.command("/bin/sh")
+        cmd2.args = [
+            "-c",
+            r#"/bin/sleep 0.35 && /bin/mkdir -p "$1" && printf 'namespace gen\n' > "$2" && /bin/sleep 0.65 && printf 'DEFINE TABLE item SCHEMAFULL;\n' > "$3""#,
+            "watch_future_dir_probe",
+            future_gen_dir.clone(),
+            future_gen_file.clone(),
+            schema_file2.clone(),
+        ]
+        let writer2 = std.sys.spawn_io(
+            cmd2,
+            std.sys.SpawnOptions {
+                stdin: .Null,
+                stdout: .Null,
+                stderr: .Null,
+                own_group: true,
+                reset_sigpipe: true,
+            },
+        )?
+        defer std.sys.IoChild.abort(move writer2)
+
+        let saw_schema_file2 = false
+        let fired_on_ignored_only2 = false
+        let summary2 = run_sync_watch_loop_with(
+            WatchLoopOptions {
+                roots: [td.path()],
+                ignored_dirs: [future_gen_dir],
+                debounce_ms: 250u64,
+                max_cycles: .Some(4u64),
+            },
+        ) {
+            let has_schema = (try std.sys.Fs.exists(schema_file2)).ok() == .Some(true)
+            let has_gen = (try std.sys.Fs.exists(future_gen_file)).ok() == .Some(true)
+            if has_schema {
+                saw_schema_file2 = true
+                false
+            } else {
+                if has_gen {
+                    fired_on_ignored_only2 = true
+                }
+                true
+            }
+        }?
+        assert saw_schema_file2
+        assert !fired_on_ignored_only2 || summary2.overflows_handled > 0u64
+        assert summary2.cycles_run >= 1u64
+        assert summary2.stopped_by_callback
+        assert summary2.ignored_events >= 1u64
+    }
+}
+
+priv layer FailingMcpSignals: std.sys.Signals needs { std.sys.Signals } {
+    fn open(_signals: Vec<std.sys.Signal>) -> std.sys.SignalWatcher fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> {
+        std.sys.Signals.poll_fd(w)
+    }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.try_recv(w)?
+    }
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        std.sys.Signals.wait(w, timeout_ns)?
+    }
+    fn close(move w: std.sys.SignalWatcher) fails { std.sys.IoError } {
+        std.sys.Signals.close(move w)?
+    }
+}
+
+test "M5 Final Review fixes: mcp stdout JSON-RPC purity under --json/env, --allow-shared-prune refusal, and symlink watch root" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        // Finding #2: `claret --json mcp bad_extra_arg` & JSON env vars emit ZERO bytes on stdout,
+        // plain error on stderr, and NO CLI JSON error envelope.
+        provide { std.sys.Stdio.Capture } {
+            assert run_cli_args(["--json", "mcp", "bad_extra_arg"]) == EXIT_USAGE
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            let err1 = std.sys.Stdio.Capture.stderr_text()?
+            assert err1.contains("mcp does not accept extra positional arguments")
+            assert !err1.contains("\"exit_code\"")
+
+            // Same under SURREAL_KIT_JSON=1 (and CLARET_JSON=1)
+            let env_patch = std.sys.EnvPatch.new()
+                .set(JSON_ENV_VAR, "1")?
+                .set("CLARET_JSON", "1")?
+            provide { std.sys.Env.Overlay(move env_patch) } {
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                assert run_cli_args(["mcp", "bad_extra_arg"]) == EXIT_USAGE
+                assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+                let err2 = std.sys.Stdio.Capture.stderr_text()?
+                assert err2.contains("mcp does not accept extra positional arguments")
+                assert !err2.contains("\"exit_code\"")
+
+                // Non-zero exit from run_mcp_stdio_server under --json + JSON env emits ZERO bytes
+                // on stdout and does NOT emit a CLI JSON error envelope on stdout or stderr
+                provide { FailingMcpSignals } {
+                    std.sys.Stdio.Capture.clear_stdout()
+                    std.sys.Stdio.Capture.clear_stderr()
+                    let rc = run_cli_args(["--json", "mcp"])
+                    assert rc == EXIT_EXEC
+                    assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+                    let mcp_err = std.sys.Stdio.Capture.stderr_text()?
+                    assert mcp_err.contains("claret mcp: failed to register signal handlers")
+                    assert !mcp_err.contains("\"exit_code\"")
+                    assert !mcp_err.contains("\"kind\"")
+                }
+            }
+
+            // Finding #5 CLI side: `claret sync --allow-shared-prune` is refused with EXIT_USAGE
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(["sync", "--allow-shared-prune"]) == EXIT_USAGE
+            let sp_err = std.sys.Stdio.Capture.stderr_text()?
+            assert sp_err.contains("--allow-shared-prune is not yet supported")
+        }
+
+        // Finding #6: collect_watch_ignored_dirs canonicalizes symlink aliases for watch roots
+        let td = std.r#test.TempDir.with_prefix("claret_m5_watch_symlink_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let real_schema = td.join("schema")?
+        std.sys.Fs.make_dir_all(real_schema)?
+        let alias_schema = td.join("schema_alias")?
+        std.sys.Fs.symlink(real_schema, alias_schema)?
+
+        // Case A: watch root is symlink `schema_alias`, generated output is `schema/types.json` + emitter `schema`
+        let cfg_a = claret.ProjectConfig {
+            root: td.path(),
+            folder: "database",
+            typegen: claret.TypegenConfig {
+                json_out: .Some("schema/types.json"),
+                emitters: [
+                    claret.EmitterConfig {
+                        name: "same_dir",
+                        command: ["node", "emit.js"],
+                        out: "schema",
+                    },
+                ],
+            },
+        }
+        let ignored_a = collect_watch_ignored_dirs(cfg_a, [alias_schema.clone()])
+        let expanded_a = expand_watch_ignored_dirs(ignored_a)
+        assert !ignored_a.contains(real_schema)
+        assert !ignored_a.contains(alias_schema)
+        assert !watch_event_is_ignored(std.path.join(alias_schema, "app.surql"), expanded_a)
+        assert !watch_event_is_ignored(std.path.join(real_schema, "app.surql"), expanded_a)
+        assert watch_event_is_ignored(std.path.join(alias_schema, "types.json"), expanded_a)
+        assert watch_event_is_ignored(std.path.join(real_schema, "types.json"), expanded_a)
+
+        // Case B: symmetric — watch root is real `schema/`, generated output is `schema_alias/types.json`
+        let cfg_b = claret.ProjectConfig {
+            root: td.path(),
+            folder: "database",
+            typegen: claret.TypegenConfig {
+                json_out: .Some("schema_alias/types.json"),
+            },
+        }
+        let ignored_b = collect_watch_ignored_dirs(cfg_b, [real_schema.clone()])
+        let expanded_b = expand_watch_ignored_dirs(ignored_b)
+        assert !ignored_b.contains(real_schema)
+        assert !ignored_b.contains(alias_schema)
+        assert !watch_event_is_ignored(std.path.join(real_schema, "app.surql"), expanded_b)
+        assert watch_event_is_ignored(std.path.join(real_schema, "types.json"), expanded_b)
+    }
+}
+
+
 
 

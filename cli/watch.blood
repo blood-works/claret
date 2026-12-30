@@ -7,14 +7,24 @@ namespace claret_cli
 pub const WATCH_MIN_DEBOUNCE_MS: u64 = 250u64
 priv const WATCH_POLL_SLICE_MS: u64 = 50u64
 
-/// Summary returned when `run_sync_watch_loop` exits cleanly.
+/// Summary returned when `run_sync_watch_loop` / `run_sync_watch_loop_with` exits cleanly.
 @derive(Copy, Eq)
 pub struct WatchLoopSummary {
     cycles_run: u64 = 0u64,
     overflows_handled: u64 = 0u64,
+    ignored_events: u64 = 0u64,
     stopped_by_signal: bool = false,
     stopped_by_callback: bool = false,
     stopped_by_max_cycles: bool = false,
+}
+
+/// Options configuring `run_sync_watch_loop_with` (`K09`, `K42`).
+@derive(Eq)
+pub struct WatchLoopOptions {
+    roots: Vec<str>,
+    ignored_dirs: Vec<str> = [],
+    debounce_ms: u64 = WATCH_MIN_DEBOUNCE_MS,
+    max_cycles: Option<u64> = .None,
 }
 
 /// Enforces the minimum debounce window (`>= 250 ms`, `K09`).
@@ -26,27 +36,157 @@ pub fn normalize_watch_debounce_ms(debounce_ms: u64) -> u64 {
     }
 }
 
-/// Watches `roots` recursively using first-party `pkg/watch` (`K09`):
-/// - Enforces `debounce_ms >= 250`
+priv fn normalize_watch_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let norm = std.path.normalize(trimmed)
+    while norm.len() > 1u64 && norm.ends_with("/") {
+        let prefix: view str = norm[0..(norm.len() - 1u64)]
+        norm = prefix.to_owned()
+    }
+    norm
+}
+
+/// Returns `true` when `path` equals or is nested under any directory in `ignored_dirs`,
+/// enforcing strict path-segment boundaries (`K42`).
+/// For example, ignoring `/proj/generated` matches `/proj/generated` and
+/// `/proj/generated/types.ts`, but does NOT match `/proj/generated_extra/schema.surql`.
+pub fn watch_path_is_ignored(path: str, ignored_dirs: Vec<str>) -> bool {
+    let norm_path = normalize_watch_path(path)
+    if norm_path.is_empty() {
+        return false
+    }
+    for dir in ignored_dirs {
+        let norm_dir = normalize_watch_path(dir)
+        if norm_dir.is_empty() {
+            continue
+        }
+        if norm_dir == "/" {
+            if norm_path.starts_with("/") {
+                return true
+            }
+            continue
+        }
+        if norm_path == norm_dir {
+            return true
+        }
+        if norm_path.len() > norm_dir.len()
+            && norm_path.starts_with(norm_dir)
+            && norm_path.byte(norm_dir.len()) == '/' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_leaf_segment(path: str, parent: str) -> Option<str> {
+    if parent == "/" {
+        if path.len() > 1u64 && path.starts_with("/") {
+            let leaf: view str = path[1..path.len()]
+            return .Some(leaf.to_owned())
+        }
+        return .None
+    }
+    if path.len() > parent.len() + 1u64 && path.starts_with(parent) && path.byte(parent.len()) == '/' {
+        let leaf: view str = path[(parent.len() + 1u64)..path.len()]
+        return .Some(leaf.to_owned())
+    }
+    .None
+}
+
+priv fn canonicalize_watch_path_variants(raw: str) -> Vec<str> needs { std.sys.Fs } {
+    let norm = normalize_watch_path(raw)
+    if norm.is_empty() {
+        return []
+    }
+    let out: Vec<str> = [norm.clone()]
+    if (try std.sys.Fs.resolve(norm)).ok() is .Some(canon) {
+        let norm_canon = normalize_watch_path(canon)
+        if !norm_canon.is_empty() && norm_canon != norm {
+            out.push(move norm_canon)
+        }
+        return out
+    }
+    // Path may not exist yet (e.g. generated output dir before first write, or deleted file).
+    // Walk up ancestors until one exists, resolve it (handling macOS `/var` -> `/private/var`),
+    // and re-append the non-existent suffix segments.
+    let cur = norm.clone()
+    let suffix_rev: Vec<str> = []
+    loop () {
+        let .Ok(parent) = try std.path.parent(cur) else { break }
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        let .Some(leaf) = path_leaf_segment(cur, parent) else { break }
+        suffix_rev.push(move leaf)
+        cur = move parent
+        if (try std.sys.Fs.resolve(cur)).ok() is .Some(resolved_anc) {
+            let rebuilt = normalize_watch_path(resolved_anc)
+            let idx = suffix_rev.len()
+            while idx > 0u64 {
+                idx -= 1u64
+                rebuilt = std.path.join(rebuilt, suffix_rev[idx])
+            }
+            let norm_rebuilt = normalize_watch_path(rebuilt)
+            if !norm_rebuilt.is_empty() && norm_rebuilt != norm {
+                out.push(move norm_rebuilt)
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn expand_watch_ignored_dirs(ignored_dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<str> = []
+    for raw in ignored_dirs {
+        let variants = canonicalize_watch_path_variants(raw)
+        for v in variants {
+            if seen.insert(v.clone()) {
+                out.push(v.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn watch_event_is_ignored(ev_path: str, expanded_ignored: Vec<str>) -> bool needs { std.sys.Fs } {
+    if watch_path_is_ignored(ev_path, expanded_ignored) {
+        return true
+    }
+    let variants = canonicalize_watch_path_variants(ev_path)
+    for cand in variants {
+        if watch_path_is_ignored(cand, expanded_ignored) {
+            return true
+        }
+    }
+    false
+}
+
+/// Watches `opts.roots` recursively using first-party `pkg/watch` (`K09`, `K42`):
+/// - Enforces `opts.debounce_ms >= 250`
+/// - Suppresses batches whose events fall strictly inside `opts.ignored_dirs`
+///   (normalizing paths and resolving canonical OS ancestors such as `/var` vs `/private/var`)
 /// - Declares `needs { std.os.Libc, ... }` for `watch.Watch.next_batch`; root entrypoints
-///   (`main` / `test`) supply `provide { std.os.Libc }` (Blood `0.0.25` permits providing
-///   extern services only at root entries in packages declaring `ffi: Ffi {}`)
+///   (`main` / `test`) supply `provide { std.os.Libc }`
 /// - Owns linear `watch.Watch` and `std.sys.SignalWatcher` handles via `defer`
 /// - Rescans and triggers a sync cycle on kernel event `Overflow`
-/// - Exits cleanly on `SIGINT`/`SIGTERM`, callback returning `false`, or `max_cycles`.
+/// - Exits cleanly on `SIGINT`/`SIGTERM`, callback returning `false`, or `opts.max_cycles`.
 @inline
-pub fn run_sync_watch_loop(
-    roots: Vec<str>,
-    debounce_ms: u64,
-    max_cycles: Option<u64>,
+pub fn run_sync_watch_loop_with(
+    opts: WatchLoopOptions,
     on_change: () -> bool,
 ) -> WatchLoopSummary
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Signals }
     fails { std.sys.IoError } {
-    if roots.is_empty() {
+    if opts.roots.is_empty() {
         fail std.sys.IoError { kind: .Invalid, path: "" }
     }
-    let effective_debounce = normalize_watch_debounce_ms(debounce_ms)
+    let effective_debounce = normalize_watch_debounce_ms(opts.debounce_ms)
+    let expanded_ignored = expand_watch_ignored_dirs(opts.ignored_dirs)
     let cfg = watch.Config {
         ignore: [".git", "node_modules", ".surrealkit-emit.json"],
         coalesce_ms: effective_debounce,
@@ -55,7 +195,7 @@ pub fn run_sync_watch_loop(
     let watcher = watch.Watch.open(move cfg)?
     defer watch.Watch.close(move watcher)
 
-    for root in roots {
+    for root in opts.roots {
         if watch.Watch.attach(mut watcher, root).is_none() {
             fail std.sys.IoError { kind: .NotFound, path: root.clone() }
         }
@@ -71,7 +211,7 @@ pub fn run_sync_watch_loop(
     let overflows: Vec<watch.Overflow> = Vec.with_capacity(4u64)
 
     loop () {
-        if max_cycles is .Some(limit) {
+        if opts.max_cycles is .Some(limit) {
             if summary.cycles_run >= limit {
                 summary.stopped_by_max_cycles = true
                 break
@@ -87,6 +227,21 @@ pub fn run_sync_watch_loop(
         events.clear()
         let batch_count = watch.Watch.next_batch(mut watcher, mut events, WATCH_POLL_SLICE_MS)?
 
+        let relevant_count: u64 = 0u64
+        if batch_count > 0u64 {
+            if expanded_ignored.is_empty() {
+                relevant_count = batch_count
+            } else {
+                for ev in events {
+                    if watch_event_is_ignored(ev.path, expanded_ignored) {
+                        summary.ignored_events += 1u64
+                    } else {
+                        relevant_count += 1u64
+                    }
+                }
+            }
+        }
+
         overflows.clear()
         let overflow_count = watch.Watch.take_overflow(mut watcher, mut overflows)
         if overflow_count > 0u64 {
@@ -100,7 +255,7 @@ pub fn run_sync_watch_loop(
             break
         }
 
-        if batch_count > 0u64 || overflow_count > 0u64 {
+        if relevant_count > 0u64 || overflow_count > 0u64 {
             let keep_running = on_change()
             summary.cycles_run += 1u64
             if !keep_running {
@@ -111,4 +266,24 @@ pub fn run_sync_watch_loop(
     }
 
     summary
+}
+
+/// Backwards-compatible wrapper over `run_sync_watch_loop_with` with no ignored output dirs (`K09`).
+@inline
+pub fn run_sync_watch_loop(
+    roots: Vec<str>,
+    debounce_ms: u64,
+    max_cycles: Option<u64>,
+    on_change: () -> bool,
+) -> WatchLoopSummary
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError } {
+    run_sync_watch_loop_with(
+        WatchLoopOptions {
+            roots: roots.clone(),
+            ignored_dirs: [],
+            debounce_ms,
+            max_cycles,
+        },
+    ) { on_change() }?
 }

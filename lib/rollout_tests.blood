@@ -124,6 +124,18 @@ test "seed tracking respects changed content force and transaction boundaries" {
     assert updated.state.seeds.len() == 1
     assert updated.state.seeds[0].sha256 != seed.state.seeds[0].sha256
     assert (try seed_schema(seed.state, "x", "COMMIT TRANSACTION;", false)) is .Err
+
+    // Relative POSIX seed tracking keys (K41 / nested seed_dir) are accepted; unsafe paths refused
+    let nested = seed_schema(RolloutState {}, "modules/billing/seed/010_toys.surql", source, false)?
+    assert nested.state.seeds.len() == 1
+    assert nested.state.seeds[0].name == "modules/billing/seed/010_toys.surql"
+    let nested_same = seed_schema(nested.state, "modules/billing/seed/010_toys.surql", source, false)?
+    assert nested_same.statements.is_empty()
+    assert (try seed_schema(RolloutState {}, "/abs/seed.surql", source, false)) is .Err
+    assert (try seed_schema(RolloutState {}, "../escape.surql", source, false)) is .Err
+    assert (try seed_schema(RolloutState {}, "seed//dup.surql", source, false)) is .Err
+    assert (try seed_schema(RolloutState {}, "seed/./dot.surql", source, false)) is .Err
+    assert (try seed_schema(RolloutState {}, "seed/", source, false)) is .Err
 }
 
 test "rollout lint checks predecessor snapshots and stable manifest IDs" {

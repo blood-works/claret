@@ -1,0 +1,1206 @@
+namespace claret
+
+// ============================================================================
+// Milestone 5 Task 2: Principal-Scoped Reactive Store, Optimistic Overlay, &
+// UnknownCommit-Safe Outbox Tests (C19-C22, Review Focus #2)
+// ============================================================================
+
+priv fn store_test_rid(table: str, key: str) -> RecordId {
+    RecordId.new(table, .Str(key.clone())) catch {
+        DecodeError { .. } => RecordId { table: table.clone(), key: .Str(key.clone()) },
+    }
+}
+
+priv fn store_test_rid_int(table: str, key: i64) -> RecordId {
+    RecordId.new(table, .Int(key)) catch {
+        DecodeError { .. } => RecordId { table: table.clone(), key: .Int(key) },
+    }
+}
+
+priv fn store_test_uuid(seed: u8) -> Uuid {
+    let raw: Vec<u8> = [
+        seed, 11, 22, 33, 44, 55, 66, 77,
+        88, 99, 101, 112, 123, 134, 145, seed,
+    ]
+    Uuid.from_bytes(raw) catch {
+        DecodeError { .. } => Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    }
+}
+
+priv fn store_test_task_row(id: str, title: str, done: bool, note: Option<str> = .None) -> Value {
+    let pairs: Vec<(str, Value)> = [
+        ("done", .Bool(done)),
+        ("id", .RecordId(store_test_rid("task", id))),
+    ]
+    if note is .Some(n) {
+        pairs.push(("note", .Str(n.clone())))
+    }
+    pairs.push(("title", .Str(title.clone())))
+    .Object(move pairs)
+}
+
+priv fn store_test_live_msg(
+    action: LiveAction,
+    rid: Option<RecordId>,
+    rec: Option<Value>,
+) -> LiveEvent<Value> {
+    .Message(LiveMessage {
+        live_query_id: store_test_uuid(7),
+        action,
+        record_id: rid.clone(),
+        record: rec.clone(),
+        cursor: .None,
+    })
+}
+
+priv fn store_test_row_title(v: Value) -> str {
+    let .Object(pairs) = v else { return "" }
+    for pair in pairs {
+        if pair.0 == "title" {
+            if pair.1 is .Str(s) {
+                return s.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn store_test_row_has_field(v: Value, field: str) -> bool {
+    let .Object(pairs) = v else { return false }
+    for pair in pairs {
+        if pair.0 == field {
+            return true
+        }
+    }
+    false
+}
+
+priv fn store_test_pending_update(
+    op_id: str,
+    principal_id: str,
+    table: str,
+    rid: RecordId,
+    payload: Value,
+    clear_fields: Vec<str> = [],
+) -> PendingWrite {
+    PendingWrite {
+        op_id: op_id.clone(),
+        principal_id: principal_id.clone(),
+        table: table.clone(),
+        record_id: .Some(rid.clone()),
+        kind: .Update,
+        payload: payload.clone(),
+        clear_fields: clear_fields.clone(),
+        status: .Queued,
+        in_flight: false,
+        created_at_ms: 100,
+    }
+}
+
+priv fn store_test_pending_create(
+    op_id: str,
+    principal_id: str,
+    table: str,
+    rid: RecordId,
+    payload: Value,
+) -> PendingWrite {
+    PendingWrite {
+        op_id: op_id.clone(),
+        principal_id: principal_id.clone(),
+        table: table.clone(),
+        record_id: .Some(rid.clone()),
+        kind: .Create,
+        payload: payload.clone(),
+        clear_fields: [],
+        status: .Queued,
+        in_flight: false,
+        created_at_ms: 100,
+    }
+}
+
+priv fn store_test_pending_delete(
+    op_id: str,
+    principal_id: str,
+    table: str,
+    rid: RecordId,
+) -> PendingWrite {
+    PendingWrite {
+        op_id: op_id.clone(),
+        principal_id: principal_id.clone(),
+        table: table.clone(),
+        record_id: .Some(rid.clone()),
+        kind: .Delete,
+        payload: .None,
+        clear_fields: [],
+        status: .Queued,
+        in_flight: false,
+        created_at_ms: 100,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C19: StoreKey determinism, type separation, & StoreRegistry principal isolation
+// ---------------------------------------------------------------------------
+
+test "make_store_key validates inputs, canonicalizes binding order, separates types, and isolates principals" {
+    let empty_stmt = Statement { sql: "", writes: false }
+    assert (try make_store_key("", .Direct, Statement { sql: "SELECT * FROM task", writes: false }))
+        == .Err(StoreError { kind: .InvalidKey })
+    assert (try make_store_key("   ", .Direct, Statement { sql: "SELECT * FROM task", writes: false }))
+        == .Err(StoreError { kind: .InvalidKey })
+    assert (try make_store_key("alice", .Direct, empty_stmt))
+        == .Err(StoreError { kind: .InvalidKey })
+    assert (try make_store_key("alice", .Direct, Statement { sql: "   \t ", writes: false }))
+        == .Err(StoreError { kind: .InvalidKey })
+
+    // Unsupported or non-finite binding values fail closed with redacted InvalidKey.
+    let bad_unsup = Statement { sql: "SELECT * FROM task WHERE x = $$a", writes: false }
+        .bind_value("a", .Unsupported { kind_tag: "raw" })
+    assert (try make_store_key("alice", .Direct, bad_unsup))
+        == .Err(StoreError { kind: .InvalidKey })
+    let bad_nan = Statement { sql: "SELECT * FROM task WHERE x = $$a", writes: false }
+        .bind_value("a", .Float(std.f64.NAN))
+    assert (try make_store_key("alice", .Direct, bad_nan))
+        == .Err(StoreError { kind: .InvalidKey })
+
+    // Map insertion order AND nested object key order MUST produce identical bindings_digest.
+    let stmt_a = Statement { sql: "SELECT * FROM task WHERE a = $$a AND b = $$b", writes: false }
+        .bind_value("a", .Object([("z", .Int(1)), ("a", .Str("hi"))]))
+        .bind_value("b", .Int(42))
+    let stmt_b = Statement { sql: "SELECT * FROM task WHERE a = $$a AND b = $$b", writes: false }
+        .bind_value("b", .Int(42))
+        .bind_value("a", .Object([("a", .Str("hi")), ("z", .Int(1))]))
+    let key_a1 = make_store_key("alice", .Direct, stmt_a)?
+    let key_a2 = make_store_key("alice", .Direct, stmt_b)?
+    assert key_a1 == key_a2
+    assert key_a1.bindings_digest.len() == 64
+
+    // Distinct wire types MUST produce distinct digests.
+    let k_int = make_store_key("alice", .Direct, Statement { sql: "SELECT * FROM t", writes: false }.bind_value("v", .Int(1)))?
+    let k_uint = make_store_key("alice", .Direct, Statement { sql: "SELECT * FROM t", writes: false }.bind_value("v", .Uint(1)))?
+    let k_str = make_store_key("alice", .Direct, Statement { sql: "SELECT * FROM t", writes: false }.bind_value("v", .Str("1")))?
+    let k_arr = make_store_key("alice", .Direct, Statement { sql: "SELECT * FROM t", writes: false }.bind_value("v", .Array([.Int(1)])))?
+    let k_set = make_store_key("alice", .Direct, Statement { sql: "SELECT * FROM t", writes: false }.bind_value("v", .Set([.Int(1)])))?
+    let k_none = make_store_key("alice", .Direct, Statement { sql: "SELECT * FROM t", writes: false }.bind_value("v", .None))?
+    let k_null = make_store_key("alice", .Direct, Statement { sql: "SELECT * FROM t", writes: false }.bind_value("v", .Null))?
+    let k_rid = make_store_key("alice", .Direct, Statement { sql: "SELECT * FROM t", writes: false }.bind_value("v", .RecordId(store_test_rid("t", "1"))))?
+    let k_refetch = make_store_key("alice", .Refetch, Statement { sql: "SELECT * FROM t", writes: false }.bind_value("v", .Int(1)))?
+    assert k_int.bindings_digest != k_uint.bindings_digest
+    assert k_int.bindings_digest != k_str.bindings_digest
+    assert k_arr.bindings_digest != k_set.bindings_digest
+    assert k_none.bindings_digest != k_null.bindings_digest
+    assert k_rid.bindings_digest != k_str.bindings_digest
+    assert k_int != k_refetch
+
+    // Two principals with IDENTICAL SQL and bindings MUST get distinct StoreKeys.
+    let shared_stmt_1 = Statement { sql: "SELECT * FROM secret_doc WHERE org = $$o", writes: false }
+        .bind_value("o", .Str("acme"))
+    let shared_stmt_2 = Statement { sql: "SELECT * FROM secret_doc WHERE org = $$o", writes: false }
+        .bind_value("o", .Str("acme"))
+    let alice_key = make_store_key("alice", .Direct, shared_stmt_1)?
+    let bob_key = make_store_key("bob", .Direct, shared_stmt_2)?
+    assert alice_key.bindings_digest == bob_key.bindings_digest
+    assert alice_key != bob_key
+
+    // StoreRegistry MUST keep Alice and Bob completely isolated.
+    let reg = StoreRegistry.new()
+    let k1 = reg.get_or_create(alice_key)?
+    let k2 = reg.get_or_create(bob_key)?
+    assert k1 == alice_key
+    assert k2 == bob_key
+    assert reg.len() == 2
+    assert reg.contains(alice_key)
+    assert reg.contains(bob_key)
+
+    // Calling get_or_create again for Alice reuses Alice's entry without adding a duplicate.
+    let _ = reg.get_or_create(alice_key)?
+    assert reg.len() == 2
+
+    // Populate Alice's store; Bob's store MUST remain Loading (zero cross-principal leakage!).
+    let alice_row = store_test_task_row("a1", "Alice secret", false)
+    let _ = reg.with_store(alice_key) { mut st =>
+        let _ = st.begin_initial_fetch()
+        let _ = st.complete_initial_fetch_values([alice_row.clone()])
+    }
+    let alice_snap = reg.get_snapshot(alice_key)
+    let bob_snap = reg.get_snapshot(bob_key)
+    assert alice_snap == .Some(.Success { data: [alice_row.clone()], stale: false, revision: 1 })
+    assert bob_snap == .Some(.Loading)
+
+    // Populate Bob with his own distinct row.
+    let bob_row = store_test_task_row("b1", "Bob public", true)
+    let _ = reg.with_store(bob_key) { mut st =>
+        let _ = st.begin_initial_fetch()
+        let _ = st.complete_initial_fetch_values([bob_row.clone()])
+    }
+    assert reg.get_snapshot(alice_key) == .Some(.Success { data: [alice_row.clone()], stale: false, revision: 1 })
+    assert reg.get_snapshot(bob_key) == .Some(.Success { data: [bob_row.clone()], stale: false, revision: 1 })
+    assert reg.get_snapshot_for_principal("alice", alice_key)? == .Some(.Success { data: [alice_row.clone()], stale: false, revision: 1 })
+    assert (try reg.get_snapshot_for_principal("bob", alice_key)) == .Err(StoreError { kind: .PrincipalMismatch })
+
+    assert reg.keys_for_principal("alice") == [alice_key.clone()]
+    assert reg.keys_for_principal("bob") == [bob_key.clone()]
+
+    // Disposing Alice removes ONLY Alice; Bob stays intact.
+    assert reg.dispose_principal("alice") == 1
+    assert !reg.contains(alice_key)
+    assert reg.contains(bob_key)
+    assert reg.get_snapshot(bob_key) == .Some(.Success { data: [bob_row], stale: false, revision: 1 })
+    assert reg.dispose_key(bob_key)
+    assert reg.len() == 0
+
+    // dispose_all clears everything.
+    let _ = reg.get_or_create(alice_key)?
+    let _ = reg.get_or_create(bob_key)?
+    assert reg.len() == 2
+    reg.dispose_all()
+    assert reg.len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// C19-C20: Initial-read buffering, Direct mode, deterministic sort, stability
+// ---------------------------------------------------------------------------
+
+test "QueryStore direct mode buffers live events during initial fetch and keeps snapshots stable" {
+    let key = make_store_key("alice", .Direct, Statement { sql: "SELECT * FROM task", writes: false })?
+    let store: QueryStore<Value> = QueryStore.new(key.clone())
+    assert store.key() == key
+    assert store.snapshot() == .Loading
+    assert store.snapshot().revision() == 0
+    assert !store.snapshot().is_stale()
+    assert store.snapshot().current_data().is_none()
+    assert store.revision() == 0
+    assert store.notify_count() == 0
+
+    // Begin initial fetch; live events arriving before fetch completes MUST buffer, NOT publish.
+    assert store.begin_initial_fetch()
+    let r_b = store_test_task_row("b", "B initial", false)
+    let r_a = store_test_task_row("a", "A initial", false)
+    let r_c = store_test_task_row("c", "C live created", false)
+    let r_b_updated = store_test_task_row("b", "B live updated", true)
+
+    assert !store.on_live_event(store_test_live_msg(.Created, .Some(store_test_rid("task", "c")), .Some(r_c.clone())))
+    assert !store.on_live_event(store_test_live_msg(.Updated, .Some(store_test_rid("task", "b")), .Some(r_b_updated.clone())))
+    assert !store.on_live_event(store_test_live_msg(.Deleted, .Some(store_test_rid("task", "a")), .None))
+    assert store.buffered_event_count() == 3
+    assert store.snapshot() == .Loading
+    assert store.notify_count() == 0
+
+    // Initial rows land -> buffered events replay in arrival order & sort deterministically by RecordId.
+    assert store.complete_initial_fetch_values([r_b.clone(), r_a.clone()])
+    assert store.buffered_event_count() == 0
+    assert store.revision() == 1
+    assert store.notify_count() == 1
+    assert store.snapshot() == .Success {
+        data: [r_b_updated.clone(), r_c.clone()],
+        stale: false,
+        revision: 1,
+    }
+    assert store.snapshot().current_data() == .Some([r_b_updated.clone(), r_c.clone()])
+
+    // Identical refresh MUST NOT emit a notification or bump revision (snapshot stability!).
+    assert store.begin_refresh()
+    assert !store.complete_refresh_values([r_c.clone(), r_b_updated.clone()])
+    assert store.revision() == 1
+    assert store.notify_count() == 1
+
+    // No-op live Update with identical row and Delete for non-existent RecordId emit ZERO notifications!
+    assert !store.on_live_event(store_test_live_msg(.Updated, .Some(store_test_rid("task", "b")), .Some(r_b_updated.clone())))
+    assert !store.on_live_event(store_test_live_msg(.Deleted, .Some(store_test_rid("task", "missing")), .None))
+    assert store.revision() == 1
+    assert store.notify_count() == 1
+
+    // Genuine live Created inserts in deterministic order and emits exactly one notification.
+    let r_a2 = store_test_task_row("a", "A reborn", false)
+    assert store.on_live_event(store_test_live_msg(.Created, .Some(store_test_rid("task", "a")), .Some(r_a2.clone())))
+    assert store.revision() == 2
+    assert store.notify_count() == 2
+    assert store.snapshot() == .Success {
+        data: [r_a2.clone(), r_b_updated.clone(), r_c.clone()],
+        stale: false,
+        revision: 2,
+    }
+
+    // Custom sort comparator (reverse title order).
+    let sorted_store: QueryStore<Value> = QueryStore.new(key)
+    assert sorted_store.begin_initial_fetch()
+    assert sorted_store.complete_initial_fetch_sorted(
+        [
+            (.Some(store_test_rid("task", "a")), r_a2.clone()),
+            (.Some(store_test_rid("task", "c")), r_c.clone()),
+        ],
+        { x, y => std.text.cmp(store_test_row_title(y), store_test_row_title(x)) },
+    )
+    assert sorted_store.snapshot() == .Success {
+        data: [r_c.clone(), r_a2.clone()],
+        stale: false,
+        revision: 1,
+    }
+    assert sorted_store.on_live_event_sorted(
+        store_test_live_msg(.Created, .Some(store_test_rid("task", "b")), .Some(r_b_updated.clone())),
+        { x, y => std.text.cmp(store_test_row_title(y), store_test_row_title(x)) },
+    )
+    assert sorted_store.snapshot() == .Success {
+        data: [r_c.clone(), r_b_updated.clone(), r_a2.clone()],
+        stale: false,
+        revision: 2,
+    }
+    // Live event arriving during an in-flight refresh in Direct mode MUST buffer and replay on top!
+    assert sorted_store.begin_refresh()
+    let r_d = store_test_task_row("d", "Zebra mid-refresh", false)
+    assert !sorted_store.on_live_event_sorted(
+        store_test_live_msg(.Created, .Some(store_test_rid("task", "d")), .Some(r_d.clone())),
+        { x, y => std.text.cmp(store_test_row_title(y), store_test_row_title(x)) },
+    )
+    assert sorted_store.complete_refresh_sorted(
+        [(.Some(store_test_rid("task", "a")), r_a2.clone())],
+        { x, y => std.text.cmp(store_test_row_title(y), store_test_row_title(x)) },
+    )
+    assert sorted_store.snapshot() == .Success {
+        data: [r_d, r_a2.clone()],
+        stale: false,
+        revision: 3,
+    }
+
+    // Regression (Round 1 #1): stale pre-kill/pre-gap buffered Direct events MUST NOT leak onto
+    // post-resubscribe / post-gap refresh snapshots across Killed, Stale, Closed, and Resynced!
+    let r_stale_a = store_test_task_row("a", "Stale pre-kill A", false)
+    let r_fresh_b = store_test_task_row("b", "Fresh post-gap B", false)
+
+    // Case 1: Killed during initial fetch -> mark_resubscribed -> begin_refresh -> complete_refresh([b]).
+    let gap_killed: QueryStore<Value> = QueryStore.new(key.clone())
+    assert gap_killed.begin_initial_fetch()
+    assert !gap_killed.on_live_event(store_test_live_msg(.Created, .Some(store_test_rid("task", "a")), .Some(r_stale_a.clone())))
+    assert gap_killed.buffered_event_count() == 1
+    assert !gap_killed.on_live_event(store_test_live_msg(.Killed, .None, .None))
+    assert gap_killed.buffered_event_count() == 0
+    assert gap_killed.mark_resubscribed()
+    assert gap_killed.begin_refresh()
+    assert gap_killed.complete_refresh_values([r_fresh_b.clone()])
+    assert gap_killed.snapshot() == .Success { data: [r_fresh_b.clone()], stale: false, revision: 1 }
+
+    // Case 2: Stale gap during refresh -> begin_refresh -> complete_refresh([b]).
+    let gap_stale: QueryStore<Value> = QueryStore.new(key.clone())
+    assert gap_stale.begin_initial_fetch()
+    assert gap_stale.complete_initial_fetch_values([r_a2.clone()])
+    assert gap_stale.begin_refresh()
+    assert !gap_stale.on_live_event(store_test_live_msg(.Created, .Some(store_test_rid("task", "a")), .Some(r_stale_a.clone())))
+    assert gap_stale.buffered_event_count() == 1
+    assert gap_stale.on_live_event(.Stale { reason: .TransportLost, dropped_count: 2 })
+    assert gap_stale.buffered_event_count() == 0
+    assert gap_stale.begin_refresh()
+    assert gap_stale.complete_refresh_values([r_fresh_b.clone()])
+    assert gap_stale.snapshot() == .Success { data: [r_fresh_b.clone()], stale: false, revision: 3 }
+
+    // Case 3: Closed + Resynced during refresh -> begin_refresh -> complete_refresh([b]).
+    let gap_closed: QueryStore<Value> = QueryStore.new(key.clone())
+    assert gap_closed.begin_initial_fetch()
+    assert gap_closed.complete_initial_fetch_values([r_a2])
+    assert gap_closed.begin_refresh()
+    assert !gap_closed.on_live_event(store_test_live_msg(.Created, .Some(store_test_rid("task", "a")), .Some(r_stale_a.clone())))
+    assert gap_closed.buffered_event_count() == 1
+    assert gap_closed.on_live_event(.Closed { reason: .NodeReassigned })
+    assert gap_closed.buffered_event_count() == 0
+    assert !gap_closed.on_live_event(.Resynced { live_query_id: store_test_uuid(12), resumed_cursor: false })
+    assert gap_closed.buffered_event_count() == 0
+    assert gap_closed.begin_refresh()
+    assert gap_closed.complete_refresh_values([r_fresh_b.clone()])
+    assert gap_closed.snapshot() == .Success { data: [r_fresh_b], stale: false, revision: 3 }
+
+    // Case 4: mark_resubscribed clears any previously buffered pre-resubscribe events directly.
+    let gap_resub: QueryStore<Value> = QueryStore.new(key)
+    assert gap_resub.begin_initial_fetch()
+    assert !gap_resub.on_live_event(store_test_live_msg(.Created, .Some(store_test_rid("task", "a")), .Some(r_stale_a)))
+    assert gap_resub.buffered_event_count() == 1
+    assert gap_resub.mark_resubscribed()
+    assert gap_resub.buffered_event_count() == 0
+}
+
+// ---------------------------------------------------------------------------
+// C19-C20: Refetch burst coalescing, stale-on-error, Killed/resubscribe,
+// idle unsubscribe, disposal before registration finishes, & acknowledge_row
+// ---------------------------------------------------------------------------
+
+test "QueryStore refetch coalesces bursts, retains previous data on error, recovers after Killed, and handles early disposal" {
+    let key = make_store_key("alice", .Refetch, Statement { sql: "SELECT * FROM task WHERE done = false", writes: false })?
+    let store: QueryStore<Value> = QueryStore.new(key.clone())
+
+    // Subscriber count & idle-unsubscribe signaling.
+    assert store.subscriber_count() == 0
+    assert !store.should_idle_unsubscribe()
+    assert store.subscribe() == 1
+    assert store.subscribe() == 2
+    assert !store.unsubscribe()
+    assert store.subscriber_count() == 1
+    assert !store.should_idle_unsubscribe()
+    assert store.unsubscribe()
+    assert store.subscriber_count() == 0
+    assert store.should_idle_unsubscribe()
+    // Re-subscribing cancels pending idle unsubscribe.
+    assert store.subscribe() == 1
+    assert !store.should_idle_unsubscribe()
+    assert store.unsubscribe()
+    store.ack_idle_unsubscribe()
+    assert !store.should_idle_unsubscribe()
+    assert store.subscribe() == 1
+
+    // Registration completes cleanly.
+    assert store.begin_registration()
+    assert store.complete_registration()
+    assert store.is_registered()
+
+    // Initial load.
+    let row1 = store_test_task_row("1", "Open task", false)
+    assert store.begin_initial_fetch()
+    assert store.complete_initial_fetch_values([row1.clone()])
+    assert store.revision() == 1
+    assert !store.needs_refetch()
+
+    // Burst of 5 live events in Refetch mode MUST coalesce into ONE pending refresh without mutating snapshot.
+    for i in 0..5u64 {
+        let rid = store_test_rid_int("task", i.to_i64())
+        assert !store.on_live_event(store_test_live_msg(.Updated, .Some(rid), .Some(row1.clone())))
+    }
+    assert store.needs_refetch()
+    assert store.coalesced_event_count() == 5
+    assert store.revision() == 1
+
+    // Begin refresh clears pending_refetch; a live event mid-refresh re-arms pending_refetch!
+    assert store.begin_refresh()
+    assert !store.needs_refetch()
+    assert !store.on_live_event(store_test_live_msg(.Deleted, .Some(store_test_rid("task", "1")), .None))
+    assert store.needs_refetch()
+    let row2 = store_test_task_row("2", "Next task", false)
+    assert store.complete_refresh_values([row2.clone()])
+    assert store.snapshot() == .Success { data: [row2.clone()], stale: false, revision: 2 }
+    assert store.needs_refetch()
+
+    // Transient refresh failure MUST retain previous data with stale: true!
+    let err_timeout = DbError { kind: .Timeout, phase: .Query, write_state: .None }
+    assert store.begin_refresh()
+    assert store.fail_refresh(err_timeout)
+    assert store.is_stale()
+    assert store.snapshot() == .Error {
+        error: err_timeout,
+        previous: .Some([row2.clone()]),
+        stale: true,
+        revision: 3,
+    }
+    assert store.snapshot().current_data() == .Some([row2.clone()])
+    assert store.snapshot().is_stale()
+
+    // Repeating the identical failure keeps previous data and does NOT emit duplicate notification.
+    assert !store.fail_refresh(err_timeout)
+    assert store.revision() == 3
+
+    // Recover via successful refresh.
+    assert store.begin_refresh()
+    assert store.complete_refresh_values([row2.clone()])
+    assert store.snapshot() == .Success { data: [row2.clone()], stale: false, revision: 4 }
+    assert !store.is_stale()
+
+    // Stale event marks stale: true; duplicate Stale does not bump revision.
+    assert store.on_live_event(.Stale { reason: .TransportLost, dropped_count: 3 })
+    assert store.is_stale()
+    assert store.last_close_reason() == .Some(.TransportLost)
+    assert store.revision() == 5
+    assert !store.on_live_event(.Stale { reason: .TransportLost, dropped_count: 4 })
+    assert store.revision() == 5
+
+    // Refresh clears Stale.
+    assert store.begin_refresh()
+    assert store.complete_refresh_values([row2.clone()])
+    assert !store.is_stale()
+    assert store.revision() == 6
+
+    // Killed marks stale: true & killed: true; refresh BEFORE mark_resubscribed keeps stale: true!
+    assert store.on_live_event(store_test_live_msg(.Killed, .None, .None))
+    assert store.is_killed()
+    assert store.is_stale()
+    assert !store.is_registered()
+    assert store.last_close_reason() == .Some(.Killed)
+    assert store.begin_refresh()
+    assert !store.complete_refresh_values([row2.clone()])
+    assert store.is_stale()
+
+    // mark_resubscribed + refresh restores delivery & clears stale cleanly!
+    assert store.mark_resubscribed()
+    assert !store.is_killed()
+    assert store.is_registered()
+    assert store.needs_refetch()
+    assert store.request_refetch()
+    assert store.begin_refresh()
+    assert store.complete_refresh_values([row2.clone()])
+    assert !store.is_stale()
+
+    // Closed { reason: .PermissionDenied } records exact reason & Resynced recovers.
+    assert store.on_live_event(.Closed { reason: .PermissionDenied })
+    assert store.is_killed()
+    assert store.last_close_reason() == .Some(.PermissionDenied)
+    assert !store.on_live_event(.Resynced { live_query_id: store_test_uuid(9), resumed_cursor: true })
+    assert !store.is_killed()
+    assert store.needs_refetch()
+    assert store.begin_refresh()
+    assert store.complete_refresh_values([row2.clone()])
+    assert !store.is_stale()
+
+    // acknowledge_row updates base without flicker and handles delete (.None).
+    let row2_acked = store_test_task_row("2", "Next task (acked)", false)
+    assert store.acknowledge_row(store_test_rid("task", "2"), .Some(row2_acked.clone()), false)
+    assert store.snapshot().current_data() == .Some([row2_acked])
+    let row3 = store_test_task_row("3", "Not inserted on filtered", false)
+    assert !store.acknowledge_row(store_test_rid("task", "3"), .Some(row3.clone()), false)
+    assert store.acknowledge_row(store_test_rid("task", "3"), .Some(row3), true)
+    assert store.acknowledge_row(store_test_rid("task", "2"), .None, false)
+
+    // Disposal BEFORE registration finishes MUST reject late complete_registration and late updates!
+    let early_store: QueryStore<Value> = QueryStore.new(key.clone())
+    assert early_store.begin_registration()
+    early_store.dispose()
+    assert early_store.is_disposed()
+    assert early_store.was_disposed_before_registration()
+    assert !early_store.complete_registration()
+    assert !early_store.is_registered()
+    assert early_store.subscribe() == 0
+    assert !early_store.begin_initial_fetch()
+    assert !early_store.mark_resubscribed()
+    assert !early_store.request_refetch()
+    assert !early_store.on_live_event(store_test_live_msg(.Created, .Some(store_test_rid("task", "9")), .Some(row1)))
+
+    // Registration failure surfaces Error snapshot.
+    let fail_reg: QueryStore<Value> = QueryStore.new(key)
+    assert fail_reg.begin_registration()
+    let denied = DbError { kind: .Denied, phase: .Auth, write_state: .None }
+    assert fail_reg.fail_registration(denied)
+    assert fail_reg.snapshot() == .Error { error: denied, previous: .None, stale: true, revision: 1 }
+}
+
+// ---------------------------------------------------------------------------
+// C21: Optimistic apply_overlay & TableWriter
+// ---------------------------------------------------------------------------
+
+test "apply_overlay leaves projections without id untouched, clears optional fields, and preserves deterministic order" {
+    let proj_rows: Vec<Value> = [
+        .Object([("count", .Int(3)), ("title", .Str("Summary"))]),
+        .Object([("count", .Int(1)), ("title", .Str("Other"))]),
+    ]
+    let pending: Vec<PendingWrite> = [
+        store_test_pending_create("op1", "alice", "task", store_test_rid("task", "new"), store_test_task_row("new", "New", false)),
+        store_test_pending_update("op2", "alice", "task", store_test_rid("task", "a"), .Object([("title", .Str("Changed"))])),
+        store_test_pending_delete("op3", "alice", "task", store_test_rid("task", "b")),
+    ]
+    // Projection without id MUST be untouched!
+    assert apply_overlay(proj_rows, pending, true) == proj_rows
+
+    // Normal rows: Create, Update (including clear_fields), Delete, plus keyless row kept intact.
+    let r_a = store_test_task_row("a", "Alpha", false, .Some("keep or clear"))
+    let r_b = store_test_task_row("b", "Beta", false)
+    let keyless: Value = .Object([("label", .Str("header"))])
+    let ops: Vec<PendingWrite> = [
+        store_test_pending_update(
+            "u1",
+            "alice",
+            "task",
+            store_test_rid("task", "a"),
+            .Object([("title", .Str("Alpha v2"))]),
+            ["note", "id"], // "id" must never be cleared!
+        ),
+        store_test_pending_delete("d1", "alice", "task", store_test_rid("task", "b")),
+        store_test_pending_create("c1", "alice", "task", store_test_rid("task", "c"), .Object([("done", .Bool(false)), ("title", .Str("Gamma"))])),
+        // Update to record not in rows MUST NOT fabricate a phantom row.
+        store_test_pending_update("u_ghost", "alice", "task", store_test_rid("task", "ghost"), .Object([("title", .Str("Phantom"))])),
+        // Update after create patches the newly created row cleanly.
+        store_test_pending_update("u_c", "alice", "task", store_test_rid("task", "c"), .Object([("done", .Bool(true))])),
+    ]
+    let visible = apply_overlay([keyless.clone(), r_a, r_b], ops, false)
+    assert visible.len() == 3
+    assert visible[0] == keyless
+    assert store_test_row_title(visible[1]) == "Alpha v2"
+    assert store_test_row_has_field(visible[1], "id")
+    assert !store_test_row_has_field(visible[1], "note")
+    let reader = ObjectReader.from_value(visible[1])?
+    assert reader.optional<str>("note")?.is_none()
+    assert reader.require<str>("title")? == "Alpha v2"
+    assert visible[2] == store_test_task_row("c", "Gamma", true)
+}
+
+test "TableWriter single-change rejection preserves sibling pending writes, handles competing writers, and acknowledges without flicker" {
+    assert (try TableWriter.new("", "task")) is .Err(StoreError { kind: .InvalidKey })
+    assert (try TableWriter.new("alice", "")) is .Err(StoreError { kind: .InvalidKey })
+
+    let w = TableWriter.new("alice", "task")?
+    assert w.principal_id() == "alice"
+    assert w.table() == "task"
+
+    let base_a = store_test_task_row("a", "A0", false, .Some("initial note"))
+    let base_b = store_test_task_row("b", "B0", false)
+    w.set_base_rows([base_a.clone(), base_b.clone()])
+    assert w.base_rows().len() == 2
+
+    // Wrong table or non-object payload fails cleanly with InvalidOverlay.
+    assert (try w.enqueue_create("bad_tbl", store_test_rid("other", "x"), .Object([("title", .Str("X"))])))
+        == .Err(StoreError { kind: .InvalidOverlay })
+    assert (try w.enqueue_update("bad_payload", store_test_rid("task", "a"), .Str("not_object")))
+        == .Err(StoreError { kind: .InvalidOverlay })
+
+    // Queue two concurrent optimistic writes: update A (with clear_fields) AND create C.
+    let _ = w.enqueue_update("op_a", store_test_rid("task", "a"), .Object([("title", .Str("A1"))]), ["note"])?
+    let _ = w.enqueue_create("op_c", store_test_rid("task", "c"), .Object([("done", .Bool(false)), ("title", .Str("C1"))]))?
+    let _ = w.enqueue_delete("op_b", store_test_rid("task", "b"))?
+    assert w.pending_writes().len() == 3
+
+    // Duplicate op_id refused.
+    assert (try w.enqueue_delete("op_b", store_test_rid("task", "a")))
+        == .Err(StoreError { kind: .InvalidOverlay })
+
+    // Visible state shows A1 (note cleared), B deleted, C1 created.
+    let vis1 = w.visible_rows()
+    assert vis1.len() == 2
+    assert vis1[0] == store_test_task_row("a", "A1", false)
+    assert vis1[1] == store_test_task_row("c", "C1", false)
+
+    // Reject ONLY op_a -> A rolls back to base_a, while op_c AND op_b stay pending and visible!
+    let rejected = w.reject_write("op_a")
+    assert rejected.is_some()
+    assert w.pending_writes().len() == 2
+    let vis2 = w.visible_rows()
+    assert vis2.len() == 2
+    assert vis2[0] == base_a
+    assert vis2[1] == store_test_task_row("c", "C1", false)
+
+    // Competing writer updates base_a on server while our op_c & op_b are still pending!
+    let competing_a = store_test_task_row("a", "A from Bob", true, .Some("bob note"))
+    w.set_base_rows([competing_a.clone(), base_b])
+    let vis3 = w.visible_rows()
+    assert vis3.len() == 2
+    assert vis3[0] == competing_a
+    assert vis3[1] == store_test_task_row("c", "C1", false)
+
+    // Acknowledge op_c with server row -> visible rows stay identical with ZERO flicker!
+    let server_c = store_test_task_row("c", "C1", false)
+    let before_ack = w.visible_rows()
+    assert w.acknowledge_write("op_c", .Some(server_c.clone()))
+    let after_ack = w.visible_rows()
+    assert before_ack == after_ack
+    assert w.pending_writes().len() == 1
+
+    // Mark op_b as UnknownCommit -> transitions to NeedsReconciliation without dropping.
+    assert w.mark_unknown_commit("op_b")
+    assert w.pending_writes().len() == 1
+    assert w.pending_writes()[0].status == .NeedsReconciliation
+    assert !w.pending_writes()[0].in_flight
+
+    // Reconcile op_b as committed delete -> base removes B, pending becomes empty, no flicker!
+    let before_rec = w.visible_rows()
+    assert w.reconcile_write("op_b", .None, true)
+    assert w.visible_rows() == before_rec
+    assert w.pending_writes().is_empty()
+    assert w.base_rows() == [competing_a, server_c]
+}
+
+// ---------------------------------------------------------------------------
+// C22: Outbox storage-failure refusal, merge rules, principal replay,
+// UnknownCommit suspension, and atomic OutboxStorageFile
+// ---------------------------------------------------------------------------
+
+test "Outbox refuses optimistic display on storage failure, merges only compatible unsent updates, and isolates principals on restart" {
+    let mem = OutboxStorageMem.new()
+    let outbox = Outbox.new()
+    assert outbox.is_empty()
+    assert mem.write_count() == 0
+
+    // 1. Storage failure MUST refuse BEFORE adding to outbox (zero optimistic display!).
+    mem.fail_next_write = true
+    let w_fail = store_test_pending_create("op_fail", "alice", "task", store_test_rid("task", "x"), .Object([("title", .Str("Lost?"))]))
+    assert (try outbox.enqueue_with_mem(mut mem, w_fail)) == .Err(StoreError { kind: .StorageFailed })
+    assert outbox.is_empty()
+    assert mem.load_entries()?.is_empty()
+
+    // 2. Compatible unsent updates merge: same principal, same table, same record_id, !in_flight, Update + Update.
+    let u1 = store_test_pending_update("u1", "alice", "task", store_test_rid("task", "1"), .Object([("title", .Str("v1")), ("done", .Bool(false))]), ["old_tag"])
+    let _ = outbox.enqueue_with_mem(mut mem, u1)?
+    // Write to another record in between does NOT block merging updates to task:1.
+    let bob_w = store_test_pending_update("b1", "bob", "task", store_test_rid("task", "1"), .Object([("title", .Str("Bob v1"))]))
+    let _ = outbox.enqueue_with_mem(mut mem, bob_w)?
+    // Second Alice update to task:1 merges into u1 (and NOT into Bob's b1!).
+    let u2 = store_test_pending_update("u2", "alice", "task", store_test_rid("task", "1"), .Object([("title", .Str("v2")), ("old_tag", .Str("restored"))]), ["done"])
+    let merged = outbox.enqueue_with_mem(mut mem, u2)?
+    assert merged.op_id == "u1"
+    assert outbox.len() == 2
+    assert outbox.pending_for_table("alice", "task").len() == 1
+    assert outbox.pending_for_table("bob", "task").len() == 1
+    assert store_test_row_title(merged.payload) == "v2"
+    assert !store_test_row_has_field(merged.payload, "done")
+    assert merged.clear_fields == ["done"]
+
+    // NEVER merge Create + Update (keep Create distinct!).
+    let c1 = store_test_pending_create("c1", "alice", "task", store_test_rid("task", "2"), .Object([("title", .Str("C"))]))
+    let _ = outbox.enqueue_with_mem(mut mem, c1)?
+    let u_after_c = store_test_pending_update("uc", "alice", "task", store_test_rid("task", "2"), .Object([("title", .Str("C2"))]))
+    let _ = outbox.enqueue_with_mem(mut mem, u_after_c)?
+    assert outbox.len() == 4
+
+    // NEVER merge Delete (neither Update+Delete nor Delete+Update past the Delete!).
+    let d1 = store_test_pending_delete("d1", "alice", "task", store_test_rid("task", "1"))
+    let _ = outbox.enqueue_with_mem(mut mem, d1)?
+    let u_after_d = store_test_pending_update("ud", "alice", "task", store_test_rid("task", "1"), .Object([("title", .Str("Post-del"))]))
+    let _ = outbox.enqueue_with_mem(mut mem, u_after_d)?
+    assert outbox.len() == 6
+
+    // 3. Simulate restart by reloading fresh Outbox from mem storage!
+    let reloaded = Outbox.load_from_mem(mem)?
+    assert reloaded.len() == 6
+
+    // Identity-scoped replay: Bob drains ONLY Bob's entries; Alice's 5 remain queued!
+    let bob_batch = reloaded.drain_for_principal("bob")
+    assert bob_batch.len() == 1
+    assert bob_batch[0].op_id == "b1"
+    assert bob_batch[0].principal_id == "bob"
+    assert reloaded.entries()[1].in_flight
+
+    // NEVER merge into an in_flight update!
+    let bob_u2 = store_test_pending_update("b2", "bob", "task", store_test_rid("task", "1"), .Object([("title", .Str("Bob v2"))]))
+    let _ = reloaded.enqueue_with_mem(mut mem, bob_u2)?
+    assert reloaded.len() == 7
+
+    // Alice drains ONLY Alice's 5 entries in strict FIFO order (skipping Bob's in_flight & queued entries!).
+    let alice_batch = reloaded.drain_for_principal("alice")
+    assert alice_batch.len() == 5
+    assert alice_batch[0].op_id == "u1"
+    assert alice_batch[1].op_id == "c1"
+    assert alice_batch[2].op_id == "uc"
+    assert alice_batch[3].op_id == "d1"
+    assert alice_batch[4].op_id == "ud"
+    assert mem.write_count() >= 6
+}
+
+test "Outbox suspends UnknownCommit into NeedsReconciliation without blind replay and clears only on explicit reconciliation" {
+    let mem = OutboxStorageMem.new()
+    let outbox = Outbox.new()
+    let _ = outbox.enqueue_with_mem(mut mem, store_test_pending_create("op_ok", "alice", "task", store_test_rid("task", "1"), .Object([("title", .Str("OK"))])))?
+    let _ = outbox.enqueue_with_mem(mut mem, store_test_pending_create("op_unk", "alice", "task", store_test_rid("task", "2"), .Object([("title", .Str("Uncertain"))])))?
+    let _ = outbox.enqueue_with_mem(mut mem, store_test_pending_create("op_den", "alice", "task", store_test_rid("task", "3"), .Object([("title", .Str("Denied"))])))?
+
+    let batch = outbox.drain_for_principal_with_mem(mut mem, "alice")?
+    assert batch.len() == 3
+
+    // 1. .Ok removes cleanly.
+    let res_ok = outbox.on_dispatch_result_with_mem(mut mem, "op_ok", .Ok(store_test_task_row("1", "OK", false)))?
+    assert res_ok == .Committed { op_id: "op_ok", value: store_test_task_row("1", "OK", false) }
+
+    // 2. UnknownCommit (or write_state == .Unknown) SUSPENDS into NeedsReconciliation — NEVER removed, NEVER blindly replayed!
+    let unk_err = DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+    let res_unk = outbox.on_dispatch_result_with_mem(mut mem, "op_unk", .Err(unk_err))?
+    assert res_unk == .SuspendedForReconciliation { op_id: "op_unk", error: unk_err }
+    assert outbox.needs_reconciliation().len() == 1
+    assert outbox.needs_reconciliation()[0].op_id == "op_unk"
+    assert outbox.needs_reconciliation()[0].status == .NeedsReconciliation
+    assert !outbox.needs_reconciliation()[0].in_flight
+
+    // 3. Definitive write_state == .None error removes & reports RolledBack.
+    let den_err = DbError { kind: .Denied, phase: .Query, write_state: .None }
+    let res_den = outbox.on_dispatch_result_with_mem(mut mem, "op_den", .Err(den_err))?
+    assert res_den == .RolledBack { op_id: "op_den", error: den_err }
+
+    // 4. Subsequent drain MUST NOT replay op_unk (ZERO blind replay!), even after restart!
+    assert (try outbox.verify_dispatchable("alice", "op_unk")) == .Err(StoreError { kind: .UnknownCommitSuspended })
+    assert (try outbox.verify_dispatchable("bob", "op_unk")) == .Err(StoreError { kind: .PrincipalMismatch })
+    assert !outbox.verify_dispatchable("alice", "nonexistent")?
+    assert outbox.drain_for_principal("alice").is_empty()
+    let restarted = Outbox.load_from_mem(mem)?
+    assert restarted.len() == 1
+    assert restarted.needs_reconciliation().len() == 1
+    assert restarted.drain_for_principal("alice").is_empty()
+
+    // Also verify non-generic pure on_dispatch_result NotFound, strict state guards (Round 1 #2),
+    // and post-write decode Committed suspension.
+    assert restarted.on_dispatch_result("nonexistent", .Ok(.None))? == .NotFound
+
+    // Regression (Round 1 #2): on_dispatch_result MUST fail closed on NeedsReconciliation
+    // (leaving it untouched for reconcile_resolved) AND on un-drained Queued entries!
+    assert (try restarted.on_dispatch_result("op_unk", .Ok(.None)))
+        == .Err(StoreError { kind: .UnknownCommitSuspended })
+    assert (try restarted.on_dispatch_result("op_unk", .Err(den_err)))
+        == .Err(StoreError { kind: .UnknownCommitSuspended })
+    assert (try restarted.on_dispatch_result_with_mem(mut mem, "op_unk", .Ok(.None)))
+        == .Err(StoreError { kind: .UnknownCommitSuspended })
+    assert restarted.needs_reconciliation().len() == 1
+    assert restarted.needs_reconciliation()[0].op_id == "op_unk"
+
+    let _ = restarted.enqueue_with_mem(mut mem, store_test_pending_update("op_dec", "alice", "task", store_test_rid("task", "4"), .Object([("title", .Str("Dec"))])))?
+    // Un-drained Queued entry MUST be rejected by on_dispatch_result without mutating outbox!
+    assert (try restarted.on_dispatch_result("op_dec", .Ok(.None)))
+        == .Err(StoreError { kind: .InvalidOverlay })
+    assert (try restarted.on_dispatch_result("op_dec", .Err(den_err)))
+        == .Err(StoreError { kind: .InvalidOverlay })
+    assert (try restarted.on_dispatch_result_with_mem(mut mem, "op_dec", .Ok(.None)))
+        == .Err(StoreError { kind: .InvalidOverlay })
+    assert restarted.len() == 2
+
+    let dec_batch = restarted.drain_for_principal("alice")
+    assert dec_batch.len() == 1
+    // Cannot reconcile an InFlight entry before it enters NeedsReconciliation.
+    assert !restarted.reconcile_resolved("op_dec", true)
+    let decode_committed = DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed }
+    assert restarted.on_dispatch_result("op_dec", .Err(decode_committed))?
+        == .SuspendedForReconciliation { op_id: "op_dec", error: decode_committed }
+    assert restarted.drain_for_principal("alice").is_empty()
+
+    // 5. Independent observer resolves both NeedsReconciliation entries!
+    assert restarted.reconcile_resolved_with_mem(mut mem, "op_unk", true)?
+    assert restarted.reconcile_resolved("op_dec", false)
+    assert restarted.needs_reconciliation().is_empty()
+    assert restarted.is_empty()
+    assert restarted.reconciled_committed_count() == 1
+    assert restarted.reconciled_rolled_back_count() == 1
+}
+
+test "OutboxStorageFile persists atomically with lossless Value fidelity, upgrades interrupted in_flight on restart, and refuses escapes and symlinks" {
+    provide { std.sys.Host } {
+        // Path validation refusals.
+        assert (try OutboxStorageFile.new("")) is .Err(StoreError { kind: .IoFailure })
+        assert (try OutboxStorageFile.new("a/../b.json")) is .Err(StoreError { kind: .IoFailure })
+        assert (try OutboxStorageFile.new("dir\\outbox.json")) is .Err(StoreError { kind: .IoFailure })
+        assert (try OutboxStorageFile.new("dir/")) is .Err(StoreError { kind: .IoFailure })
+        assert (try OutboxStorageFile.new("ok.json", 0)) is .Err(StoreError { kind: .IoFailure })
+
+        let tmp = std.r#test.TempDir.with_prefix("claret_outbox_file_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let outbox_path = std.path.join(tmp.path(), "outbox.json")
+        let fstore = OutboxStorageFile.new(outbox_path)?
+        assert fstore.path() == outbox_path
+
+        // Non-existent file loads as empty outbox.
+        let o1 = Outbox.load_from_file(fstore)?
+        assert o1.is_empty()
+
+        // Rich lossless SurrealDB Value payload (Datetime, Decimal, Uuid, Bytes, Set, RecordId, None, Null).
+        let dec_val = BigDecimal.parse("12345.67890")?.to_decimal()?
+        let rich_payload: Value = .Object([
+            ("absent", .None),
+            ("amount", .Decimal(dec_val)),
+            ("at", .Datetime { seconds: 1_767_225_600, nanos: 123_456_789 }),
+            ("bytes", .Bytes([0xde, 0xad, 0xbe, 0xef])),
+            ("nil", .Null),
+            ("ref", .RecordId(store_test_rid("user", "alice"))),
+            ("tags", .Set([.Str("a"), .Str("b")])),
+            ("uid", .Uuid([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])),
+        ])
+        let w1 = store_test_pending_create("f1", "alice", "order", store_test_rid("order", "1"), rich_payload.clone())
+        let w2 = store_test_pending_create("f2", "bob", "order", store_test_rid("order", "2"), .Object([("title", .Str("Bob order"))]))
+        let _ = o1.enqueue_with_file(fstore, w1)?
+        let _ = o1.enqueue_with_file(fstore, w2)?
+
+        // Mark Alice's f1 in_flight on disk and simulate a crash before receipt!
+        let drained = o1.drain_for_principal_with_file(fstore, "alice")?
+        assert drained.len() == 1
+        assert drained[0].op_id == "f1"
+
+        // Restart: reload from disk!
+        let o2 = Outbox.load_from_file(fstore)?
+        assert o2.len() == 2
+        // Interrupted in-flight f1 MUST reload as NeedsReconciliation (NEVER blindly replayed!) with exact lossless payload!
+        let recs = o2.needs_reconciliation()
+        assert recs.len() == 1
+        assert recs[0].op_id == "f1"
+        assert recs[0].payload == rich_payload
+        assert o2.drain_for_principal("alice").is_empty()
+        // Bob's unsent f2 stays queued and drains cleanly for Bob!
+        let bob_drained = o2.drain_for_principal_with_file(fstore, "bob")?
+        assert bob_drained.len() == 1
+        assert bob_drained[0].op_id == "f2"
+        let _ = o2.on_dispatch_result_with_file(fstore, "f2", .Ok(.None))?
+        assert o2.reconcile_resolved_with_file(fstore, "f1", true)?
+        assert fstore.load_entries()?.is_empty()
+
+        // Symlinked target file MUST be refused on both save and load!
+        let real_target = std.path.join(tmp.path(), "real_target.json")
+        std.sys.Fs.write_atomic(real_target, std.bytes.of_str("{\"version\":1,\"entries\":[]}").view_of())?
+        let sym_file = std.path.join(tmp.path(), "sym_outbox.json")
+        std.sys.Fs.symlink(real_target, sym_file)?
+        let sym_store = OutboxStorageFile.new(sym_file)?
+        assert (try Outbox.load_from_file(sym_store)) is .Err(StoreError { kind: .IoFailure })
+        let sym_outbox = Outbox.new()
+        assert (try sym_outbox.enqueue_with_file(
+            sym_store,
+            store_test_pending_create("s1", "alice", "task", store_test_rid("task", "s"), .Object([("title", .Str("No"))])),
+        )) == .Err(StoreError { kind: .StorageFailed })
+        assert sym_outbox.is_empty()
+
+        // Symlinked parent directory MUST also be refused!
+        let real_dir = std.path.join(tmp.path(), "real_dir")
+        std.sys.Fs.create_dir(real_dir)?
+        let sym_dir = std.path.join(tmp.path(), "sym_dir")
+        std.sys.Fs.symlink(real_dir, sym_dir)?
+        let sym_dir_store = OutboxStorageFile.new(std.path.join(sym_dir, "outbox.json"))?
+        assert (try sym_outbox.enqueue_with_file(
+            sym_dir_store,
+            store_test_pending_create("s2", "alice", "task", store_test_rid("task", "s2"), .Object([("title", .Str("No"))])),
+        )) == .Err(StoreError { kind: .StorageFailed })
+
+        // Corrupt JSON, wrong version, and max_bytes overflow fail closed with redacted errors!
+        let bad_json_path = std.path.join(tmp.path(), "corrupt.json")
+        std.sys.Fs.write_atomic(bad_json_path, std.bytes.of_str("{bad json").view_of())?
+        let bad_store = OutboxStorageFile.new(bad_json_path)?
+        assert (try Outbox.load_from_file(bad_store)) is .Err(StoreError { kind: .IoFailure })
+
+        let wrong_ver_path = std.path.join(tmp.path(), "wrong_ver.json")
+        std.sys.Fs.write_atomic(wrong_ver_path, std.bytes.of_str("{\"version\":99,\"entries\":[]}").view_of())?
+        let wrong_ver_store = OutboxStorageFile.new(wrong_ver_path)?
+        assert (try Outbox.load_from_file(wrong_ver_store)) is .Err(StoreError { kind: .IoFailure })
+
+        let tiny_store = OutboxStorageFile.new(std.path.join(tmp.path(), "tiny.json"), 16)?
+        assert (try sym_outbox.enqueue_with_file(
+            tiny_store,
+            store_test_pending_create("s3", "alice", "task", store_test_rid("task", "s3"), .Object([("title", .Str("Too big"))])),
+        )) == .Err(StoreError { kind: .StorageFailed })
+        assert sym_outbox.is_empty()
+
+        // Regression (Round 1 #3): tampered/corrupt reload JSON violating structural invariants
+        // MUST fail closed with StoreError { kind: .IoFailure }!
+        let valid_obj_b64 = store_encode_value_b64(.Object([("title", .Str("OK"))]))?
+        let non_obj_b64 = store_encode_value_b64(.Str("not-an-object"))?
+        let task_rid_b64 = store_encode_value_b64(.RecordId(store_test_rid("task", "1")))?
+        let other_rid_b64 = store_encode_value_b64(.RecordId(store_test_rid("other", "1")))?
+
+        // 3a. Duplicate op_id in reload file.
+        let dup_json = "{\"version\":1,\"entries\":[{\"op_id\":\"dup\",\"principal_id\":\"alice\",\"table\":\"task\",\"record_id_pb\":\"$task_rid_b64\",\"kind\":\"create\",\"payload_pb\":\"$valid_obj_b64\",\"clear_fields\":[],\"status\":\"queued\",\"in_flight\":false,\"created_at_ms\":1},{\"op_id\":\"dup\",\"principal_id\":\"alice\",\"table\":\"task\",\"record_id_pb\":\"$task_rid_b64\",\"kind\":\"update\",\"payload_pb\":\"$valid_obj_b64\",\"clear_fields\":[],\"status\":\"queued\",\"in_flight\":false,\"created_at_ms\":2}]}"
+        let dup_path = std.path.join(tmp.path(), "dup_op_id.json")
+        std.sys.Fs.write_atomic(dup_path, std.bytes.of_str(dup_json).view_of())?
+        let dup_store = OutboxStorageFile.new(dup_path)?
+        assert (try Outbox.load_from_file(dup_store)) is .Err(StoreError { kind: .IoFailure })
+
+        // 3b. Empty / whitespace principal_id (and empty op_id / table).
+        let empty_principal_json = "{\"version\":1,\"entries\":[{\"op_id\":\"p1\",\"principal_id\":\"   \",\"table\":\"task\",\"record_id_pb\":\"$task_rid_b64\",\"kind\":\"create\",\"payload_pb\":\"$valid_obj_b64\",\"clear_fields\":[],\"status\":\"queued\",\"in_flight\":false,\"created_at_ms\":1}]}"
+        let ep_path = std.path.join(tmp.path(), "empty_principal.json")
+        std.sys.Fs.write_atomic(ep_path, std.bytes.of_str(empty_principal_json).view_of())?
+        let ep_store = OutboxStorageFile.new(ep_path)?
+        assert (try Outbox.load_from_file(ep_store)) is .Err(StoreError { kind: .IoFailure })
+
+        // 3c. Mismatched record_id.table() != table.
+        let mismatch_json = "{\"version\":1,\"entries\":[{\"op_id\":\"m1\",\"principal_id\":\"alice\",\"table\":\"task\",\"record_id_pb\":\"$other_rid_b64\",\"kind\":\"create\",\"payload_pb\":\"$valid_obj_b64\",\"clear_fields\":[],\"status\":\"queued\",\"in_flight\":false,\"created_at_ms\":1}]}"
+        let mm_path = std.path.join(tmp.path(), "mismatch_table.json")
+        std.sys.Fs.write_atomic(mm_path, std.bytes.of_str(mismatch_json).view_of())?
+        let mm_store = OutboxStorageFile.new(mm_path)?
+        assert (try Outbox.load_from_file(mm_store)) is .Err(StoreError { kind: .IoFailure })
+
+        // 3d. Non-object payload on Create AND on Update.
+        let non_obj_create_json = "{\"version\":1,\"entries\":[{\"op_id\":\"nc1\",\"principal_id\":\"alice\",\"table\":\"task\",\"record_id_pb\":\"$task_rid_b64\",\"kind\":\"create\",\"payload_pb\":\"$non_obj_b64\",\"clear_fields\":[],\"status\":\"queued\",\"in_flight\":false,\"created_at_ms\":1}]}"
+        let nc_path = std.path.join(tmp.path(), "non_obj_create.json")
+        std.sys.Fs.write_atomic(nc_path, std.bytes.of_str(non_obj_create_json).view_of())?
+        let nc_store = OutboxStorageFile.new(nc_path)?
+        assert (try Outbox.load_from_file(nc_store)) is .Err(StoreError { kind: .IoFailure })
+
+        let non_obj_update_json = "{\"version\":1,\"entries\":[{\"op_id\":\"nu1\",\"principal_id\":\"alice\",\"table\":\"task\",\"record_id_pb\":\"$task_rid_b64\",\"kind\":\"update\",\"payload_pb\":\"$non_obj_b64\",\"clear_fields\":[],\"status\":\"queued\",\"in_flight\":false,\"created_at_ms\":1}]}"
+        let nu_path = std.path.join(tmp.path(), "non_obj_update.json")
+        std.sys.Fs.write_atomic(nu_path, std.bytes.of_str(non_obj_update_json).view_of())?
+        let nu_store = OutboxStorageFile.new(nu_path)?
+        assert (try Outbox.load_from_file(nu_store)) is .Err(StoreError { kind: .IoFailure })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic VM state-machine fuzz test (Review Focus #2)
+// ---------------------------------------------------------------------------
+
+test "store reactive overlay and outbox state machine fuzz" (seed: u64, mut t: std.Tape) {
+    let reg = StoreRegistry.new()
+    let stmt_direct = Statement { sql: "SELECT * FROM task", writes: false }
+    let stmt_refetch = Statement { sql: "SELECT * FROM task WHERE done = $$d", writes: false }
+        .bind_value("d", .Bool(false))
+    let alice_direct = make_store_key("alice", .Direct, stmt_direct)?
+    let bob_direct = make_store_key("bob", .Direct, stmt_direct)?
+    let alice_refetch = make_store_key("alice", .Refetch, stmt_refetch)?
+    let bob_refetch = make_store_key("bob", .Refetch, stmt_refetch)?
+
+    let _ = reg.get_or_create(alice_direct)?
+    let _ = reg.get_or_create(bob_direct)?
+    let _ = reg.get_or_create(alice_refetch)?
+    let _ = reg.get_or_create(bob_refetch)?
+
+    // Initialize all 4 stores.
+    let _ = reg.with_store(alice_direct) { mut s =>
+        let _ = s.begin_initial_fetch()
+        let _ = s.complete_initial_fetch_values([])
+    }
+    let _ = reg.with_store(bob_direct) { mut s =>
+        let _ = s.begin_initial_fetch()
+        let _ = s.complete_initial_fetch_values([])
+    }
+    let _ = reg.with_store(alice_refetch) { mut s =>
+        let _ = s.begin_initial_fetch()
+        let _ = s.complete_initial_fetch_values([])
+    }
+    let _ = reg.with_store(bob_refetch) { mut s =>
+        let _ = s.begin_initial_fetch()
+        let _ = s.complete_initial_fetch_values([])
+    }
+
+    let writer_a = TableWriter.new("alice", "task")?
+    let mem = OutboxStorageMem.new()
+    let outbox = Outbox.new()
+    let suspended_ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let op_counter: u64 = 0
+    let prev_alice_rev: u64 = 1
+    let prev_bob_rev: u64 = 1
+
+    let steps = 25 + t.pick(50)
+    for _ in 0..steps {
+        let action = t.pick(9)
+        let is_alice = t.pick(2) == 0
+        let principal = if is_alice { "alice" } else { "bob" }
+        let rec_idx = t.pick(4)
+        let rec_name = "r${rec_idx}"
+        let rid = store_test_rid("task", rec_name)
+
+        if action == 0 {
+            // Direct live event for one principal MUST NEVER change the other principal's snapshot!
+            let target_key: view StoreKey = if is_alice { alice_direct } else { bob_direct }
+            let other_key: view StoreKey = if is_alice { bob_direct } else { alice_direct }
+            let other_before = reg.get_snapshot(other_key)
+            let row = store_test_task_row(rec_name, "${principal}_${op_counter}", t.pick(2) == 0)
+            let live_ev: LiveEvent<Value> = match t.pick(3) {
+                0 => store_test_live_msg(.Created, .Some(rid.clone()), .Some(row)),
+                1 => store_test_live_msg(.Updated, .Some(rid.clone()), .Some(row)),
+                _ => store_test_live_msg(.Deleted, .Some(rid.clone()), .None),
+            }
+            let _ = reg.with_store(target_key) { mut s =>
+                let _ = s.on_live_event(live_ev)
+            }
+            assert reg.get_snapshot(other_key) == other_before
+        } else if action == 1 {
+            // Identical refresh MUST keep revision & notify_count completely unchanged!
+            let target_key: view StoreKey = if is_alice { alice_direct } else { bob_direct }
+            let _ = reg.with_store(target_key) { mut s =>
+                if s.snapshot() is .Success { data, stale: false, revision } {
+                    let before_n = s.notify_count()
+                    let _ = s.begin_refresh()
+                    let changed = s.complete_refresh_values(data)
+                    assert !changed
+                    assert s.revision() == revision
+                    assert s.notify_count() == before_n
+                }
+            }
+        } else if action == 2 {
+            // Transient refresh error on refetch store retains previous data with stale: true!
+            let rkey: view StoreKey = if is_alice { alice_refetch } else { bob_refetch }
+            let _ = reg.with_store(rkey) { mut s =>
+                let before_data = s.snapshot().current_data()
+                let _ = s.begin_refresh()
+                let _ = s.fail_refresh(DbError { kind: .Timeout, phase: .Query, write_state: .None })
+                assert s.is_stale()
+                assert s.snapshot().current_data() == before_data
+                let _ = s.begin_refresh()
+                let _ = s.complete_refresh_values(before_data.unwrap_or([]))
+                assert !s.is_stale()
+            }
+        } else if action == 3 {
+            // Enqueue outbox write (sometimes with storage fault injection!).
+            op_counter += 1
+            let op_id = "op_${op_counter}"
+            let inject_fail = t.pick(5) == 0
+            mem.fail_next_write = inject_fail
+            let len_before = outbox.len()
+            let pw: PendingWrite = match t.pick(3) {
+                0 => store_test_pending_create(op_id, principal, "task", rid, .Object([("title", .Str("T${op_counter}"))])),
+                1 => store_test_pending_update(op_id, principal, "task", rid, .Object([("title", .Str("U${op_counter}"))])),
+                _ => store_test_pending_delete(op_id, principal, "task", rid),
+            }
+            let res = try outbox.enqueue_with_mem(mut mem, pw)
+            if inject_fail {
+                assert res == .Err(StoreError { kind: .StorageFailed })
+                assert outbox.len() == len_before
+            } else {
+                assert res.is_ok()
+            }
+        } else if action == 4 {
+            // Drain for principal: MUST return ONLY that principal's ops AND NEVER any suspended op!
+            let batch = outbox.drain_for_principal_with_mem(mut mem, principal)?
+            for item in batch {
+                assert item.principal_id == principal
+                assert !suspended_ids.contains(item.op_id)
+                let outcome = match t.pick(3) {
+                    0 => outbox.on_dispatch_result_with_mem(mut mem, item.op_id, .Ok(.None))?,
+                    1 => {
+                        let e = DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+                        let _ = suspended_ids.insert(item.op_id.clone())
+                        outbox.on_dispatch_result_with_mem(mut mem, item.op_id, .Err(e))?
+                    },
+                    _ => {
+                        let e = DbError { kind: .Denied, phase: .Query, write_state: .None }
+                        outbox.on_dispatch_result_with_mem(mut mem, item.op_id, .Err(e))?
+                    },
+                }
+                if suspended_ids.contains(item.op_id) {
+                    assert outcome is .SuspendedForReconciliation { .. }
+                }
+            }
+        } else if action == 5 {
+            // Simulate restart from storage: suspended ops MUST stay NeedsReconciliation & never drain!
+            outbox = Outbox.load_from_mem(mem)?
+            for s_item in outbox.needs_reconciliation() {
+                let _ = suspended_ids.insert(s_item.op_id.clone())
+            }
+            for s_id in suspended_ids.to_vec_cloned() {
+                let found = for nr in outbox.needs_reconciliation() {
+                    if nr.op_id == s_id { break true }
+                } else {
+                    false
+                }
+                assert found
+            }
+        } else if action == 6 {
+            // Resolve one suspended op via explicit reconciliation (and verify on_dispatch_result refuses it first!).
+            let recs = outbox.needs_reconciliation()
+            if !recs.is_empty() {
+                let victim = recs[0].op_id.clone()
+                assert (try outbox.on_dispatch_result_with_mem(mut mem, victim, .Ok(.None)))
+                    == .Err(StoreError { kind: .UnknownCommitSuspended })
+                assert outbox.reconcile_resolved_with_mem(mut mem, victim, t.pick(2) == 0)?
+                let _ = suspended_ids.remove(victim)
+            }
+        } else if action == 7 {
+            // TableWriter single-op reject preserves all sibling pending ops!
+            op_counter += 1
+            let op_id = "tw_${op_counter}"
+            let _ = writer_a.enqueue_create(op_id, rid, .Object([("title", .Str("W${op_counter}"))]))?
+            let pending_now = writer_a.pending_writes()
+            if pending_now.len() >= 2 {
+                let victim_id = pending_now[0].op_id.clone()
+                let expected_sibling = pending_now[1].op_id.clone()
+                assert writer_a.reject_write(victim_id).is_some()
+                let remaining = writer_a.pending_writes()
+                assert remaining.len() == pending_now.len() - 1
+                assert remaining[0].op_id == expected_sibling
+            }
+            // Projection without id is ALWAYS untouched by apply_overlay.
+            let proj: Vec<Value> = [.Object([("total", .Int(9))])]
+            assert apply_overlay(proj, writer_a.pending_writes(), true) == proj
+        } else {
+            // Killed + mark_resubscribed cycle on direct store preserves monotonicity.
+            let target_key: view StoreKey = if is_alice { alice_direct } else { bob_direct }
+            let _ = reg.with_store(target_key) { mut s =>
+                let _ = s.on_live_event(store_test_live_msg(.Killed, .None, .None))
+                assert s.is_killed()
+                assert s.is_stale()
+                assert s.mark_resubscribed()
+                let _ = s.begin_refresh()
+                let cur = s.snapshot().current_data().unwrap_or([])
+                let _ = s.complete_refresh_values(cur)
+                assert !s.is_stale()
+            }
+        }
+
+        // Assert monotonic revisions on both principals' direct stores.
+        let _ = reg.with_store(alice_direct) { mut s =>
+            assert s.revision() >= prev_alice_rev
+            prev_alice_rev = s.revision()
+        }
+        let _ = reg.with_store(bob_direct) { mut s =>
+            assert s.revision() >= prev_bob_rev
+            prev_bob_rev = s.revision()
+        }
+    }
+    assert seed == seed
+}

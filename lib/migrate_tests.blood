@@ -594,7 +594,7 @@ test "migrate_seed applies once, skips unchanged, supports force, and rolls back
     let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(sql)))
     let st_after = RolloutState {
         revision: 1,
-        seeds: [SeedRecord { name: "001_items", sha256: digest }],
+        seeds: [SeedRecord { name: "001_items", sha256: digest.clone() }],
     }
 
     // 6a. First run
@@ -668,6 +668,37 @@ test "migrate_seed applies once, skips unchanged, supports force, and rolls back
     }
     assert saw_cancel
     assert !saw_commit
+
+    // 6e. Normalized folder-relative POSIX seed tracking keys (K41 / nested seed_dir) are accepted,
+    //     while traversal/absolute/malformed paths fail InvalidInput with zero RPCs
+    let rel_key = "modules/billing/seed/001_items.surql"
+    let st_rel = RolloutState {
+        revision: 1,
+        seeds: [SeedRecord { name: rel_key.clone(), sha256: digest }],
+    }
+    let fake5 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake5)
+    fake5.push_reply(.Ok([mig_test_empty_rows()]))
+    fake5.push_reply(.Ok([mig_test_empty_rows()]))
+    fake5.push_reply(.Ok([Value.Array([])]))
+    fake5.push_reply(.Ok([Value.Array([])]))
+    fake5.push_reply(.Ok([mig_test_rollout_row("default", st_rel, "h")]))
+    let (r5, ran5) = provide { QueryExecutor.Fake(fake5.handle()) } {
+        migrate_seed("default", rel_key, sql, false)?
+    }
+    assert r5 == 1
+    assert ran5
+
+    let fake6 = FakeExecutor.new()
+    defer FakeExecutor.close(move fake6)
+    let bad_keys: Vec<str> = ["/abs/01.surql", "../escape.surql", "seed//bad.surql", "seed/./bad.surql", "seed/"]
+    for bk in bad_keys {
+        let bad_res = provide { QueryExecutor.Fake(fake6.handle()) } {
+            try migrate_seed("default", bk, sql, false)
+        }
+        assert bad_res == .Err(MigrationError { kind: .InvalidInput, write_state: .None })
+    }
+    assert fake6.calls().is_empty()
 }
 
 // ============================================================================

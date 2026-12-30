@@ -1,0 +1,1391 @@
+namespace claret
+
+// ============================================================================
+// Milestone 5 Task 1: Native gRPC Live Queries, Control-Channel Kill,
+// Bounded Queue, & Managed Reconnect (C16-C18)
+// ============================================================================
+
+/// Action reported on a live-query notification.
+@derive(Copy, Eq)
+pub enum LiveAction {
+    Created
+    Updated
+    Deleted
+    Killed
+}
+
+/// Typed, redacted termination or staleness reason for a live subscription.
+@derive(Copy, Eq)
+pub enum LiveCloseReason {
+    Killed
+    SessionClosed
+    ServerShutdown
+    NodeReassigned
+    CursorTooOld
+    PermissionDenied
+    TransportLost
+    Cancelled
+    Unknown
+}
+
+/// Monotonic server position for live-query deduplication and resumption.
+@derive(Copy, Eq)
+pub struct LiveCursor {
+    versionstamp: u64,
+    sequence: u32,
+}
+
+/// Single live-query message. `Killed` ALWAYS carries `record_id: .None, record: .None`.
+@derive(Eq)
+pub struct LiveMessage<T> {
+    live_query_id: Uuid,
+    action: LiveAction,
+    record_id: Option<RecordId> = .None,
+    record: Option<T> = .None,
+    cursor: Option<LiveCursor> = .None,
+}
+
+/// Event surfaced by `LiveQueue<T>` and `LiveSubscription`.
+@derive(Eq)
+pub enum LiveEvent<T> {
+    Message(LiveMessage<T>)
+    Stale { reason: LiveCloseReason, dropped_count: u64 }
+    Resynced { live_query_id: Uuid, resumed_cursor: bool }
+    Closed { reason: LiveCloseReason }
+}
+
+/// Configuration for `LiveQueue<T>` and managed reconnect on `LiveSubscription`.
+@derive(Copy, Eq)
+pub struct LiveQueueConfig {
+    capacity: u64 = 1_024,
+    auto_reconnect: bool = true,
+    max_reconnect_attempts: u64 = 3,
+}
+
+@derive(Eq)
+priv struct LiveFilterClause {
+    sql: str,
+    vars: Vec<(str, Value)>,
+}
+
+@derive(Eq)
+priv enum LiveTarget {
+    Table(str)
+    Record(RecordId)
+}
+
+/// Immutable, pre-dispatch validated `LIVE SELECT` builder.
+@derive(Eq)
+pub struct LiveQuery {
+    priv target: LiveTarget,
+    priv filters: Vec<LiveFilterClause> = [],
+    priv invalid_where: bool = false,
+    priv invalid_clause: bool = false,
+    priv fetch_fields: Vec<str> = [],
+    priv return_cols: Vec<str> = [],
+    priv diff_mode: bool = false,
+}
+
+pub fn LiveQuery.table(table: str) -> LiveQuery {
+    LiveQuery { target: .Table(table.clone()) }
+}
+
+pub fn LiveQuery.record(id: RecordId) -> LiveQuery {
+    LiveQuery { target: .Record(id.clone()) }
+}
+
+priv fn live_extract_expr_clause(expr: Expr<bool>) -> LiveFilterClause {
+    let st = evaluate(expr)
+    let raw_sql: str = if st.sql.starts_with("RETURN ") {
+        let tail: view str = st.sql[7..st.sql.len()]
+        tail.to_owned()
+    } else {
+        st.sql.clone()
+    }
+    let vars: Vec<(str, Value)> = Vec.with_capacity(st.vars.len())
+    for k in st.vars.keys_view() {
+        if st.vars.get_view(k) is .Some(v) {
+            vars.push((k.clone(), v.to_owned()))
+        }
+    }
+    vars.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    LiveFilterClause { sql: move raw_sql, vars: move vars }
+}
+
+pub fn LiveQuery.where_expr(q: LiveQuery, e: Expr<bool>) -> LiveQuery {
+    let filters = q.filters.clone()
+    filters.push(live_extract_expr_clause(e))
+    LiveQuery { filters: move filters, ..q.clone() }
+}
+
+pub fn LiveQuery.where_filter(q: LiveQuery, f: ObjectFilter) -> LiveQuery {
+    let pred_res: Result<Expr<bool>, QueryError> = try f.to_predicate()
+    match move pred_res {
+        .Ok(pred) => q.where_expr(pred),
+        .Err(_) => LiveQuery { invalid_where: true, ..q.clone() },
+    }
+}
+
+pub fn LiveQuery.clear_where(q: LiveQuery) -> LiveQuery {
+    LiveQuery { filters: [], invalid_where: false, ..q.clone() }
+}
+
+pub fn LiveQuery.fetch(q: LiveQuery, fields: Vec<str>) -> LiveQuery {
+    if fields.is_empty() {
+        return LiveQuery { invalid_clause: true, ..q.clone() }
+    }
+    LiveQuery { fetch_fields: fields.clone(), ..q.clone() }
+}
+
+pub fn LiveQuery.diff(q: LiveQuery) -> LiveQuery {
+    LiveQuery { diff_mode: true, ..q.clone() }
+}
+
+pub fn LiveQuery.return_fields(q: LiveQuery, fields: Vec<str>) -> LiveQuery {
+    if fields.is_empty() {
+        return LiveQuery { invalid_clause: true, ..q.clone() }
+    }
+    LiveQuery { return_cols: fields.clone(), ..q.clone() }
+}
+
+pub fn LiveQuery.has_filter(q: LiveQuery) -> bool {
+    !q.filters.is_empty()
+}
+
+pub fn LiveQuery.has_projection(q: LiveQuery) -> bool {
+    !q.return_cols.is_empty()
+}
+
+pub fn LiveQuery.is_diff(q: LiveQuery) -> bool {
+    q.diff_mode
+}
+
+// ---------------------------------------------------------------------------
+// Pre-dispatch live filter scanner: rejects @@, @N@, @N,AND@, @N,OR@, and <|
+// outside single/double-quoted strings, backtick/angle identifiers, and
+// SurrealQL line/block comments (failing closed on unterminated delimiters).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum LiveSkipResult {
+    NotSpecial
+    Skipped(u64)
+    Unterminated
+}
+
+priv fn live_skip_non_code_run(sql: str, at: u64) -> LiveSkipResult {
+    let n = sql.len()
+    if at >= n { return .NotSpecial }
+    let b = sql.byte(at)
+    // Quoted strings and backtick identifiers
+    if b == '\'' || b == '"' || b == '`' {
+        let i = at + 1
+        while i < n {
+            let c = sql.byte(i)
+            if c == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if c == b {
+                return .Skipped(i + 1)
+            }
+            i += 1
+        }
+        return .Unterminated
+    }
+    // Unicode angle-bracket identifier: ⟨ (0xE2 0x9F 0xA8) ... ⟩ (0xE2 0x9F 0xA9)
+    if b == 0xE2u8 && at + 2 < n && sql.byte(at + 1) == 0x9Fu8 && sql.byte(at + 2) == 0xA8u8 {
+        let i = at + 3
+        while i < n {
+            if sql.byte(i) == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if sql.byte(i) == 0xE2u8 && i + 2 < n && sql.byte(i + 1) == 0x9Fu8 && sql.byte(i + 2) == 0xA9u8 {
+                return .Skipped(i + 3)
+            }
+            i += 1
+        }
+        return .Unterminated
+    }
+    // Line comments: --, //, and # (terminated by \n, \r, or EOF)
+    if (b == '-' && at + 1 < n && sql.byte(at + 1) == '-')
+        || (b == '/' && at + 1 < n && sql.byte(at + 1) == '/') {
+        let i = at + 2
+        while i < n && sql.byte(i) != '\n' && sql.byte(i) != '\r' {
+            i += 1
+        }
+        return .Skipped(i)
+    }
+    if b == '#' {
+        let i = at + 1
+        while i < n && sql.byte(i) != '\n' && sql.byte(i) != '\r' {
+            i += 1
+        }
+        return .Skipped(i)
+    }
+    // Block comment: slash-star ... star-slash (unterminated fails closed)
+    if b == '/' && at + 1 < n && sql.byte(at + 1) == '*' {
+        let i = at + 2
+        while i + 1 < n {
+            if sql.byte(i) == '*' && sql.byte(i + 1) == '/' {
+                return .Skipped(i + 2)
+            }
+            i += 1
+        }
+        return .Unterminated
+    }
+    .NotSpecial
+}
+
+priv fn live_matches_ascii_ci_at(sql: str, at: u64, word: str) -> bool {
+    if at + word.len() > sql.len() { return false }
+    for i in 0..word.len() {
+        if ascii_lower_byte(sql.byte(at + i)) != ascii_lower_byte(word.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn live_matches_fts_at(sql: str, at: u64) -> bool {
+    let n = sql.len()
+    if at >= n || sql.byte(at) != '@' { return false }
+    let j = at + 1
+    while j < n && is_ascii_digit(sql.byte(j)) {
+        j += 1
+    }
+    if j < n && sql.byte(j) == ',' {
+        j += 1
+        while j < n && (sql.byte(j) == ' ' || sql.byte(j) == '\t') {
+            j += 1
+        }
+    }
+    if live_matches_ascii_ci_at(sql, j, "AND") {
+        j += 3
+        while j < n && (sql.byte(j) == ' ' || sql.byte(j) == '\t') {
+            j += 1
+        }
+    } else if live_matches_ascii_ci_at(sql, j, "OR") {
+        j += 2
+        while j < n && (sql.byte(j) == ' ' || sql.byte(j) == '\t') {
+            j += 1
+        }
+    }
+    j < n && sql.byte(j) == '@'
+}
+
+priv fn live_sql_contains_forbidden_operator(sql: str) -> bool {
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        match live_skip_non_code_run(sql, i) {
+            .Skipped(next) => {
+                i = next
+                continue
+            },
+            .Unterminated => return true,
+            .NotSpecial => (),
+        }
+        let b = sql.byte(i)
+        if b == '<' && i + 1 < n && sql.byte(i + 1) == '|' {
+            return true
+        }
+        if b == '@' && live_matches_fts_at(sql, i) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn live_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn live_rewrite_clause_vars(
+    clause: LiveFilterClause,
+    mut vars: Map<str, Value>,
+) -> str fails { DbError } {
+    let remap: Map<str, str> = Map.new()
+    for pair in clause.vars {
+        if Value.contains_unsupported(pair.1) || Value.contains_non_finite_float(pair.1) {
+            fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+        }
+        let next_name = "lq${vars.len()}"
+        remap.insert(pair.0.clone(), next_name.clone())
+        vars.insert(move next_name, pair.1.clone())
+    }
+    let src = clause.sql
+    let n = src.len()
+    let out = ""
+    let cursor: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        match live_skip_non_code_run(src, i) {
+            .Skipped(next) => {
+                i = next
+                continue
+            },
+            .Unterminated => fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+            .NotSpecial => (),
+        }
+        if src.byte(i) == '$' && i + 1 < n && live_is_ident_char(src.byte(i + 1)) {
+            let start = i + 1
+            let end = start
+            while end < n && live_is_ident_char(src.byte(end)) {
+                end += 1
+            }
+            let name_view: view str = src[start..end]
+            let name = name_view.to_owned()
+            if remap.get_view(name) is .Some(mapped) {
+                let prefix: view str = src[cursor..start]
+                out.push(prefix)
+                out.push(mapped)
+                cursor = end
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    let tail: view str = src[cursor..n]
+    out.push(tail)
+    out
+}
+
+pub fn LiveQuery.build(q: LiveQuery) -> Statement fails { DbError } {
+    if q.invalid_where || q.invalid_clause {
+        fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+    if q.diff_mode && !q.return_cols.is_empty() {
+        fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+    let (table_sql, record_opt): (str, Option<RecordId>) = match q.target {
+        .Table(tbl) => {
+            let ident = query_identifier(tbl) catch {
+                _ => fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+            }
+            (move ident, .None)
+        },
+        .Record(rid) => {
+            let ident = query_identifier(rid.table()) catch {
+                _ => fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+            }
+            let rv: Value = .RecordId(rid.clone())
+            if Value.contains_unsupported(rv) || Value.contains_non_finite_float(rv) {
+                fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+            }
+            (move ident, .Some(rid.clone()))
+        },
+    }
+
+    let proj_sql: str = if q.diff_mode {
+        "DIFF"
+    } else if !q.return_cols.is_empty() {
+        let cols: Vec<str> = Vec.with_capacity(q.return_cols.len())
+        for col in q.return_cols {
+            let p = query_path(col) catch {
+                _ => fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+            }
+            cols.push(move p)
+        }
+        std.text.join(cols, ", ")
+    } else {
+        "*"
+    }
+
+    let fetch_sql_items: Vec<str> = Vec.with_capacity(q.fetch_fields.len())
+    for f in q.fetch_fields {
+        let p = query_path(f) catch {
+            _ => fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+        }
+        fetch_sql_items.push(move p)
+    }
+
+    let vars: Map<str, Value> = Map.new()
+    let where_parts: Vec<str> = []
+    if record_opt is .Some(rid) {
+        let bind_name = "lq${vars.len()}"
+        vars.insert(bind_name.clone(), .RecordId(move rid))
+        where_parts.push("`id` = $$${bind_name}")
+    }
+    for clause in q.filters {
+        if live_sql_contains_forbidden_operator(clause.sql) {
+            fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+        }
+        let rewritten = live_rewrite_clause_vars(clause, mut vars)?
+        where_parts.push("($rewritten)")
+    }
+
+    let sql = "LIVE SELECT $proj_sql FROM $table_sql"
+    if !where_parts.is_empty() {
+        sql.push(" WHERE ")
+        sql.push(std.text.join(where_parts, " AND "))
+    }
+    if !fetch_sql_items.is_empty() {
+        sql.push(" FETCH ")
+        sql.push(std.text.join(fetch_sql_items, ", "))
+    }
+    Statement {
+        sql: move sql,
+        vars: move vars,
+        writes: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded pending live-notification queue (default 1_024, explicit Stale)
+// ---------------------------------------------------------------------------
+
+/// Pure bounded FIFO queue enforcing exact `capacity` and surfacing explicit `LiveEvent.Stale`
+/// on overflow rather than silently dropping frames.
+pub struct LiveQueue<T> {
+    priv capacity: u64,
+    priv inbox: Vec<LiveMessage<T>> = [],
+    priv outbox: Vec<LiveMessage<T>> = [],
+    priv overflowed: bool = false,
+    priv dropped_count: u64 = 0,
+}
+
+pub fn LiveQueue.new<T>(capacity: u64 = 1_024) -> LiveQueue<T> fails { DbError } {
+    if capacity == 0 {
+        fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+    LiveQueue { capacity }
+}
+
+pub fn LiveQueue.capacity<T>(q: LiveQueue<T>) -> u64 {
+    q.capacity
+}
+
+pub fn LiveQueue.len<T>(q: LiveQueue<T>) -> u64 {
+    q.inbox.len() + q.outbox.len()
+}
+
+pub fn LiveQueue.is_empty<T>(q: LiveQueue<T>) -> bool {
+    q.inbox.is_empty() && q.outbox.is_empty()
+}
+
+pub fn LiveQueue.is_overflowed<T>(q: LiveQueue<T>) -> bool {
+    q.overflowed
+}
+
+pub fn LiveQueue.dropped_count<T>(q: LiveQueue<T>) -> u64 {
+    q.dropped_count
+}
+
+pub fn LiveQueue.push<T>(mut q: LiveQueue<T>, move msg: LiveMessage<T>) -> bool {
+    if q.overflowed || q.len() >= q.capacity {
+        q.overflowed = true
+        q.dropped_count += 1
+        return false
+    }
+    q.inbox.push(move msg)
+    true
+}
+
+pub fn LiveQueue.pop_event<T: std.Storable>(mut q: LiveQueue<T>) -> Option<LiveEvent<T>> {
+    if q.outbox.is_empty() && !q.inbox.is_empty() {
+        let moved_in = std.mem.replace(mut q.inbox, [])
+        moved_in.reverse()
+        q.outbox = move moved_in
+    }
+    if !q.outbox.is_empty() {
+        let moved_out = std.mem.replace(mut q.outbox, [])
+        let res: Result<LiveMessage<T>, NotFound> = try moved_out.pop()
+        q.outbox = move moved_out
+        match move res {
+            .Ok(msg) => return .Some(.Message(move msg)),
+            .Err(_) => (),
+        }
+    }
+    if q.overflowed {
+        let dropped = q.dropped_count
+        q.overflowed = false
+        q.dropped_count = 0
+        return .Some(.Stale { reason: .TransportLost, dropped_count: dropped })
+    }
+    .None
+}
+
+pub fn LiveQueue.drain_events<T: std.Storable>(mut q: LiveQueue<T>) -> Vec<LiveEvent<T>> {
+    let out: Vec<LiveEvent<T>> = []
+    while q.pop_event() is .Some(ev) {
+        out.push(move ev)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Wire conversions & typed decoding
+// ---------------------------------------------------------------------------
+
+priv fn live_close_reason_from_proto(reason: surrealdb.protocol.rpc.v1.SubscribeEndReason) -> LiveCloseReason {
+    match reason {
+        .Killed => .Killed,
+        .SessionClosed => .SessionClosed,
+        .ServerShutdown => .ServerShutdown,
+        .NodeReassigned => .NodeReassigned,
+        .CursorTooOld => .CursorTooOld,
+        .Unspecified | .Unknown(_) => .Unknown,
+    }
+}
+
+priv fn live_cursor_from_proto(raw: Option<surrealdb.protocol.rpc.v1.LiveQueryCursor>) -> Option<LiveCursor> {
+    match raw {
+        .Some(c) => .Some(LiveCursor { versionstamp: c.versionstamp, sequence: c.sequence }),
+        .None => .None,
+    }
+}
+
+priv fn live_cursor_to_proto(c: LiveCursor) -> surrealdb.protocol.rpc.v1.LiveQueryCursor {
+    surrealdb.protocol.rpc.v1.LiveQueryCursor {
+        versionstamp: c.versionstamp,
+        sequence: c.sequence,
+    }
+}
+
+priv fn live_cursor_lte(a: LiveCursor, b: LiveCursor) -> bool {
+    a.versionstamp < b.versionstamp || (a.versionstamp == b.versionstamp && a.sequence <= b.sequence)
+}
+
+priv fn live_record_id_from_proto(
+    raw: Option<surrealdb.protocol.v1.RecordId>,
+) -> Option<RecordId> fails { DbError } {
+    let .Some(prid) = raw else { return .None }
+    if prid.table.is_empty() {
+        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    }
+    let .Some(rk) = prid.id else {
+        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    }
+    let key = record_id_key_from_proto_depth(rk, 0) catch {
+        _ => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+    }
+    let rid = RecordId.new(prid.table, key) catch {
+        DecodeError { .. } => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+    }
+    .Some(move rid)
+}
+
+priv fn live_message_from_notification(
+    notif: surrealdb.protocol.rpc.v1.Notification,
+    fallback_id: Uuid,
+) -> LiveMessage<Value> fails { DbError } {
+    let action: LiveAction = match notif.action {
+        .Created => .Created,
+        .Updated => .Updated,
+        .Deleted => .Deleted,
+        .Unspecified | .Unknown(_) => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+    }
+    let lqid: Uuid = match notif.live_query_id {
+        .Some(u) => Uuid.from_bytes(u.bytes) catch {
+            DecodeError { .. } => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+        },
+        .None => fallback_id.clone(),
+    }
+    let record_id = live_record_id_from_proto(notif.record_id)?
+    let record: Option<Value> = match notif.value {
+        .Some(pv) => {
+            let val = value_from_proto(pv) catch {
+                _ => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+            }
+            .Some(move val)
+        },
+        .None => .None,
+    }
+    let cursor = live_cursor_from_proto(notif.cursor)
+    LiveMessage {
+        live_query_id: move lqid,
+        action,
+        record_id: move record_id,
+        record: move record,
+        cursor,
+    }
+}
+
+/// Decodes a `LiveEvent<Value>` into `LiveEvent<T>` via `FromValue`, preserving `Killed` with
+/// `record_id: .None, record: .None` and explicitly refusing unsupported or non-finite values.
+pub fn decode_live_event<T: FromValue>(ev: LiveEvent<Value>) -> LiveEvent<T> fails { DbError } {
+    match ev {
+        .Stale { reason, dropped_count } => .Stale { reason, dropped_count },
+        .Resynced { live_query_id, resumed_cursor } => .Resynced {
+            live_query_id: live_query_id.clone(),
+            resumed_cursor,
+        },
+        .Closed { reason } => .Closed { reason },
+        .Message(msg) => {
+            if msg.action == .Killed {
+                return .Message(LiveMessage {
+                    live_query_id: msg.live_query_id.clone(),
+                    action: .Killed,
+                    record_id: .None,
+                    record: .None,
+                    cursor: msg.cursor,
+                })
+            }
+            let decoded: Option<T> = match msg.record {
+                .None => .None,
+                .Some(val) => {
+                    if Value.contains_unsupported(val) || Value.contains_non_finite_float(val) {
+                        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+                    }
+                    let typed = Value.decode_value<T>(val) catch {
+                        DecodeError { .. } => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+                    }
+                    .Some(move typed)
+                },
+            }
+            .Message(LiveMessage {
+                live_query_id: msg.live_query_id.clone(),
+                action: msg.action,
+                record_id: msg.record_id.clone(),
+                record: move decoded,
+                cursor: msg.cursor,
+            })
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LiveSubscription: dedicated forked Session + Subscribe stream + reconnect
+// ---------------------------------------------------------------------------
+
+priv enum LiveRegistrationSource {
+    Query(Statement)
+    LiveQueryId(Uuid)
+}
+
+priv struct LiveHandshakeResult {
+    session: Session,
+    stream: surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
+    live_query_id: Uuid,
+    cursor: Option<LiveCursor>,
+}
+
+priv enum LiveRecvOutcome {
+    Frame(surrealdb.protocol.rpc.v1.SubscribeResponse)
+    Eof
+    Grpc(grpc.Status)
+    TimedOut
+}
+
+priv fn live_stream_recv_watched(
+    mut session: Session,
+    mut stream: surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
+    cancel: Option<std.tasks.CancelToken>,
+    deadline_ns: Option<u64>,
+) -> LiveRecvOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let watch_tok: Option<std.tasks.CancelToken> = match cancel {
+        .Some(tok) if !std.tasks.scope_watches(tok) => .Some(tok),
+        _ => .None,
+    }
+    if watch_tok.is_some() || deadline_ns.is_some() {
+        let done = std.sync.Atomic.new(false)
+        let timed_out = std.sync.Atomic.new(false)
+        scope {
+            let inner_tok = std.tasks.scope_token()
+            let watcher = fork {
+                let wf = std.sync.WaitFlag.new()
+                defer wf.close()
+                loop {
+                    if done.load(.Acquire) { break }
+                    if watch_tok is .Some(tok) {
+                        if tok.is_cancelled() {
+                            inner_tok.cancel()
+                            break
+                        }
+                    }
+                    if deadline_ns is .Some(dl) {
+                        if std.sys.Clock.now() >= dl {
+                            timed_out.store(true, .Release)
+                            inner_tok.cancel()
+                            break
+                        }
+                    }
+                    if watch_tok is .Some(tok) {
+                        if tok.wait_timeout(1_000_000u64) {
+                            inner_tok.cancel()
+                            break
+                        }
+                    } else {
+                        let _ = wf.wait_timeout(1_000_000u64)
+                    }
+                }
+            }
+            let res: Result<Option<surrealdb.protocol.rpc.v1.SubscribeResponse>, grpc.Status> = try {
+                .Ok(session_live_stream_recv(mut session, mut stream)?)
+            } catch { st => .Err(st) }
+            done.store(true, .Release)
+            watcher.join_ok()
+            if timed_out.load(.Acquire) {
+                return .TimedOut
+            }
+            match move res {
+                .Ok(.Some(frame)) => .Frame(move frame),
+                .Ok(.None) => .Eof,
+                .Err(st) => .Grpc(st),
+            }
+        }
+    } else {
+        let res: Result<Option<surrealdb.protocol.rpc.v1.SubscribeResponse>, grpc.Status> = try {
+            .Ok(session_live_stream_recv(mut session, mut stream)?)
+        } catch { st => .Err(st) }
+        match move res {
+            .Ok(.Some(frame)) => .Frame(move frame),
+            .Ok(.None) => .Eof,
+            .Err(st) => .Grpc(st),
+        }
+    }
+}
+
+priv fn live_build_subscribe_request(
+    session: Session,
+    reg: LiveRegistrationSource,
+    resume_from: Option<LiveCursor>,
+) -> surrealdb.protocol.rpc.v1.SubscribeRequest fails { DbError } {
+    let target: surrealdb.protocol.rpc.v1.SubscribeRequest_SubscribeTo = match reg {
+        .Query(st) => {
+            let vars = statement_to_variables(st) catch {
+                _ => fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+            }
+            .Query(surrealdb.protocol.rpc.v1.LiveQueryRegistration {
+                query: st.sql.clone(),
+                variables: .Some(move vars),
+            })
+        },
+        .LiveQueryId(id) => {
+            let raw = id.as_bytes().to_vec()
+            if raw.len() != 16 {
+                fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+            }
+            .LiveQueryId(surrealdb.protocol.v1.Uuid { bytes: move raw })
+        },
+    }
+    let proto_resume: Option<surrealdb.protocol.rpc.v1.LiveQueryCursor> = match resume_from {
+        .Some(c) => .Some(live_cursor_to_proto(c)),
+        .None => .None,
+    }
+    surrealdb.protocol.rpc.v1.SubscribeRequest {
+        context: .Some(session_live_request_context(session)),
+        subscribe_to: .Some(move target),
+        resume_from: move proto_resume,
+    }
+}
+
+priv struct LiveConnectParams {
+    endpoint: EndpointConfig,
+    scope: ScopeSelection,
+    req_opts: RequestOptions,
+    max_queued_messages: u64,
+    resume_from: Option<LiveCursor>,
+}
+
+priv fn live_remaining_handshake_opts(
+    deadline_ns: u64,
+    now_ns: u64,
+    cancel: Option<std.tasks.CancelToken>,
+) -> RequestOptions fails { DbError } {
+    let rem_ms = remaining_ms(deadline_ns, now_ns)
+    if rem_ms == 0 {
+        fail DbError { kind: .Timeout, phase: .Open, write_state: .None }
+    }
+    RequestOptions {
+        timeout_ms: .Some(rem_ms),
+        cancel,
+    }
+}
+
+priv fn live_open_and_begin(
+    params: LiveConnectParams,
+    move auth: Option<AuthSpec>,
+    reg: LiveRegistrationSource,
+) -> LiveHandshakeResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    let auth_owned = move auth
+    defer wipe_auth_spec_opt(mut auth_owned)
+    let total_timeout_ms = params.req_opts.timeout_ms ?? params.endpoint.default_timeout_ms
+    let handshake_deadline = add_ms_deadline(std.sys.Clock.now(), total_timeout_ms)
+    let session_opts = live_remaining_handshake_opts(handshake_deadline, std.sys.Clock.now(), params.req_opts.cancel)?
+    let forked = session_open_live_session(
+        params.endpoint,
+        clone_auth_opt(auth_owned),
+        params.scope,
+        session_opts,
+        params.max_queued_messages,
+    )?
+    errdefer Session.close(move forked)
+
+    if remaining_ms(handshake_deadline, std.sys.Clock.now()) == 0 {
+        session_mark_broken(mut forked)
+        fail DbError { kind: .Timeout, phase: .Open, write_state: .None }
+    }
+    let req = live_build_subscribe_request(forked, reg, params.resume_from)?
+    let stream = session_open_live_stream(mut forked, req, grpc.CallOptions.default()) catch {
+        st => {
+            let (err, quarantine) = classify_grpc_status(st, .Query, false, false)
+            if quarantine || session_channel_failed(forked) {
+                session_mark_broken(mut forked)
+            }
+            fail err
+        },
+    }
+    let first = live_stream_recv_watched(mut forked, mut stream, params.req_opts.cancel, .Some(handshake_deadline))
+    match move first {
+        .TimedOut => {
+            session_mark_broken(mut forked)
+            session_live_stream_cancel_and_close(mut forked, mut stream)
+            fail DbError { kind: .Timeout, phase: .Open, write_state: .None }
+        },
+        .Eof => {
+            session_mark_broken(mut forked)
+            session_live_stream_cancel_and_close(mut forked, mut stream)
+            fail DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+        },
+        .Grpc(st) => {
+            let (err, quarantine) = classify_grpc_status(st, .Query, false, false)
+            if quarantine || session_channel_failed(forked) {
+                session_mark_broken(mut forked)
+            }
+            session_live_stream_cancel_and_close(mut forked, mut stream)
+            fail err
+        },
+        .Frame(resp) => match move resp.frame {
+            .Some(.Begin(begin)) => {
+                let .Some(proto_id) = begin.live_query_id else {
+                    session_mark_broken(mut forked)
+                    session_live_stream_cancel_and_close(mut forked, mut stream)
+                    fail DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+                }
+                let lqid = Uuid.from_bytes(proto_id.bytes) catch {
+                    DecodeError { .. } => {
+                        session_mark_broken(mut forked)
+                        session_live_stream_cancel_and_close(mut forked, mut stream)
+                        fail DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+                    },
+                }
+                let cursor = live_cursor_from_proto(begin.cursor)
+                LiveHandshakeResult {
+                    session: move forked,
+                    stream: move stream,
+                    live_query_id: move lqid,
+                    cursor,
+                }
+            },
+            .Some(.Error(se)) => {
+                let (kind, _) = classify_surreal_error(se)
+                session_live_stream_cancel_and_close(mut forked, mut stream)
+                fail DbError { kind, phase: .Query, write_state: .None }
+            },
+            .Some(.End(end)) => {
+                session_live_stream_cancel_and_close(mut forked, mut stream)
+                if end.reason == .CursorTooOld {
+                    fail DbError { kind: .InvalidInput, phase: .Query, write_state: .None }
+                }
+                fail DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+            },
+            .Some(.Notification(_)) | .None => {
+                session_mark_broken(mut forked)
+                session_live_stream_cancel_and_close(mut forked, mut stream)
+                fail DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+            },
+        },
+    }
+}
+
+priv fn live_channel_queue_limit(cap: u64) -> u64 {
+    if cap > std.u64.MAX - 2 { std.u64.MAX } else { cap + 2 }
+}
+
+/// Linear handle owning a dedicated forked `Session` and active gRPC `Subscribe` stream.
+pub linear struct LiveSubscription {
+    priv session: Session,
+    priv stream: Option<surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream>,
+    priv live_query_id: Uuid,
+    priv cursor: Option<LiveCursor> = .None,
+    priv last_notification_cursor: Option<LiveCursor> = .None,
+    priv alive: bool = true,
+    priv managed: bool = false,
+    priv resumable: Option<bool> = .None,
+    priv cfg: LiveQueueConfig,
+    priv queue: LiveQueue<Value>,
+    priv pending_events: Vec<LiveEvent<Value>> = [],
+    priv cancel: Option<std.tasks.CancelToken> = .None,
+    priv req_timeout_ms: Option<u64> = .None,
+    priv registration: LiveRegistrationSource,
+    priv reconnect_endpoint: EndpointConfig,
+    priv reconnect_auth: Option<AuthSpec> = .None,
+    priv reconnect_scope: ScopeSelection,
+}
+
+pub fn LiveSubscription.subscribe(
+    mut control: Session,
+    query: LiveQuery,
+    cfg: LiveQueueConfig = LiveQueueConfig {},
+    req_opts: RequestOptions = RequestOptions {},
+) -> LiveSubscription
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    let queue = LiveQueue.new<Value>(cfg.capacity)?
+    let stmt = query.build()?
+    check_pre_cancel(req_opts, .Open)?
+    if control.is_broken() || session_channel_failed(control) {
+        fail DbError { kind: .Unavailable, phase: .Open, write_state: .None }
+    }
+    let endpoint = session_endpoint(control)
+    let auth_opt = session_clone_auth_opt(control)
+    errdefer wipe_auth_spec_opt(mut auth_opt)
+    let scope = control.current_scope()
+    let resumable_hint = session_live_resumable(control)
+
+    let reg = LiveRegistrationSource.Query(stmt)
+    let hs = live_open_and_begin(
+        LiveConnectParams {
+            endpoint: endpoint.clone(),
+            scope: scope.clone(),
+            req_opts,
+            max_queued_messages: live_channel_queue_limit(cfg.capacity),
+            resume_from: .None,
+        },
+        clone_auth_opt(auth_opt),
+        reg,
+    )?
+    let LiveHandshakeResult { session, stream, live_query_id, cursor } = move hs
+    let resumable: Option<bool> = match resumable_hint {
+        .Some(r) => .Some(r),
+        .None => if cursor.is_some() { .Some(true) } else { .None },
+    }
+    LiveSubscription {
+        session: move session,
+        stream: .Some(move stream),
+        live_query_id: move live_query_id,
+        cursor,
+        last_notification_cursor: .None,
+        alive: true,
+        managed: cfg.auto_reconnect,
+        resumable,
+        cfg,
+        queue: move queue,
+        pending_events: [],
+        cancel: req_opts.cancel,
+        req_timeout_ms: req_opts.timeout_ms,
+        registration: move reg,
+        reconnect_endpoint: move endpoint,
+        reconnect_auth: move auth_opt,
+        reconnect_scope: move scope,
+    }
+}
+
+pub fn LiveSubscription.attach_id(
+    mut control: Session,
+    live_query_id: Uuid,
+    cfg: LiveQueueConfig = LiveQueueConfig {},
+    req_opts: RequestOptions = RequestOptions {},
+) -> LiveSubscription
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    let queue = LiveQueue.new<Value>(cfg.capacity)?
+    if live_query_id.as_bytes().len() != 16 {
+        fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+    check_pre_cancel(req_opts, .Open)?
+    if control.is_broken() || session_channel_failed(control) {
+        fail DbError { kind: .Unavailable, phase: .Open, write_state: .None }
+    }
+    let endpoint = session_endpoint(control)
+    let auth_opt = session_clone_auth_opt(control)
+    errdefer wipe_auth_spec_opt(mut auth_opt)
+    let scope = control.current_scope()
+    let resumable_hint = session_live_resumable(control)
+
+    let reg = LiveRegistrationSource.LiveQueryId(live_query_id.clone())
+    let hs = live_open_and_begin(
+        LiveConnectParams {
+            endpoint: endpoint.clone(),
+            scope: scope.clone(),
+            req_opts,
+            max_queued_messages: live_channel_queue_limit(cfg.capacity),
+            resume_from: .None,
+        },
+        clone_auth_opt(auth_opt),
+        reg,
+    )?
+    let LiveHandshakeResult { session, stream, live_query_id: server_id, cursor } = move hs
+    let resumable: Option<bool> = match resumable_hint {
+        .Some(r) => .Some(r),
+        .None => if cursor.is_some() { .Some(true) } else { .None },
+    }
+    LiveSubscription {
+        session: move session,
+        stream: .Some(move stream),
+        live_query_id: move server_id,
+        cursor,
+        last_notification_cursor: .None,
+        alive: true,
+        managed: false,
+        resumable,
+        cfg,
+        queue: move queue,
+        pending_events: [],
+        cancel: req_opts.cancel,
+        req_timeout_ms: req_opts.timeout_ms,
+        registration: move reg,
+        reconnect_endpoint: move endpoint,
+        reconnect_auth: move auth_opt,
+        reconnect_scope: move scope,
+    }
+}
+
+pub fn LiveSubscription.id(s: LiveSubscription) -> Uuid {
+    s.live_query_id.clone()
+}
+
+pub fn LiveSubscription.is_alive(s: LiveSubscription) -> bool {
+    s.alive
+}
+
+pub fn LiveSubscription.is_managed(s: LiveSubscription) -> bool {
+    s.managed
+}
+
+pub fn LiveSubscription.cursor(s: LiveSubscription) -> Option<LiveCursor> {
+    s.cursor
+}
+
+priv fn live_pop_pending_event(mut s: LiveSubscription) -> Option<LiveEvent<Value>> {
+    if s.queue.pop_event() is .Some(ev) {
+        return .Some(move ev)
+    }
+    if !s.pending_events.is_empty() {
+        let rest: Vec<LiveEvent<Value>> = Vec.with_capacity(s.pending_events.len() - 1)
+        s.pending_events.reverse()
+        let first = (try s.pending_events.pop()).ok()
+        while (try s.pending_events.pop()).ok() is .Some(item) {
+            rest.push(move item)
+        }
+        s.pending_events = move rest
+        return first
+    }
+    .None
+}
+
+priv fn live_close_active_stream(mut s: LiveSubscription)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let prev = std.mem.replace(mut s.stream, .None)
+    match move prev {
+        .Some(st) => {
+            let st_mut = st
+            session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+        },
+        .None => (),
+    }
+}
+
+priv fn live_is_recoverable_disconnect(reason: LiveCloseReason) -> bool {
+    reason is .NodeReassigned | .ServerShutdown | .SessionClosed | .CursorTooOld | .TransportLost
+}
+
+priv fn live_attempt_managed_reconnect(
+    mut s: LiveSubscription,
+    reason: LiveCloseReason,
+    dropped_count: u64,
+) -> Option<LiveEvent<Value>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks } {
+    live_close_active_stream(mut s)
+    if !s.managed || !s.cfg.auto_reconnect || s.cfg.max_reconnect_attempts == 0 || !live_is_recoverable_disconnect(reason) {
+        s.alive = false
+        s.pending_events.push(.Closed { reason })
+        return .Some(.Stale { reason, dropped_count })
+    }
+
+    let server_resumable = s.resumable ?? false
+    let try_resume = server_resumable && reason != .CursorTooOld && s.cursor.is_some()
+    let fell_back_fresh = false
+    let req_opts = RequestOptions { timeout_ms: s.req_timeout_ms, cancel: s.cancel }
+    let attempt: u64 = 0
+    while attempt < s.cfg.max_reconnect_attempts {
+        if is_cancelled(req_opts) {
+            s.alive = false
+            return .Some(.Closed { reason: .Cancelled })
+        }
+        let resume_cursor: Option<LiveCursor> = if try_resume { s.cursor } else { .None }
+        let hs_res: Result<LiveHandshakeResult, DbError> = try live_open_and_begin(
+            LiveConnectParams {
+                endpoint: s.reconnect_endpoint.clone(),
+                scope: s.reconnect_scope.clone(),
+                req_opts,
+                max_queued_messages: live_channel_queue_limit(s.cfg.capacity),
+                resume_from: resume_cursor,
+            },
+            clone_auth_opt(s.reconnect_auth),
+            s.registration,
+        )
+        match move hs_res {
+            .Ok(hs) => {
+                let LiveHandshakeResult { session: new_sess, stream: new_stream, live_query_id: new_id, cursor: new_cursor } = move hs
+                let old_sess = std.mem.replace(mut s.session, move new_sess)
+                if old_sess.is_broken() || session_channel_failed(old_sess) {
+                    let _ = Session.close_and_detach(move old_sess, 2_000)
+                } else {
+                    Session.close(move old_sess)
+                }
+                s.stream = .Some(move new_stream)
+                s.live_query_id = new_id.clone()
+                if new_cursor.is_some() {
+                    s.cursor = new_cursor
+                } else if !try_resume {
+                    s.cursor = .None
+                }
+                if !try_resume {
+                    s.last_notification_cursor = .None
+                }
+                s.alive = true
+                if dropped_count > 0 {
+                    s.pending_events.push(.Resynced { live_query_id: move new_id, resumed_cursor: try_resume })
+                    return .Some(.Stale { reason, dropped_count })
+                }
+                return .Some(.Resynced { live_query_id: move new_id, resumed_cursor: try_resume })
+            },
+            .Err(err) => {
+                if err.kind == .Denied {
+                    s.alive = false
+                    return .Some(.Closed { reason: .PermissionDenied })
+                }
+                if err.kind == .Cancelled {
+                    s.alive = false
+                    return .Some(.Closed { reason: .Cancelled })
+                }
+                if try_resume && !fell_back_fresh && err.kind == .InvalidInput {
+                    // Server rejected resume_from (e.g. CursorTooOld): fall back once to fresh
+                    // registration without consuming a reconnect attempt.
+                    try_resume = false
+                    fell_back_fresh = true
+                    continue
+                }
+                attempt += 1
+            },
+        }
+    }
+
+    s.alive = false
+    s.pending_events.push(.Closed { reason })
+    .Some(.Stale { reason, dropped_count })
+}
+
+pub fn LiveSubscription.next_event(mut s: LiveSubscription) -> Option<LiveEvent<Value>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    if live_pop_pending_event(mut s) is .Some(ev) {
+        return .Some(move ev)
+    }
+    if !s.alive {
+        return .None
+    }
+
+    loop {
+        if is_cancelled(RequestOptions { cancel: s.cancel }) {
+            session_mark_broken(mut s.session)
+            live_close_active_stream(mut s)
+            s.alive = false
+            return .Some(.Closed { reason: .Cancelled })
+        }
+        let st_opt = std.mem.replace(mut s.stream, .None)
+        let .Some(st) = move st_opt else {
+            s.alive = false
+            return .None
+        }
+        let st_mut = st
+        let outcome = live_stream_recv_watched(mut s.session, mut st_mut, s.cancel, .None)
+        match move outcome {
+            .Frame(resp) => match move resp.frame {
+                .Some(.Notification(notif)) => {
+                    s.stream = .Some(move st_mut)
+                    let msg = live_message_from_notification(notif, s.live_query_id)?
+                    if msg.cursor is .Some(cur) {
+                        if s.last_notification_cursor is .Some(prev) {
+                            if live_cursor_lte(cur, prev) {
+                                continue
+                            }
+                        }
+                        s.last_notification_cursor = .Some(cur)
+                        s.cursor = .Some(cur)
+                        if s.resumable.is_none() {
+                            s.resumable = .Some(true)
+                        }
+                    }
+                    let _ = s.queue.push(move msg)
+                    if live_pop_pending_event(mut s) is .Some(ev) {
+                        return .Some(move ev)
+                    }
+                },
+                .Some(.End(end)) => {
+                    session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+                    let end_cursor = live_cursor_from_proto(end.cursor)
+                    if end_cursor.is_some() {
+                        s.cursor = end_cursor
+                    }
+                    let reason = live_close_reason_from_proto(end.reason)
+                    if reason == .Killed {
+                        s.alive = false
+                        s.pending_events.push(.Closed { reason: .Killed })
+                        return .Some(.Message(LiveMessage {
+                            live_query_id: s.live_query_id.clone(),
+                            action: .Killed,
+                            record_id: .None,
+                            record: .None,
+                            cursor: s.cursor,
+                        }))
+                    }
+                    return live_attempt_managed_reconnect(mut s, reason, s.queue.dropped_count())
+                },
+                .Some(.Error(se)) => {
+                    session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+                    let (kind, _) = classify_surreal_error(se)
+                    if kind == .Denied {
+                        s.alive = false
+                        return .Some(.Closed { reason: .PermissionDenied })
+                    }
+                    if kind == .Unavailable || se.kind == .Connection {
+                        return live_attempt_managed_reconnect(mut s, .TransportLost, s.queue.dropped_count())
+                    }
+                    s.alive = false
+                    fail DbError { kind, phase: .Query, write_state: .None }
+                },
+                .Some(.Begin(_)) | .None => {
+                    session_mark_broken(mut s.session)
+                    session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+                    s.alive = false
+                    fail DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+                },
+            },
+            .Eof => {
+                session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+                return live_attempt_managed_reconnect(mut s, .TransportLost, s.queue.dropped_count())
+            },
+            .TimedOut => {
+                session_mark_broken(mut s.session)
+                session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+                return live_attempt_managed_reconnect(mut s, .TransportLost, s.queue.dropped_count())
+            },
+            .Grpc(status) => {
+                if status.code == .PermissionDenied || status.code == .Unauthenticated {
+                    session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+                    s.alive = false
+                    return .Some(.Closed { reason: .PermissionDenied })
+                }
+                if status.code == .Cancelled && is_cancelled(RequestOptions { cancel: s.cancel }) {
+                    session_mark_broken(mut s.session)
+                    session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+                    s.alive = false
+                    return .Some(.Closed { reason: .Cancelled })
+                }
+                if status.code == .ResourceExhausted {
+                    session_mark_broken(mut s.session)
+                    session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+                    return live_attempt_managed_reconnect(mut s, .TransportLost, s.queue.dropped_count() + 1)
+                }
+                if status.code == .Unavailable || status.code == .Internal || status.code == .Unknown
+                    || status.code == .DeadlineExceeded || status.code == .Aborted || status.code == .DataLoss
+                    || status.code == .Cancelled {
+                    session_mark_broken(mut s.session)
+                    session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+                    return live_attempt_managed_reconnect(mut s, .TransportLost, s.queue.dropped_count())
+                }
+                let (err, quarantine) = classify_grpc_status(status, .Query, false, false)
+                if quarantine || session_channel_failed(s.session) {
+                    session_mark_broken(mut s.session)
+                }
+                session_live_stream_cancel_and_close(mut s.session, mut st_mut)
+                s.alive = false
+                fail err
+            },
+        }
+    }
+}
+
+pub fn LiveSubscription.next_typed<T: FromValue>(mut s: LiveSubscription) -> Option<LiveEvent<T>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { DbError } {
+    let .Some(ev) = s.next_event()? else { return .None }
+    .Some(decode_live_event<T>(ev)?)
+}
+
+/// Executes a `defer`-masked `Kill` RPC on `control` (or a fresh control channel if `control`
+/// is broken), then cancels/closes the stream and closes the dedicated forked `Session`.
+pub fn LiveSubscription.kill(
+    move s: LiveSubscription,
+    mut control: Session,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { DbError } {
+    let LiveSubscription {
+        session,
+        stream,
+        live_query_id,
+        alive,
+        req_timeout_ms,
+        reconnect_endpoint,
+        reconnect_auth,
+        ..
+    } = move s
+    let auth_tmp = move reconnect_auth
+    wipe_auth_spec_opt(mut auth_tmp)
+    let timeout_ms = req_timeout_ms ?? session_timeout_ms(session)
+    let fallback_sid = session_raw_id(session)
+    let kill_res: Result<(), DbError> = .Ok(())
+    {
+        defer {
+            if alive {
+                kill_res = session_kill_live_query_unmasked(
+                    mut control,
+                    reconnect_endpoint,
+                    fallback_sid,
+                    live_query_id,
+                    timeout_ms,
+                )
+            }
+            match move stream {
+                .Some(st) => {
+                    let st_mut = st
+                    session_live_stream_cancel_and_close(mut session, mut st_mut)
+                },
+                .None => (),
+            }
+            if session.is_broken() || session_channel_failed(session) {
+                let _ = Session.close_and_detach(move session, 2_000)
+            } else {
+                Session.close(move session)
+            }
+        }
+    }
+    match move kill_res {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
+
+/// Locally tears down the stream and dedicated forked `Session` with `defer`-safe cleanup.
+pub fn LiveSubscription.close(move s: LiveSubscription)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveSubscription {
+        session,
+        stream,
+        reconnect_auth,
+        ..
+    } = move s
+    let auth_tmp = move reconnect_auth
+    wipe_auth_spec_opt(mut auth_tmp)
+    defer {
+        match move stream {
+            .Some(st) => {
+                let st_mut = st
+                session_live_stream_cancel_and_close(mut session, mut st_mut)
+            },
+            .None => (),
+        }
+        Session.close(move session)
+    }
+}

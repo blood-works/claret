@@ -1,0 +1,1477 @@
+namespace claret
+
+// ============================================================================
+// Milestone 5 Task 3: Statement Families, watch_query, FakeLiveSource, &
+// Embedded Tracking-Key Parity Tests (K36, K41, K43-K44, Review Focus #3)
+// ============================================================================
+
+@derive(Eq)
+priv struct FamItemRow {
+    id: RecordId,
+    name: str,
+    score: i64,
+}
+
+impl FromValue for FamItemRow {
+    fn from_value(v: Value) -> FamItemRow fails { DecodeError } {
+        let r = ObjectReader.from_value(v)?
+        r.reject_unknown(["id", "name", "score"])?
+        FamItemRow {
+            id: r.require<RecordId>("id")?,
+            name: r.require<str>("name")?,
+            score: r.require<i64>("score")?,
+        }
+    }
+}
+
+priv fn fam_uuid(seed: u8) -> Uuid {
+    let raw: Vec<u8> = [
+        seed, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, seed,
+    ]
+    Uuid.from_bytes(raw) catch {
+        DecodeError { .. } => Uuid { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+    }
+}
+
+priv fn fam_item_val(key: str, name: str, score: i64) -> Value fails { DecodeError } {
+    let rid = RecordId.new("item", .Str(key.clone()))?
+    .Object([
+        ("id", .RecordId(move rid)),
+        ("name", .Str(name.clone())),
+        ("score", .Int(score)),
+    ])
+}
+
+priv fn fam_item_row(key: str, name: str, score: i64) -> FamItemRow fails { DecodeError } {
+    FamItemRow {
+        id: RecordId.new("item", .Str(key.clone()))?,
+        name: name.clone(),
+        score,
+    }
+}
+
+// ============================================================================
+// 1. FakeLiveSource Tests (C17-C22, K36)
+// ============================================================================
+
+test "Review Focus #3 FakeLiveSource scripted FIFO events, kill, and resubscribe counters" {
+    let lqid = fam_uuid(1)
+    let rid = RecordId.new("item", .Str("a"))?
+    let ev1: LiveEvent<Value> = .Message(LiveMessage {
+        live_query_id: lqid.clone(),
+        action: .Created,
+        record_id: .Some(rid.clone()),
+        record: .Some(fam_item_val("a", "alpha", 10)?),
+    })
+    let ev2: LiveEvent<Value> = .Stale { reason: .TransportLost, dropped_count: 3 }
+    let ev3: LiveEvent<Value> = .Message(LiveMessage {
+        live_query_id: lqid.clone(),
+        action: .Updated,
+        record_id: .Some(rid.clone()),
+        record: .Some(fam_item_val("a", "beta", 20)?),
+    })
+
+    let src = FakeLiveSource.new([ev1.clone()])
+    src.push(ev2)
+    assert !src.killed
+    assert src.resubscribe_count == 0
+    assert src.remaining() == 2
+
+    assert src.next_event() == .Some(ev1.clone())
+    assert src.remaining() == 1
+    assert src.next_event() == .Some(ev2.clone())
+    assert src.remaining() == 0
+    assert src.next_event().is_none()
+
+    // Resubscribe with default empty list increments counter without altering killed state
+    src.push(ev3)
+    src.resubscribe()
+    assert src.resubscribe_count == 1
+    assert !src.killed
+    assert src.remaining() == 1
+    assert src.next_event() == .Some(ev3.clone())
+
+    // Kill prevents further delivery and drops pre-kill queued events
+    src.push(ev1)
+    src.kill()
+    assert src.killed
+    assert src.remaining() == 0
+    assert src.next_event().is_none()
+
+    // Explicit resubscribe after kill resets killed and serves fresh scripted events
+    src.resubscribe([ev3.clone()])
+    assert !src.killed
+    assert src.resubscribe_count == 2
+    assert src.remaining() == 1
+    assert src.next_event() == .Some(ev3)
+}
+
+// ============================================================================
+// 2. StatementFamily Descriptor Tests (K36)
+// ============================================================================
+
+test "Review Focus #3 StatementFamily equality checks name, scope, sql, writes, and vars" {
+    let s1 = Statement { sql: "SELECT * FROM item WHERE n = $$n;", writes: false }.bind_value("n", .Int(1))
+    let s2 = Statement { sql: "SELECT * FROM item WHERE n = $$n;", writes: false }.bind_value("n", .Int(1))
+    let s3 = Statement { sql: "SELECT * FROM item WHERE n = $$n;", writes: false }.bind_value("n", .Int(2))
+    let s4 = Statement { sql: "SELECT * FROM item WHERE n = $$n;", writes: true }.bind_value("n", .Int(1))
+
+    let fam_a = StatementFamily { name: "items", scope: "app", statements: [s1.clone()] }
+    let fam_b = StatementFamily { name: "items", scope: "app", statements: [s2] }
+    let fam_c = StatementFamily { name: "items", scope: "app", statements: [s3] }
+    let fam_d = StatementFamily { name: "items", scope: "app", statements: [s4] }
+    let fam_e = StatementFamily { name: "other", scope: "app", statements: [s1] }
+
+    assert fam_a == fam_b
+    assert fam_a != fam_c
+    assert fam_a != fam_d
+    assert fam_a != fam_e
+}
+
+// ============================================================================
+// 3. execute_pipeline Tests (K36, Review Focus #3)
+// ============================================================================
+
+test "Review Focus #3 execute_pipeline empty input makes zero calls" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let rep = execute_pipeline([])
+        assert rep.outcomes.is_empty()
+        assert rep.executed_count == 0
+        assert rep.failed_count == 0
+    }
+    assert fake.call_count() == 0
+}
+
+test "Review Focus #3 execute_pipeline preserves slot alignment and partial failures without replaying prior writes" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.push_reply(.Ok([.Str("wrote_0")]))
+    fake.push_reply(.StatementFailed { statement_index: 0 })
+    fake.push_reply(.Ok([.Int(42)]))
+
+    let family = StatementFamily {
+        name: "mixed_ops",
+        scope: "billing",
+        statements: [
+            Statement { sql: "CREATE item:1 SET n = 1;", writes: true },
+            Statement { sql: "THROW 'boom';", writes: true },
+            Statement { sql: "SELECT * FROM item:1;", writes: false },
+        ],
+    }
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let rep = execute_pipeline(family.statements, PipelineOptions { wrap_each_in_tx: false, stop_on_error: false })
+        assert rep.executed_count == 3
+        assert rep.failed_count == 1
+        assert rep.outcomes.len() == 3
+
+        assert rep.outcomes[0].index == 0
+        assert rep.outcomes[0].result == .Ok([.Str("wrote_0")])
+
+        assert rep.outcomes[1].index == 1
+        assert rep.outcomes[1].result == .Err(DbError {
+            kind: .StatementFailed,
+            phase: .Query,
+            write_state: .None,
+            statement_index: .Some(0),
+        })
+
+        assert rep.outcomes[2].index == 2
+        assert rep.outcomes[2].result == .Ok([.Int(42)])
+    }
+
+    // Prior write at slot 0 was executed exactly once and never replayed
+    let calls = fake.calls()
+    assert calls.len() == 3
+    assert calls[0].kind == .Statement
+    assert calls[0].sql == "CREATE item:1 SET n = 1;"
+    assert calls[1].sql == "THROW 'boom';"
+    assert calls[2].sql == "SELECT * FROM item:1;"
+}
+
+test "Review Focus #3 execute_pipeline honors stop_on_error without dispatching trailing statements" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.push_reply(.Ok([.Int(1)]))
+    fake.push_reply(.Denied)
+    fake.push_reply(.Ok([.Int(3)]))
+
+    let stmts: Vec<Statement> = [
+        Statement { sql: "RETURN 1;", writes: false },
+        Statement { sql: "DELETE item:1;", writes: true },
+        Statement { sql: "RETURN 3;", writes: false },
+    ]
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let rep = execute_pipeline(stmts, PipelineOptions { wrap_each_in_tx: false, stop_on_error: true })
+        assert rep.executed_count == 2
+        assert rep.failed_count == 1
+        assert rep.outcomes.len() == 2
+        assert rep.outcomes[0].index == 0
+        assert rep.outcomes[0].result == .Ok([.Int(1)])
+        assert rep.outcomes[1].index == 1
+        assert rep.outcomes[1].result == .Err(DbError { kind: .Denied, phase: .Query, write_state: .None })
+    }
+    assert fake.call_count() == 2
+    assert fake.pending_replies() == 1
+}
+
+test "Review Focus #3 execute_pipeline wrap_each_in_tx commits, rolls back failures, and preserves UnknownCommit" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    // Slot 0: tx succeeds (begin -> tx_stmt -> commit)
+    fake.push_reply(.Ok([.Str("tx0_ok")]))
+    fake.push_commit_reply(.Ok([]))
+    // Slot 1: tx write disconnects mid-tx, rollback succeeds -> write_state downgraded from InOpenTransaction to None
+    fake.push_reply(.Disconnect)
+    fake.push_cancel_reply(.Ok([]))
+    // Slot 2: tx write succeeds but commit disconnects -> UnknownCommit (write_state: .Unknown) preserved!
+    fake.push_reply(.Ok([.Str("tx2_pre_commit")]))
+    fake.push_commit_reply(.Disconnect)
+    // Slot 3: tx write disconnects AND cancel fails -> InOpenTransaction preserved!
+    fake.push_reply(.Disconnect)
+    fake.push_cancel_reply(.Disconnect)
+
+    let stmts: Vec<Statement> = [
+        Statement { sql: "CREATE item:0 SET n = 0;", writes: true },
+        Statement { sql: "CREATE item:1 SET n = 1;", writes: true },
+        Statement { sql: "CREATE item:2 SET n = 2;", writes: true },
+        Statement { sql: "CREATE item:3 SET n = 3;", writes: true },
+    ]
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let rep = execute_pipeline(stmts, PipelineOptions { wrap_each_in_tx: true, stop_on_error: false })
+        assert rep.executed_count == 4
+        assert rep.failed_count == 3
+        assert rep.outcomes.len() == 4
+
+        assert rep.outcomes[0].index == 0
+        assert rep.outcomes[0].result == .Ok([.Str("tx0_ok")])
+
+        assert rep.outcomes[1].index == 1
+        assert rep.outcomes[1].result == .Err(DbError {
+            kind: .Unavailable,
+            phase: .Query,
+            write_state: .None,
+        })
+
+        assert rep.outcomes[2].index == 2
+        assert rep.outcomes[2].result == .Err(DbError {
+            kind: .UnknownCommit,
+            phase: .Commit,
+            write_state: .Unknown,
+        })
+
+        assert rep.outcomes[3].index == 3
+        assert rep.outcomes[3].result == .Err(DbError {
+            kind: .Unavailable,
+            phase: .Query,
+            write_state: .InOpenTransaction,
+        })
+    }
+
+    let calls = fake.calls()
+    assert calls.len() == 12
+    assert calls[0].kind == .TxBegin
+    assert calls[1].kind == .TxStatement
+    assert calls[2].kind == .TxCommit
+    assert calls[3].kind == .TxBegin
+    assert calls[4].kind == .TxStatement
+    assert calls[5].kind == .TxCancel
+    assert calls[6].kind == .TxBegin
+    assert calls[7].kind == .TxStatement
+    assert calls[8].kind == .TxCommit
+    assert calls[9].kind == .TxBegin
+    assert calls[10].kind == .TxStatement
+    assert calls[11].kind == .TxCancel
+}
+
+test "Review Focus #3 execute_pipeline surfaces Cancelled from executor and stops when stop_on_error is true" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.push_reply(.Cancelled)
+    fake.push_reply(.Ok([.Int(2)]))
+    let stmts: Vec<Statement> = [
+        Statement { sql: "CREATE item:c1;", writes: true },
+        Statement { sql: "CREATE item:c2;", writes: true },
+    ]
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let rep = execute_pipeline(
+            stmts,
+            PipelineOptions { wrap_each_in_tx: false, stop_on_error: true },
+            RequestOptions { timeout_ms: .Some(5_000) },
+        )
+        assert rep.executed_count == 1
+        assert rep.failed_count == 1
+        assert rep.outcomes[0].index == 0
+        assert rep.outcomes[0].result == .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+    }
+    assert fake.call_count() == 1
+    assert fake.pending_replies() == 1
+}
+
+// ============================================================================
+// 4. execute_bulk Tests (K36, Review Focus #3)
+// ============================================================================
+
+test "Review Focus #3 execute_bulk handles empty input and rejects chunk_size == 0 cleanly" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let empty_rep = execute_bulk([])
+        assert empty_rep.chunks.is_empty()
+        assert empty_rep.total_items == 0
+        assert empty_rep.completed_chunks == 0
+        assert empty_rep.failed_chunk.is_none()
+
+        let zero_rep = execute_bulk(
+            [Statement { sql: "CREATE item:1;", writes: true }],
+            BulkOptions { chunk_size: 0 },
+        )
+        assert zero_rep.total_items == 1
+        assert zero_rep.completed_chunks == 0
+        assert zero_rep.failed_chunk == .Some(0)
+        assert zero_rep.chunks.len() == 1
+        assert zero_rep.chunks[0].chunk_index == 0
+        assert zero_rep.chunks[0].item_count == 1
+        assert zero_rep.chunks[0].attempts == 0
+        assert zero_rep.chunks[0].outcome == .Err(DbError {
+            kind: .InvalidInput,
+            phase: .Validate,
+            write_state: .None,
+        })
+    }
+    assert fake.call_count() == 0
+}
+
+test "Review Focus #3 execute_bulk chunks deterministically and retries ONLY confirmed Conflict(write_state: None)" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    // Chunk 0 (2 items): succeeds on attempt 1
+    fake.push_reply(.Ok([.Int(1), .Int(2)]))
+    // Chunk 1 (2 items): two Conflict(write_state: None), then succeeds on attempt 3
+    fake.push_reply(.Conflict)
+    fake.push_reply(.Conflict)
+    fake.push_reply(.Ok([.Int(3), .Int(4)]))
+    // Chunk 2 (1 item): succeeds on attempt 1
+    fake.push_reply(.Ok([.Int(5)]))
+
+    let items: Vec<Statement> = [
+        Statement { sql: "CREATE item:1;", writes: true },
+        Statement { sql: "CREATE item:2;", writes: true },
+        Statement { sql: "CREATE item:3;", writes: true },
+        Statement { sql: "CREATE item:4;", writes: true },
+        Statement { sql: "CREATE item:5;", writes: true },
+    ]
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let rep = execute_bulk(items, BulkOptions {
+            chunk_size: 2,
+            atomic_chunks: true,
+            retry_conflicts_only: true,
+            max_retries: 2,
+        })
+        assert rep.total_items == 5
+        assert rep.completed_chunks == 3
+        assert rep.failed_chunk.is_none()
+        assert rep.chunks.len() == 3
+
+        assert rep.chunks[0] == BulkChunkOutcome {
+            chunk_index: 0,
+            item_count: 2,
+            attempts: 1,
+            outcome: .Ok([.Int(1), .Int(2)]),
+        }
+        assert rep.chunks[1] == BulkChunkOutcome {
+            chunk_index: 1,
+            item_count: 2,
+            attempts: 3,
+            outcome: .Ok([.Int(3), .Int(4)]),
+        }
+        assert rep.chunks[2] == BulkChunkOutcome {
+            chunk_index: 2,
+            item_count: 1,
+            attempts: 1,
+            outcome: .Ok([.Int(5)]),
+        }
+    }
+
+    let calls = fake.calls()
+    assert calls.len() == 5
+    for c in calls {
+        assert c.kind == .Batch
+    }
+}
+
+test "Review Focus #3 execute_bulk stops after exhausted conflicts and NEVER executes later chunks" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.push_reply(.Conflict)
+    fake.push_reply(.Conflict)
+    fake.push_reply(.Conflict)
+    fake.push_reply(.Ok([.Int(99)]))
+
+    let items: Vec<Statement> = [
+        Statement { sql: "CREATE item:1;", writes: true },
+        Statement { sql: "CREATE item:2;", writes: true },
+    ]
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let rep = execute_bulk(items, BulkOptions { chunk_size: 1, max_retries: 2 })
+        assert rep.total_items == 2
+        assert rep.completed_chunks == 0
+        assert rep.failed_chunk == .Some(0)
+        assert rep.chunks.len() == 1
+        assert rep.chunks[0].attempts == 3
+        assert rep.chunks[0].outcome == .Err(DbError { kind: .Conflict, phase: .Query, write_state: .None })
+    }
+    assert fake.call_count() == 3
+    assert fake.pending_replies() == 1
+}
+
+test "Review Focus #3 execute_bulk NEVER retries UnknownCommit, Committed, or non-conflict errors" {
+    let items: Vec<Statement> = [
+        Statement { sql: "CREATE item:a;", writes: true },
+        Statement { sql: "CREATE item:b;", writes: true },
+        Statement { sql: "CREATE item:c;", writes: true },
+    ]
+
+    // 1. UnknownCommit via write disconnect on chunk 1: attempts MUST be 1, chunk 2 NEVER runs
+    let f_unk = FakeExecutor.new()
+    defer FakeExecutor.close(move f_unk)
+    f_unk.push_reply(.Ok([.Int(1)]))
+    f_unk.push_reply(.Disconnect)
+    f_unk.push_reply(.Ok([.Int(3)]))
+    provide { QueryExecutor.Fake(f_unk.handle()) } {
+        let rep = execute_bulk(items, BulkOptions { chunk_size: 1, max_retries: 3 })
+        assert rep.completed_chunks == 1
+        assert rep.failed_chunk == .Some(1)
+        assert rep.chunks.len() == 2
+        assert rep.chunks[1].attempts == 1
+        assert rep.chunks[1].outcome == .Err(DbError {
+            kind: .UnknownCommit,
+            phase: .Query,
+            write_state: .Unknown,
+        })
+    }
+    assert f_unk.call_count() == 2
+    assert f_unk.pending_replies() == 1
+
+    // 2. Conflict with write_state != None (.Unknown or .Committed): MUST NOT retry
+    let non_retryable_errors: Vec<DbError> = [
+        DbError { kind: .Conflict, phase: .Query, write_state: .Unknown },
+        DbError { kind: .Conflict, phase: .Query, write_state: .Committed },
+        DbError { kind: .Denied, phase: .Query, write_state: .None },
+        DbError { kind: .InvalidInput, phase: .Query, write_state: .None },
+        DbError { kind: .AlreadyExists, phase: .Query, write_state: .None },
+        DbError { kind: .Failed, phase: .Query, write_state: .None },
+        DbError { kind: .Timeout, phase: .Query, write_state: .None },
+    ]
+    for err in non_retryable_errors {
+        let f = FakeExecutor.new()
+        defer FakeExecutor.close(move f)
+        f.push_reply(.Error(err))
+        f.push_reply(.Ok([.Int(999)]))
+        provide { QueryExecutor.Fake(f.handle()) } {
+            let rep = execute_bulk(items, BulkOptions { chunk_size: 1, max_retries: 3 })
+            assert rep.completed_chunks == 0
+            assert rep.failed_chunk == .Some(0)
+            assert rep.chunks.len() == 1
+            assert rep.chunks[0].attempts == 1
+            assert rep.chunks[0].outcome == .Err(err)
+        }
+        assert f.call_count() == 1
+        assert f.pending_replies() == 1
+    }
+
+    // 3. retry_conflicts_only == false disables retries (never retries anything)
+    let f_no_retry = FakeExecutor.new()
+    defer FakeExecutor.close(move f_no_retry)
+    f_no_retry.push_reply(.Conflict)
+    f_no_retry.push_reply(.Ok([.Int(1)]))
+    provide { QueryExecutor.Fake(f_no_retry.handle()) } {
+        let rep = execute_bulk(
+            items,
+            BulkOptions { chunk_size: 1, retry_conflicts_only: false, max_retries: 3 },
+        )
+        assert rep.failed_chunk == .Some(0)
+        assert rep.chunks[0].attempts == 1
+    }
+    assert f_no_retry.call_count() == 1
+}
+
+test "Review Focus #3 execute_bulk non-atomic chunks never replay committed items within a chunk" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    // Item 0 commits a write; item 1 hits Conflict -> chunk MUST NOT replay item 0, and upgrades write_state to Committed!
+    fake.push_reply(.Ok([.Str("committed_0")]))
+    fake.push_reply(.Conflict)
+    fake.push_reply(.Ok([.Str("never_reached")]))
+
+    let items: Vec<Statement> = [
+        Statement { sql: "CREATE item:1;", writes: true },
+        Statement { sql: "CREATE item:2;", writes: true },
+        Statement { sql: "CREATE item:3;", writes: true },
+    ]
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let rep = execute_bulk(items, BulkOptions {
+            chunk_size: 2,
+            atomic_chunks: false,
+            retry_conflicts_only: true,
+            max_retries: 2,
+        })
+        assert rep.completed_chunks == 0
+        assert rep.failed_chunk == .Some(0)
+        assert rep.chunks.len() == 1
+        assert rep.chunks[0].attempts == 1
+        assert rep.chunks[0].outcome == .Err(DbError {
+            kind: .Conflict,
+            phase: .Query,
+            write_state: .Committed,
+            statement_index: .Some(1),
+        })
+    }
+    let calls = fake.calls()
+    assert calls.len() == 2
+    assert calls[0].kind == .Statement
+    assert calls[1].kind == .Statement
+
+    // Non-atomic chunk where item 0 itself hits Conflict (no prior committed write) retries cleanly
+    let f2 = FakeExecutor.new()
+    defer FakeExecutor.close(move f2)
+    f2.push_reply(.Conflict)
+    f2.push_reply(.Ok([.Str("ok_0")]))
+    f2.push_reply(.Ok([.Str("ok_1")]))
+    provide { QueryExecutor.Fake(f2.handle()) } {
+        let rep = execute_bulk(
+            [Statement { sql: "CREATE item:1;", writes: true }, Statement { sql: "CREATE item:2;", writes: true }],
+            BulkOptions { chunk_size: 2, atomic_chunks: false, retry_conflicts_only: true, max_retries: 1 },
+        )
+        assert rep.completed_chunks == 1
+        assert rep.failed_chunk.is_none()
+        assert rep.chunks[0].attempts == 2
+        assert rep.chunks[0].outcome == .Ok([.Str("ok_0"), .Str("ok_1")])
+    }
+}
+
+// ============================================================================
+// 5. execute_stream_decode Tests (K36, Review Focus #3)
+// ============================================================================
+
+test "Review Focus #3 execute_stream_decode preserves WriteState.Committed on row decode failure, unsupported, and non-finite float" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let r0 = fam_item_val("a", "alpha", 1)?
+    // Row 1: missing required `score` field (decode failure)
+    let r1_bad_schema: Value = .Object([
+        ("id", .RecordId(RecordId.new("item", .Str("b"))?)),
+        ("name", .Str("broken")),
+    ])
+    // Row 2: contains Unsupported value
+    let r2_unsupported: Value = .Object([
+        ("id", .RecordId(RecordId.new("item", .Str("c"))?)),
+        ("name", .Unsupported { kind_tag: "closure" }),
+        ("score", .Int(3)),
+    ])
+    // Row 3: contains non-finite float (NaN)
+    let nan_val = 0.0 / 0.0
+    let r3_nan: Value = .Object([
+        ("id", .RecordId(RecordId.new("item", .Str("d"))?)),
+        ("name", .Str("nan_row")),
+        ("score", .Float(nan_val)),
+    ])
+    let r4 = fam_item_val("e", "epsilon", 5)?
+
+    // SurrealDB 4.1.5 wire shape: single slot wrapping Array of rows
+    fake.push_reply(.Ok([.Array([r0.clone(), r1_bad_schema.clone(), r2_unsupported, r3_nan, r4.clone()])]))
+    // Read statement with flat multi-value reply
+    fake.push_reply(.Ok([r0, r1_bad_schema]))
+    // Pre-dispatch / server failure propagates DbError
+    fake.push_reply(.Disconnect)
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let write_stmt = Statement { sql: "INSERT INTO item $$rows;", writes: true }
+        let outcomes = execute_stream_decode<FamItemRow>(write_stmt)?
+        assert outcomes.len() == 5
+
+        assert outcomes[0] == StreamRowOutcome {
+            index: 0,
+            write_state: .Committed,
+            value: .Ok(fam_item_row("a", "alpha", 1)?),
+        }
+        assert outcomes[1] == StreamRowOutcome {
+            index: 1,
+            write_state: .Committed,
+            value: .Err(DbError {
+                kind: .InvalidResponse,
+                phase: .Decode,
+                write_state: .Committed,
+                statement_index: .Some(1),
+            }),
+        }
+        assert outcomes[2] == StreamRowOutcome {
+            index: 2,
+            write_state: .Committed,
+            value: .Err(DbError {
+                kind: .InvalidResponse,
+                phase: .Decode,
+                write_state: .Committed,
+                statement_index: .Some(2),
+            }),
+        }
+        assert outcomes[3] == StreamRowOutcome {
+            index: 3,
+            write_state: .Committed,
+            value: .Err(DbError {
+                kind: .InvalidResponse,
+                phase: .Decode,
+                write_state: .Committed,
+                statement_index: .Some(3),
+            }),
+        }
+        assert outcomes[4] == StreamRowOutcome {
+            index: 4,
+            write_state: .Committed,
+            value: .Ok(fam_item_row("e", "epsilon", 5)?),
+        }
+
+        // Read statement keeps write_state == .None on per-row decode errors
+        let read_stmt = Statement { sql: "SELECT * FROM item;", writes: false }
+        let read_out = execute_stream_decode<FamItemRow>(read_stmt)?
+        assert read_out.len() == 2
+        assert read_out[0].write_state == .None
+        assert read_out[0].value == .Ok(fam_item_row("a", "alpha", 1)?)
+        assert read_out[1].write_state == .None
+        assert read_out[1].value == .Err(DbError {
+            kind: .InvalidResponse,
+            phase: .Decode,
+            write_state: .None,
+            statement_index: .Some(1),
+        })
+
+        // Transport disconnect on write propagates UnknownCommit directly
+        let unk_res: Result<Vec<StreamRowOutcome<FamItemRow>>, DbError> = try execute_stream_decode<FamItemRow>(write_stmt)
+        assert unk_res == .Err(DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown })
+    }
+}
+
+// ============================================================================
+// 6. watch_query Tests (K36, Review Focus #3)
+// ============================================================================
+
+test "Review Focus #3 step_watch_query_with_fake emits Loading -> Current -> Stale -> Current -> Closed(PermissionDenied)" {
+    let init_rows: Vec<Value> = [fam_item_val("1", "one", 10)?]
+    let refreshed_rows: Vec<Value> = [fam_item_val("1", "one", 10)?, fam_item_val("2", "two", 20)?]
+
+    let src = FakeLiveSource.new([
+        .Stale { reason: .TransportLost, dropped_count: 5 },
+        .Closed { reason: .PermissionDenied },
+        // Trailing event after terminal PermissionDenied must NEVER be consumed
+        .Message(LiveMessage {
+            live_query_id: fam_uuid(9),
+            action: .Created,
+            record_id: .Some(RecordId.new("item", .Str("3"))?),
+            record: .Some(fam_item_val("3", "ghost", 99)?),
+        }),
+    ])
+    let cfg = WatchQueryConfig {
+        principal_id: "user:alice",
+        mode: .Refetch,
+        reconcile_every_events: 64,
+    }
+
+    let frames = step_watch_query_with_fake<FamItemRow>(mut src, init_rows, cfg, [refreshed_rows])?
+    assert frames.len() == 5
+
+    assert frames[0] == WatchQueryFrame {
+        state: .Loading,
+        data: [],
+        revision: 0,
+        close_reason: .None,
+    }
+    assert frames[1] == WatchQueryFrame {
+        state: .Current,
+        data: [fam_item_row("1", "one", 10)?],
+        revision: 1,
+        close_reason: .None,
+    }
+    assert frames[2] == WatchQueryFrame {
+        state: .Stale,
+        data: [fam_item_row("1", "one", 10)?],
+        revision: 2,
+        close_reason: .Some(.TransportLost),
+    }
+    assert frames[3] == WatchQueryFrame {
+        state: .Current,
+        data: [fam_item_row("1", "one", 10)?, fam_item_row("2", "two", 20)?],
+        revision: 3,
+        close_reason: .None,
+    }
+    assert frames[4] == WatchQueryFrame {
+        state: .Closed,
+        data: [fam_item_row("1", "one", 10)?, fam_item_row("2", "two", 20)?],
+        revision: 4,
+        close_reason: .Some(.PermissionDenied),
+    }
+    assert src.resubscribe_count == 1
+    assert src.killed
+    assert src.remaining() == 0
+}
+
+test "Review Focus #3 step_watch_query_with_fake Direct mode, periodic reconcile, Killed/SessionClosed, and decode refusal" {
+    let lqid = fam_uuid(2)
+    let rid2 = RecordId.new("item", .Str("2"))?
+    let src = FakeLiveSource.new([
+        .Message(LiveMessage {
+            live_query_id: lqid.clone(),
+            action: .Created,
+            record_id: .Some(rid2.clone()),
+            record: .Some(fam_item_val("2", "two", 20)?),
+        }),
+        .Message(LiveMessage {
+            live_query_id: lqid.clone(),
+            action: .Updated,
+            record_id: .Some(rid2.clone()),
+            record: .Some(fam_item_val("2", "two-v2", 21)?),
+        }),
+        .Message(LiveMessage {
+            live_query_id: lqid.clone(),
+            action: .Killed,
+            record_id: .None,
+            record: .None,
+        }),
+    ])
+    let cfg = WatchQueryConfig {
+        principal_id: "user:bob",
+        mode: .Direct,
+        reconcile_every_events: 2,
+    }
+    let reconciled: Vec<Value> = [fam_item_val("1", "one", 10)?, fam_item_val("2", "two-reconciled", 22)?]
+
+    let frames = step_watch_query_with_fake<FamItemRow>(
+        mut src,
+        [fam_item_val("1", "one", 10)?],
+        cfg,
+        [reconciled],
+    )?
+    // Loading -> Current(init) -> Current(after Created) -> Current(after Updated) -> Stale(reconcile) -> Current(reconciled) -> Closed(Killed)
+    assert frames.len() == 7
+    assert frames[0].state == .Loading
+    assert frames[1].state == .Current
+    assert frames[2].state == .Current
+    assert frames[2].data.len() == 2
+    assert frames[3].state == .Current
+    assert frames[3].data[1].score == 21
+    assert frames[4].state == .Stale
+    assert frames[4].close_reason.is_none()
+    assert frames[5].state == .Current
+    assert frames[5].data[1].name == "two-reconciled"
+    assert frames[5].data[1].score == 22
+    assert frames[6].state == .Closed
+    assert frames[6].close_reason == .Some(.Killed)
+    assert src.killed
+
+    // SessionClosed terminal reason
+    let src_sc = FakeLiveSource.new([.Closed { reason: .SessionClosed }])
+    let sc_frames = step_watch_query_with_fake<FamItemRow>(
+        mut src_sc,
+        [fam_item_val("1", "one", 10)?],
+        WatchQueryConfig { principal_id: "user:bob", mode: .Refetch, reconcile_every_events: 0 },
+        [],
+    )?
+    assert sc_frames.len() == 3
+    assert sc_frames[2].state == .Closed
+    assert sc_frames[2].close_reason == .Some(.SessionClosed)
+
+    // Unsupported value on live event MUST fail explicitly with InvalidResponse / Decode
+    let src_bad = FakeLiveSource.new([
+        .Message(LiveMessage {
+            live_query_id: lqid,
+            action: .Updated,
+            record_id: .Some(rid2),
+            record: .Some(.Unsupported { kind_tag: "future" }),
+        }),
+    ])
+    let bad_res: Result<Vec<WatchQueryFrame<FamItemRow>>, DbError> = try step_watch_query_with_fake<FamItemRow>(
+        mut src_bad,
+        [fam_item_val("1", "one", 10)?],
+        WatchQueryConfig { principal_id: "user:bob", mode: .Direct, reconcile_every_events: 64 },
+        [],
+    )
+    assert bad_res == .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+
+    // Blank principal_id rejected with InvalidInput
+    let src_blank = FakeLiveSource.new([])
+    let blank_res: Result<Vec<WatchQueryFrame<FamItemRow>>, DbError> = try step_watch_query_with_fake<FamItemRow>(
+        mut src_blank,
+        [],
+        WatchQueryConfig { principal_id: "   " },
+        [],
+    )
+    assert blank_res == .Err(DbError { kind: .InvalidInput, phase: .Validate, write_state: .None })
+
+    // Refetch mode with Message events, periodic reconcile, Resynced, and pre-killed FakeLiveSource
+    let src_refetch = FakeLiveSource.new([
+        .Message(LiveMessage {
+            live_query_id: fam_uuid(5),
+            action: .Created,
+            record_id: .Some(RecordId.new("item", .Str("2"))?),
+            record: .Some(fam_item_val("2", "two", 20)?),
+        }),
+        .Message(LiveMessage {
+            live_query_id: fam_uuid(5),
+            action: .Updated,
+            record_id: .Some(RecordId.new("item", .Str("2"))?),
+            record: .Some(fam_item_val("2", "two-b", 25)?),
+        }),
+        .Resynced { live_query_id: fam_uuid(6), resumed_cursor: false },
+    ])
+    let r1: Vec<Value> = [fam_item_val("1", "one", 10)?, fam_item_val("2", "two", 20)?]
+    let r2: Vec<Value> = [fam_item_val("1", "one", 10)?, fam_item_val("2", "two-b", 25)?]
+    let r3: Vec<Value> = [fam_item_val("1", "one", 10)?, fam_item_val("2", "two-resynced", 30)?]
+    let ref_frames = step_watch_query_with_fake<FamItemRow>(
+        mut src_refetch,
+        [fam_item_val("1", "one", 10)?],
+        WatchQueryConfig { principal_id: "user:carol", mode: .Refetch, reconcile_every_events: 2 },
+        [r1, r2, r3],
+    )?
+    // Loading -> Current(init) -> Current(r1) -> Stale(reconcile) -> Current(r2) -> Current(r3 after Resynced)
+    assert ref_frames.len() == 6
+    assert ref_frames[0].state == .Loading
+    assert ref_frames[1].state == .Current
+    assert ref_frames[2].state == .Current
+    assert ref_frames[3].state == .Stale
+    assert ref_frames[4].state == .Current
+    assert ref_frames[4].data[1].score == 25
+    assert ref_frames[5].state == .Current
+    assert ref_frames[5].data[1].name == "two-resynced"
+
+    // Pre-killed source emits Loading -> Current -> Closed(Killed)
+    let src_pre_killed = FakeLiveSource.new([])
+    src_pre_killed.kill()
+    let pk_frames = step_watch_query_with_fake<FamItemRow>(
+        mut src_pre_killed,
+        [fam_item_val("1", "one", 10)?],
+        WatchQueryConfig { principal_id: "user:carol" },
+        [],
+    )?
+    assert pk_frames.len() == 3
+    assert pk_frames[2].state == .Closed
+    assert pk_frames[2].close_reason == .Some(.Killed)
+
+    // Non-finite float in refetch rows fails decode explicitly
+    let bad_nan = 0.0 / 0.0
+    let bad_refetch: Vec<Value> = [
+        .Object([
+            ("id", .RecordId(RecordId.new("item", .Str("1"))?)),
+            ("name", .Str("bad")),
+            ("score", .Float(bad_nan)),
+        ]),
+    ]
+    let src_bad_refetch = FakeLiveSource.new([.Stale { reason: .TransportLost, dropped_count: 1 }])
+    let bad_ref_res: Result<Vec<WatchQueryFrame<FamItemRow>>, DbError> = try step_watch_query_with_fake<FamItemRow>(
+        mut src_bad_refetch,
+        [fam_item_val("1", "one", 10)?],
+        WatchQueryConfig { principal_id: "user:carol" },
+        [bad_refetch],
+    )
+    assert bad_ref_res == .Err(DbError {
+        kind: .InvalidResponse,
+        phase: .Decode,
+        write_state: .None,
+        statement_index: .Some(0),
+    })
+}
+
+// Minimal local loopback gRPC Subscribe mock for offline testing of `run_watch_query_step`
+priv fn fam_grpc_frame(wire: Vec<u8>) -> Vec<u8> {
+    grpc.frame_message(wire.view_of(), .Identity, grpc.EnvelopeLimits.default()) catch {
+        grpc.Status { .. } => [],
+    }
+}
+
+priv fn fam_proto_uuid(seed: u8) -> surrealdb.protocol.v1.Uuid {
+    surrealdb.protocol.v1.Uuid {
+        bytes: [seed, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, seed],
+    }
+}
+
+priv fn fam_mock_respond_ok(
+    mut socket: http.H2Socket,
+    stream: u32,
+    move framed_body: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
+    if !framed_body.is_empty() {
+        let _ = try socket.send_data(stream, framed_body.view_of(), false)
+    }
+    let _ = try socket.send_trailers(stream, grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()))
+    let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+}
+
+priv struct FamMockPendingReq {
+    headers: Vec<http.H2Field> = [],
+    body: Vec<u8> = [],
+}
+
+priv fn fam_mock_next_req(
+    mut socket: http.H2Socket,
+    mut pending: Map<u32, FamMockPendingReq>,
+    stop: std.sync.Atomic<bool>,
+) -> Option<(u32, Vec<http.H2Field>, Vec<u8>)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !stop.load(.Acquire) {
+        let ev_opt: Option<http.H2StreamEvent> = try {
+            socket.next_stream(std.sys.Clock.now() + 10_000_000u64)?
+        } catch {
+            http.FetchError.Timeout {} => continue,
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+            | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {}
+            | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return .None,
+            http.H2Error { .. } => return .None,
+        }
+        let .Some(ev) = move ev_opt else { return .None }
+        match move ev {
+            .Headers { stream, headers, end_stream } => {
+                if end_stream { return .Some((stream, move headers, [])) }
+                pending.insert(stream, FamMockPendingReq { headers: move headers, body: [] })
+            },
+            .Data { stream, bytes, end_stream } => {
+                let entry = pending.remove(stream) ?? FamMockPendingReq {}
+                entry.body.append_move(move bytes)
+                if end_stream { return .Some((stream, move entry.headers, move entry.body)) }
+                pending.insert(stream, move entry)
+            },
+            .Trailers { stream, .. } => {
+                if pending.remove(stream) is .Some(entry) {
+                    return .Some((stream, move entry.headers, move entry.body))
+                }
+            },
+            .Reset { stream, .. } => { let _ = pending.remove(stream) },
+            .GoAway { .. } => return .None,
+            .Informational { .. } => (),
+        }
+    }
+    .None
+}
+
+priv fn fam_mock_serve_one(
+    listener: std.os.Fd,
+    seed: u8,
+    stop: std.sync.Atomic<bool>,
+    notif_count: u64 = 1,
+    hold_open: bool = false,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+    let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Streaming }) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return,
+    }
+    defer socket.close()
+
+    let pending: Map<u32, FamMockPendingReq> = Map.new()
+    while !stop.load(.Acquire) {
+        let req_opt = fam_mock_next_req(mut socket, mut pending, stop)
+        let .Some((stream, req_headers, _)) = move req_opt else { break }
+        let head = grpc.parse_request_headers(req_headers) catch { grpc.Status { .. } => break }
+        let path = head.path
+
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
+            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(fam_proto_uuid(seed)),
+            }
+            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+        } else if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
+            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+        } else if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin" {
+            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(surrealdb.protocol.rpc.v1.SigninResponse.encode(.{})))
+        } else if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Use" {
+            let resp = surrealdb.protocol.rpc.v1.UseResponse { r#namespace: "ns", database: "db" }
+            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(surrealdb.protocol.rpc.v1.UseResponse.encode(resp)))
+        } else if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Subscribe" {
+            let lqid = fam_proto_uuid(88)
+            if hold_open {
+                let _ = try socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
+                let begin_wire = fam_grpc_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                        subscription_id: .Some(fam_proto_uuid(89)),
+                        live_query_id: .Some(lqid.clone()),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                    })),
+                }))
+                let _ = try socket.send_data(stream, begin_wire.view_of(), false)
+                let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
+                let wf = std.sync.WaitFlag.new()
+                defer wf.close()
+                while !stop.load(.Acquire) {
+                    let _ = wf.wait_timeout(10_000_000u64)
+                }
+                continue
+            }
+            let body: Vec<u8> = []
+            body.append_move(fam_grpc_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    subscription_id: .Some(fam_proto_uuid(89)),
+                    live_query_id: .Some(lqid.clone()),
+                    cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                })),
+            })))
+            for idx in 0..notif_count {
+                let key_s = "${idx + 2}"
+                body.append_move(fam_grpc_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                        live_query_id: .Some(lqid.clone()),
+                        action: .Created,
+                        record_id: .Some(surrealdb.protocol.v1.RecordId {
+                            table: "item",
+                            id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .Some(.r#String(key_s.clone())) }),
+                        }),
+                        value: .Some(surrealdb.protocol.v1.Value {
+                            value: .Some(.Object(surrealdb.protocol.v1.Object {
+                                items: [
+                                    surrealdb.protocol.v1.KeyValue {
+                                        key: "id",
+                                        value: .Some(surrealdb.protocol.v1.Value {
+                                            value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+                                                table: "item",
+                                                id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .Some(.r#String(move key_s)) }),
+                                            })),
+                                        }),
+                                    },
+                                    surrealdb.protocol.v1.KeyValue {
+                                        key: "name",
+                                        value: .Some(surrealdb.protocol.v1.Value { value: .Some(.r#String("two")) }),
+                                    },
+                                    surrealdb.protocol.v1.KeyValue {
+                                        key: "score",
+                                        value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(20)) }),
+                                    },
+                                ],
+                            })),
+                        }),
+                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: idx + 2, sequence: 0 }),
+                    })),
+                })))
+            }
+            body.append_move(fam_grpc_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    reason: .Killed,
+                    cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: notif_count + 2, sequence: 0 }),
+                })),
+            })))
+            fam_mock_respond_ok(mut socket, stream, move body)
+        }
+    }
+}
+
+test "Review Focus #3 run_watch_query_step drives LiveSubscription + QueryStore + QueryExecutor refetch and Closed(Killed)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+
+        let fake = FakeExecutor.new()
+        defer FakeExecutor.close(move fake)
+        fake.push_reply(.Ok([.Array([fam_item_val("1", "one", 10)?])]))
+        fake.push_reply(.Ok([.Array([fam_item_val("1", "one", 10)?, fam_item_val("2", "two", 20)?])]))
+
+        scope {
+            let s1 = fork { fam_mock_serve_one(listener, 41, stop) }
+            let s2 = fork { fam_mock_serve_one(listener, 42, stop) }
+            defer { stop.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+            let ctrl = connect_with(
+                EndpointConfig.local(port),
+                .Some(AuthSpec.root("root", "secret")),
+                ScopeSelection { ns: .Some("ns"), db: .Some("db") },
+            )?
+            defer Session.close(move ctrl)
+
+            let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+            defer LiveSubscription.close(move sub)
+
+            let query_stmt = Statement { sql: "SELECT * FROM item ORDER BY id ASC;", writes: false }
+            let key = make_store_key("user:live", .Refetch, query_stmt)?
+            let store = QueryStore.new<Value>(key)
+
+            provide { QueryExecutor.Fake(fake.handle()) } {
+                // Step 1: initial Loading -> executes initial refetch via QueryExecutor -> Current
+                let f1 = run_watch_query_step<FamItemRow>(mut sub, mut store)?
+                assert f1 == WatchQueryFrame {
+                    state: .Current,
+                    data: [fam_item_row("1", "one", 10)?],
+                    revision: 1,
+                    close_reason: .None,
+                }
+
+                // Step 2: live Created notification in Refetch mode -> store.needs_refetch() -> refetches via QueryExecutor -> Current
+                let f2 = run_watch_query_step<FamItemRow>(mut sub, mut store)?
+                assert f2 == WatchQueryFrame {
+                    state: .Current,
+                    data: [fam_item_row("1", "one", 10)?, fam_item_row("2", "two", 20)?],
+                    revision: 2,
+                    close_reason: .None,
+                }
+
+                // Step 3: live End(Killed) -> Closed with explicit LiveCloseReason.Killed
+                let f3 = run_watch_query_step<FamItemRow>(mut sub, mut store)?
+                assert f3.state == .Closed
+                assert f3.close_reason == .Some(.Killed)
+                assert f3.data.len() == 2
+
+                // Write statement passed as refetch_stmt is explicitly refused
+                let bad_write: Result<WatchQueryFrame<FamItemRow>, DbError> = try run_watch_query_step<FamItemRow>(
+                    mut sub,
+                    mut store,
+                    RequestOptions {},
+                    .Some(Statement { sql: "DELETE item;", writes: true }),
+                )
+                assert bad_write == .Err(DbError { kind: .InvalidInput, phase: .Validate, write_state: .None })
+            }
+        }
+        assert fake.call_count() == 2
+    }
+}
+
+test "Review Focus #3 run_watch_query_step exits in_flight into Error(stale: true) on decode failure and recovers cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+
+        let good_init = fam_item_val("1", "recovered_init", 10)?
+        let good_second = fam_item_val("2", "recovered_refetch", 20)?
+        let decode_err = DbError {
+            kind: .InvalidResponse,
+            phase: .Decode,
+            write_state: .None,
+            statement_index: .Some(0),
+        }
+
+        let fake = FakeExecutor.new()
+        defer FakeExecutor.close(move fake)
+        // 1: initial load returns Unsupported -> decode fails
+        fake.push_reply(.Ok([.Array([.Unsupported { kind_tag: "bad_initial" }])]))
+        // 2: recovery refetch after initial decode error succeeds
+        fake.push_reply(.Ok([.Array([good_init.clone()])]))
+        // 3: subsequent refetch returns Unsupported -> decode fails, retaining previous good rows as stale
+        fake.push_reply(.Ok([.Array([.Unsupported { kind_tag: "bad_refetch" }])]))
+        // 4: recovery refetch after refetch decode error succeeds
+        fake.push_reply(.Ok([.Array([good_init.clone(), good_second])]))
+
+        scope {
+            let s1 = fork { fam_mock_serve_one(listener, 51, stop, 3) }
+            let s2 = fork { fam_mock_serve_one(listener, 52, stop, 3) }
+            defer { stop.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+            let ctrl = connect_with(
+                EndpointConfig.local(port),
+                .Some(AuthSpec.root("root", "secret")),
+                ScopeSelection { ns: .Some("ns"), db: .Some("db") },
+            )?
+            defer Session.close(move ctrl)
+
+            let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+            defer LiveSubscription.close(move sub)
+
+            let query_stmt = Statement { sql: "SELECT * FROM item ORDER BY id ASC;", writes: false }
+            let key = make_store_key("user:decode_recovery", .Refetch, query_stmt)?
+            let store = QueryStore.new<Value>(key)
+
+            provide { QueryExecutor.Fake(fake.handle()) } {
+                // Step 1: initial load fails decode -> store exits in_flight into .Error { stale: true }
+                let r1: Result<WatchQueryFrame<FamItemRow>, DbError> = try run_watch_query_step<FamItemRow>(mut sub, mut store)
+                assert r1 == .Err(decode_err)
+                assert store.is_stale()
+                assert store.buffered_event_count() == 0
+                assert store.snapshot() == .Error {
+                    error: decode_err,
+                    previous: .None,
+                    stale: true,
+                    revision: 1,
+                }
+
+                // Step 2: live event triggers refetch -> recovers cleanly to .Current
+                let f2 = run_watch_query_step<FamItemRow>(mut sub, mut store)?
+                assert f2 == WatchQueryFrame {
+                    state: .Current,
+                    data: [fam_item_row("1", "recovered_init", 10)?],
+                    revision: 2,
+                    close_reason: .None,
+                }
+                assert !store.is_stale()
+
+                // Step 3: refetch fails decode -> store exits in_flight into .Error { previous: .Some(...), stale: true }
+                let r3: Result<WatchQueryFrame<FamItemRow>, DbError> = try run_watch_query_step<FamItemRow>(mut sub, mut store)
+                assert r3 == .Err(decode_err)
+                assert store.is_stale()
+                assert store.buffered_event_count() == 0
+                assert store.snapshot() == .Error {
+                    error: decode_err,
+                    previous: .Some([good_init]),
+                    stale: true,
+                    revision: 3,
+                }
+
+                // Step 4: next live event triggers refetch -> recovers cleanly to .Current with updated rows
+                let f4 = run_watch_query_step<FamItemRow>(mut sub, mut store)?
+                assert f4 == WatchQueryFrame {
+                    state: .Current,
+                    data: [
+                        fam_item_row("1", "recovered_init", 10)?,
+                        fam_item_row("2", "recovered_refetch", 20)?,
+                    ],
+                    revision: 4,
+                    close_reason: .None,
+                }
+                assert !store.is_stale()
+            }
+        }
+        assert fake.call_count() == 4
+    }
+}
+
+// ============================================================================
+// 7. normalize_embedded_tracking_key Tests (K41, Review Focus #3)
+// ============================================================================
+
+test "Review Focus #3 normalize_embedded_tracking_key matches surrealkit-macros folder-relative keys" {
+    assert normalize_embedded_tracking_key("./database/schema/a.surql")? == "schema/a.surql"
+    assert normalize_embedded_tracking_key("database/seed/001.surql")? == "seed/001.surql"
+    assert normalize_embedded_tracking_key("./database/modules/billing/schema/a.surql")? == "modules/billing/schema/a.surql"
+    assert normalize_embedded_tracking_key("database/modules/billing/seed/002.surql")? == "modules/billing/seed/002.surql"
+    assert normalize_embedded_tracking_key("schema/a.surql")? == "schema/a.surql"
+    assert normalize_embedded_tracking_key("./schema/a.surql")? == "schema/a.surql"
+    assert normalize_embedded_tracking_key("modules/billing/schema/a.surql")? == "modules/billing/schema/a.surql"
+    // Folder prefix stripped at most once
+    assert normalize_embedded_tracking_key("database/database/schema/a.surql")? == "database/schema/a.surql"
+    // Custom single- and multi-segment folder overrides
+    assert normalize_embedded_tracking_key("./db/schema/a.surql", "db")? == "schema/a.surql"
+    assert normalize_embedded_tracking_key("./ops/db/modules/core/schema/a.surql", "ops/db")? == "modules/core/schema/a.surql"
+    assert normalize_embedded_tracking_key("db/seed/001.surql", "./db")? == "seed/001.surql"
+}
+
+test "Review Focus #3 normalize_embedded_tracking_key rejects traversal, absolute, backslash, control, empty, and trailing slash" {
+    let hostile_paths: Vec<str> = [
+        "../database/schema/a.surql",
+        "database/schema/../secret.surql",
+        "..",
+        "/database/schema/a.surql",
+        "/etc/passwd",
+        "database\\schema\\a.surql",
+        "schema/a.surql\u{0000}",
+        "schema/a\n.surql",
+        "schema/a\r.surql",
+        "",
+        "   ",
+        "database/schema/",
+        "schema/a.surql/",
+        ".",
+        "./",
+        "database/.",
+        "database",
+        "./database",
+        "database//schema/a.surql",
+        "C:database/schema/a.surql",
+    ]
+    for raw in hostile_paths {
+        assert (try normalize_embedded_tracking_key(raw)) == .Err(ProjectError { kind: .InvalidPath })
+    }
+
+    let hostile_folders: Vec<str> = [
+        "",
+        "   ",
+        "../database",
+        "/database",
+        "database\\sub",
+        "database\u{0000}",
+        "database/",
+        ".",
+    ]
+    for f in hostile_folders {
+        assert (try normalize_embedded_tracking_key("schema/a.surql", f)) == .Err(ProjectError { kind: .InvalidPath })
+    }
+}
+
+test "M5 Final Review Finding #9: run_watch_query_step validates refetch_stmt against store.key() and retries failed initial fetch" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let invalid_input = DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+        let transient_timeout = DbError { kind: .Timeout, phase: .Query, write_state: .None }
+
+        // 1. Mismatched refetch_stmt (SQL or bindings) refused with 0 executor calls; idle-stream initial retry succeeds
+        {
+            let stop = std.sync.Atomic.new(false)
+            let fake = FakeExecutor.new()
+            defer FakeExecutor.close(move fake)
+            // Initial attempt 1 fails with transient Timeout; attempt 2 recovers cleanly with zero live events!
+            fake.push_reply(.Error(transient_timeout))
+            fake.push_reply(.Ok([.Array([fam_item_val("1", "recovered_idle", 15)?])]))
+
+            scope {
+                let s1 = fork { fam_mock_serve_one(listener, 61, stop, 0, false) }
+                let s2 = fork { fam_mock_serve_one(listener, 62, stop, 0, true) }
+                defer { stop.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+                let ctrl = connect_with(
+                    EndpointConfig.local(port),
+                    .Some(AuthSpec.root("root", "secret")),
+                    ScopeSelection { ns: .Some("ns"), db: .Some("db") },
+                )?
+                defer Session.close(move ctrl)
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+                defer LiveSubscription.close(move sub)
+
+                let bound_stmt = Statement { sql: "SELECT * FROM item WHERE score >= $$min;", writes: false }
+                    .bind("min", 10i64)
+                let key = make_store_key("user:retry", .Refetch, bound_stmt)?
+                let store = QueryStore.new<Value>(key)
+
+                provide { QueryExecutor.Fake(fake.handle()) } {
+                    // Mismatched SQL -> InvalidInput / Validate, 0 executor calls
+                    let wrong_sql = Statement { sql: "SELECT * FROM other WHERE score >= $$min;", writes: false }
+                        .bind("min", 10i64)
+                    assert (try run_watch_query_step<FamItemRow>(mut sub, mut store, RequestOptions {}, .Some(wrong_sql))) ==
+                        .Err(invalid_input)
+
+                    // Mismatched binding value -> InvalidInput / Validate, 0 executor calls
+                    let wrong_val = Statement { sql: "SELECT * FROM item WHERE score >= $$min;", writes: false }
+                        .bind("min", 999i64)
+                    assert (try run_watch_query_step<FamItemRow>(mut sub, mut store, RequestOptions {}, .Some(wrong_val))) ==
+                        .Err(invalid_input)
+
+                    // Missing binding -> InvalidInput / Validate, 0 executor calls
+                    let missing_bind = Statement { sql: "SELECT * FROM item WHERE score >= $$min;", writes: false }
+                    assert (try run_watch_query_step<FamItemRow>(mut sub, mut store, RequestOptions {}, .Some(missing_bind))) ==
+                        .Err(invalid_input)
+                    assert fake.call_count() == 0
+
+                    // Step 1 with matching bound statement: transient Timeout -> .Error { previous: .None }
+                    assert (try run_watch_query_step<FamItemRow>(
+                        mut sub,
+                        mut store,
+                        RequestOptions {},
+                        .Some(bound_stmt.clone()),
+                    )) == .Err(transient_timeout)
+                    assert store.snapshot() == .Error {
+                        error: transient_timeout,
+                        previous: .None,
+                        stale: true,
+                        revision: 1,
+                    }
+
+                    // Step 2: live stream is held open with ZERO notifications; step MUST retry initial fetch directly!
+                    let f2 = run_watch_query_step<FamItemRow>(
+                        mut sub,
+                        mut store,
+                        RequestOptions {},
+                        .Some(bound_stmt),
+                    )?
+                    assert f2 == WatchQueryFrame {
+                        state: .Current,
+                        data: [fam_item_row("1", "recovered_idle", 15)?],
+                        revision: 2,
+                        close_reason: .None,
+                    }
+                    assert !store.is_stale()
+                }
+            }
+            assert fake.call_count() == 2
+        }
+
+        // 2. Direct mode: transient initial-fetch error recovers on next step AND subsequent live event applies directly
+        {
+            let stop = std.sync.Atomic.new(false)
+            let fake = FakeExecutor.new()
+            defer FakeExecutor.close(move fake)
+            fake.push_reply(.Error(transient_timeout))
+            fake.push_reply(.Ok([.Array([fam_item_val("1", "direct_init", 10)?])]))
+
+            scope {
+                let s1 = fork { fam_mock_serve_one(listener, 63, stop, 1, false) }
+                let s2 = fork { fam_mock_serve_one(listener, 64, stop, 1, false) }
+                defer { stop.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+                let ctrl = connect_with(
+                    EndpointConfig.local(port),
+                    .Some(AuthSpec.root("root", "secret")),
+                    ScopeSelection { ns: .Some("ns"), db: .Some("db") },
+                )?
+                defer Session.close(move ctrl)
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+                defer LiveSubscription.close(move sub)
+
+                let direct_stmt = Statement { sql: "SELECT * FROM item;", writes: false }
+                let key = make_store_key("user:direct_retry", .Direct, direct_stmt)?
+                let store = QueryStore.new<Value>(key)
+
+                provide { QueryExecutor.Fake(fake.handle()) } {
+                    // Step 1 fails transiently
+                    assert (try run_watch_query_step<FamItemRow>(mut sub, mut store, RequestOptions {}, .Some(direct_stmt.clone()))) ==
+                        .Err(transient_timeout)
+                    assert store.snapshot() == .Error {
+                        error: transient_timeout,
+                        previous: .None,
+                        stale: true,
+                        revision: 1,
+                    }
+
+                    // Step 2 retries initial load and succeeds
+                    let f2 = run_watch_query_step<FamItemRow>(mut sub, mut store, RequestOptions {}, .Some(direct_stmt.clone()))?
+                    assert f2 == WatchQueryFrame {
+                        state: .Current,
+                        data: [fam_item_row("1", "direct_init", 10)?],
+                        revision: 2,
+                        close_reason: .None,
+                    }
+
+                    // Step 3 consumes the Created live notification directly with ZERO extra executor queries!
+                    let f3 = run_watch_query_step<FamItemRow>(mut sub, mut store, RequestOptions {}, .Some(direct_stmt))?
+                    assert f3 == WatchQueryFrame {
+                        state: .Current,
+                        data: [fam_item_row("1", "direct_init", 10)?, fam_item_row("2", "two", 20)?],
+                        revision: 3,
+                        close_reason: .None,
+                    }
+                }
+            }
+            assert fake.call_count() == 2
+        }
+    }
+}

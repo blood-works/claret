@@ -101,3 +101,21 @@ Milestone 4 adds full project orchestration, code generation, compatibility mana
 ./build/claret surqlize config --env live
 ./build/claret surqlize plan && ./build/claret surqlize migrate && ./build/claret surqlize rollback --yes
 ```
+
+## Multi-Target Execution, Output-Loop Watch Hardening, & Native MCP Server (Milestone 5)
+
+Milestone 5 extends Claret's orchestration and tooling layer (`K04`, `K40–K42`, `K45`) while keeping `lib/` 100% pure Blood (zero FFI, zero subprocesses, zero stdio, zero `pkg/mcp`) and locking first-party `pkg/mcp` / `pkg/mcp.stdio` / `pkg/jsonrpc` strictly in `cli/package.blood`:
+
+| Area | Modules | Capabilities |
+| --- | --- | --- |
+| Multi-target `sync`/`seed` & single-target guards (`K04`, `K41`) | `cli/main.blood`, `lib/migrate.blood`, `lib/rollout.blood`, `lib/families.blood` | `cmd_seed` preflights every selected module's `seed_dir`, files, and template expansions BEFORE connecting to any target; multi-target `sync` and `seed` support `--all` and `--keep-going` with redacted per-pair `MultiTargetBatchReport` output in JSON and human modes; `cmd_setup` and `cmd_compat` enforce single-target guards (`EXIT_USAGE`); `migrate_seed` and `seed_schema` accept normalized folder-relative POSIX seed tracking keys (`normalize_embedded_tracking_key`, e.g. `seed/01_init.surql`, `modules/billing/seed/01_init.surql`) while rejecting path traversals |
+| Watch output-loop suppression (`K42`) | `cli/watch.blood`, `cli/main.blood` | `run_sync_watch_loop_with` (`WatchLoopOptions.ignored_dirs`, `watch_path_is_ignored`) suppresses `pkg/watch` events originating from configured `[typegen]` / emitter output directories (canonicalizing symlink aliases and enforcing strict path-segment boundaries) |
+| Native Blood 21-tool MCP stdio server (`K40`) | `cli/mcp_server.blood`, `cli/main.blood` | `claret mcp [--root DIR]` exposes all 21 SurrealKit-parity tools with exact 4-bit annotations (`readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`), 4 prompts, 6 redacted `surrealkit://` resource families (strictly excluding `.env`/`.env.local`), and 4 templates; rejects credential/endpoint overrides (`host`/`port`/`ns`/`db`/`user`/`pass`/`token`), `test` host flags (`exec`/`exec_root_token`/`json_out`/`base_url`), remote `init.from`, and `typegen.stdout`; enforces `confirm: true` gates on all destructive tools (including `compat_raise`) with destination/effect/reversibility/retry instructions; maintains per-folder & rollout mutexes, pure JSON-RPC stdout framing, and clean `EOF`/`SIGINT`/`SIGTERM` shutdown |
+| External host adapter contracts (`C23–C26`, `K41–K42`, `K45`) | `docs/adapters-m5.md` | Canonical wire/state/hook contracts for React/Solid/Vue/Svelte adapters, browser `indexedDbStorage`, Rust proc-macros & embedded `4.0.0` engine boundary, Vite plugin hooks, and TS/Bun/Node `.surql` loaders — all non-Blood external host rows remain explicitly **OPEN** until independently verified outside `workspace.blood` |
+
+```sh
+# Multi-target execution with partial-failure reporting & MCP stdio server
+./build/claret --all --keep-going --json sync
+./build/claret --all --keep-going --json seed
+./build/claret mcp --root .
+```

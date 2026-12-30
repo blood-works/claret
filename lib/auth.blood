@@ -101,6 +101,38 @@ priv fn wipe_secret_bytes(mut bs: Vec<u8>) {
     bs.clear()
 }
 
+priv fn secret_bytes_eq_str(secret: Vec<u8>, candidate: str) -> bool {
+    if secret.len() != candidate.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..secret.len() {
+        diff = diff | (secret[i] ^ candidate.byte(i))
+    }
+    diff == 0u8
+}
+
+priv fn auth_spec_matches_token(opt: Option<AuthSpec>, candidate: str) -> bool {
+    match opt {
+        .Some(.Token { token }) => secret_bytes_eq_str(token, candidate),
+        .Some(.Bearer { key, .. }) => secret_bytes_eq_str(key, candidate),
+        _ => false,
+    }
+}
+
+priv fn token_pair_matches_any(opt: Option<TokenPair>, access: Option<str>, refresh: Option<str>) -> bool {
+    let .Some(pair) = opt else { return false }
+    let acc_match = match access {
+        .Some(a) => secret_bytes_eq_str(pair.access, a),
+        .None => false,
+    }
+    let ref_match = match refresh {
+        .Some(r) => secret_bytes_eq_str(pair.refresh, r),
+        .None => false,
+    }
+    acc_match || ref_match
+}
+
 pub fn AuthSpec.wipe(mut a: AuthSpec) {
     let prev = std.mem.replace(mut a, .Token { token: [] })
     match move prev {

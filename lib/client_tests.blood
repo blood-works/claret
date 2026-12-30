@@ -4160,3 +4160,76 @@ test "Review Focus #2 Session.import_surql chunks with BLAKE3, refuses empty/red
         }
     }
 }
+
+test "M5 Final Review Finding #7: Session.revoke_tokens wipes matching auth_spec and preserves non-matching or Denied auth" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let state = auth_mock_state()
+        defer auth_mock_close(move state)
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { auth_mock_serve_loop(listener, state, stop, 3) }
+            defer { stop.store(true, .Release); srv.join_ok() }
+
+            // 1. Token auth: non-matching revoke & Denied revoke keep auth_spec; matching revoke wipes it to .None
+            {
+                state.auth_mode.store(0, .SeqCst)
+                state.revoke_mode.store(0, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                let _ = s.authenticate("tok-active-1")?
+                assert session_clone_auth_opt(s).is_some()
+
+                // Revoking an unrelated token must preserve cached auth_spec
+                s.revoke_tokens(.Some("tok-unrelated"), .None)?
+                assert session_clone_auth_opt(s).is_some()
+
+                // Server-rejected Denied revoke (WriteState.None) must preserve cached auth_spec
+                state.revoke_mode.store(3, .SeqCst)
+                assert (try s.revoke_tokens(.Some("tok-active-1"), .None)).err() == .Some(DbError {
+                    kind: .Denied, phase: .Auth, write_state: .None,
+                })
+                assert session_clone_auth_opt(s).is_some()
+
+                // Successful revoke of the matching active token wipes and clears s.auth_spec
+                state.revoke_mode.store(0, .SeqCst)
+                s.revoke_tokens(.Some("tok-active-1"), .None)?
+                assert session_clone_auth_opt(s).is_none()
+            }
+
+            // 2. Bearer auth: revoking matching bearer key wipes s.auth_spec
+            {
+                state.signin_mode.store(0, .SeqCst)
+                state.revoke_mode.store(0, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                let _ = s.signin(AuthSpec.bearer("ns", "db", "api_key", "bearer-secret-42"))?
+                assert session_clone_auth_opt(s).is_some()
+                s.revoke_tokens(.Some("bearer-secret-42"), .None)?
+                assert session_clone_auth_opt(s).is_none()
+            }
+
+            // 3. UnknownCommit on revoke_tokens for active token wipes s.auth_spec so revoked token is never reused
+            {
+                state.auth_mode.store(0, .SeqCst)
+                state.revoke_mode.store(1, .SeqCst)
+                let s = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move s)
+                let _ = s.authenticate("tok-drop-99")?
+                assert session_clone_auth_opt(s).is_some()
+                assert (try s.revoke_tokens(.Some("tok-drop-99"), .None)).err() == .Some(DbError {
+                    kind: .UnknownCommit, phase: .Auth, write_state: .Unknown,
+                })
+                assert s.is_broken()
+                assert session_clone_auth_opt(s).is_none()
+            }
+        }
+    }
+}

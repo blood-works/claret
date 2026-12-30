@@ -1,0 +1,2131 @@
+namespace claret
+
+// ============================================================================
+// Milestone 5 Task 2: Principal-Scoped Reactive Store, Optimistic Overlay, &
+// UnknownCommit-Safe Offline Outbox (C19-C22)
+// ============================================================================
+
+const STORE_OUTBOX_SCHEMA_VERSION: u64 = 1
+const STORE_OUTBOX_DEFAULT_MAX_BYTES: u64 = 4_194_304
+
+/// How a `QueryStore` incorporates live table notifications.
+@derive(Copy, Eq, std.Ord)
+pub enum RefreshMode {
+    Direct
+    Refetch
+}
+
+/// Redacted store/outbox error category. Carries zero SQL, bindings, credentials, paths, or user data.
+@derive(Copy, Eq)
+pub enum StoreErrorKind {
+    StorageFailed
+    PrincipalMismatch
+    UnknownCommitSuspended
+    InvalidOverlay
+    InvalidKey
+    IoFailure
+}
+
+/// Redacted error surfaced by `StoreKey`, `StoreRegistry`, `TableWriter`, and `Outbox`.
+@derive(Copy, Eq)
+pub struct StoreError {
+    kind: StoreErrorKind,
+}
+
+/// Principal-scoped, deterministic query identity. Distinct `principal_id`s NEVER share entries.
+@derive(Eq, std.Ord)
+pub struct StoreKey {
+    principal_id: str,
+    mode: RefreshMode,
+    sql: str,
+    bindings_digest: str,
+}
+
+/// Immutable snapshot returned by `QueryStore<T>`.
+@derive(Eq)
+pub enum StoreSnapshot<T> {
+    Loading
+    Success { data: Vec<T>, stale: bool, revision: u64 }
+    Error { error: DbError, previous: Option<Vec<T>>, stale: bool, revision: u64 }
+}
+
+pub fn StoreSnapshot.revision<T>(snap: StoreSnapshot<T>) -> u64 {
+    match snap {
+        .Loading => 0,
+        .Success { revision, .. } | .Error { revision, .. } => revision,
+    }
+}
+
+pub fn StoreSnapshot.is_stale<T>(snap: StoreSnapshot<T>) -> bool {
+    match snap {
+        .Loading => false,
+        .Success { stale, .. } | .Error { stale, .. } => stale,
+    }
+}
+
+pub fn StoreSnapshot.current_data<T: std.Clone>(snap: StoreSnapshot<T>) -> Option<Vec<T>> {
+    match snap {
+        .Loading => .None,
+        .Success { data, .. } => .Some(data.clone()),
+        .Error { previous, .. } => previous.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical value & RecordId helpers
+// ---------------------------------------------------------------------------
+
+priv fn store_canonical_rid_key(rid: RecordId) -> str {
+    let v: Value = .RecordId(rid.clone())
+    match try value_to_proto(v) {
+        .Ok(pv) => {
+            let wire = surrealdb.protocol.v1.Value.encode(pv)
+            std.enc.hex_str(wire.view_of())
+        },
+        .Err(_) => "${rid.table()}:${format_record_key(rid.key())}",
+    }
+}
+
+priv fn store_rid_sort_key(rid: RecordId) -> str {
+    let canonical = store_canonical_rid_key(rid)
+    let formatted = format_record_key(rid.key())
+    "${rid.table()}\u{0000}$formatted\u{0000}$canonical"
+}
+
+/// Extracts the `RecordId` from a `Value.Object`'s `"id"` field, if present and typed as `RecordId`.
+pub fn store_value_record_id(row: Value) -> Option<RecordId> {
+    let .Object(pairs) = row else { return .None }
+    for pair in pairs {
+        if pair.0 == "id" {
+            if pair.1 is .RecordId(rid) {
+                return .Some(rid.clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Builds a principal-scoped `StoreKey` with a canonical SHA-256 digest over sorted bound parameters.
+pub fn make_store_key(principal_id: str, mode: RefreshMode, stmt: Statement) -> StoreKey fails { StoreError } {
+    if principal_id.is_empty() || principal_id.trim().is_empty() {
+        fail StoreError { kind: .InvalidKey }
+    }
+    if stmt.sql.is_empty() || stmt.sql.trim().is_empty() {
+        fail StoreError { kind: .InvalidKey }
+    }
+    let keys: Vec<str> = Vec.with_capacity(stmt.vars.len())
+    for k in stmt.vars.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort_by { a, b => std.text.cmp(a, b) }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("claret.store.bindings.v1\u{0000}")
+    buf.push_u64_be(keys.len())
+    for k in keys {
+        let .Some(val_view) = stmt.vars.get_view(k) else {
+            fail StoreError { kind: .InvalidKey }
+        }
+        let val = val_view.to_owned()
+        if Value.contains_unsupported(val) || Value.contains_non_finite_float(val) {
+            fail StoreError { kind: .InvalidKey }
+        }
+        let pv = value_to_proto(val) catch {
+            _ => fail StoreError { kind: .InvalidKey },
+        }
+        let wire = surrealdb.protocol.v1.Value.encode(pv)
+        buf.push_u64_be(k.len())
+        buf.push_str(k)
+        buf.push_u64_be(wire.len())
+        buf.push_bytes(wire.view_of())
+    }
+    let bindings_digest = std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+    StoreKey {
+        principal_id: principal_id.clone(),
+        mode,
+        sql: stmt.sql.clone(),
+        bindings_digest: move bindings_digest,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C19-C20: Pure reactive QueryStore<T> state machine
+// ---------------------------------------------------------------------------
+
+priv struct StoreRow<T> {
+    key: Option<str>,
+    sort_key: Option<str>,
+    order: u64,
+    value: T,
+}
+
+/// Pure, principal-scoped reactive query state machine (`C19-C20`).
+pub struct QueryStore<T> {
+    priv key: StoreKey,
+    priv snapshot: StoreSnapshot<T> = .Loading,
+    priv revision: u64 = 0,
+    priv notify_count: u64 = 0,
+    priv subscriber_count: u64 = 0,
+    priv idle_unsubscribe_pending: bool = false,
+    priv registration_in_flight: bool = false,
+    priv registered: bool = false,
+    priv disposed: bool = false,
+    priv dispose_requested_during_registration: bool = false,
+    priv initial_fetch_in_flight: bool = false,
+    priv initial_loaded: bool = false,
+    priv refresh_in_flight: bool = false,
+    priv stale_during_fetch: bool = false,
+    priv pending_refetch: bool = false,
+    priv coalesced_event_count: u64 = 0,
+    priv stale: bool = false,
+    priv killed: bool = false,
+    priv last_close_reason: Option<LiveCloseReason> = .None,
+    priv next_order: u64 = 1,
+    priv buffered_events: Vec<LiveEvent<T>> = [],
+    priv base_entries: Vec<StoreRow<T>> = [],
+}
+
+pub fn QueryStore.new<T>(key: StoreKey) -> QueryStore<T> {
+    QueryStore { key: key.clone() }
+}
+
+pub fn QueryStore.key<T>(s: QueryStore<T>) -> StoreKey {
+    s.key.clone()
+}
+
+pub fn QueryStore.snapshot<T: std.Clone>(s: QueryStore<T>) -> StoreSnapshot<T> {
+    s.snapshot.clone()
+}
+
+pub fn QueryStore.revision<T>(s: QueryStore<T>) -> u64 {
+    s.revision
+}
+
+pub fn QueryStore.notify_count<T>(s: QueryStore<T>) -> u64 {
+    s.notify_count
+}
+
+pub fn QueryStore.subscriber_count<T>(s: QueryStore<T>) -> u64 {
+    s.subscriber_count
+}
+
+pub fn QueryStore.should_idle_unsubscribe<T>(s: QueryStore<T>) -> bool {
+    s.idle_unsubscribe_pending && s.subscriber_count == 0 && !s.disposed
+}
+
+pub fn QueryStore.needs_refetch<T>(s: QueryStore<T>) -> bool {
+    s.pending_refetch && !s.disposed
+}
+
+pub fn QueryStore.coalesced_event_count<T>(s: QueryStore<T>) -> u64 {
+    s.coalesced_event_count
+}
+
+pub fn QueryStore.is_stale<T>(s: QueryStore<T>) -> bool {
+    s.stale
+}
+
+pub fn QueryStore.is_killed<T>(s: QueryStore<T>) -> bool {
+    s.killed
+}
+
+pub fn QueryStore.is_registered<T>(s: QueryStore<T>) -> bool {
+    s.registered && !s.disposed
+}
+
+pub fn QueryStore.is_disposed<T>(s: QueryStore<T>) -> bool {
+    s.disposed
+}
+
+pub fn QueryStore.was_disposed_before_registration<T>(s: QueryStore<T>) -> bool {
+    s.dispose_requested_during_registration
+}
+
+pub fn QueryStore.last_close_reason<T>(s: QueryStore<T>) -> Option<LiveCloseReason> {
+    s.last_close_reason
+}
+
+pub fn QueryStore.buffered_event_count<T>(s: QueryStore<T>) -> u64 {
+    s.buffered_events.len()
+}
+
+pub fn QueryStore.subscribe<T>(mut s: QueryStore<T>) -> u64 {
+    if s.disposed {
+        return 0
+    }
+    s.subscriber_count += 1
+    s.idle_unsubscribe_pending = false
+    s.subscriber_count
+}
+
+pub fn QueryStore.unsubscribe<T>(mut s: QueryStore<T>) -> bool {
+    if s.subscriber_count == 0 {
+        return false
+    }
+    s.subscriber_count -= 1
+    if s.subscriber_count == 0 && !s.disposed {
+        s.idle_unsubscribe_pending = true
+        return true
+    }
+    false
+}
+
+pub fn QueryStore.ack_idle_unsubscribe<T>(mut s: QueryStore<T>) {
+    s.idle_unsubscribe_pending = false
+}
+
+pub fn QueryStore.begin_registration<T>(mut s: QueryStore<T>) -> bool {
+    if s.disposed {
+        return false
+    }
+    s.registration_in_flight = true
+    true
+}
+
+pub fn QueryStore.complete_registration<T>(mut s: QueryStore<T>) -> bool {
+    s.registration_in_flight = false
+    if s.disposed || s.dispose_requested_during_registration {
+        s.registered = false
+        return false
+    }
+    s.registered = true
+    s.killed = false
+    s.last_close_reason = .None
+    true
+}
+
+pub fn QueryStore.fail_registration<T: std.Eq + std.Clone + std.Storable>(mut s: QueryStore<T>, err: DbError) -> bool {
+    s.registration_in_flight = false
+    s.registered = false
+    if s.disposed {
+        return false
+    }
+    s.fail_refresh(err)
+}
+
+pub fn QueryStore.dispose<T>(mut s: QueryStore<T>) {
+    if s.registration_in_flight {
+        s.dispose_requested_during_registration = true
+    }
+    s.disposed = true
+    s.registration_in_flight = false
+    s.registered = false
+    s.subscriber_count = 0
+    s.idle_unsubscribe_pending = false
+    s.initial_fetch_in_flight = false
+    s.refresh_in_flight = false
+    s.stale_during_fetch = false
+    s.pending_refetch = false
+    s.coalesced_event_count = 0
+    s.buffered_events = []
+    s.base_entries = []
+    s.snapshot = .Loading
+}
+
+pub fn QueryStore.begin_initial_fetch<T>(mut s: QueryStore<T>) -> bool {
+    if s.disposed {
+        return false
+    }
+    s.initial_fetch_in_flight = true
+    s.refresh_in_flight = true
+    s.stale_during_fetch = false
+    s.pending_refetch = false
+    s.coalesced_event_count = 0
+    true
+}
+
+pub fn QueryStore.begin_refresh<T>(mut s: QueryStore<T>) -> bool {
+    if s.disposed {
+        return false
+    }
+    s.refresh_in_flight = true
+    s.stale_during_fetch = false
+    s.pending_refetch = false
+    s.coalesced_event_count = 0
+    s.buffered_events = []
+    true
+}
+
+pub fn QueryStore.mark_resubscribed<T>(mut s: QueryStore<T>) -> bool {
+    if s.disposed {
+        return false
+    }
+    s.killed = false
+    s.registered = true
+    s.registration_in_flight = false
+    s.last_close_reason = .None
+    s.pending_refetch = true
+    s.buffered_events = []
+    true
+}
+
+pub fn QueryStore.request_refetch<T>(mut s: QueryStore<T>) -> bool {
+    if s.disposed {
+        return false
+    }
+    s.pending_refetch = true
+    true
+}
+
+priv fn store_cmp_opt_str(a: Option<str>, b: Option<str>) -> Ordering {
+    match (a, b) {
+        (.Some(sa), .Some(sb)) => std.text.cmp(sa, sb),
+        (.Some(_), .None) => .Less,
+        (.None, .Some(_)) => .Greater,
+        (.None, .None) => .Equal,
+    }
+}
+
+priv fn store_sort_rows_default<T>(mut rows: Vec<StoreRow<T>>) {
+    rows.sort_by { a, b =>
+        let c = store_cmp_opt_str(a.sort_key, b.sort_key)
+        if c != .Equal {
+            c
+        } else if a.order < b.order {
+            .Less
+        } else if a.order > b.order {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn store_sort_rows_with<T>(mut rows: Vec<StoreRow<T>>, cmp: |T, T| -> Ordering) {
+    rows.sort_by { a, b =>
+        let c = cmp(a.value, b.value)
+        if c != .Equal {
+            c
+        } else {
+            let ck = store_cmp_opt_str(a.sort_key, b.sort_key)
+            if ck != .Equal {
+                ck
+            } else if a.order < b.order {
+                .Less
+            } else if a.order > b.order {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+}
+
+priv fn store_collect_values<T: std.Clone>(rows: Vec<StoreRow<T>>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(rows.len())
+    for r in rows {
+        out.push(r.value.clone())
+    }
+    out
+}
+
+priv fn store_publish_success<T: std.Eq + std.Clone>(
+    mut s: QueryStore<T>,
+    move next_data: Vec<T>,
+    next_stale: bool,
+) -> bool {
+    if s.snapshot is .Success { data, stale, .. } {
+        if data == next_data && stale == next_stale {
+            return false
+        }
+    }
+    s.revision += 1
+    s.notify_count += 1
+    s.snapshot = .Success {
+        data: move next_data,
+        stale: next_stale,
+        revision: s.revision,
+    }
+    true
+}
+
+priv fn store_mark_snapshot_stale<T: std.Eq + std.Clone + std.Storable>(mut s: QueryStore<T>) -> bool {
+    let prev_snap = std.mem.replace(mut s.snapshot, .Loading)
+    match move prev_snap {
+        .Loading => {
+            s.snapshot = .Loading
+            false
+        },
+        .Success { data, stale, revision } => {
+            if stale {
+                s.snapshot = .Success { data: move data, stale: true, revision }
+                false
+            } else {
+                s.revision += 1
+                s.notify_count += 1
+                s.snapshot = .Success { data: move data, stale: true, revision: s.revision }
+                true
+            }
+        },
+        .Error { error, previous, stale, revision } => {
+            if stale {
+                s.snapshot = .Error { error, previous: move previous, stale: true, revision }
+                false
+            } else {
+                s.revision += 1
+                s.notify_count += 1
+                s.snapshot = .Error { error, previous: move previous, stale: true, revision: s.revision }
+                true
+            }
+        },
+    }
+}
+
+priv fn store_opt_str_eq(opt: Option<str>, target: str) -> bool {
+    match opt {
+        .Some(s) => s == target,
+        .None => false,
+    }
+}
+
+priv fn store_apply_direct_msg<T: std.Clone + std.Storable>(mut s: QueryStore<T>, msg: LiveMessage<T>) {
+    match msg.action {
+        .Killed => (),
+        .Deleted => {
+            let .Some(rid) = msg.record_id else { return }
+            let target_key = store_canonical_rid_key(rid)
+            let kept: Vec<StoreRow<T>> = Vec.with_capacity(s.base_entries.len())
+            let old_entries = std.mem.replace(mut s.base_entries, [])
+            for entry in old_entries {
+                if store_opt_str_eq(entry.key, target_key) {
+                    continue
+                }
+                kept.push(StoreRow {
+                    key: entry.key.clone(),
+                    sort_key: entry.sort_key.clone(),
+                    order: entry.order,
+                    value: entry.value.clone(),
+                })
+            }
+            s.base_entries = move kept
+        },
+        .Created | .Updated => {
+            let .Some(rid) = msg.record_id else { return }
+            let .Some(rec) = msg.record else { return }
+            let target_key = store_canonical_rid_key(rid)
+            let target_sort = store_rid_sort_key(rid)
+            let updated = for i in 0..s.base_entries.len() {
+                if store_opt_str_eq(s.base_entries[i].key, target_key) {
+                    s.base_entries[i] = StoreRow {
+                        key: .Some(target_key.clone()),
+                        sort_key: .Some(target_sort.clone()),
+                        order: s.base_entries[i].order,
+                        value: rec.clone(),
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !updated {
+                let ord = s.next_order
+                s.next_order += 1
+                s.base_entries.push(StoreRow {
+                    key: .Some(move target_key),
+                    sort_key: .Some(move target_sort),
+                    order: ord,
+                    value: rec.clone(),
+                })
+            }
+        },
+    }
+}
+
+priv fn store_load_entries<T: std.Clone>(mut s: QueryStore<T>, rows: Vec<(Option<RecordId>, T)>) {
+    let entries: Vec<StoreRow<T>> = Vec.with_capacity(rows.len())
+    for pair in rows {
+        let (k, sk): (Option<str>, Option<str>) = match pair.0 {
+            .Some(rid) => (.Some(store_canonical_rid_key(rid)), .Some(store_rid_sort_key(rid))),
+            .None => (.None, .None),
+        }
+        let ord = s.next_order
+        s.next_order += 1
+        entries.push(StoreRow {
+            key: move k,
+            sort_key: move sk,
+            order: ord,
+            value: pair.1.clone(),
+        })
+    }
+    s.base_entries = move entries
+}
+
+priv fn store_drain_buffered_direct<T: std.Clone + std.Storable>(mut s: QueryStore<T>) {
+    let buffered = std.mem.replace(mut s.buffered_events, [])
+    for ev in buffered {
+        if ev is .Message(msg) {
+            store_apply_direct_msg(mut s, msg)
+        }
+    }
+}
+
+priv fn store_finish_fetch_default<T: std.Eq + std.Clone + std.Storable>(
+    mut s: QueryStore<T>,
+    rows: Vec<(Option<RecordId>, T)>,
+) -> bool {
+    if s.disposed {
+        return false
+    }
+    s.initial_fetch_in_flight = false
+    s.refresh_in_flight = false
+    s.initial_loaded = true
+    store_load_entries(mut s, rows)
+    if s.key.mode == .Direct {
+        store_drain_buffered_direct(mut s)
+        store_sort_rows_default(mut s.base_entries)
+    } else {
+        s.buffered_events = []
+    }
+    s.stale = s.killed || s.stale_during_fetch
+    let data = store_collect_values(s.base_entries)
+    store_publish_success(mut s, move data, s.stale)
+}
+
+pub fn QueryStore.complete_initial_fetch<T: std.Eq + std.Clone + std.Storable>(
+    mut s: QueryStore<T>,
+    rows: Vec<(Option<RecordId>, T)>,
+) -> bool {
+    store_finish_fetch_default(mut s, rows)
+}
+
+pub fn QueryStore.complete_initial_fetch_sorted<T: std.Eq + std.Clone + std.Storable>(
+    mut s: QueryStore<T>,
+    rows: Vec<(Option<RecordId>, T)>,
+    cmp: |T, T| -> Ordering,
+) -> bool {
+    if s.disposed {
+        return false
+    }
+    s.initial_fetch_in_flight = false
+    s.refresh_in_flight = false
+    s.initial_loaded = true
+    store_load_entries(mut s, rows)
+    if s.key.mode == .Direct {
+        store_drain_buffered_direct(mut s)
+        store_sort_rows_with(mut s.base_entries, cmp)
+    } else {
+        s.buffered_events = []
+    }
+    s.stale = s.killed || s.stale_during_fetch
+    let data = store_collect_values(s.base_entries)
+    store_publish_success(mut s, move data, s.stale)
+}
+
+pub fn QueryStore.complete_refresh<T: std.Eq + std.Clone + std.Storable>(
+    mut s: QueryStore<T>,
+    rows: Vec<(Option<RecordId>, T)>,
+) -> bool {
+    store_finish_fetch_default(mut s, rows)
+}
+
+pub fn QueryStore.complete_refresh_sorted<T: std.Eq + std.Clone + std.Storable>(
+    mut s: QueryStore<T>,
+    rows: Vec<(Option<RecordId>, T)>,
+    cmp: |T, T| -> Ordering,
+) -> bool {
+    s.complete_initial_fetch_sorted(rows, cmp)
+}
+
+pub fn QueryStore.complete_initial_fetch_values(mut s: QueryStore<Value>, rows: Vec<Value>) -> bool {
+    let keyed: Vec<(Option<RecordId>, Value)> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let rid = store_value_record_id(row)
+        keyed.push((move rid, row.clone()))
+    }
+    s.complete_initial_fetch(keyed)
+}
+
+pub fn QueryStore.complete_refresh_values(mut s: QueryStore<Value>, rows: Vec<Value>) -> bool {
+    let keyed: Vec<(Option<RecordId>, Value)> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let rid = store_value_record_id(row)
+        keyed.push((move rid, row.clone()))
+    }
+    s.complete_refresh(keyed)
+}
+
+pub fn QueryStore.fail_refresh<T: std.Eq + std.Clone + std.Storable>(mut s: QueryStore<T>, err: DbError) -> bool {
+    if s.disposed {
+        return false
+    }
+    s.initial_fetch_in_flight = false
+    s.refresh_in_flight = false
+    s.buffered_events = []
+    s.stale = true
+    let prev_snap = std.mem.replace(mut s.snapshot, .Loading)
+    match move prev_snap {
+        .Loading => {
+            s.revision += 1
+            s.notify_count += 1
+            s.snapshot = .Error { error: err, previous: .None, stale: true, revision: s.revision }
+            true
+        },
+        .Success { data, .. } => {
+            s.revision += 1
+            s.notify_count += 1
+            s.snapshot = .Error { error: err, previous: .Some(move data), stale: true, revision: s.revision }
+            true
+        },
+        .Error { error, previous, stale, revision } => {
+            if error == err && stale {
+                s.snapshot = .Error { error, previous: move previous, stale: true, revision }
+                false
+            } else {
+                s.revision += 1
+                s.notify_count += 1
+                s.snapshot = .Error { error: err, previous: move previous, stale: true, revision: s.revision }
+                true
+            }
+        },
+    }
+}
+
+priv fn store_handle_control_live_event<T: std.Eq + std.Clone + std.Storable>(
+    mut s: QueryStore<T>,
+    ev: LiveEvent<T>,
+) -> Option<bool> {
+    match ev {
+        .Stale { reason, .. } => {
+            s.stale = true
+            s.pending_refetch = true
+            s.last_close_reason = .Some(reason)
+            s.buffered_events = []
+            if s.refresh_in_flight {
+                s.stale_during_fetch = true
+            }
+            .Some(store_mark_snapshot_stale(mut s))
+        },
+        .Closed { reason } => {
+            s.killed = true
+            s.stale = true
+            s.registered = false
+            s.pending_refetch = true
+            s.last_close_reason = .Some(reason)
+            s.buffered_events = []
+            if s.refresh_in_flight {
+                s.stale_during_fetch = true
+            }
+            .Some(store_mark_snapshot_stale(mut s))
+        },
+        .Resynced { .. } => {
+            s.killed = false
+            s.registered = true
+            s.last_close_reason = .None
+            s.pending_refetch = true
+            s.buffered_events = []
+            .Some(false)
+        },
+        .Message(msg) => {
+            if msg.action == .Killed {
+                s.killed = true
+                s.stale = true
+                s.registered = false
+                s.pending_refetch = true
+                s.last_close_reason = .Some(.Killed)
+                s.buffered_events = []
+                if s.refresh_in_flight {
+                    s.stale_during_fetch = true
+                }
+                return .Some(store_mark_snapshot_stale(mut s))
+            }
+            .None
+        },
+    }
+}
+
+pub fn QueryStore.on_live_event<T: std.Eq + std.Clone + std.Storable>(
+    mut s: QueryStore<T>,
+    ev: LiveEvent<T>,
+) -> bool {
+    if s.disposed {
+        return false
+    }
+    if store_handle_control_live_event(mut s, ev) is .Some(changed) {
+        return changed
+    }
+    let .Message(msg) = ev else { return false }
+    if s.key.mode == .Refetch {
+        s.pending_refetch = true
+        s.coalesced_event_count += 1
+        return false
+    }
+    if s.initial_fetch_in_flight || s.refresh_in_flight || !s.initial_loaded {
+        s.buffered_events.push(.Message(msg.clone()))
+        return false
+    }
+    store_apply_direct_msg(mut s, msg)
+    store_sort_rows_default(mut s.base_entries)
+    let data = store_collect_values(s.base_entries)
+    store_publish_success(mut s, move data, s.stale)
+}
+
+pub fn QueryStore.on_live_event_sorted<T: std.Eq + std.Clone + std.Storable>(
+    mut s: QueryStore<T>,
+    ev: LiveEvent<T>,
+    cmp: |T, T| -> Ordering,
+) -> bool {
+    if s.disposed {
+        return false
+    }
+    if store_handle_control_live_event(mut s, ev) is .Some(changed) {
+        return changed
+    }
+    let .Message(msg) = ev else { return false }
+    if s.key.mode == .Refetch {
+        s.pending_refetch = true
+        s.coalesced_event_count += 1
+        return false
+    }
+    if s.initial_fetch_in_flight || s.refresh_in_flight || !s.initial_loaded {
+        s.buffered_events.push(.Message(msg.clone()))
+        return false
+    }
+    store_apply_direct_msg(mut s, msg)
+    store_sort_rows_with(mut s.base_entries, cmp)
+    let data = store_collect_values(s.base_entries)
+    store_publish_success(mut s, move data, s.stale)
+}
+
+pub fn QueryStore.acknowledge_row<T: std.Eq + std.Clone + std.Storable>(
+    mut s: QueryStore<T>,
+    rid: RecordId,
+    confirmed: Option<T>,
+    insert_if_missing: bool = true,
+) -> bool {
+    if s.disposed {
+        return false
+    }
+    let target_key = store_canonical_rid_key(rid)
+    match confirmed {
+        .None => {
+            let kept: Vec<StoreRow<T>> = Vec.with_capacity(s.base_entries.len())
+            let old_entries = std.mem.replace(mut s.base_entries, [])
+            for entry in old_entries {
+                if store_opt_str_eq(entry.key, target_key) {
+                    continue
+                }
+                kept.push(StoreRow {
+                    key: entry.key.clone(),
+                    sort_key: entry.sort_key.clone(),
+                    order: entry.order,
+                    value: entry.value.clone(),
+                })
+            }
+            s.base_entries = move kept
+        },
+        .Some(val) => {
+            let target_sort = store_rid_sort_key(rid)
+            let replaced = for i in 0..s.base_entries.len() {
+                if store_opt_str_eq(s.base_entries[i].key, target_key) {
+                    s.base_entries[i] = StoreRow {
+                        key: .Some(target_key.clone()),
+                        sort_key: .Some(target_sort.clone()),
+                        order: s.base_entries[i].order,
+                        value: val.clone(),
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced && insert_if_missing {
+                let ord = s.next_order
+                s.next_order += 1
+                s.base_entries.push(StoreRow {
+                    key: .Some(move target_key),
+                    sort_key: .Some(move target_sort),
+                    order: ord,
+                    value: val.clone(),
+                })
+            }
+        },
+    }
+    if s.key.mode == .Direct {
+        store_sort_rows_default(mut s.base_entries)
+    }
+    if !s.initial_loaded {
+        return false
+    }
+    let data = store_collect_values(s.base_entries)
+    store_publish_success(mut s, move data, s.stale)
+}
+
+// ---------------------------------------------------------------------------
+// C19: Principal-scoped StoreRegistry
+// ---------------------------------------------------------------------------
+
+/// Registry of principal-scoped `QueryStore<Value>` instances keyed strictly by `StoreKey`.
+pub struct StoreRegistry {
+    priv stores: std.BTreeMap<StoreKey, QueryStore<Value>> = std.BTreeMap.new(),
+}
+
+pub fn StoreRegistry.new() -> StoreRegistry {
+    StoreRegistry {}
+}
+
+pub fn StoreRegistry.len(r: StoreRegistry) -> u64 {
+    r.stores.len()
+}
+
+pub fn StoreRegistry.contains(r: StoreRegistry, key: StoreKey) -> bool {
+    r.stores.contains(key)
+}
+
+pub fn StoreRegistry.get_or_create(mut r: StoreRegistry, key: StoreKey) -> StoreKey fails { StoreError } {
+    if key.principal_id.is_empty() || key.principal_id.trim().is_empty()
+        || key.sql.is_empty() || key.sql.trim().is_empty() {
+        fail StoreError { kind: .InvalidKey }
+    }
+    let need_create = match r.stores.get_view(key) {
+        .Some(st) => st.disposed,
+        .None => true,
+    }
+    if need_create {
+        let fresh: QueryStore<Value> = QueryStore.new(key)
+        r.stores.insert(key.clone(), move fresh)
+    }
+    key.clone()
+}
+
+pub fn StoreRegistry.get_snapshot(r: StoreRegistry, key: StoreKey) -> Option<StoreSnapshot<Value>> {
+    match r.stores.get_view(key) {
+        .Some(st) => .Some(st.snapshot.clone()),
+        .None => .None,
+    }
+}
+
+pub fn StoreRegistry.get_snapshot_for_principal(
+    r: StoreRegistry,
+    principal_id: str,
+    key: StoreKey,
+) -> Option<StoreSnapshot<Value>> fails { StoreError } {
+    if key.principal_id != principal_id {
+        fail StoreError { kind: .PrincipalMismatch }
+    }
+    r.get_snapshot(key)
+}
+
+pub fn StoreRegistry.with_store<R>(
+    mut r: StoreRegistry,
+    key: StoreKey,
+    f: |mut QueryStore<Value>| -> R,
+) -> Option<R> {
+    let .Some(store) = r.stores.remove(key) else { return .None }
+    let out = f(mut store)
+    r.stores.insert(key.clone(), move store)
+    .Some(move out)
+}
+
+pub fn StoreRegistry.dispose_key(mut r: StoreRegistry, key: StoreKey) -> bool {
+    let .Some(store) = r.stores.remove(key) else { return false }
+    store.dispose()
+    true
+}
+
+pub fn StoreRegistry.dispose_principal(mut r: StoreRegistry, principal_id: str) -> u64 {
+    let to_remove = r.keys_for_principal(principal_id)
+    let count: u64 = 0
+    for k in to_remove {
+        if r.dispose_key(k) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn StoreRegistry.dispose_all(mut r: StoreRegistry) {
+    while r.stores.pop_first() is .Some((_, store)) {
+        store.dispose()
+    }
+}
+
+pub fn StoreRegistry.keys_for_principal(r: StoreRegistry, principal_id: str) -> Vec<StoreKey> {
+    let out: Vec<StoreKey> = []
+    for k in r.stores.keys_cloned() {
+        if k.principal_id == principal_id {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// C21: Optimistic Overlay & TableWriter
+// ---------------------------------------------------------------------------
+
+/// Kind of optimistic/outbox table mutation.
+@derive(Copy, Eq)
+pub enum WriteOpKind {
+    Create
+    Update
+    Delete
+}
+
+/// Lifecycle status of a pending write in `TableWriter` or `Outbox`.
+@derive(Copy, Eq)
+pub enum PendingStatus {
+    Queued
+    InFlight
+    NeedsReconciliation
+    Failed
+}
+
+/// Principal-scoped pending mutation waiting for server acknowledgement or reconciliation.
+@derive(Eq)
+pub struct PendingWrite {
+    op_id: str,
+    principal_id: str,
+    table: str,
+    record_id: Option<RecordId>,
+    kind: WriteOpKind,
+    payload: Value,
+    clear_fields: Vec<str> = [],
+    status: PendingStatus = .Queued,
+    in_flight: bool = false,
+    created_at_ms: u64 = 0,
+}
+
+priv struct OverlaySlot {
+    key: Option<str>,
+    value: Value,
+    deleted: bool,
+}
+
+priv fn store_patch_object(
+    base: Value,
+    patch: Value,
+    clear_fields: Vec<str>,
+    forced_id: Option<RecordId>,
+) -> Value {
+    let fields: std.BTreeMap<str, Value> = std.BTreeMap.new()
+    if base is .Object(base_pairs) {
+        for pair in base_pairs {
+            fields.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    if patch is .Object(patch_pairs) {
+        for pair in patch_pairs {
+            fields.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    for cf in clear_fields {
+        if cf != "id" {
+            let _ = fields.remove(cf)
+        }
+    }
+    if forced_id is .Some(rid) {
+        fields.insert("id", .RecordId(rid.clone()))
+    }
+    let out_pairs: Vec<(str, Value)> = Vec.with_capacity(fields.len())
+    while fields.pop_first() is .Some(pair) {
+        out_pairs.push(move pair)
+    }
+    .Object(move out_pairs)
+}
+
+/// Overlays pending optimistic writes on top of `rows`.
+/// Leaves projections without `id` untouched, honors `clear_fields`, and preserves deterministic ordering.
+pub fn apply_overlay(
+    rows: Vec<Value>,
+    pending: Vec<PendingWrite>,
+    is_projection_without_id: bool = false,
+) -> Vec<Value> {
+    if is_projection_without_id || pending.is_empty() {
+        return rows.clone()
+    }
+    let slots: Vec<OverlaySlot> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let key_opt: Option<str> = match store_value_record_id(row) {
+            .Some(rid) => .Some(store_canonical_rid_key(rid)),
+            .None => .None,
+        }
+        slots.push(OverlaySlot {
+            key: move key_opt,
+            value: row.clone(),
+            deleted: false,
+        })
+    }
+
+    for op in pending {
+        if op.status == .Failed {
+            continue
+        }
+        let target_rid: Option<RecordId> = match op.record_id {
+            .Some(rid) => .Some(rid.clone()),
+            .None => store_value_record_id(op.payload),
+        }
+        let .Some(rid) = target_rid else { continue }
+        let op_key = store_canonical_rid_key(rid)
+
+        match op.kind {
+            .Delete => {
+                for slot in mut slots {
+                    if !slot.deleted && store_opt_str_eq(slot.key, op_key) {
+                        slot.deleted = true
+                        break
+                    }
+                }
+            },
+            .Create => {
+                let created = store_patch_object(.Object([]), op.payload, op.clear_fields, .Some(rid.clone()))
+                let updated = for slot in mut slots {
+                    if !slot.deleted && store_opt_str_eq(slot.key, op_key) {
+                        slot.value = created.clone()
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !updated {
+                    slots.push(OverlaySlot {
+                        key: .Some(move op_key),
+                        value: move created,
+                        deleted: false,
+                    })
+                }
+            },
+            .Update => {
+                for slot in mut slots {
+                    if !slot.deleted && store_opt_str_eq(slot.key, op_key) {
+                        slot.value = store_patch_object(slot.value, op.payload, op.clear_fields, .Some(rid.clone()))
+                        break
+                    }
+                }
+            },
+        }
+    }
+
+    let out: Vec<Value> = Vec.with_capacity(slots.len())
+    for slot in slots {
+        if !slot.deleted {
+            out.push(slot.value.clone())
+        }
+    }
+    out
+}
+
+priv fn store_validate_write_payload(v: Value) fails { StoreError } {
+    if !(v is .Object(_)) {
+        fail StoreError { kind: .InvalidOverlay }
+    }
+    if Value.contains_unsupported(v) || Value.contains_non_finite_float(v) {
+        fail StoreError { kind: .InvalidOverlay }
+    }
+    let _ = value_to_proto(v) catch {
+        _ => fail StoreError { kind: .InvalidOverlay },
+    }
+}
+
+priv fn store_validate_pending_id(existing: Vec<PendingWrite>, op_id: str) fails { StoreError } {
+    if op_id.is_empty() || op_id.trim().is_empty() {
+        fail StoreError { kind: .InvalidKey }
+    }
+    for pw in existing {
+        if pw.op_id == op_id {
+            fail StoreError { kind: .InvalidOverlay }
+        }
+    }
+}
+
+/// Optimistic table writer managing base rows and pending writes for a single principal & table (`C21`).
+pub struct TableWriter {
+    priv principal_id: str,
+    priv table: str,
+    priv base_rows: Vec<Value> = [],
+    priv pending: Vec<PendingWrite> = [],
+}
+
+pub fn TableWriter.new(principal_id: str, table: str) -> TableWriter fails { StoreError } {
+    if principal_id.is_empty() || principal_id.trim().is_empty()
+        || table.is_empty() || table.trim().is_empty() {
+        fail StoreError { kind: .InvalidKey }
+    }
+    TableWriter {
+        principal_id: principal_id.clone(),
+        table: table.clone(),
+    }
+}
+
+pub fn TableWriter.principal_id(w: TableWriter) -> str {
+    w.principal_id.clone()
+}
+
+pub fn TableWriter.table(w: TableWriter) -> str {
+    w.table.clone()
+}
+
+pub fn TableWriter.set_base_rows(mut w: TableWriter, rows: Vec<Value>) {
+    w.base_rows = rows.clone()
+}
+
+pub fn TableWriter.base_rows(w: TableWriter) -> Vec<Value> {
+    w.base_rows.clone()
+}
+
+pub fn TableWriter.pending_writes(w: TableWriter) -> Vec<PendingWrite> {
+    w.pending.clone()
+}
+
+pub fn TableWriter.visible_rows(w: TableWriter, is_projection_without_id: bool = false) -> Vec<Value> {
+    apply_overlay(w.base_rows, w.pending, is_projection_without_id)
+}
+
+pub fn TableWriter.enqueue_create(
+    mut w: TableWriter,
+    op_id: str,
+    record_id: RecordId,
+    payload: Value,
+) -> PendingWrite fails { StoreError } {
+    store_validate_pending_id(w.pending, op_id)?
+    if record_id.table() != w.table {
+        fail StoreError { kind: .InvalidOverlay }
+    }
+    store_validate_write_payload(payload)?
+    let pw = PendingWrite {
+        op_id: op_id.clone(),
+        principal_id: w.principal_id.clone(),
+        table: w.table.clone(),
+        record_id: .Some(record_id.clone()),
+        kind: .Create,
+        payload: payload.clone(),
+        clear_fields: [],
+        status: .Queued,
+        in_flight: false,
+        created_at_ms: 0,
+    }
+    w.pending.push(pw.clone())
+    pw
+}
+
+pub fn TableWriter.enqueue_update(
+    mut w: TableWriter,
+    op_id: str,
+    record_id: RecordId,
+    payload: Value,
+    clear_fields: Vec<str> = [],
+) -> PendingWrite fails { StoreError } {
+    store_validate_pending_id(w.pending, op_id)?
+    if record_id.table() != w.table {
+        fail StoreError { kind: .InvalidOverlay }
+    }
+    store_validate_write_payload(payload)?
+    let pw = PendingWrite {
+        op_id: op_id.clone(),
+        principal_id: w.principal_id.clone(),
+        table: w.table.clone(),
+        record_id: .Some(record_id.clone()),
+        kind: .Update,
+        payload: payload.clone(),
+        clear_fields: clear_fields.clone(),
+        status: .Queued,
+        in_flight: false,
+        created_at_ms: 0,
+    }
+    w.pending.push(pw.clone())
+    pw
+}
+
+pub fn TableWriter.enqueue_delete(
+    mut w: TableWriter,
+    op_id: str,
+    record_id: RecordId,
+) -> PendingWrite fails { StoreError } {
+    store_validate_pending_id(w.pending, op_id)?
+    if record_id.table() != w.table {
+        fail StoreError { kind: .InvalidOverlay }
+    }
+    let pw = PendingWrite {
+        op_id: op_id.clone(),
+        principal_id: w.principal_id.clone(),
+        table: w.table.clone(),
+        record_id: .Some(record_id.clone()),
+        kind: .Delete,
+        payload: .None,
+        clear_fields: [],
+        status: .Queued,
+        in_flight: false,
+        created_at_ms: 0,
+    }
+    w.pending.push(pw.clone())
+    pw
+}
+
+pub fn TableWriter.reject_write(mut w: TableWriter, op_id: str) -> Option<PendingWrite> {
+    let removed: Option<PendingWrite> = .None
+    let kept: Vec<PendingWrite> = Vec.with_capacity(w.pending.len())
+    let old_pending = std.mem.replace(mut w.pending, [])
+    for item in old_pending {
+        if removed.is_none() && item.op_id == op_id {
+            removed = .Some(item.clone())
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    w.pending = move kept
+    removed
+}
+
+pub fn TableWriter.acknowledge_write(
+    mut w: TableWriter,
+    op_id: str,
+    server_row: Option<Value>,
+) -> bool {
+    let .Some(removed) = w.reject_write(op_id) else { return false }
+    let rid_opt: Option<RecordId> = match removed.record_id {
+        .Some(rid) => .Some(move rid),
+        .None => match server_row {
+            .Some(sr) => store_value_record_id(sr),
+            .None => .None,
+        },
+    }
+    if removed.kind == .Delete || server_row.is_none() {
+        if rid_opt is .Some(rid) {
+            let target_key = store_canonical_rid_key(rid)
+            let kept: Vec<Value> = Vec.with_capacity(w.base_rows.len())
+            let old_base = std.mem.replace(mut w.base_rows, [])
+            for row in old_base {
+                let row_key: Option<str> = match store_value_record_id(row) {
+                    .Some(rrid) => .Some(store_canonical_rid_key(rrid)),
+                    .None => .None,
+                }
+                if store_opt_str_eq(row_key, target_key) {
+                    continue
+                }
+                kept.push(row.clone())
+            }
+            w.base_rows = move kept
+        }
+        return true
+    }
+    let .Some(confirmed) = server_row else { return true }
+    let target_key_opt: Option<str> = match rid_opt {
+        .Some(rid) => .Some(store_canonical_rid_key(rid)),
+        .None => match store_value_record_id(confirmed) {
+            .Some(rid2) => .Some(store_canonical_rid_key(rid2)),
+            .None => .None,
+        },
+    }
+    let replaced = false
+    if target_key_opt is .Some(target_key) {
+        for row in mut w.base_rows {
+            let row_key: Option<str> = match store_value_record_id(row) {
+                .Some(rrid) => .Some(store_canonical_rid_key(rrid)),
+                .None => .None,
+            }
+            if store_opt_str_eq(row_key, target_key) {
+                row = confirmed.clone()
+                replaced = true
+                break
+            }
+        }
+    }
+    if !replaced {
+        w.base_rows.push(confirmed.clone())
+    }
+    true
+}
+
+pub fn TableWriter.mark_unknown_commit(mut w: TableWriter, op_id: str) -> bool {
+    for item in mut w.pending {
+        if item.op_id == op_id {
+            item.status = .NeedsReconciliation
+            item.in_flight = false
+            return true
+        }
+    }
+    false
+}
+
+pub fn TableWriter.reconcile_write(
+    mut w: TableWriter,
+    op_id: str,
+    server_row: Option<Value>,
+    committed: bool,
+) -> bool {
+    if committed {
+        w.acknowledge_write(op_id, server_row)
+    } else {
+        w.reject_write(op_id).is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C22: Lossless Outbox Codec & Storage (Memory + Atomic Symlink-Safe File)
+// ---------------------------------------------------------------------------
+
+/// Result of reporting a write dispatch outcome to `Outbox`.
+@derive(Eq)
+pub enum OutboxDispatchOutcome {
+    Committed { op_id: str, value: Value }
+    RolledBack { op_id: str, error: DbError }
+    SuspendedForReconciliation { op_id: str, error: DbError }
+    NotFound
+}
+
+priv fn store_kind_to_str(k: WriteOpKind) -> str {
+    match k {
+        .Create => "create",
+        .Update => "update",
+        .Delete => "delete",
+    }
+}
+
+priv fn store_kind_from_str(s: str) -> WriteOpKind fails { StoreError } {
+    if s == "create" { return .Create }
+    if s == "update" { return .Update }
+    if s == "delete" { return .Delete }
+    fail StoreError { kind: .IoFailure }
+}
+
+priv fn store_status_to_str(st: PendingStatus) -> str {
+    match st {
+        .Queued => "queued",
+        .InFlight => "in_flight",
+        .NeedsReconciliation => "needs_reconciliation",
+        .Failed => "failed",
+    }
+}
+
+priv fn store_status_from_str(s: str) -> PendingStatus fails { StoreError } {
+    if s == "queued" { return .Queued }
+    if s == "in_flight" { return .InFlight }
+    if s == "needs_reconciliation" { return .NeedsReconciliation }
+    if s == "failed" { return .Failed }
+    fail StoreError { kind: .IoFailure }
+}
+
+priv fn store_encode_value_b64(v: Value) -> str fails { StoreError } {
+    if Value.contains_unsupported(v) || Value.contains_non_finite_float(v) {
+        fail StoreError { kind: .InvalidOverlay }
+    }
+    let pv = value_to_proto(v) catch {
+        _ => fail StoreError { kind: .InvalidOverlay },
+    }
+    let wire = surrealdb.protocol.v1.Value.encode(pv)
+    std.enc.base64_str(wire.view_of(), .Standard)
+}
+
+priv fn store_decode_value_b64(b64: str) -> Value fails { StoreError } {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+        _ => fail StoreError { kind: .IoFailure },
+    }
+    let pv = surrealdb.protocol.v1.Value.decode(raw.view_of(), proto.Options {}) catch {
+        _ => fail StoreError { kind: .IoFailure },
+    }
+    value_from_proto(pv) catch {
+        _ => fail StoreError { kind: .IoFailure },
+    }
+}
+
+priv fn store_encode_outbox_json(entries: Vec<PendingWrite>) -> str fails { StoreError } {
+    let list = std.buf.new<std.json.Value>()
+    for pw in entries {
+        let obj = std.json.object()
+        obj.push("op_id", std.json.Value.Str { value: pw.op_id.clone() })
+        obj.push("principal_id", std.json.Value.Str { value: pw.principal_id.clone() })
+        obj.push("table", std.json.Value.Str { value: pw.table.clone() })
+        match pw.record_id {
+            .Some(rid) => {
+                let rid_b64 = store_encode_value_b64(.RecordId(rid.clone()))?
+                obj.push("record_id_pb", std.json.Value.Str { value: move rid_b64 })
+            },
+            .None => obj.push("record_id_pb", std.json.Value.Null),
+        }
+        obj.push("kind", std.json.Value.Str { value: store_kind_to_str(pw.kind) })
+        let payload_b64 = store_encode_value_b64(pw.payload)?
+        obj.push("payload_pb", std.json.Value.Str { value: move payload_b64 })
+        let clears = std.buf.new<std.json.Value>()
+        for cf in pw.clear_fields {
+            clears.push(std.json.Value.Str { value: cf.clone() })
+        }
+        obj.push("clear_fields", std.json.Value.List { items: clears })
+        obj.push("status", std.json.Value.Str { value: store_status_to_str(pw.status) })
+        obj.push("in_flight", std.json.Value.Bool { value: pw.in_flight })
+        obj.push("created_at_ms", std.json.Value.from_u64(pw.created_at_ms))
+        list.push(obj.finish())
+    }
+    let root = std.json.object()
+    root.push("version", std.json.Value.from_u64(STORE_OUTBOX_SCHEMA_VERSION))
+    root.push("entries", std.json.Value.List { items: list })
+    root.finish().encode()
+}
+
+priv fn store_json_obj_lookup(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let kl = std.buf.len(keys)
+    let vl = std.buf.len(values)
+    let n = if kl < vl { kl } else { vl }
+    for i in 0..n {
+        if std.buf.get(keys, i) == key {
+            return .Some(std.buf.get(values, i).clone())
+        }
+    }
+    .None
+}
+
+priv fn store_json_req_str(v: std.json.Value, key: str) -> str fails { StoreError } {
+    match store_json_obj_lookup(v, key) {
+        .Some(.Str { value }) => value.clone(),
+        _ => fail StoreError { kind: .IoFailure },
+    }
+}
+
+priv fn store_decode_outbox_json(raw_json: str, upgrade_in_flight: bool) -> Vec<PendingWrite> fails { StoreError } {
+    let root = std.json.Value.parse(raw_json) catch {
+        _ => fail StoreError { kind: .IoFailure },
+    }
+    let .Some(ver_val) = store_json_obj_lookup(root, "version") else {
+        fail StoreError { kind: .IoFailure }
+    }
+    if ver_val.as_u64() != .Some(STORE_OUTBOX_SCHEMA_VERSION) {
+        fail StoreError { kind: .IoFailure }
+    }
+    let .Some(.List { items }) = store_json_obj_lookup(root, "entries") else {
+        fail StoreError { kind: .IoFailure }
+    }
+    let n = std.buf.len(items)
+    let out: Vec<PendingWrite> = Vec.with_capacity(n)
+    let seen_op_ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..n {
+        let item = std.buf.get(items, i)
+        let op_id = store_json_req_str(item, "op_id")?
+        let principal_id = store_json_req_str(item, "principal_id")?
+        let table = store_json_req_str(item, "table")?
+        if op_id.is_empty() || op_id.trim().is_empty()
+            || principal_id.is_empty() || principal_id.trim().is_empty()
+            || table.is_empty() || table.trim().is_empty() {
+            fail StoreError { kind: .IoFailure }
+        }
+        if !seen_op_ids.insert(op_id.clone()) {
+            fail StoreError { kind: .IoFailure }
+        }
+        let record_id: Option<RecordId> = match store_json_obj_lookup(item, "record_id_pb") {
+            .Some(.Null) => .None,
+            .Some(.Str { value }) => {
+                let decoded = store_decode_value_b64(value)?
+                if Value.contains_unsupported(decoded) || Value.contains_non_finite_float(decoded) {
+                    fail StoreError { kind: .IoFailure }
+                }
+                let .RecordId(rid) = decoded else {
+                    fail StoreError { kind: .IoFailure }
+                }
+                if rid.table() != table {
+                    fail StoreError { kind: .IoFailure }
+                }
+                .Some(move rid)
+            },
+            _ => fail StoreError { kind: .IoFailure },
+        }
+        let kind = store_kind_from_str(store_json_req_str(item, "kind")?)?
+        let payload = store_decode_value_b64(store_json_req_str(item, "payload_pb")?)?
+        if Value.contains_unsupported(payload) || Value.contains_non_finite_float(payload) {
+            fail StoreError { kind: .IoFailure }
+        }
+        if kind != .Delete && !(payload is .Object(_)) {
+            fail StoreError { kind: .IoFailure }
+        }
+        let clear_fields: Vec<str> = []
+        let .Some(.List { items: cf_items }) = store_json_obj_lookup(item, "clear_fields") else {
+            fail StoreError { kind: .IoFailure }
+        }
+        for ci in 0..std.buf.len(cf_items) {
+            let .Str { value: cf_s } = std.buf.get(cf_items, ci) else {
+                fail StoreError { kind: .IoFailure }
+            }
+            clear_fields.push(cf_s.clone())
+        }
+        let status = store_status_from_str(store_json_req_str(item, "status")?)?
+        let .Some(.Bool { value: in_flight_raw }) = store_json_obj_lookup(item, "in_flight") else {
+            fail StoreError { kind: .IoFailure }
+        }
+        let .Some(ts_val) = store_json_obj_lookup(item, "created_at_ms") else {
+            fail StoreError { kind: .IoFailure }
+        }
+        let .Some(created_at_ms) = ts_val.as_u64() else {
+            fail StoreError { kind: .IoFailure }
+        }
+
+        // Restart safety: any write interrupted while in-flight has unknown server commit state
+        // and MUST reload as NeedsReconciliation rather than blindly replaying!
+        let final_status = if upgrade_in_flight && (in_flight_raw || status == .InFlight) {
+            PendingStatus.NeedsReconciliation
+        } else {
+            status
+        }
+        let final_in_flight = if upgrade_in_flight { false } else { in_flight_raw }
+
+        out.push(PendingWrite {
+            op_id: move op_id,
+            principal_id: move principal_id,
+            table: move table,
+            record_id: move record_id,
+            kind,
+            payload: move payload,
+            clear_fields: move clear_fields,
+            status: final_status,
+            in_flight: final_in_flight,
+            created_at_ms,
+        })
+    }
+    out
+}
+
+/// In-memory outbox storage with deterministic `fail_next_write` fault injection (`C22`).
+pub struct OutboxStorageMem {
+    priv payload_json: Option<str> = .None,
+    fail_next_write: bool = false,
+    priv writes: u64 = 0,
+}
+
+pub fn OutboxStorageMem.new() -> OutboxStorageMem {
+    OutboxStorageMem {}
+}
+
+pub fn OutboxStorageMem.write_count(s: OutboxStorageMem) -> u64 {
+    s.writes
+}
+
+priv fn store_mem_save(mut s: OutboxStorageMem, entries: Vec<PendingWrite>) fails { StoreError } {
+    let encoded = store_encode_outbox_json(entries)?
+    if s.fail_next_write {
+        s.fail_next_write = false
+        fail StoreError { kind: .StorageFailed }
+    }
+    s.payload_json = .Some(move encoded)
+    s.writes += 1
+}
+
+pub fn OutboxStorageMem.load_entries(s: OutboxStorageMem) -> Vec<PendingWrite> fails { StoreError } {
+    let .Some(raw) = s.payload_json else { return [] }
+    store_decode_outbox_json(raw, true)?
+}
+
+priv fn store_validate_file_path(path: str) fails { StoreError } {
+    if path.is_empty() || path.trim().is_empty() {
+        fail StoreError { kind: .IoFailure }
+    }
+    if path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..") || path == "." || path == ".." {
+        fail StoreError { kind: .IoFailure }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == '\\' {
+            fail StoreError { kind: .IoFailure }
+        }
+    }
+    for seg in path.split("/") {
+        if seg == ".." {
+            fail StoreError { kind: .IoFailure }
+        }
+    }
+}
+
+/// Atomic, symlink-safe JSON file storage for `Outbox` (`C22`).
+pub struct OutboxStorageFile {
+    priv path: str,
+    priv max_bytes: u64 = STORE_OUTBOX_DEFAULT_MAX_BYTES,
+}
+
+pub fn OutboxStorageFile.new(
+    path: str,
+    max_bytes: u64 = STORE_OUTBOX_DEFAULT_MAX_BYTES,
+) -> OutboxStorageFile fails { StoreError } {
+    store_validate_file_path(path)?
+    if max_bytes == 0 {
+        fail StoreError { kind: .IoFailure }
+    }
+    OutboxStorageFile { path: path.clone(), max_bytes }
+}
+
+pub fn OutboxStorageFile.path(s: OutboxStorageFile) -> str {
+    s.path.clone()
+}
+
+priv fn store_file_check_parent_not_symlink(path: str, fail_kind: StoreErrorKind) needs { std.sys.Fs } fails { StoreError } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() && parent != "." && parent != "/" {
+            let pst = std.sys.Fs.lstat(parent) catch {
+                _ => fail StoreError { kind: fail_kind },
+            }
+            if pst.kind != .Dir {
+                fail StoreError { kind: fail_kind }
+            }
+        }
+    }
+}
+
+priv fn store_file_save(s: OutboxStorageFile, entries: Vec<PendingWrite>) needs { std.sys.Fs } fails { StoreError } {
+    store_file_check_parent_not_symlink(s.path, .StorageFailed)?
+    match try std.sys.Fs.lstat(s.path) {
+        .Ok(st) => {
+            if st.kind != .File {
+                fail StoreError { kind: .StorageFailed }
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail StoreError { kind: .StorageFailed }
+            }
+        },
+    }
+    let encoded = store_encode_outbox_json(entries)?
+    let raw_bytes = std.bytes.of_str(encoded)
+    if raw_bytes.len() > s.max_bytes {
+        fail StoreError { kind: .StorageFailed }
+    }
+    std.sys.Fs.write_atomic(s.path, raw_bytes.view_of()) catch {
+        _ => fail StoreError { kind: .StorageFailed },
+    }
+}
+
+pub fn OutboxStorageFile.load_entries(s: OutboxStorageFile) -> Vec<PendingWrite> needs { std.sys.Fs } fails { StoreError } {
+    store_file_check_parent_not_symlink(s.path, .IoFailure)?
+    match try std.sys.Fs.lstat(s.path) {
+        .Ok(st) => {
+            if st.kind != .File {
+                fail StoreError { kind: .IoFailure }
+            }
+        },
+        .Err(err) => {
+            if err.kind == .NotFound {
+                return []
+            }
+            fail StoreError { kind: .IoFailure }
+        },
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(s.path, s.max_bytes) catch {
+        _ => fail StoreError { kind: .IoFailure },
+    }
+    let text = raw.to_str() catch {
+        _ => fail StoreError { kind: .IoFailure },
+    }
+    store_decode_outbox_json(text, true)?
+}
+
+// ---------------------------------------------------------------------------
+// C22: Principal-Scoped, UnknownCommit-Safe Offline Outbox
+// ---------------------------------------------------------------------------
+
+priv fn store_merge_compatible_updates(prev: PendingWrite, next: PendingWrite) -> PendingWrite {
+    let fields: std.BTreeMap<str, Value> = std.BTreeMap.new()
+    let clears: std.BTreeSet<str> = std.BTreeSet.new()
+    if prev.payload is .Object(prev_pairs) {
+        for pair in prev_pairs {
+            fields.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    for cf in prev.clear_fields {
+        if cf != "id" {
+            let _ = clears.insert(cf.clone())
+        }
+    }
+    if next.payload is .Object(next_pairs) {
+        for pair in next_pairs {
+            fields.insert(pair.0.clone(), pair.1.clone())
+            let _ = clears.remove(pair.0)
+        }
+    }
+    for cf in next.clear_fields {
+        if cf != "id" {
+            let _ = fields.remove(cf)
+            let _ = clears.insert(cf.clone())
+        }
+    }
+    let out_pairs: Vec<(str, Value)> = Vec.with_capacity(fields.len())
+    while fields.pop_first() is .Some(pair) {
+        out_pairs.push(move pair)
+    }
+    PendingWrite {
+        op_id: prev.op_id.clone(),
+        principal_id: prev.principal_id.clone(),
+        table: prev.table.clone(),
+        record_id: prev.record_id.clone(),
+        kind: .Update,
+        payload: .Object(move out_pairs),
+        clear_fields: clears.to_vec_cloned(),
+        status: .Queued,
+        in_flight: false,
+        created_at_ms: prev.created_at_ms,
+    }
+}
+
+priv fn store_prepare_outbox_enqueue(
+    current: Vec<PendingWrite>,
+    write: PendingWrite,
+) -> (Vec<PendingWrite>, PendingWrite) fails { StoreError } {
+    if write.op_id.is_empty() || write.op_id.trim().is_empty()
+        || write.principal_id.is_empty() || write.principal_id.trim().is_empty()
+        || write.table.is_empty() || write.table.trim().is_empty() {
+        fail StoreError { kind: .InvalidKey }
+    }
+    for existing in current {
+        if existing.op_id == write.op_id {
+            fail StoreError { kind: .InvalidOverlay }
+        }
+    }
+    if write.record_id is .Some(rid) {
+        if rid.table() != write.table {
+            fail StoreError { kind: .InvalidOverlay }
+        }
+    }
+    if write.kind != .Delete {
+        store_validate_write_payload(write.payload)?
+    }
+    let normalized = PendingWrite {
+        op_id: write.op_id.clone(),
+        principal_id: write.principal_id.clone(),
+        table: write.table.clone(),
+        record_id: write.record_id.clone(),
+        kind: write.kind,
+        payload: write.payload.clone(),
+        clear_fields: write.clear_fields.clone(),
+        status: .Queued,
+        in_flight: false,
+        created_at_ms: write.created_at_ms,
+    }
+
+    let next_entries = current.clone()
+    // Merge ONLY compatible unsent updates targeting the same (principal_id, table, record_id),
+    // stopping at the latest entry for that record so we never merge past a Delete, Create,
+    // in_flight write, or NeedsReconciliation entry!
+    if normalized.kind == .Update && normalized.record_id.is_some() {
+        let i = next_entries.len()
+        while i > 0 {
+            i -= 1
+            let prev = next_entries[i]
+            if prev.principal_id != normalized.principal_id
+                || prev.table != normalized.table
+                || prev.record_id != normalized.record_id {
+                continue
+            }
+            if !prev.in_flight && prev.status == .Queued && prev.kind == .Update {
+                let merged = store_merge_compatible_updates(prev, normalized)
+                next_entries[i] = merged.clone()
+                return (move next_entries, move merged)
+            }
+            break
+        }
+    }
+    next_entries.push(normalized.clone())
+    (move next_entries, move normalized)
+}
+
+/// Offline-capable, principal-scoped, `UnknownCommit`-safe write outbox (`C22`).
+pub struct Outbox {
+    priv entries: Vec<PendingWrite> = [],
+    priv reconciled_committed: u64 = 0,
+    priv reconciled_rolled_back: u64 = 0,
+}
+
+pub fn Outbox.new() -> Outbox {
+    Outbox {}
+}
+
+pub fn Outbox.load_from_mem(storage: OutboxStorageMem) -> Outbox fails { StoreError } {
+    let entries = storage.load_entries()?
+    Outbox { entries: move entries }
+}
+
+pub fn Outbox.load_from_file(storage: OutboxStorageFile) -> Outbox needs { std.sys.Fs } fails { StoreError } {
+    let entries = storage.load_entries()?
+    Outbox { entries: move entries }
+}
+
+pub fn Outbox.len(o: Outbox) -> u64 {
+    o.entries.len()
+}
+
+pub fn Outbox.is_empty(o: Outbox) -> bool {
+    o.entries.is_empty()
+}
+
+pub fn Outbox.entries(o: Outbox) -> Vec<PendingWrite> {
+    o.entries.clone()
+}
+
+pub fn Outbox.pending_for_table(o: Outbox, principal_id: str, table: str) -> Vec<PendingWrite> {
+    let out: Vec<PendingWrite> = []
+    for item in o.entries {
+        if item.principal_id == principal_id && item.table == table {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn Outbox.needs_reconciliation(o: Outbox) -> Vec<PendingWrite> {
+    let out: Vec<PendingWrite> = []
+    for item in o.entries {
+        if item.status == .NeedsReconciliation {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn Outbox.reconciled_committed_count(o: Outbox) -> u64 {
+    o.reconciled_committed
+}
+
+pub fn Outbox.reconciled_rolled_back_count(o: Outbox) -> u64 {
+    o.reconciled_rolled_back
+}
+
+pub fn Outbox.verify_dispatchable(o: Outbox, principal_id: str, op_id: str) -> bool fails { StoreError } {
+    for item in o.entries {
+        if item.op_id == op_id {
+            if item.principal_id != principal_id {
+                fail StoreError { kind: .PrincipalMismatch }
+            }
+            if item.status == .NeedsReconciliation {
+                fail StoreError { kind: .UnknownCommitSuspended }
+            }
+            return item.status == .Queued && !item.in_flight
+        }
+    }
+    false
+}
+
+pub fn Outbox.enqueue_with_mem(
+    mut o: Outbox,
+    mut storage: OutboxStorageMem,
+    write: PendingWrite,
+) -> PendingWrite fails { StoreError } {
+    let (candidate, result) = store_prepare_outbox_enqueue(o.entries, write)?
+    // Persist BEFORE mutating in-memory pending state (refuses optimistic display on failure!).
+    store_mem_save(mut storage, candidate)?
+    o.entries = move candidate
+    result
+}
+
+pub fn Outbox.enqueue_with_file(
+    mut o: Outbox,
+    storage: OutboxStorageFile,
+    write: PendingWrite,
+) -> PendingWrite needs { std.sys.Fs } fails { StoreError } {
+    let (candidate, result) = store_prepare_outbox_enqueue(o.entries, write)?
+    // Persist BEFORE mutating in-memory pending state (refuses optimistic display on failure!).
+    store_file_save(storage, candidate)?
+    o.entries = move candidate
+    result
+}
+
+pub fn Outbox.drain_for_principal(mut o: Outbox, principal_id: str) -> Vec<PendingWrite> {
+    let batch: Vec<PendingWrite> = []
+    for item in mut o.entries {
+        if item.principal_id == principal_id && item.status == .Queued && !item.in_flight {
+            item.in_flight = true
+            item.status = .InFlight
+            batch.push(item.clone())
+        }
+    }
+    batch
+}
+
+pub fn Outbox.drain_for_principal_with_mem(
+    mut o: Outbox,
+    mut storage: OutboxStorageMem,
+    principal_id: str,
+) -> Vec<PendingWrite> fails { StoreError } {
+    let candidate = o.entries.clone()
+    let batch: Vec<PendingWrite> = []
+    for item in mut candidate {
+        if item.principal_id == principal_id && item.status == .Queued && !item.in_flight {
+            item.in_flight = true
+            item.status = .InFlight
+            batch.push(item.clone())
+        }
+    }
+    if !batch.is_empty() {
+        store_mem_save(mut storage, candidate)?
+        o.entries = move candidate
+    }
+    batch
+}
+
+pub fn Outbox.drain_for_principal_with_file(
+    mut o: Outbox,
+    storage: OutboxStorageFile,
+    principal_id: str,
+) -> Vec<PendingWrite> needs { std.sys.Fs } fails { StoreError } {
+    let candidate = o.entries.clone()
+    let batch: Vec<PendingWrite> = []
+    for item in mut candidate {
+        if item.principal_id == principal_id && item.status == .Queued && !item.in_flight {
+            item.in_flight = true
+            item.status = .InFlight
+            batch.push(item.clone())
+        }
+    }
+    if !batch.is_empty() {
+        store_file_save(storage, candidate)?
+        o.entries = move candidate
+    }
+    batch
+}
+
+priv fn store_apply_dispatch_result(
+    current: Vec<PendingWrite>,
+    op_id: str,
+    res: Result<Value, DbError>,
+) -> (Vec<PendingWrite>, OutboxDispatchOutcome) fails { StoreError } {
+    let target_idx: Option<u64> = for i in 0..current.len() {
+        if current[i].op_id == op_id {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(idx) = target_idx else {
+        return (current.clone(), .NotFound)
+    }
+    let target = current[idx]
+    if target.status == .NeedsReconciliation {
+        fail StoreError { kind: .UnknownCommitSuspended }
+    }
+    if target.status != .InFlight || !target.in_flight {
+        fail StoreError { kind: .InvalidOverlay }
+    }
+
+    match res {
+        .Ok(val) => {
+            let kept: Vec<PendingWrite> = Vec.with_capacity(current.len())
+            for item in current {
+                if item.op_id != op_id {
+                    kept.push(item.clone())
+                }
+            }
+            (move kept, .Committed { op_id: op_id.clone(), value: val.clone() })
+        },
+        .Err(err) => {
+            // Mandatory Claret write-reliability rule: UnknownCommit, WriteState.Unknown, or
+            // non-None write states MUST suspend into NeedsReconciliation (NEVER blind replay!).
+            if err.kind == .UnknownCommit || err.write_state != .None {
+                let updated = current.clone()
+                for item in mut updated {
+                    if item.op_id == op_id {
+                        item.status = .NeedsReconciliation
+                        item.in_flight = false
+                        break
+                    }
+                }
+                (move updated, .SuspendedForReconciliation { op_id: op_id.clone(), error: err })
+            } else {
+                let kept: Vec<PendingWrite> = Vec.with_capacity(current.len())
+                for item in current {
+                    if item.op_id != op_id {
+                        kept.push(item.clone())
+                    }
+                }
+                (move kept, .RolledBack { op_id: op_id.clone(), error: err })
+            }
+        },
+    }
+}
+
+pub fn Outbox.on_dispatch_result(
+    mut o: Outbox,
+    op_id: str,
+    res: Result<Value, DbError>,
+) -> OutboxDispatchOutcome fails { StoreError } {
+    let (next_entries, outcome) = store_apply_dispatch_result(o.entries, op_id, res)?
+    o.entries = move next_entries
+    outcome
+}
+
+pub fn Outbox.on_dispatch_result_with_mem(
+    mut o: Outbox,
+    mut storage: OutboxStorageMem,
+    op_id: str,
+    res: Result<Value, DbError>,
+) -> OutboxDispatchOutcome fails { StoreError } {
+    let (next_entries, outcome) = store_apply_dispatch_result(o.entries, op_id, res)?
+    if !(outcome is .NotFound) {
+        store_mem_save(mut storage, next_entries)?
+        o.entries = move next_entries
+    }
+    outcome
+}
+
+pub fn Outbox.on_dispatch_result_with_file(
+    mut o: Outbox,
+    storage: OutboxStorageFile,
+    op_id: str,
+    res: Result<Value, DbError>,
+) -> OutboxDispatchOutcome needs { std.sys.Fs } fails { StoreError } {
+    let (next_entries, outcome) = store_apply_dispatch_result(o.entries, op_id, res)?
+    if !(outcome is .NotFound) {
+        store_file_save(storage, next_entries)?
+        o.entries = move next_entries
+    }
+    outcome
+}
+
+priv fn store_prepare_reconcile(
+    current: Vec<PendingWrite>,
+    op_id: str,
+) -> Option<Vec<PendingWrite>> {
+    let matched = false
+    let kept: Vec<PendingWrite> = Vec.with_capacity(current.len())
+    for item in current {
+        if !matched && item.op_id == op_id && item.status == .NeedsReconciliation {
+            matched = true
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    if matched { .Some(move kept) } else { .None }
+}
+
+pub fn Outbox.reconcile_resolved(mut o: Outbox, op_id: str, committed: bool) -> bool {
+    let .Some(next_entries) = store_prepare_reconcile(o.entries, op_id) else {
+        return false
+    }
+    o.entries = move next_entries
+    if committed {
+        o.reconciled_committed += 1
+    } else {
+        o.reconciled_rolled_back += 1
+    }
+    true
+}
+
+pub fn Outbox.reconcile_resolved_with_mem(
+    mut o: Outbox,
+    mut storage: OutboxStorageMem,
+    op_id: str,
+    committed: bool,
+) -> bool fails { StoreError } {
+    let .Some(next_entries) = store_prepare_reconcile(o.entries, op_id) else {
+        return false
+    }
+    store_mem_save(mut storage, next_entries)?
+    o.entries = move next_entries
+    if committed {
+        o.reconciled_committed += 1
+    } else {
+        o.reconciled_rolled_back += 1
+    }
+    true
+}
+
+pub fn Outbox.reconcile_resolved_with_file(
+    mut o: Outbox,
+    storage: OutboxStorageFile,
+    op_id: str,
+    committed: bool,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let .Some(next_entries) = store_prepare_reconcile(o.entries, op_id) else {
+        return false
+    }
+    store_file_save(storage, next_entries)?
+    o.entries = move next_entries
+    if committed {
+        o.reconciled_committed += 1
+    } else {
+        o.reconciled_rolled_back += 1
+    }
+    true
+}

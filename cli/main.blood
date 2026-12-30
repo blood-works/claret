@@ -39,6 +39,7 @@ priv fn exec_fail(message: str) -> CliFailure {
 priv fn phase_label(phase: claret.Phase) -> str {
     match phase {
         .Build => "build",
+        .Validate => "validate",
         .Open => "open",
         .Auth => "auth",
         .Use => "use",
@@ -910,18 +911,19 @@ priv fn load_project_config_or_default(g: ParsedGlobalFlags) -> claret.ProjectCo
     cfg
 }
 
-priv fn resolve_cli_vars(
+priv fn resolve_cli_vars_with_env(
     g: ParsedGlobalFlags,
     cfg: claret.ProjectConfig,
+    env_vars: Vec<(str, str)>,
     include_env_and_dotenv: bool,
 ) -> Vec<(str, str)>
-    needs { std.sys.Env, std.sys.Fs }
+    needs { std.sys.Fs }
     fails { CliFailure } {
     let dotenv: Option<str> = if include_env_and_dotenv { read_optional_file(std.path.join(cfg.root, ".env")) } else { .None }
     let dotenv_local: Option<str> = if include_env_and_dotenv { read_optional_file(std.path.join(cfg.root, ".env.local")) } else { .None }
     claret.resolve_template_vars(
         g.vars,
-        std.sys.Env.vars(),
+        env_vars,
         dotenv,
         dotenv_local,
         cfg.variables,
@@ -929,6 +931,16 @@ priv fn resolve_cli_vars(
     ) catch {
         e => fail exec_fail(format_project_error(e)),
     }
+}
+
+priv fn resolve_cli_vars(
+    g: ParsedGlobalFlags,
+    cfg: claret.ProjectConfig,
+    include_env_and_dotenv: bool,
+) -> Vec<(str, str)>
+    needs { std.sys.Env, std.sys.Fs }
+    fails { CliFailure } {
+    resolve_cli_vars_with_env(g, cfg, std.sys.Env.vars(), include_env_and_dotenv)?
 }
 
 priv fn enforce_no_orphaned_legacy_env(invoked: str)
@@ -1406,6 +1418,7 @@ Commands:
   typegen     Generate typed models/JSON/TS (positional DDL, --from, or live)
   statements  Analyze or verify pinned authored .surql statements (check|pin)
   test        Run declarative multi-actor TOML test suites (--exec supported)
+  mcp         Start native stdio Model Context Protocol (MCP) server
   check       Validate a schema file and optional query file
   plan        Compare two schema files offline for safe review
   query       Execute a bound SurrealQL query on a local dev_ database
@@ -2079,9 +2092,274 @@ priv fn cmd_query(g: ParsedGlobalFlags, invoked: str)
     }
 }
 
+/// Redacted outcome of a single `(target, module)` execution pair (`K04`).
+/// Deliberately carries no SQL, bound values, credentials, or raw server text.
+@derive(Eq)
+pub struct MultiTargetPairOutcome {
+    target: str,
+    module: str,
+    ok: bool,
+    detail: str,
+}
+
+/// Structured multi-target batch execution report emitted by `sync` and `seed` (`K04`).
+@derive(Eq)
+pub struct MultiTargetBatchReport {
+    command: str,
+    pairs: Vec<MultiTargetPairOutcome> = [],
+    succeeded: u64 = 0u64,
+    failed: u64 = 0u64,
+}
+
+/// Encodes `MultiTargetBatchReport` as deterministic, redacted JSON (`K04`).
+pub fn format_multi_target_report_json(report: MultiTargetBatchReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"command\":")
+    out.push_str(std.json.encode(report.command))
+    out.push_str(",\"succeeded\":")
+    out.push_u64(report.succeeded)
+    out.push_str(",\"failed\":")
+    out.push_u64(report.failed)
+    out.push_str(",\"pairs\":[")
+    for i in 0..report.pairs.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        let p = report.pairs[i]
+        out.push_str("{\"target\":")
+        out.push_str(std.json.encode(p.target))
+        out.push_str(",\"module\":")
+        out.push_str(std.json.encode(p.module))
+        out.push_str(",\"ok\":")
+        out.push_str(if p.ok { "true" } else { "false" })
+        out.push_str(",\"detail\":")
+        out.push_str(std.json.encode(p.detail))
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+/// Formats `MultiTargetBatchReport` as redacted per-pair human text (`K04`).
+pub fn format_multi_target_report_human(report: MultiTargetBatchReport) -> str {
+    let lines: Vec<str> = Vec.with_capacity(report.pairs.len() + 1u64)
+    for p in report.pairs {
+        let status = if p.ok { "ok" } else { "failed" }
+        if p.detail.is_empty() {
+            lines.push("${report.command} [${p.target}/${p.module}]: $status")
+        } else {
+            lines.push("${report.command} [${p.target}/${p.module}]: $status (${p.detail})")
+        }
+    }
+    lines.push("${report.command}: ${report.succeeded} succeeded, ${report.failed} failed")
+    std.text.join(lines, "\n")
+}
+
+/// Executes `run_pair` across `(target, module)` pairs in order, recording a redacted
+/// `MultiTargetPairOutcome` per pair and stopping on the first failure unless `keep_going`
+/// is `true` (`K04`).
+@inline
+pub fn run_multi_target_pairs(
+    command: str,
+    pairs: Vec<(str, str)>,
+    keep_going: bool,
+    run_pair: (str, str) -> Result<str, str>,
+) -> MultiTargetBatchReport {
+    let report = MultiTargetBatchReport { command: command.clone() }
+    for pair in pairs {
+        match run_pair(pair.0, pair.1) {
+            .Ok(detail) => {
+                report.pairs.push(MultiTargetPairOutcome {
+                    target: pair.0.clone(),
+                    module: pair.1.clone(),
+                    ok: true,
+                    detail,
+                })
+                report.succeeded += 1u64
+            },
+            .Err(err_msg) => {
+                report.pairs.push(MultiTargetPairOutcome {
+                    target: pair.0.clone(),
+                    module: pair.1.clone(),
+                    ok: false,
+                    detail: err_msg,
+                })
+                report.failed += 1u64
+                if !keep_going {
+                    break
+                }
+            },
+        }
+    }
+    report
+}
+
+priv fn emit_multi_target_report(report: MultiTargetBatchReport, json_mode: bool)
+    needs { std.sys.Stdio }
+    fails { CliFailure } {
+    let rendered = if json_mode {
+        format_multi_target_report_json(report)
+    } else {
+        format_multi_target_report_human(report)
+    }
+    std.sys.Stdio.write_out("$rendered\n") catch {
+        std.sys.IoError { .. } => fail exec_fail("output error"),
+    }
+    if report.failed > 0u64 {
+        fail exec_fail("${report.command} failed for ${report.failed} of ${report.pairs.len()} pair(s)")
+    }
+}
+
+priv fn resolve_watch_output_path(root: str, raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let joined = if trimmed.starts_with("/") || root.is_empty() {
+        trimmed
+    } else {
+        std.path.join(root, trimmed)
+    }
+    std.path.normalize(joined)
+}
+
+priv fn watch_dir_covers_any_root(candidate: str, watch_roots: Vec<str>) -> bool needs { std.sys.Fs } {
+    let expanded_cand = expand_watch_ignored_dirs([candidate.clone()])
+    for root in watch_roots {
+        if watch_event_is_ignored(root, expanded_cand) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_watch_file_output_ignore(
+    mut set: std.BTreeSet<str>,
+    root: str,
+    opt_path: Option<str>,
+    watch_roots: Vec<str>,
+) needs { std.sys.Fs } {
+    let .Some(raw) = opt_path else { return }
+    let resolved_file = resolve_watch_output_path(root, raw)
+    if resolved_file.is_empty() || resolved_file == "." || resolved_file == "/" {
+        return
+    }
+    if (try std.path.parent(resolved_file)).ok() is .Some(parent) {
+        let norm_parent = std.path.normalize(parent)
+        if !norm_parent.is_empty() && norm_parent != "." && norm_parent != "/" {
+            if watch_dir_covers_any_root(norm_parent, watch_roots) {
+                let _ = set.insert(resolved_file)
+            } else {
+                let _ = set.insert(move norm_parent)
+            }
+            return
+        }
+    }
+    let _ = set.insert(resolved_file)
+}
+
+/// Collects configured generated output directories (`typegen.json_out`, `typegen.ts_out`,
+/// `typegen.blood_out` parent dirs, and every `typegen.emitters[*].out`, resolved relative
+/// to `cfg.root`) so `sync --watch` ignores generated outputs (`K42`).
+/// When a configured output file's parent covers a watched root (e.g. a file directly inside
+/// `cfg.root` or `schema/`, including symlink aliases), ignores the specific file path instead
+/// of blinding the watcher.
+pub fn collect_watch_ignored_dirs(
+    cfg: claret.ProjectConfig,
+    watch_roots: Vec<str> = [],
+) -> Vec<str> needs { std.sys.Fs } {
+    let set: std.BTreeSet<str> = std.BTreeSet.new()
+    record_watch_file_output_ignore(mut set, cfg.root, cfg.typegen.json_out, watch_roots)
+    record_watch_file_output_ignore(mut set, cfg.root, cfg.typegen.ts_out, watch_roots)
+    record_watch_file_output_ignore(mut set, cfg.root, cfg.typegen.blood_out, watch_roots)
+    for em in cfg.typegen.emitters {
+        let resolved_out = resolve_watch_output_path(cfg.root, em.out)
+        if resolved_out.is_empty() || resolved_out == "." || resolved_out == "/" {
+            continue
+        }
+        if !watch_dir_covers_any_root(resolved_out, watch_roots) {
+            let _ = set.insert(move resolved_out)
+        }
+    }
+    let out: Vec<str> = []
+    set.for_each { d => out.push(d.clone()) }
+    out
+}
+
+priv fn collect_confined_seed_files_rec(
+    base_dir: str,
+    rel_prefix: str,
+    vars: Vec<(str, str)>,
+    mut out: Vec<(str, str)>,
+) needs { std.sys.Fs } fails { CliFailure } {
+    let dir = if rel_prefix.is_empty() { base_dir.clone() } else { std.path.join(base_dir, rel_prefix) }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail exec_fail("failed to list seed directory"),
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let next_rel = if rel_prefix.is_empty() { entry.name.clone() } else { std.path.join(rel_prefix, entry.name) }
+        match entry.kind {
+            .Dir => collect_confined_seed_files_rec(base_dir, next_rel, vars, mut out)?,
+            .File => {
+                if entry.name.ends_with(".surql") {
+                    let full = std.path.join(base_dir, next_rel)
+                    let text = std.sys.Fs.read_text(full) catch {
+                        _ => fail exec_fail("failed to read seed file"),
+                    }
+                    let rendered = claret.render_project_template(text, vars) catch {
+                        e => fail exec_fail(format_project_error(e)),
+                    }
+                    out.push((move next_rel, move rendered))
+                }
+            },
+            .Symlink => fail exec_fail("symlink escape refused"),
+            .Other => (),
+        }
+    }
+}
+
+/// Preflights all selected `(target, module)` `seed_dir`s, path confinement, `.surql` reads,
+/// and template variable expansions BEFORE opening any database connection (`K04`).
+pub fn preflight_seed_pairs(
+    cfg: claret.ProjectConfig,
+    pairs: Vec<(str, str)>,
+    vars: Vec<(str, str)>,
+) -> std.BTreeMap<str, Vec<(str, str)>>
+    needs { std.sys.Fs }
+    fails { CliFailure } {
+    let rendered_by_mod: std.BTreeMap<str, Vec<(str, str)>> = std.BTreeMap.new()
+    for pair in pairs {
+        if rendered_by_mod.contains(pair.1) {
+            continue
+        }
+        let layout = claret.project_module_paths(cfg, pair.1) catch {
+            e => fail exec_fail(format_project_error(e)),
+        }
+        let seed_dir_abs = resolve_confined_child_path(cfg.root, layout.seed_dir, true)?
+        let st = std.sys.Fs.lstat(seed_dir_abs) catch {
+            std.sys.IoError { .. } => fail exec_fail("seed directory does not exist"),
+        }
+        if st.kind != .Dir {
+            fail exec_fail("seed path is not a directory")
+        }
+        let files: Vec<(str, str)> = []
+        collect_confined_seed_files_rec(seed_dir_abs, "", vars, mut files)?
+        files.sort_by { a, b => a.0.cmp(b.0) }
+        rendered_by_mod.insert(pair.1.clone(), move files)
+    }
+    rendered_by_mod
+}
+
 priv fn cmd_setup(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
     fails { CliFailure } {
+    if g.all || g.targets.len() > 1 {
+        fail usage_fail("setup accepts at most one target", invoked, "setup")
+    }
     enforce_no_orphaned_legacy_env(invoked)?
     let cfg = load_project_config_or_default(g)?
     let target_opt = find_single_target(cfg, g.targets)
@@ -2143,8 +2421,7 @@ priv fn parse_sync_flags(rest: Vec<str>, invoked: str) -> SyncFlags fails { CliF
             f.allow_empty = true
             i += 1
         } else if tok == "--allow-shared-prune" {
-            f.prune = true
-            i += 1
+            fail usage_fail("--allow-shared-prune is not yet supported (shared-object pruning semantics are not implemented)", invoked, "sync")
         } else if tok == "--allow-all-statements" {
             f.allow_all_statements = true
             i += 1
@@ -2206,15 +2483,28 @@ priv fn emit_cli_failure(err: CliFailure, json_mode: bool) needs { std.sys.Stdio
     }
 }
 
-priv fn execute_sync_once(
+priv struct SyncPairResult {
+    allow_all: bool = false,
+    dry_run: bool = false,
+    files: u64 = 0u64,
+    statements: u64 = 0u64,
+    changes: u64 = 0u64,
+    revision: u64 = 0u64,
+    applied: u64 = 0u64,
+    detail: str = "",
+}
+
+priv fn execute_sync_pair_with_env(
     g: ParsedGlobalFlags,
     cfg: claret.ProjectConfig,
-    target_name: str,
-    mod_name: str,
+    pair: (str, str),
     sf: SyncFlags,
-    json_mode: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+    env_vars: Vec<(str, str)>,
+) -> SyncPairResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
     fails { CliFailure } {
+    let target_name = pair.0
+    let mod_name = pair.1
     let layout = claret.project_module_paths(cfg, mod_name) catch {
         e => fail exec_fail(format_project_error(e)),
     }
@@ -2224,10 +2514,10 @@ priv fn execute_sync_once(
         std.path.join(cfg.root, layout.schema_dir)
     }
     let files = collect_surql_files(dir_abs)?
-    let vars = resolve_cli_vars(g, cfg, true)?
+    let vars = resolve_cli_vars_with_env(g, cfg, env_vars, true)?
     let rendered_chunks: Vec<str> = Vec.with_capacity(files.len())
-    for pair in files {
-        let sql = claret.render_project_template(pair.1, vars) catch {
+    for fpair in files {
+        let sql = claret.render_project_template(fpair.1, vars) catch {
             e => fail exec_fail(format_project_error(e)),
         }
         rendered_chunks.push(move sql)
@@ -2235,54 +2525,31 @@ priv fn execute_sync_once(
     let combined_sql = std.text.join(rendered_chunks, "\n")
 
     let target_opt = find_target_config(cfg, target_name)
-    let conn = resolve_live_conn(g, target_opt, true)?
+    let conn = resolve_live_conn_from_env(g, target_opt, env_vars, true)?
     defer LiveConnSpec.wipe(mut conn)
     let req_opts = claret.RequestOptions { timeout_ms: .Some(conn.query_timeout_ms) }
 
     if sf.allow_all_statements {
-        let warn_msg = "--allow-all-statements disables catalog entity tracking and pruning"
-        if !json_mode {
-            std.sys.Stdio.eprintln("warning: $warn_msg")
-        }
         if sf.dry_run {
-            if json_mode {
-                let doc = format_sync_allow_all_json(SyncAllowAllJsonReport {
-                    dry_run: true,
-                    files: files.len(),
-                    statements: 0u64,
-                    warning: warn_msg,
-                })
-                std.sys.Stdio.write_out("$doc\n") catch {
-                    std.sys.IoError { .. } => fail exec_fail("output error"),
-                }
-            } else {
-                emit_progress("dry-run: ${files.len()} script file(s) ready", false) catch {
-                    std.sys.IoError { .. } => fail exec_fail("output error"),
-                }
+            return SyncPairResult {
+                allow_all: true,
+                dry_run: true,
+                files: files.len(),
+                detail: "dry-run: ${files.len()} script file(s) ready",
             }
-            return
         }
         let session = open_live_session(conn)?
         defer claret.Session.close(move session)
         let values = session.execute(claret.Statement { sql: combined_sql, writes: true }, req_opts) catch {
             e => fail exec_fail(format_db_error(e)),
         }
-        if json_mode {
-            let doc = format_sync_allow_all_json(SyncAllowAllJsonReport {
-                dry_run: false,
-                files: files.len(),
-                statements: values.len(),
-                warning: warn_msg,
-            })
-            std.sys.Stdio.write_out("$doc\n") catch {
-                std.sys.IoError { .. } => fail exec_fail("output error"),
-            }
-        } else {
-            emit_progress("sync ok (${files.len()} file(s), ${values.len()} statement(s))", false) catch {
-                std.sys.IoError { .. } => fail exec_fail("output error"),
-            }
+        return SyncPairResult {
+            allow_all: true,
+            dry_run: false,
+            files: files.len(),
+            statements: values.len(),
+            detail: "${files.len()} file(s), ${values.len()} statement(s)",
         }
-        return
     }
 
     let desired = if combined_sql.trim().is_empty() {
@@ -2306,14 +2573,10 @@ priv fn execute_sync_once(
             ) catch {
                 _ => fail exec_fail("failed to compute schema diff"),
             }
-            if json_mode {
-                std.sys.Stdio.write_out("{\"command\":\"sync\",\"dry_run\":true,\"changes\":${diff.steps.len()}}\n") catch {
-                    std.sys.IoError { .. } => fail exec_fail("output error"),
-                }
-            } else {
-                emit_progress("dry-run: ${diff.steps.len()} change(s)", false) catch {
-                    std.sys.IoError { .. } => fail exec_fail("output error"),
-                }
+            SyncPairResult {
+                dry_run: true,
+                changes: diff.steps.len(),
+                detail: "dry-run: ${diff.steps.len()} change(s)",
             }
         } else {
             let _ = claret.migrate_setup(mod_name, req_opts) catch {
@@ -2332,16 +2595,94 @@ priv fn execute_sync_once(
             ) catch {
                 e => fail exec_fail(format_migration_error(e)),
             }
-            if json_mode {
-                std.sys.Stdio.write_out("{\"command\":\"sync\",\"revision\":$rev,\"applied\":$applied}\n") catch {
-                    std.sys.IoError { .. } => fail exec_fail("output error"),
-                }
-            } else {
-                emit_progress("sync ok (revision=$rev, applied=$applied)", false) catch {
-                    std.sys.IoError { .. } => fail exec_fail("output error"),
-                }
+            SyncPairResult {
+                revision: rev,
+                applied,
+                detail: "revision=$rev, applied=$applied",
             }
         }
+    }
+}
+
+priv fn execute_sync_pair(
+    g: ParsedGlobalFlags,
+    cfg: claret.ProjectConfig,
+    pair: (str, str),
+    sf: SyncFlags,
+) -> SyncPairResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { CliFailure } {
+    execute_sync_pair_with_env(g, cfg, pair, sf, std.sys.Env.vars())?
+}
+
+priv fn execute_sync_once(
+    g: ParsedGlobalFlags,
+    cfg: claret.ProjectConfig,
+    pair: (str, str),
+    sf: SyncFlags,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+    fails { CliFailure } {
+    let warn_msg = "--allow-all-statements disables catalog entity tracking and pruning"
+    if sf.allow_all_statements && !json_mode {
+        std.sys.Stdio.eprintln("warning: $warn_msg")
+    }
+    let res = execute_sync_pair(g, cfg, pair, sf)?
+    if res.allow_all {
+        if json_mode {
+            let doc = format_sync_allow_all_json(SyncAllowAllJsonReport {
+                dry_run: res.dry_run,
+                files: res.files,
+                statements: res.statements,
+                warning: warn_msg,
+            })
+            std.sys.Stdio.write_out("$doc\n") catch {
+                std.sys.IoError { .. } => fail exec_fail("output error"),
+            }
+        } else if res.dry_run {
+            emit_progress("dry-run: ${res.files} script file(s) ready", false) catch {
+                std.sys.IoError { .. } => fail exec_fail("output error"),
+            }
+        } else {
+            emit_progress("sync ok (${res.files} file(s), ${res.statements} statement(s))", false) catch {
+                std.sys.IoError { .. } => fail exec_fail("output error"),
+            }
+        }
+    } else if res.dry_run {
+        if json_mode {
+            std.sys.Stdio.write_out("{\"command\":\"sync\",\"dry_run\":true,\"changes\":${res.changes}}\n") catch {
+                std.sys.IoError { .. } => fail exec_fail("output error"),
+            }
+        } else {
+            emit_progress("dry-run: ${res.changes} change(s)", false) catch {
+                std.sys.IoError { .. } => fail exec_fail("output error"),
+            }
+        }
+    } else if json_mode {
+        std.sys.Stdio.write_out("{\"command\":\"sync\",\"revision\":${res.revision},\"applied\":${res.applied}}\n") catch {
+            std.sys.IoError { .. } => fail exec_fail("output error"),
+        }
+    } else {
+        emit_progress("sync ok (revision=${res.revision}, applied=${res.applied})", false) catch {
+            std.sys.IoError { .. } => fail exec_fail("output error"),
+        }
+    }
+}
+
+priv fn sync_watch_step(
+    g: ParsedGlobalFlags,
+    cfg: claret.ProjectConfig,
+    pair: (str, str),
+    sf: SyncFlags,
+    json_mode: bool,
+) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } {
+    match try execute_sync_once(g, cfg, pair, sf, json_mode) {
+        .Ok(()) => true,
+        .Err(err) => {
+            emit_cli_failure(err, json_mode)
+            false
+        },
     }
 }
 
@@ -2363,38 +2704,56 @@ priv fn cmd_sync(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
     if sf.watch_mode && pairs.len() > 1 {
         fail usage_fail("--watch requires a single target and schema module", invoked, "sync")
     }
-    // Preflight all schema directories BEFORE connecting (`K04`)
+    // Preflight all schema directories and templates BEFORE connecting (`K04`)
+    let vars = resolve_cli_vars(g, cfg, true)?
+    let checked_mods: std.BTreeSet<str> = std.BTreeSet.new()
     for pair in pairs {
+        if !checked_mods.insert(pair.1.clone()) {
+            continue
+        }
         let layout = claret.project_module_paths(cfg, pair.1) catch {
             e => fail exec_fail(format_project_error(e)),
         }
-        let dir_abs = if layout.schema_dir.starts_with("/") {
+        let dir_raw = if layout.schema_dir.starts_with("/") {
             layout.schema_dir.clone()
         } else {
             std.path.join(cfg.root, layout.schema_dir)
         }
-        if (try std.sys.Fs.exists(dir_abs)).ok() != .Some(true) {
+        if (try std.sys.Fs.exists(dir_raw)).ok() != .Some(true) {
             fail exec_fail("schema directory does not exist")
         }
-    }
-
-    let any_failed = false
-    for pair in pairs {
-        let res = try execute_sync_once(g, cfg, pair.0, pair.1, sf, json_mode)
-        if res is .Err(err) {
-            if !g.keep_going {
-                fail err
+        let dir_abs = if layout.schema_dir.starts_with("/") {
+            dir_raw
+        } else {
+            resolve_confined_child_path(cfg.root, layout.schema_dir, true)?
+        }
+        let files = collect_surql_files(dir_abs)?
+        for fpair in files {
+            let _ = claret.render_project_template(fpair.1, vars) catch {
+                e => fail exec_fail(format_project_error(e)),
             }
-            any_failed = true
-            emit_cli_failure(err, json_mode)
         }
     }
-    if any_failed {
-        fail exec_fail("one or more sync targets failed")
+
+    if pairs.len() > 1 {
+        if sf.allow_all_statements && !json_mode {
+            std.sys.Stdio.eprintln("warning: --allow-all-statements disables catalog entity tracking and pruning")
+        }
+        let report = run_multi_target_pairs("sync", pairs, g.keep_going) { target_name, mod_name =>
+            match try execute_sync_pair(g, cfg, (target_name.clone(), mod_name.clone()), sf) {
+                .Ok(res) => .Ok(res.detail),
+                .Err(err) => .Err(err.message),
+            }
+        }
+        emit_multi_target_report(report, json_mode)?
+        return
     }
 
-    if sf.watch_mode && pairs.len() == 1 {
-        let layout = claret.project_module_paths(cfg, pairs[0].1) catch {
+    let sole_pair = (pairs[0].0.clone(), pairs[0].1.clone())
+    execute_sync_once(g, cfg, sole_pair, sf, json_mode)?
+
+    if sf.watch_mode {
+        let layout = claret.project_module_paths(cfg, sole_pair.1) catch {
             e => fail exec_fail(format_project_error(e)),
         }
         let watch_dir = if layout.schema_dir.starts_with("/") {
@@ -2402,21 +2761,38 @@ priv fn cmd_sync(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
         } else {
             std.path.join(cfg.root, layout.schema_dir)
         }
-        let target_name = pairs[0].0.clone()
-        let mod_name = pairs[0].1.clone()
+        let ignored_dirs = collect_watch_ignored_dirs(cfg, [watch_dir.clone()])
         let watch_failed = false
-        let _ = run_sync_watch_loop([watch_dir], sf.debounce_ms, .None) {
-            match try execute_sync_once(g, cfg, target_name, mod_name, sf, json_mode) {
-                .Ok(()) => true,
-                .Err(err) => {
-                    emit_cli_failure(err, json_mode)
-                    if sf.fail_fast {
+        let _ = try {
+            if ignored_dirs.is_empty() {
+                run_sync_watch_loop([watch_dir], sf.debounce_ms, .None) {
+                    if sync_watch_step(g, cfg, sole_pair, sf, json_mode) {
+                        true
+                    } else if sf.fail_fast {
                         watch_failed = true
                         false
                     } else {
                         true
                     }
-                },
+                }?
+            } else {
+                run_sync_watch_loop_with(
+                    WatchLoopOptions {
+                        roots: [watch_dir],
+                        ignored_dirs,
+                        debounce_ms: sf.debounce_ms,
+                        max_cycles: .None,
+                    },
+                ) {
+                    if sync_watch_step(g, cfg, sole_pair, sf, json_mode) {
+                        true
+                    } else if sf.fail_fast {
+                        watch_failed = true
+                        false
+                    } else {
+                        true
+                    }
+                }?
             }
         } catch {
             std.sys.IoError { .. } => fail exec_fail("watch loop I/O failure"),
@@ -2427,18 +2803,66 @@ priv fn cmd_sync(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
     }
 }
 
+priv fn execute_seed_pair_with_env(
+    g: ParsedGlobalFlags,
+    cfg: claret.ProjectConfig,
+    pair: (str, str),
+    rendered_files: Vec<(str, str)>,
+    force: bool,
+    env_vars: Vec<(str, str)>,
+) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { CliFailure } {
+    let conn = resolve_live_conn_from_env(g, find_target_config(cfg, pair.0), env_vars, true)?
+    defer LiveConnSpec.wipe(mut conn)
+    let req_opts = claret.RequestOptions { timeout_ms: .Some(conn.query_timeout_ms) }
+    let session = open_live_session(conn)?
+    let handle = claret.LiveSessionHandle.new(move session)
+    let applied_count: u64 = 0u64
+    provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move handle)) } {
+        let _ = claret.migrate_setup(pair.1, req_opts) catch {
+            e => fail exec_fail(format_migration_error(e)),
+        }
+        for f in rendered_files {
+            let (_, applied) = claret.migrate_seed(pair.1, f.0, f.1, force, req_opts) catch {
+                e => fail exec_fail(format_migration_error(e)),
+            }
+            if applied {
+                applied_count += 1u64
+            }
+        }
+    }
+    "applied $applied_count of ${rendered_files.len()} seed file(s)"
+}
+
+priv fn execute_seed_pair(
+    g: ParsedGlobalFlags,
+    cfg: claret.ProjectConfig,
+    pair: (str, str),
+    rendered_files: Vec<(str, str)>,
+    force: bool,
+) -> str
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { CliFailure } {
+    execute_seed_pair_with_env(g, cfg, pair, rendered_files, force, std.sys.Env.vars())?
+}
+
 priv fn cmd_seed(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
     fails { CliFailure } {
-    enforce_no_orphaned_legacy_env(invoked)?
     let force = false
+    let keep_going = g.keep_going
     for i in 1..g.rest.len() {
-        if g.rest[i] == "--force" {
+        let tok = g.rest[i]
+        if tok == "--force" {
             force = true
+        } else if tok == "--keep-going" {
+            keep_going = true
         } else {
             fail usage_fail("unexpected argument for seed", invoked, "seed")
         }
     }
+    enforce_no_orphaned_legacy_env(invoked)?
     let cfg = load_project_config_or_default(g)?
     let ambient = g.host.is_some() || g.port.is_some() || g.ns.is_some() || g.db.is_some()
     let pairs = claret.select_execution_pairs(
@@ -2450,46 +2874,18 @@ priv fn cmd_seed(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
         e => fail exec_fail(format_project_error(e)),
     }
     let vars = resolve_cli_vars(g, cfg, true)?
-    let ran: u64 = 0u64
-    for pair in pairs {
-        let layout = claret.project_module_paths(cfg, pair.1) catch {
-            e => fail exec_fail(format_project_error(e)),
-        }
-        let seed_dir = if layout.seed_dir.starts_with("/") {
-            layout.seed_dir.clone()
-        } else {
-            std.path.join(cfg.root, layout.seed_dir)
-        }
-        let files = collect_surql_files(seed_dir)?
-        let conn = resolve_live_conn(g, find_target_config(cfg, pair.0), true)?
-        defer LiveConnSpec.wipe(mut conn)
-        let req_opts = claret.RequestOptions { timeout_ms: .Some(conn.query_timeout_ms) }
-        let session = open_live_session(conn)?
-        let handle = claret.LiveSessionHandle.new(move session)
-        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move handle)) } {
-            let _ = claret.migrate_setup(pair.1, req_opts) catch {
-                e => fail exec_fail(format_migration_error(e)),
-            }
-            for f in files {
-                let sql = claret.render_project_template(f.1, vars) catch {
-                    e => fail exec_fail(format_project_error(e)),
-                }
-                let (_, applied) = claret.migrate_seed(pair.1, f.0, sql, force, req_opts) catch {
-                    e => fail exec_fail(format_migration_error(e)),
-                }
-                if applied { ran += 1 }
-            }
+    // Preflight ALL selected (target, module) seed_dirs, files, and template expansions
+    // BEFORE opening any database connection (`K04`).
+    let preflighted = preflight_seed_pairs(cfg, pairs, vars)?
+
+    let report = run_multi_target_pairs("seed", pairs, keep_going) { target_name, mod_name =>
+        let files = preflighted.get_cloned(mod_name) ?? []
+        match try execute_seed_pair(g, cfg, (target_name.clone(), mod_name.clone()), files, force) {
+            .Ok(detail) => .Ok(move detail),
+            .Err(err) => .Err(err.message),
         }
     }
-    if json_mode {
-        std.sys.Stdio.write_out("{\"command\":\"seed\",\"applied\":$ran}\n") catch {
-            std.sys.IoError { .. } => fail exec_fail("output error"),
-        }
-    } else {
-        emit_progress("seed ok ($ran applied)", false) catch {
-            std.sys.IoError { .. } => fail exec_fail("output error"),
-        }
-    }
+    emit_multi_target_report(report, json_mode)?
 }
 
 priv fn cmd_apply(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
@@ -2584,6 +2980,9 @@ priv fn cmd_status(g: ParsedGlobalFlags, invoked: str, json_mode: bool, filter_i
 priv fn cmd_compat(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
     fails { CliFailure } {
+    if g.all || g.targets.len() > 1 {
+        fail usage_fail("compat accepts at most one target", invoked, "compat")
+    }
     if g.rest.len() < 2 {
         fail usage_fail("compat requires a subcommand (status or raise)", invoked, "compat")
     }
@@ -5231,9 +5630,61 @@ priv fn run_cli_inner(args: Vec<str>, invoked: str, json_mode: bool)
         "typegen" => cmd_typegen(g, invoked, effective_json)?,
         "statements" => cmd_statements(g, invoked, effective_json)?,
         "test" => cmd_test(g, invoked, effective_json)?,
+        "mcp" => {
+            if g.rest.len() != 1 {
+                fail usage_fail("mcp does not accept extra positional arguments (use --root DIR)", invoked, "mcp")
+            }
+            let root = effective_project_root(g)
+            let code = run_mcp_stdio_server(root)
+            if code != EXIT_OK {
+                fail CliFailure { exit_code: code, kind: "mcp", message: "" }
+            }
+        },
         "surqlize" => cmd_surqlize(g.rest, g, invoked, effective_json)?,
         _ => fail usage_fail("unknown command", invoked, ""),
     }
+}
+
+priv fn is_global_value_flag_for_mcp_scan(arg: str) -> bool {
+    arg == "--root"
+        || arg == "--folder"
+        || arg == "-s"
+        || arg == "--schema"
+        || arg == "-t"
+        || arg == "--target"
+        || arg == "--host"
+        || arg == "--port"
+        || arg == "--ns"
+        || arg == "--db"
+        || arg == "--user"
+        || arg == "--pass"
+        || arg == "--token"
+        || arg == "--auth-level"
+        || arg == "--connect-timeout"
+        || arg == "--connect-timeout-secs"
+        || arg == "--query-timeout"
+        || arg == "--query-timeout-secs"
+        || arg == "--var"
+}
+
+priv fn args_target_mcp(args: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            return false
+        }
+        if is_global_value_flag_for_mcp_scan(arg) {
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("-") {
+            i += 1u64
+            continue
+        }
+        return arg == "mcp"
+    }
+    false
 }
 
 /// Runs the Claret CLI against an explicit argument vector and returns exit code
@@ -5242,13 +5693,14 @@ pub fn run_cli_args(args: Vec<str>) -> u8
     needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
     let json_env = std.sys.Env.var(JSON_ENV_VAR)
     let json_mode = args_ask_for_json(args, json_env)
+    let is_mcp_cmd = args_target_mcp(args)
     let invoked = sanitize_invoked_as(std.sys.Env.var(INVOKED_AS_ENV_VAR))
     try {
         run_cli_inner(args, invoked, json_mode)?
         EXIT_OK
     } catch {
         CliFailure { exit_code, kind, message, hint, command } => {
-            if json_mode {
+            if json_mode && !is_mcp_cmd && kind != "mcp" {
                 emit_json_error(CliErrorEnvelope {
                     kind,
                     message,

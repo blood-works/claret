@@ -1,0 +1,1573 @@
+namespace claret_cli
+
+// ============================================================================
+// Task 5 (K40, Review Focus #5): Native Blood `claret mcp` 21-Tool Server Tests
+// ============================================================================
+
+priv fn mcp_test_init_lines() -> Vec<str> {
+    [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claret-test","version":"0.1.0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    ]
+}
+
+priv fn mcp_test_feed_and_dispatch(
+    mut state: McpServerState,
+    mut session: mcp.Session,
+    line: str,
+) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let ev_opt = session.feed(std.bytes.of_str(line).view_of())
+    if move ev_opt is .Some(ev) {
+        handle_mcp_event(mut state, mut session, ev)
+    }
+    let out_frames = session.take_outbound()
+    let lines: Vec<str> = Vec.with_capacity(out_frames.len())
+    for frame in move out_frames {
+        lines.push(frame.bytes.into_str_lossy())
+    }
+    lines
+}
+
+priv fn mcp_test_open_session() -> mcp.Session fails { McpServerError, mcp.Error } {
+    let catalog = build_claret_mcp_catalog()?
+    let config = build_claret_mcp_session_config()
+    mcp.Session.new(move config, move catalog)?
+}
+
+priv fn mcp_test_handshake(mut state: McpServerState, mut session: mcp.Session)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let init_lines = mcp_test_init_lines()
+    let r1 = mcp_test_feed_and_dispatch(mut state, mut session, init_lines[0])
+    assert r1.len() == 1
+    let r2 = mcp_test_feed_and_dispatch(mut state, mut session, init_lines[1])
+    assert r2.is_empty()
+}
+
+priv fn mcp_test_call_tool(
+    mut state: McpServerState,
+    mut session: mcp.Session,
+    req_id: i64,
+    tool_name: str,
+    args_json: str,
+) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    fails { std.json.Bad } {
+    let payload = "{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool_name)},\"arguments\":$args_json}}"
+    let frames = mcp_test_feed_and_dispatch(mut state, mut session, payload)
+    assert frames.len() == 1
+    std.json.Value.parse(frames[0])?
+}
+
+priv fn assert_tool_is_error_containing(resp: std.json.Value, needle: str) {
+    let .Some(res) = resp.get_view("result") else {
+        assert false
+        return
+    }
+    assert res.get_view("isError") is .Some(ie) && ie.as_bool() == .Some(true)
+    let text = match res.get_view("content") {
+        .Some(arr) => match arr.at_view(0u64) {
+            .Some(block) => match block.get_view("text") {
+                .Some(tv) => tv.as_str() ?? res.encode(),
+                .None => res.encode(),
+            },
+            .None => res.encode(),
+        },
+        .None => res.encode(),
+    }
+    assert text.contains(needle)
+}
+
+@derive(Copy)
+priv struct ExpectedToolHints {
+    ro: bool,
+    destr: bool,
+    idemp: bool,
+    ow: bool,
+}
+
+priv fn assert_tool_annotations(
+    tools_val: view std.json.Value,
+    name: str,
+    expected: ExpectedToolHints,
+) {
+    let found = false
+    for i in 0..tools_val.len() {
+        let .Some(item) = tools_val.at_view(i) else { continue }
+        if item.get_view("name") is .Some(nv) && nv.as_str() == .Some(name.clone()) {
+            found = true
+            let .Some(ann) = item.get_view("annotations") else {
+                assert false
+                return
+            }
+            assert ann.get_view("readOnlyHint") is .Some(v) && v.as_bool() == .Some(expected.ro)
+            assert ann.get_view("destructiveHint") is .Some(v) && v.as_bool() == .Some(expected.destr)
+            assert ann.get_view("idempotentHint") is .Some(v) && v.as_bool() == .Some(expected.idemp)
+            assert ann.get_view("openWorldHint") is .Some(v) && v.as_bool() == .Some(expected.ow)
+            break
+        }
+    }
+    assert found
+}
+
+priv fn setup_mcp_fixture_project(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "database/schema"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "database/seed"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "database/rollouts"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "database/tests/suites"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "database/types"))?
+
+    std.sys.write_text(
+        std.path.join(root, "surrealkit.toml"),
+        """
+folder = "database"
+# password = "comment-stays-intact"
+
+[variables]
+region = "eu-west-1"
+api_key = "sk-live-secret-var-999"
+db_password = "inline-var-password-888"
+
+[target.local]
+host = "http://127.0.0.1:8000"
+ns = "app_ns"
+db = "dev_local"
+user = "root"
+pass_env = "LOCAL_DB_PASSWORD"
+primary = true
+
+[target.staging]
+host = "http://127.0.0.1:8001"
+ns = "staging_ns"
+db = "dev_staging"
+user = "root"
+token_env = "STAGING_DB_TOKEN"
+""",
+    )?
+    std.sys.write_text(
+        std.path.join(root, ".env"),
+        "SURREALDB_PASSWORD=super-secret-dotenv-111\nLOCAL_DB_PASSWORD=super-secret-dotenv-222\n",
+    )?
+    std.sys.write_text(
+        std.path.join(root, ".env.local"),
+        "SURREALDB_TOKEN=super-secret-dotenv-local-333\n",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "database/schema/person.surql"),
+        "DEFINE TABLE person SCHEMAFULL;\nDEFINE FIELD name ON TABLE person TYPE string;\n",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "database/seed/01_seed.surql"),
+        "CREATE person:ada SET name = 'Ada';\n",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "database/rollouts/001_init.toml"),
+        """
+id = "001_init"
+name = "init"
+source_schema_hash = "0000"
+target_schema_hash = "1111"
+
+[[steps]]
+kind = "apply_files"
+files = ["database/schema/person.surql"]
+""",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "database/tests/suites/auth.toml"),
+        """
+name = "auth"
+
+[actors.member]
+kind = "record"
+access = "account"
+password_env = "MEMBER_PASS_ENV"
+signup_params = { email = "ada@example.com", password = "inline-actor-pass-777", passphrase = "inline-passphrase-666" }
+
+[[cases]]
+name = "check_headers"
+kind = "api_request"
+headers = { Authorization = "Bearer secret-bearer-555", "X-Api-Key" = "secret-apikey-444" }
+""",
+    )?
+    std.sys.write_text(
+        std.path.join(root, "database/types/schema.json"),
+        "{\"schema_version\":1,\"tables\":[{\"name\":\"person\"}]}\n",
+    )?
+}
+
+test "K40 MCP handshake, exact 21 tools with annotations, 4 prompts, and 6 resource families + 4 templates" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_mcp_catalog_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        setup_mcp_fixture_project(td.path())?
+
+        let state = McpServerState.new(td.path())
+        defer McpServerState.close(move state)
+        let session = mcp_test_open_session()?
+        mcp_test_handshake(mut state, mut session)
+
+        // 1. tools/list: exact 21 tools + exact 4-bit annotations
+        let tools_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        assert tools_frames.len() == 1
+        let tools_resp = std.json.Value.parse(tools_frames[0])?
+        let .Some(tools_res) = tools_resp.get_view("result") else { assert false; return }
+        let .Some(tools_arr) = tools_res.get_view("tools") else { assert false; return }
+        assert tools_arr.len() == 21u64
+
+        assert_tool_annotations(tools_arr, "project_info", ExpectedToolHints { ro: true, destr: false, idemp: true, ow: false })
+        assert_tool_annotations(tools_arr, "setup", ExpectedToolHints { ro: false, destr: false, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "sync", ExpectedToolHints { ro: false, destr: true, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "seed", ExpectedToolHints { ro: false, destr: false, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "compat_status", ExpectedToolHints { ro: true, destr: false, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "compat_raise", ExpectedToolHints { ro: false, destr: true, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "apply", ExpectedToolHints { ro: false, destr: true, idemp: false, ow: true })
+        assert_tool_annotations(tools_arr, "typegen", ExpectedToolHints { ro: false, destr: false, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "test", ExpectedToolHints { ro: false, destr: true, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "init", ExpectedToolHints { ro: false, destr: false, idemp: true, ow: false })
+        assert_tool_annotations(tools_arr, "rollout_status", ExpectedToolHints { ro: false, destr: false, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "rollout_lint", ExpectedToolHints { ro: true, destr: false, idemp: true, ow: false })
+        assert_tool_annotations(tools_arr, "rollout_plan", ExpectedToolHints { ro: false, destr: false, idemp: false, ow: false })
+        assert_tool_annotations(tools_arr, "rollout_baseline", ExpectedToolHints { ro: false, destr: true, idemp: false, ow: true })
+        assert_tool_annotations(tools_arr, "rollout_start", ExpectedToolHints { ro: false, destr: false, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "rollout_complete", ExpectedToolHints { ro: false, destr: true, idemp: false, ow: true })
+        assert_tool_annotations(tools_arr, "rollout_rollback", ExpectedToolHints { ro: false, destr: true, idemp: false, ow: true })
+        assert_tool_annotations(tools_arr, "rollout_repair", ExpectedToolHints { ro: false, destr: false, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "rollout_up", ExpectedToolHints { ro: false, destr: true, idemp: true, ow: true })
+        assert_tool_annotations(tools_arr, "rollout_freeze", ExpectedToolHints { ro: false, destr: false, idemp: true, ow: false })
+        assert_tool_annotations(tools_arr, "rollout_discard", ExpectedToolHints { ro: false, destr: true, idemp: false, ow: false })
+
+        // 2. prompts/list (4 prompts) + prompts/get
+        let prompts_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list"}"#,
+        )
+        assert prompts_frames.len() == 1
+        let prompts_resp = std.json.Value.parse(prompts_frames[0])?
+        let .Some(prompts_res) = prompts_resp.get_view("result") else { assert false; return }
+        let .Some(prompts_arr) = prompts_res.get_view("prompts") else { assert false; return }
+        assert prompts_arr.len() == 4u64
+        let prompts_text = prompts_frames[0]
+        assert prompts_text.contains("\"author_rollout\"")
+        assert prompts_text.contains("\"diagnose_rollout\"")
+        assert prompts_text.contains("\"review_sync\"")
+        assert prompts_text.contains("\"write_test_suite\"")
+
+        let pget_author = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"author_rollout","arguments":{"change":"split full_name","module":"core"}}}"#,
+        )
+        assert pget_author.len() == 1
+        assert pget_author[0].contains("split full_name")
+        assert pget_author[0].contains("core")
+
+        let pget_diag = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"diagnose_rollout","arguments":{"rollout_id":"001_init"}}}"#,
+        )
+        assert pget_diag.len() == 1
+        assert pget_diag[0].contains("001_init")
+
+        let pget_sync = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":6,"method":"prompts/get","params":{"name":"review_sync","arguments":{"target":"staging"}}}"#,
+        )
+        assert pget_sync.len() == 1
+        assert pget_sync[0].contains("staging")
+
+        let pget_suite = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"write_test_suite","arguments":{"table":"person"}}}"#,
+        )
+        assert pget_suite.len() == 1
+        assert pget_suite[0].contains("person")
+
+        // Missing required prompt arg returns JSON-RPC error
+        let pget_missing = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":8,"method":"prompts/get","params":{"name":"write_test_suite","arguments":{}}}"#,
+        )
+        assert pget_missing.len() == 1
+        assert pget_missing[0].contains("\"error\"")
+
+        // 3. resources/templates/list (4 templates)
+        let tpl_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":9,"method":"resources/templates/list"}"#,
+        )
+        assert tpl_frames.len() == 1
+        let tpl_resp = std.json.Value.parse(tpl_frames[0])?
+        let .Some(tpl_res) = tpl_resp.get_view("result") else { assert false; return }
+        let .Some(tpl_arr) = tpl_res.get_view("resourceTemplates") else { assert false; return }
+        assert tpl_arr.len() == 4u64
+        assert tpl_frames[0].contains("surrealkit://schema/{+path}")
+        assert tpl_frames[0].contains("surrealkit://seed/{+path}")
+        assert tpl_frames[0].contains("surrealkit://rollout/{+path}")
+        assert tpl_frames[0].contains("surrealkit://test-suite/{+path}")
+
+        // 4. resources/list: all 6 families present, .env / .env.local NEVER listed
+        let res_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":10,"method":"resources/list"}"#,
+        )
+        assert res_frames.len() == 1
+        assert res_frames[0].contains("surrealkit://config")
+        assert res_frames[0].contains("surrealkit://types")
+        assert res_frames[0].contains("surrealkit://schema/person.surql")
+        assert res_frames[0].contains("surrealkit://seed/01_seed.surql")
+        assert res_frames[0].contains("surrealkit://rollout/001_init.toml")
+        assert res_frames[0].contains("surrealkit://test-suite/auth.toml")
+        assert !res_frames[0].contains(".env")
+    }
+}
+
+test "K40 MCP rejects WorkRequest credential overrides, test exec/base_url/json_out, init from, and typegen stdout" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_mcp_forbid_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        setup_mcp_fixture_project(td.path())?
+
+        let state = McpServerState.new(td.path())
+        defer McpServerState.close(move state)
+        let session = mcp_test_open_session()?
+        mcp_test_handshake(mut state, mut session)
+
+        let cred_cases: Vec<(i64, str)> = [
+            (20, r#"{"host":"http://prod.internal:8000"}"#),
+            (21, r#"{"port":9000}"#),
+            (22, r#"{"ns":"prod_ns"}"#),
+            (23, r#"{"db":"prod_db"}"#),
+            (24, r#"{"user":"admin"}"#),
+            (25, r#"{"pass":"hunter2"}"#),
+            (26, r#"{"token":"eyJsecret"}"#),
+        ]
+        for c in cred_cases {
+            let resp = mcp_test_call_tool(mut state, mut session, c.0, "project_info", c.1)?
+            assert_tool_is_error_containing(resp, "target")
+        }
+
+        // test strictly rejects exec, exec_root_token, json_out, base_url
+        assert_tool_is_error_containing(
+            mcp_test_call_tool(mut state, mut session, 30, "test", r#"{"exec":"echo hi"}"#)?,
+            "exec",
+        )
+        assert_tool_is_error_containing(
+            mcp_test_call_tool(mut state, mut session, 31, "test", r#"{"exec_root_token":true}"#)?,
+            "exec_root_token",
+        )
+        assert_tool_is_error_containing(
+            mcp_test_call_tool(mut state, mut session, 32, "test", r#"{"json_out":"report.json"}"#)?,
+            "json_out",
+        )
+        assert_tool_is_error_containing(
+            mcp_test_call_tool(mut state, mut session, 33, "test", r#"{"base_url":"http://127.0.0.1:9999"}"#)?,
+            "base_url",
+        )
+
+        // init strictly rejects remote `from`
+        assert_tool_is_error_containing(
+            mcp_test_call_tool(mut state, mut session, 34, "init", r#"{"from":"https://example.com/evil.git"}"#)?,
+            "from",
+        )
+
+        // typegen strictly refuses `stdout: true`
+        assert_tool_is_error_containing(
+            mcp_test_call_tool(mut state, mut session, 35, "typegen", r#"{"stdout":true}"#)?,
+            "stdout",
+        )
+    }
+}
+
+test "K40 MCP enforces confirm: true on EVERY destructive tool (including compat_raise) with zero side effects" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_mcp_confirm_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        setup_mcp_fixture_project(td.path())?
+
+        let before_config = std.sys.Fs.read_text(std.path.join(td.path(), "surrealkit.toml"))?
+        let manifest_path = std.path.join(td.path(), "database/rollouts/001_init.toml")
+        assert std.sys.Fs.exists(manifest_path)?
+
+        let state = McpServerState.new(td.path())
+        defer McpServerState.close(move state)
+        let session = mcp_test_open_session()?
+        mcp_test_handshake(mut state, mut session)
+
+        let gated_cases: Vec<(i64, str, str)> = [
+            (40, "sync", r#"{}"#),
+            (41, "seed", r#"{"force":true}"#),
+            (42, "compat_raise", r#"{}"#),
+            (43, "apply", r#"{"path":"database/seed/01_seed.surql"}"#),
+            (44, "init", r#"{"force":true}"#),
+            (45, "rollout_baseline", r#"{}"#),
+            (46, "rollout_start", r#"{"rollout_id":"001_init"}"#),
+            (47, "rollout_complete", r#"{"rollout_id":"001_init"}"#),
+            (48, "rollout_rollback", r#"{"rollout_id":"001_init"}"#),
+            (49, "rollout_repair", r#"{"rollout_id":"001_init"}"#),
+            (50, "rollout_up", r#"{}"#),
+            (51, "rollout_discard", r#"{"rollout_id":"001_init"}"#),
+        ]
+        for gc in gated_cases {
+            let resp = mcp_test_call_tool(mut state, mut session, gc.0, gc.1, gc.2)?
+            assert_tool_is_error_containing(resp, "confirm")
+            assert_tool_is_error_containing(resp, "Destination:")
+            assert_tool_is_error_containing(resp, gc.1)
+        }
+
+        // Verify zero side effects on disk after refused init(force:true) and rollout_discard
+        assert std.sys.Fs.read_text(std.path.join(td.path(), "surrealkit.toml"))? == before_config
+        assert std.sys.Fs.exists(manifest_path)?
+
+        // Verify format_mcp_confirmation_refusal helper directly
+        let refusal = format_mcp_confirmation_refusal(McpConfirmRefusal {
+            tool: "compat_raise",
+            destination: "the selected database target",
+            effect: "Raises compatibility level to 4.",
+            reversibility: "Irreversible.",
+            alternative: .Some("call `compat_status` first"),
+        })
+        assert refusal.contains("compat_raise")
+        assert refusal.contains("Destination: the selected database target")
+        assert refusal.contains("\"confirm\": true")
+        assert refusal.contains("Safer alternative:")
+    }
+}
+
+test "K40 MCP TOML secret redaction blanks inline secrets while preserving pass_env, token_env, and comments" {
+    let raw = """
+# password = "in a comment"
+[target.prod]
+pass_env = "PROD_DB_PASSWORD"
+token_env = "PROD_DB_TOKEN"
+
+[variables]
+region = "eu-west-1"
+api_key = "sk-live-abcdef"
+password = "hunter2"
+db_pass = "db-pass-1"
+cookie = "session=secret-cookie"
+
+[actors.member]
+signup_params = { email = "a@example.com", password = "pw-value", passphrase = "pp-value" }
+secret = \"\"\"
+line-one
+line-two
+\"\"\"
+
+[[cases]]
+headers = { Authorization = "Bearer tok-value", "X-Api-Key" = "key-value" }
+"""
+    let out = redact_mcp_toml_secrets(raw)
+    assert out.contains("# password = \"in a comment\"")
+    assert out.contains("pass_env = \"PROD_DB_PASSWORD\"")
+    assert out.contains("token_env = \"PROD_DB_TOKEN\"")
+    assert out.contains("region = \"eu-west-1\"")
+    assert out.contains("email = \"a@example.com\"")
+
+    for leaked in [
+        "sk-live-abcdef",
+        "hunter2",
+        "db-pass-1",
+        "secret-cookie",
+        "pw-value",
+        "pp-value",
+        "line-one",
+        "line-two",
+        "tok-value",
+        "key-value",
+    ] {
+        assert !out.contains(leaked)
+    }
+    assert out.contains("\"<redacted>\"")
+
+    // Also verify end-to-end through resources/read on surrealkit://config & surrealkit://test-suite/auth.toml
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_mcp_redact_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        setup_mcp_fixture_project(td.path())?
+
+        // Add a sensitive DEFINE USER .surql file that must be refused on read
+        std.sys.write_text(
+            std.path.join(td.path(), "database/schema/auth_secret.surql"),
+            "DEFINE USER leaked_admin ON DATABASE PASSWORD 'never-leak-sql-pw' ROLES OWNER;\n",
+        )?
+
+        let state = McpServerState.new(td.path())
+        defer McpServerState.close(move state)
+        let session = mcp_test_open_session()?
+        mcp_test_handshake(mut state, mut session)
+
+        let cfg_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":60,"method":"resources/read","params":{"uri":"surrealkit://config"}}"#,
+        )
+        assert cfg_frames.len() == 1
+        assert cfg_frames[0].contains("LOCAL_DB_PASSWORD")
+        assert cfg_frames[0].contains("STAGING_DB_TOKEN")
+        assert cfg_frames[0].contains("eu-west-1")
+        assert cfg_frames[0].contains("comment-stays-intact")
+        assert !cfg_frames[0].contains("sk-live-secret-var-999")
+        assert !cfg_frames[0].contains("inline-var-password-888")
+
+        let suite_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":61,"method":"resources/read","params":{"uri":"surrealkit://test-suite/auth.toml"}}"#,
+        )
+        assert suite_frames.len() == 1
+        assert suite_frames[0].contains("MEMBER_PASS_ENV")
+        assert suite_frames[0].contains("ada@example.com")
+        assert !suite_frames[0].contains("inline-actor-pass-777")
+        assert !suite_frames[0].contains("inline-passphrase-666")
+        assert !suite_frames[0].contains("secret-bearer-555")
+        assert !suite_frames[0].contains("secret-apikey-444")
+
+        // Sensitive DEFINE USER .surql resource must be refused without leaking password
+        let sql_secret_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut session,
+            r#"{"jsonrpc":"2.0","id":62,"method":"resources/read","params":{"uri":"surrealkit://schema/auth_secret.surql"}}"#,
+        )
+        assert sql_secret_frames.len() == 1
+        assert sql_secret_frames[0].contains("\"error\"")
+        assert !sql_secret_frames[0].contains("never-leak-sql-pw")
+    }
+}
+
+test "K40 MCP refuses .env/.env.local, traversal, and symlink escapes across resources, apply, folder, and rollout_id" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let outer = std.r#test.TempDir.with_prefix("claret_mcp_escape_")?
+        defer std.r#test.TempDir.close_quiet(move outer)
+
+        let proj_dir = outer.join("proj")?
+        std.sys.Fs.make_dir_all(proj_dir)?
+        setup_mcp_fixture_project(proj_dir)?
+
+        let secret_outside = outer.join("outside_secret.surql")?
+        std.sys.write_text(secret_outside, "DEFINE TABLE leaked_outside_999;\n")?
+        let outside_dir = outer.join("outside_dir")?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        // Create real OS symlinks inside project pointing outside
+        std.sys.Fs.symlink(secret_outside, std.path.join(proj_dir, "database/schema/escape_link.surql"))?
+        std.sys.Fs.symlink(outside_dir, std.path.join(proj_dir, "link_folder"))?
+
+        let state = McpServerState.new(proj_dir)
+        defer McpServerState.close(move state)
+        let session = mcp_test_open_session()?
+        mcp_test_handshake(mut state, mut session)
+
+        // 1. Forbidden / escaping resource URIs
+        let bad_uris: Vec<(i64, str)> = [
+            (70, "surrealkit://.env"),
+            (71, "surrealkit://.env.local"),
+            (72, "surrealkit://config/../.env"),
+            (73, "surrealkit://schema/../../.env"),
+            (74, "surrealkit://schema/../../.env.local"),
+            (75, "surrealkit://schema/escape_link.surql"),
+            (76, "surrealkit://seed/../../outside_secret.surql"),
+            (77, "surrealkit://test-suite/../../../.env"),
+        ]
+        for bu in bad_uris {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":${bu.0},\"method\":\"resources/read\",\"params\":{\"uri\":${std.json.encode(bu.1)}}}"
+            let frames = mcp_test_feed_and_dispatch(mut state, mut session, req)
+            assert frames.len() == 1
+            assert frames[0].contains("\"error\"")
+            assert !frames[0].contains("super-secret-dotenv")
+            assert !frames[0].contains("leaked_outside_999")
+        }
+
+        // 2. apply rejects .., absolute path, .env, and symlinks even with confirm: true
+        let bad_applies: Vec<(i64, str)> = [
+            (80i64, r#"{"path":"../outside_secret.surql","confirm":true}"#),
+            (81i64, r#"{"path":"/etc/hosts","confirm":true}"#),
+            (82i64, r#"{"path":".env","confirm":true}"#),
+            (83i64, r#"{"path":"database/schema/escape_link.surql","confirm":true}"#),
+        ]
+        for bad_apply in bad_applies {
+            let resp = mcp_test_call_tool(mut state, mut session, bad_apply.0, "apply", bad_apply.1)?
+            assert_tool_is_error_containing(resp, "refused")
+        }
+
+        // 3. folder rejects .., absolute path, and symlink dir
+        let bad_folders: Vec<(i64, str)> = [
+            (84i64, r#"{"folder":"../outside_dir"}"#),
+            (85i64, r#"{"folder":"/tmp"}"#),
+            (86i64, r#"{"folder":"link_folder"}"#),
+        ]
+        for bad_folder in bad_folders {
+            let resp = mcp_test_call_tool(mut state, mut session, bad_folder.0, "project_info", bad_folder.1)?
+            assert_tool_is_error_containing(resp, "refused")
+        }
+
+        // 4. rollout_id rejects traversal and path separators
+        let bad_rids: Vec<(i64, str, str)> = [
+            (87i64, "rollout_lint", r#"{"rollout_id":"../outside"}"#),
+            (88i64, "rollout_freeze", r#"{"rollout_id":"sub/001"}"#),
+            (89i64, "rollout_discard", r#"{"rollout_id":".env","confirm":true}"#),
+        ]
+        for bad_rid in bad_rids {
+            let resp = mcp_test_call_tool(mut state, mut session, bad_rid.0, bad_rid.1, bad_rid.2)?
+            assert_tool_is_error_containing(resp, "rollout")
+        }
+    }
+}
+
+test "K40 MCP stdio runner emits ONLY valid JSON-RPC frames on stdout and exits cleanly on SIGTERM" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+            let td = std.r#test.TempDir.with_prefix("claret_mcp_stdio_")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            setup_mcp_fixture_project(td.path())?
+
+            let init_lines = mcp_test_init_lines()
+            std.sys.Stdio.Capture.feed_text("${init_lines[0]}\n")
+            std.sys.Stdio.Capture.feed_text("${init_lines[1]}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"project_info\",\"arguments\":{}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"compat_raise\",\"arguments\":{}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"rollout_lint\",\"arguments\":{}}}\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"surrealkit://config\"}}\n")
+
+            let code = run_mcp_stdio_server(td.path())
+            assert code == 0u8
+
+            let stdout_text = std.sys.Stdio.Capture.stdout_text()?
+            let lines = stdout_text.lines()
+            assert lines.len() == 6u64
+            for line in lines {
+                let parsed = jsonrpc.parse_response(line)?
+                assert parsed.is_ok()
+            }
+            // Verify rollout_lint (id=5) succeeded without isError and compat_raise (id=4) was refused
+            assert lines[3].contains("isError")
+            assert !lines[4].contains("isError")
+            assert lines[4].contains("\"valid\":true")
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+
+    // Signal shutdown test (SIGTERM before loop drains cleanly with code 0) + CLI `claret mcp --root DIR` wiring
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Signals.Test } {
+            let td = std.r#test.TempDir.with_prefix("claret_mcp_sig_")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            setup_mcp_fixture_project(td.path())?
+
+            let init_lines = mcp_test_init_lines()
+            std.sys.Stdio.Capture.feed_text("${init_lines[0]}\n")
+            std.sys.Signals.Test.inject(.Term)
+            let code = run_cli_args(["mcp", "--root", td.path()])
+            assert code == 0u8
+            let stdout_text = std.sys.Stdio.Capture.stdout_text()?
+            for line in stdout_text.lines() {
+                if !line.is_empty() {
+                    let _ = jsonrpc.parse_response(line)?
+                }
+            }
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}
+
+priv fn mcp_test_run_worker(
+    move state: McpServerState,
+    info_args: str,
+    lint_args: str,
+    base_id: i64,
+) -> (str, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    fails { McpServerError } {
+    defer McpServerState.close(move state)
+    let sess = mcp_test_open_session() catch {
+        McpServerError { message } => fail McpServerError { message },
+        mcp.Error { message, .. } => fail McpServerError { message },
+    }
+    mcp_test_handshake(mut state, mut sess)
+    let info_val = mcp_test_call_tool(mut state, mut sess, base_id, "project_info", info_args) catch {
+        _ => fail McpServerError { message: "project_info json error" },
+    }
+    let lint_val = mcp_test_call_tool(mut state, mut sess, base_id + 1i64, "rollout_lint", lint_args) catch {
+        _ => fail McpServerError { message: "rollout_lint json error" },
+    }
+    (info_val.encode(), lint_val.encode())
+}
+
+test "K40 MCP concurrent project_info and rollout_lint on distinct targets/folders have zero cross-contamination" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_mcp_conc_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(root, "db_alpha/schema"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "db_alpha/rollouts"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "db_beta/schema"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "db_beta/rollouts"))?
+
+        std.sys.write_text(
+            std.path.join(root, "surrealkit.toml"),
+            """
+[target.alpha]
+host = "http://127.0.0.1:8011"
+ns = "ns_alpha"
+db = "dev_alpha"
+user = "root"
+pass_env = "ALPHA_PASS"
+primary = true
+
+[target.beta]
+host = "http://127.0.0.1:8012"
+ns = "ns_beta"
+db = "dev_beta"
+user = "root"
+pass_env = "BETA_PASS"
+""",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "db_alpha/schema/a.surql"),
+            "DEFINE TABLE alpha_tbl SCHEMAFULL;\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "db_alpha/rollouts/001_alpha.toml"),
+            """
+id = "001_alpha"
+name = "alpha"
+source_schema_hash = "0000"
+target_schema_hash = "aaaa"
+
+[[steps]]
+kind = "apply_files"
+files = ["db_alpha/schema/a.surql"]
+""",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "db_beta/schema/b.surql"),
+            "DEFINE TABLE beta_tbl SCHEMAFULL;\n",
+        )?
+        std.sys.write_text(
+            std.path.join(root, "db_beta/rollouts/001_beta.toml"),
+            """
+id = "001_beta"
+name = "beta"
+source_schema_hash = "0000"
+target_schema_hash = "bbbb"
+
+[[steps]]
+kind = "apply_files"
+files = ["db_beta/schema/b.surql"]
+""",
+        )?
+
+        let shared_state = McpServerState.new(root)
+        defer McpServerState.close(move shared_state)
+        let locks = mcp_state_locks_handle(shared_state)
+        defer release_mcp_locks_handle(move locks)
+
+        scope {
+            let task_a = fork {
+                let worker_state = mcp_state_from_locks(root, [], locks.share())
+                mcp_test_run_worker(
+                    move worker_state,
+                    r#"{"target":["alpha"],"folder":"db_alpha"}"#,
+                    r#"{"folder":"db_alpha","rollout_id":"001_alpha"}"#,
+                    101i64,
+                )?
+            }
+            let task_b = fork {
+                let worker_state = mcp_state_from_locks(root, [], locks.share())
+                mcp_test_run_worker(
+                    move worker_state,
+                    r#"{"target":["beta"],"folder":"db_beta"}"#,
+                    r#"{"folder":"db_beta","rollout_id":"001_beta"}"#,
+                    201i64,
+                )?
+            }
+
+            let r_a = std.tasks.Task.join(move task_a)
+            let r_b = std.tasks.Task.join(move task_b)
+            let (res_info_a, res_lint_a) = r_a?
+            let (res_info_b, res_lint_b) = r_b?
+
+            assert res_info_a.contains("dev_alpha")
+            assert res_info_a.contains("db_alpha")
+            assert !res_info_a.contains("dev_beta")
+            assert res_lint_a.contains("001_alpha")
+            assert !res_lint_a.contains("isError")
+
+            assert res_info_b.contains("dev_beta")
+            assert res_info_b.contains("db_beta")
+            assert !res_info_b.contains("dev_alpha")
+            assert res_lint_b.contains("001_beta")
+            assert !res_lint_b.contains("isError")
+        }
+    }
+}
+
+test "K40 MCP offline init, rollout_plan, rollout_freeze, rollout_discard, and surrealkit://types escape refusal" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let outer = std.r#test.TempDir.with_prefix("claret_mcp_offline_ops_")?
+        defer std.r#test.TempDir.close_quiet(move outer)
+
+        // 1. Fresh project: init (force:false), then init (force:true, confirm:true)
+        let init_dir = outer.join("scaffold")?
+        std.sys.Fs.make_dir_all(init_dir)?
+        let init_state = McpServerState.new(init_dir)
+        defer McpServerState.close(move init_state)
+        let init_sess = mcp_test_open_session()?
+        mcp_test_handshake(mut init_state, mut init_sess)
+
+        let init_ok = mcp_test_call_tool(mut init_state, mut init_sess, 301i64, "init", r#"{"minimal":true}"#)?
+        assert !init_ok.encode().contains("isError")
+        assert std.sys.Fs.exists(std.path.join(init_dir, "surrealkit.toml"))?
+
+        let init_overwrite = mcp_test_call_tool(
+            mut init_state,
+            mut init_sess,
+            302i64,
+            "init",
+            r#"{"minimal":true,"force":true,"confirm":true}"#,
+        )?
+        assert !init_overwrite.encode().contains("isError")
+
+        // 2. rollout_plan (dry_run vs write), rollout_freeze, and rollout_discard (confirm:true)
+        let proj_dir = outer.join("proj")?
+        std.sys.Fs.make_dir_all(proj_dir)?
+        setup_mcp_fixture_project(proj_dir)?
+
+        let state = McpServerState.new(proj_dir)
+        defer McpServerState.close(move state)
+        let sess = mcp_test_open_session()?
+        mcp_test_handshake(mut state, mut sess)
+
+        let plan_dry = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            303i64,
+            "rollout_plan",
+            r#"{"name":"002_dry","dry_run":true}"#,
+        )?
+        assert !plan_dry.encode().contains("isError")
+        assert !std.sys.Fs.exists(std.path.join(proj_dir, "database/rollouts/002_dry.manifest.json"))?
+
+        let plan_write = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            304i64,
+            "rollout_plan",
+            r#"{"name":"002_written"}"#,
+        )?
+        assert !plan_write.encode().contains("isError")
+        assert std.sys.Fs.exists(std.path.join(proj_dir, "database/rollouts/002_written.manifest.json"))?
+
+        let freeze_resp = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            305i64,
+            "rollout_freeze",
+            r#"{"rollout_id":"001_init"}"#,
+        )?
+        assert !freeze_resp.encode().contains("isError")
+        let frozen_toml = std.sys.Fs.read_text(std.path.join(proj_dir, "database/rollouts/001_init.toml"))?
+        assert frozen_toml.contains("hash = \"")
+
+        let lint_after_freeze = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            306i64,
+            "rollout_lint",
+            r#"{}"#,
+        )?
+        assert !lint_after_freeze.encode().contains("isError")
+        assert lint_after_freeze.encode().contains("\"valid\":true")
+
+        // Remove 002_written.manifest.json so 001_init.toml is latest, then discard 001_init with confirm:true
+        std.sys.Fs.remove(std.path.join(proj_dir, "database/rollouts/002_written.manifest.json"))?
+        let discard_ok = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            307i64,
+            "rollout_discard",
+            r#"{"rollout_id":"001_init","keep_snapshots":true,"confirm":true}"#,
+        )?
+        assert !discard_ok.encode().contains("isError")
+        assert !std.sys.Fs.exists(std.path.join(proj_dir, "database/rollouts/001_init.toml"))?
+
+        // 3. surrealkit://types refuses symlink pointing outside project root
+        let outside_types = outer.join("outside_types.json")?
+        std.sys.write_text(outside_types, "{\"secret_outside_types\":true}\n")?
+        let types_file = std.path.join(proj_dir, "database/types/schema.json")
+        std.sys.Fs.remove(types_file)?
+        std.sys.Fs.symlink(outside_types, types_file)?
+
+        let types_escape_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut sess,
+            r#"{"jsonrpc":"2.0","id":308,"method":"resources/read","params":{"uri":"surrealkit://types"}}"#,
+        )
+        assert types_escape_frames.len() == 1
+        assert types_escape_frames[0].contains("\"error\"")
+        assert !types_escape_frames[0].contains("secret_outside_types")
+    }
+}
+
+test "K40 Round 1 regression: sync confirm bypass, project_info dotenv leak, and ancestor config escape" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let outer = std.r#test.TempDir.with_prefix("claret_mcp_r1_crit_")?
+        defer std.r#test.TempDir.close_quiet(move outer)
+
+        // 1. Critical #1: sync bypasses (no_prune + allow_shared_prune; no_prune + allow_all_statements)
+        //    + Critical #2: project_info never leaks .env / .env.local / SURREALKIT_VAR_* secrets
+        let proj = outer.join("proj")?
+        std.sys.Fs.make_dir_all(proj)?
+        setup_mcp_fixture_project(proj)?
+        std.sys.write_text(
+            std.path.join(proj, ".env"),
+            """
+AWS_SECRET_ACCESS_KEY=aws-leak-111
+DATABASE_URL=postgres://user:dburl-leak-222@localhost/prod
+PRIVATE_KEY=priv-leak-333
+SMTP_PASSWD=smtp-leak-444
+DB_PWD=pwd-leak-555
+dbPassword=camel-leak-666
+""",
+        )?
+        std.sys.write_text(
+            std.path.join(proj, ".env.local"),
+            "LOCAL_PRIVATE_KEY=local-priv-leak-777\n",
+        )?
+        let cfg_with_camel = std.sys.Fs.read_text(std.path.join(proj, "surrealkit.toml"))?
+        std.sys.write_text(
+            std.path.join(proj, "surrealkit.toml"),
+            cfg_with_camel.replace(
+                "db_password = \"inline-var-password-888\"",
+                "db_password = \"inline-var-password-888\"\nclientSecret = \"toml-camel-leak-888\"",
+            ),
+        )?
+
+        let state = McpServerState.with_env(
+            proj,
+            [("SURREALKIT_VAR_EXTRA_SECRET", "env-var-leak-999")],
+        )
+        defer McpServerState.close(move state)
+        let sess = mcp_test_open_session()?
+        mcp_test_handshake(mut state, mut sess)
+
+        // Critical #1a: conflicting no_prune + allow_shared_prune refused
+        let bypass_shared = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            401i64,
+            "sync",
+            r#"{"no_prune":true,"allow_shared_prune":true}"#,
+        )?
+        assert_tool_is_error_containing(bypass_shared, "conflicting")
+
+        // Critical #1b: no_prune + allow_all_statements requires confirm: true with concrete target + retry args
+        let bypass_all = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            402i64,
+            "sync",
+            r#"{"no_prune":true,"allow_all_statements":true}"#,
+        )?
+        assert_tool_is_error_containing(bypass_all, "allow_all_statements")
+        assert_tool_is_error_containing(bypass_all, "confirm")
+        assert_tool_is_error_containing(bypass_all, "dev_local")
+        assert_tool_is_error_containing(bypass_all, "app_ns")
+
+        // Important #6: concrete destination + full retry JSON in apply & rollout_discard refusals
+        let apply_refusal = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            403i64,
+            "apply",
+            r#"{"path":"database/seed/01_seed.surql","target":["local"]}"#,
+        )?
+        assert_tool_is_error_containing(apply_refusal, "dev_local")
+        assert_tool_is_error_containing(apply_refusal, "database/seed/01_seed.surql")
+        assert_tool_is_error_containing(apply_refusal, "\"confirm\": true")
+
+        let discard_refusal = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            404i64,
+            "rollout_discard",
+            r#"{"rollout_id":"001_init","keep_snapshots":true}"#,
+        )?
+        assert_tool_is_error_containing(discard_refusal, "database/rollouts")
+        assert_tool_is_error_containing(discard_refusal, "\"keep_snapshots\": true")
+        assert_tool_is_error_containing(discard_refusal, "\"confirm\": true")
+
+        // Critical #2: project_info never leaks .env, .env.local, SURREALKIT_VAR_*, or camelCase secret vars
+        let info_resp = mcp_test_call_tool(mut state, mut sess, 405i64, "project_info", r#"{}"#)?
+        let info_str = info_resp.encode()
+        assert !info_str.contains("isError")
+        assert info_str.contains("eu-west-1")
+        for secret_val in [
+            "aws-leak-111",
+            "dburl-leak-222",
+            "priv-leak-333",
+            "smtp-leak-444",
+            "pwd-leak-555",
+            "camel-leak-666",
+            "local-priv-leak-777",
+            "toml-camel-leak-888",
+            "env-var-leak-999",
+            "sk-live-secret-var-999",
+            "inline-var-password-888",
+        ] {
+            assert !info_str.contains(secret_val)
+        }
+
+        // Critical #3: ancestor surrealkit.toml must NEVER be discovered when child root has none
+        let anc_parent = outer.join("anc_parent")?
+        let anc_child = std.path.join(anc_parent, "child_root")
+        std.sys.Fs.make_dir_all(std.path.join(anc_child, "database/schema"))?
+        std.sys.write_text(
+            std.path.join(anc_parent, "surrealkit.toml"),
+            """
+[variables]
+ancestor_marker = "leaked-from-ancestor-123"
+
+[target.ancestor_prod]
+host = "http://127.0.0.1:8999"
+ns = "ancestor_ns"
+db = "dev_ancestor_secret"
+primary = true
+""",
+        )?
+        std.sys.write_text(
+            std.path.join(anc_child, "database/schema/item.surql"),
+            "DEFINE TABLE item SCHEMAFULL;\n",
+        )?
+
+        let child_state = McpServerState.with_env(anc_child, [])
+        defer McpServerState.close(move child_state)
+        let child_sess = mcp_test_open_session()?
+        mcp_test_handshake(mut child_state, mut child_sess)
+
+        let child_info = mcp_test_call_tool(mut child_state, mut child_sess, 406i64, "project_info", r#"{}"#)?
+        let child_info_str = child_info.encode()
+        assert !child_info_str.contains("ancestor_prod")
+        assert !child_info_str.contains("dev_ancestor_secret")
+        assert !child_info_str.contains("leaked-from-ancestor-123")
+        assert child_info_str.contains("\\\"config_file\\\":null") || child_info_str.contains("\"config_file\":null")
+
+        let child_res_list = mcp_test_feed_and_dispatch(
+            mut child_state,
+            mut child_sess,
+            r#"{"jsonrpc":"2.0","id":407,"method":"resources/list"}"#,
+        )
+        assert child_res_list.len() == 1
+        assert !child_res_list[0].contains("surrealkit://config")
+
+        let child_cfg_read = mcp_test_feed_and_dispatch(
+            mut child_state,
+            mut child_sess,
+            r#"{"jsonrpc":"2.0","id":408,"method":"resources/read","params":{"uri":"surrealkit://config"}}"#,
+        )
+        assert child_cfg_read.len() == 1
+        assert child_cfg_read[0].contains("\"error\"")
+        assert !child_cfg_read[0].contains("leaked-from-ancestor-123")
+    }
+}
+
+test "K40 Round 1 regression: block-comment SQL creds, rollout extensions, broadened secret keys, test symlinks, repair outcome, and module rollouts" {
+    // Important #8: camelCase & common secret suffixes redacted; *_env & safe words preserved
+    let raw_toml = """
+[target.prod]
+pass_env = "PROD_PASS_ENV"
+token_env = "PROD_TOKEN_ENV"
+password_env = "PROD_PASSWORD_ENV"
+secret_env = "PROD_SECRET_ENV"
+api_key_env = "PROD_API_KEY_ENV"
+
+[variables]
+region = "eu-west-1"
+compass = "north"
+bypass = "none"
+dbPassword = "val-dbPassword"
+authToken = "val-authToken"
+myApiKey = "val-myApiKey"
+clientSecret = "val-clientSecret"
+sessionCookie = "val-sessionCookie"
+secret_key = "val-secret_key"
+password_hash = "val-password_hash"
+passwd = "val-passwd"
+pwd = "val-pwd"
+private_key = "val-private_key"
+access_key = "val-access_key"
+AWS_SECRET_ACCESS_KEY = "val-aws-secret"
+SMTP_PASSWD = "val-smtp-passwd"
+DB_PWD = "val-db-pwd"
+"""
+    let red = redact_mcp_toml_secrets(raw_toml)
+    for kept in [
+        "PROD_PASS_ENV",
+        "PROD_TOKEN_ENV",
+        "PROD_PASSWORD_ENV",
+        "PROD_SECRET_ENV",
+        "PROD_API_KEY_ENV",
+        "eu-west-1",
+        "north",
+        "none",
+    ] {
+        assert red.contains(kept)
+    }
+    for hidden in [
+        "val-dbPassword",
+        "val-authToken",
+        "val-myApiKey",
+        "val-clientSecret",
+        "val-sessionCookie",
+        "val-secret_key",
+        "val-password_hash",
+        "val-passwd",
+        "val-pwd",
+        "val-private_key",
+        "val-access_key",
+        "val-aws-secret",
+        "val-smtp-passwd",
+        "val-db-pwd",
+    ] {
+        assert !red.contains(hidden)
+    }
+
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let outer = std.r#test.TempDir.with_prefix("claret_mcp_r1_imp_")?
+        defer std.r#test.TempDir.close_quiet(move outer)
+
+        let proj = outer.join("proj")?
+        std.sys.Fs.make_dir_all(proj)?
+        setup_mcp_fixture_project(proj)?
+
+        // Important #4: /* ... */ block-comment bypass + unterminated block comment in .surql with DML/${VAR}
+        std.sys.write_text(
+            std.path.join(proj, "database/schema/block_comment.surql"),
+            r#"INSERT INTO log SET tag = '${TAG}';
+DEFINE /* c */ USER admin ON DATABASE PASSWORD 'secret-block-111';
+"#,
+        )?
+        std.sys.write_text(
+            std.path.join(proj, "database/schema/unterm_comment.surql"),
+            "INSERT INTO log SET tag = 'a';\n/* unterminated secret-unterm-222",
+        )?
+
+        // Important #5: uppercase .TOML / .SURQL, forbidden .bak, and secret-bearing .json under rollouts/
+        std.sys.write_text(
+            std.path.join(proj, "database/rollouts/002_UPPER.TOML"),
+            "id = \"002_upper\"\napi_key = \"upper-toml-secret-333\"\n",
+        )?
+        std.sys.write_text(
+            std.path.join(proj, "database/rollouts/003_UPPER.SURQL"),
+            "INSERT INTO t SET x = 1;\nDEFINE /* c */ ACCESS jwt ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'upper-surql-secret-444';\n",
+        )?
+        std.sys.write_text(
+            std.path.join(proj, "database/rollouts/004_notes.bak"),
+            "secret = \"bak-secret-555\"\n",
+        )?
+        std.sys.write_text(
+            std.path.join(proj, "database/rollouts/005_meta.json"),
+            "{\"id\":\"005\",\"name\":\"safe_name\",\"authToken\":\"json-secret-666\"}\n",
+        )?
+
+        let state = McpServerState.with_env(proj, [])
+        defer McpServerState.close(move state)
+        let sess = mcp_test_open_session()?
+        mcp_test_handshake(mut state, mut sess)
+
+        // Check #4
+        let bc_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut sess,
+            r#"{"jsonrpc":"2.0","id":501,"method":"resources/read","params":{"uri":"surrealkit://schema/block_comment.surql"}}"#,
+        )
+        assert bc_frames.len() == 1 && bc_frames[0].contains("\"error\"") && !bc_frames[0].contains("secret-block-111")
+
+        let uc_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut sess,
+            r#"{"jsonrpc":"2.0","id":502,"method":"resources/read","params":{"uri":"surrealkit://schema/unterm_comment.surql"}}"#,
+        )
+        assert uc_frames.len() == 1 && uc_frames[0].contains("\"error\"") && !uc_frames[0].contains("secret-unterm-222")
+
+        // Check #5
+        let list_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut sess,
+            r#"{"jsonrpc":"2.0","id":503,"method":"resources/list"}"#,
+        )
+        assert list_frames.len() == 1 && !list_frames[0].contains("004_notes.bak")
+
+        let upper_toml_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut sess,
+            r#"{"jsonrpc":"2.0","id":504,"method":"resources/read","params":{"uri":"surrealkit://rollout/002_UPPER.TOML"}}"#,
+        )
+        assert upper_toml_frames.len() == 1
+        assert !upper_toml_frames[0].contains("\"error\"")
+        assert upper_toml_frames[0].contains("<redacted>")
+        assert !upper_toml_frames[0].contains("upper-toml-secret-333")
+
+        let upper_surql_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut sess,
+            r#"{"jsonrpc":"2.0","id":505,"method":"resources/read","params":{"uri":"surrealkit://rollout/003_UPPER.SURQL"}}"#,
+        )
+        assert upper_surql_frames.len() == 1
+        assert upper_surql_frames[0].contains("\"error\"")
+        assert !upper_surql_frames[0].contains("upper-surql-secret-444")
+
+        let bak_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut sess,
+            r#"{"jsonrpc":"2.0","id":506,"method":"resources/read","params":{"uri":"surrealkit://rollout/004_notes.bak"}}"#,
+        )
+        assert bak_frames.len() == 1
+        assert bak_frames[0].contains("\"error\"")
+        assert !bak_frames[0].contains("bak-secret-555")
+
+        let json_rollout_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut sess,
+            r#"{"jsonrpc":"2.0","id":507,"method":"resources/read","params":{"uri":"surrealkit://rollout/005_meta.json"}}"#,
+        )
+        assert json_rollout_frames.len() == 1
+        assert !json_rollout_frames[0].contains("\"error\"")
+        assert json_rollout_frames[0].contains("safe_name")
+        assert json_rollout_frames[0].contains("<redacted>")
+        assert !json_rollout_frames[0].contains("json-secret-666")
+
+        // Important #7: symlinked tests/config.toml and symlinked tests/suites refused by tool_test
+        let evil_cfg = outer.join("evil_test_config.toml")?
+        std.sys.write_text(evil_cfg, "timeout_ms = 5000\n")?
+        std.sys.Fs.symlink(evil_cfg, std.path.join(proj, "database/tests/config.toml"))?
+        let test_cfg_sym = mcp_test_call_tool(mut state, mut sess, 508i64, "test", r#"{}"#)?
+        assert_tool_is_error_containing(test_cfg_sym, "refused")
+
+        std.sys.Fs.remove(std.path.join(proj, "database/tests/config.toml"))?
+        let evil_suites_dir = outer.join("evil_suites_dir")?
+        std.sys.Fs.make_dir_all(evil_suites_dir)?
+        std.sys.Fs.remove_tree(std.path.join(proj, "database/tests/suites"))?
+        std.sys.Fs.symlink(evil_suites_dir, std.path.join(proj, "database/tests/suites"))?
+        let test_suites_sym = mcp_test_call_tool(mut state, mut sess, 509i64, "test", r#"{}"#)?
+        assert_tool_is_error_containing(test_suites_sym, "refused")
+
+        // Important #9a: rollout_repair outcome validation & rolled_back support
+        let bad_repair = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            510i64,
+            "rollout_repair",
+            r#"{"rollout_id":"001_init","outcome":"bogus"}"#,
+        )?
+        assert_tool_is_error_containing(bad_repair, "outcome")
+
+        let rb_repair = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            511i64,
+            "rollout_repair",
+            r#"{"rollout_id":"001_init","outcome":"rolled_back"}"#,
+        )?
+        assert_tool_is_error_containing(rb_repair, "rolled_back")
+        assert_tool_is_error_containing(rb_repair, "\"confirm\": true")
+
+        // Important #9b: named module rollout operations stay inside database/modules/<mod>/rollouts/
+        let mod_proj = outer.join("mod_proj")?
+        std.sys.Fs.make_dir_all(std.path.join(mod_proj, "database/modules/billing/schema"))?
+        std.sys.Fs.make_dir_all(std.path.join(mod_proj, "database/modules/billing/rollouts"))?
+        std.sys.Fs.make_dir_all(std.path.join(mod_proj, "database/modules/core/schema"))?
+        std.sys.Fs.make_dir_all(std.path.join(mod_proj, "database/modules/core/rollouts"))?
+        std.sys.write_text(
+            std.path.join(mod_proj, "surrealkit.toml"),
+            """
+folder = "database"
+
+[schema.billing]
+[schema.core]
+
+[target.local]
+host = "http://127.0.0.1:8000"
+ns = "app_ns"
+db = "dev_mod"
+primary = true
+""",
+        )?
+        std.sys.write_text(
+            std.path.join(mod_proj, "database/modules/billing/schema/invoice.surql"),
+            "DEFINE TABLE invoice SCHEMAFULL;\n",
+        )?
+        std.sys.write_text(
+            std.path.join(mod_proj, "database/modules/billing/rollouts/001_billing.toml"),
+            """
+id = "001_billing"
+name = "billing_init"
+source_schema_hash = "0000"
+target_schema_hash = "1111"
+
+[[steps]]
+kind = "apply_files"
+files = ["database/modules/billing/schema/invoice.surql"]
+""",
+        )?
+
+        let mod_state = McpServerState.with_env(mod_proj, [])
+        defer McpServerState.close(move mod_state)
+        let mod_sess = mcp_test_open_session()?
+        mcp_test_handshake(mut mod_state, mut mod_sess)
+
+        // Multi-module / all refused on rollout tools
+        assert_tool_is_error_containing(
+            mcp_test_call_tool(mut mod_state, mut mod_sess, 512i64, "rollout_lint", r#"{"schema":["billing","core"]}"#)?,
+            "single schema module",
+        )
+        assert_tool_is_error_containing(
+            mcp_test_call_tool(mut mod_state, mut mod_sess, 513i64, "rollout_lint", r#"{"all":true}"#)?,
+            "single schema module",
+        )
+        assert_tool_is_error_containing(
+            mcp_test_call_tool(mut mod_state, mut mod_sess, 514i64, "rollout_lint", r#"{}"#)?,
+            "multiple schema modules",
+        )
+
+        // Single named module: lint, plan, freeze, discard all operate inside database/modules/billing/
+        let mod_lint = mcp_test_call_tool(mut mod_state, mut mod_sess, 515i64, "rollout_lint", r#"{"schema":["billing"]}"#)?
+        assert !mod_lint.encode().contains("isError")
+        assert mod_lint.encode().contains("billing")
+
+        let mod_plan = mcp_test_call_tool(
+            mut mod_state,
+            mut mod_sess,
+            516i64,
+            "rollout_plan",
+            r#"{"schema":["billing"],"name":"002_billing_plan"}"#,
+        )?
+        assert !mod_plan.encode().contains("isError")
+        assert std.sys.Fs.exists(std.path.join(mod_proj, "database/modules/billing/rollouts/002_billing_plan.manifest.json"))?
+        assert !std.sys.Fs.exists(std.path.join(mod_proj, "database/rollouts/002_billing_plan.manifest.json"))?
+
+        let mod_freeze = mcp_test_call_tool(
+            mut mod_state,
+            mut mod_sess,
+            517i64,
+            "rollout_freeze",
+            r#"{"schema":["billing"],"rollout_id":"001_billing"}"#,
+        )?
+        assert !mod_freeze.encode().contains("isError")
+        let billing_frozen = std.sys.Fs.read_text(std.path.join(mod_proj, "database/modules/billing/rollouts/001_billing.toml"))?
+        assert billing_frozen.contains("hash = \"")
+
+        std.sys.Fs.remove(std.path.join(mod_proj, "database/modules/billing/rollouts/002_billing_plan.manifest.json"))?
+        let mod_discard = mcp_test_call_tool(
+            mut mod_state,
+            mut mod_sess,
+            518i64,
+            "rollout_discard",
+            r#"{"schema":["billing"],"rollout_id":"001_billing","keep_snapshots":true,"confirm":true}"#,
+        )?
+        assert !mod_discard.encode().contains("isError")
+        assert !std.sys.Fs.exists(std.path.join(mod_proj, "database/modules/billing/rollouts/001_billing.toml"))?
+    }
+}
+
+test "M5 Final Review fixes: rollout_plan no-overwrite, duplicate JSON keys, URL userinfo redaction, and allow_shared_prune refusal" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let outer = std.r#test.TempDir.with_prefix("claret_mcp_final_fixes_")?
+        defer std.r#test.TempDir.close_quiet(move outer)
+
+        // Direct unit assertions on `strip_url_userinfo`
+        assert strip_url_userinfo("https://user:secret@db.example.com:8000") == "https://db.example.com:8000"
+        assert strip_url_userinfo("ws://tok@127.0.0.1:8000") == "ws://127.0.0.1:8000"
+        assert strip_url_userinfo("user:pass@127.0.0.1:8000") == "127.0.0.1:8000"
+        assert strip_url_userinfo("https://user:p@ss@db.example.com:8000/users/alice@example.com?x=a@b") ==
+            "https://db.example.com:8000/users/alice@example.com?x=a@b"
+        assert strip_url_userinfo("https://db.example.com:8000/users/alice@example.com") ==
+            "https://db.example.com:8000/users/alice@example.com"
+        assert strip_url_userinfo("127.0.0.1:8000") == "127.0.0.1:8000"
+
+        // Finding #1: rollout_plan auto-increments omitted `name` and unconditionally refuses colliding `name`
+        let plan_proj = outer.join("plan_proj")?
+        std.sys.Fs.make_dir_all(std.path.join(plan_proj, "database/schema"))?
+        std.sys.Fs.make_dir_all(std.path.join(plan_proj, "database/rollouts"))?
+        std.sys.write_text(
+            std.path.join(plan_proj, "surrealkit.toml"),
+            """
+folder = "database"
+
+[target.local]
+host = "https://alice:top-secret-pw@db.example.com:8000"
+ns = "app_ns"
+db = "dev_local"
+primary = true
+""",
+        )?
+        std.sys.write_text(
+            std.path.join(plan_proj, "database/schema/item.surql"),
+            "DEFINE TABLE item TYPE NORMAL SCHEMAFULL;\nDEFINE FIELD name ON TABLE item TYPE string;\n",
+        )?
+
+        let state = McpServerState.with_env(plan_proj, [])
+        defer McpServerState.close(move state)
+        let sess = mcp_test_open_session()?
+        mcp_test_handshake(mut state, mut sess)
+
+        // First omitted-name plan writes 001_plan.manifest.json
+        let p1 = mcp_test_call_tool(mut state, mut sess, 601i64, "rollout_plan", r#"{}"#)?
+        let p1_text = p1.encode()
+        assert !p1_text.contains("isError")
+        assert p1_text.contains("001_plan")
+        let m1_path = std.path.join(plan_proj, "database/rollouts/001_plan.manifest.json")
+        assert std.sys.Fs.exists(m1_path)?
+        let m1_original = std.sys.Fs.read_text(m1_path)?
+
+        // Update schema and call rollout_plan again WITHOUT `name` -> auto-increments to 002_plan without clobbering 001_plan
+        std.sys.write_text(
+            std.path.join(plan_proj, "database/schema/item.surql"),
+            "DEFINE TABLE item TYPE NORMAL SCHEMAFULL;\nDEFINE FIELD name ON TABLE item TYPE string;\nDEFINE FIELD note ON TABLE item TYPE option<string>;\n",
+        )?
+        let p2 = mcp_test_call_tool(mut state, mut sess, 602i64, "rollout_plan", r#"{}"#)?
+        let p2_text = p2.encode()
+        assert !p2_text.contains("isError")
+        assert p2_text.contains("002_plan")
+        let m2_path = std.path.join(plan_proj, "database/rollouts/002_plan.manifest.json")
+        assert std.sys.Fs.exists(m2_path)?
+        assert std.sys.Fs.read_text(m1_path)? == m1_original
+
+        // Explicit colliding `name: "001_plan"` MUST be refused (isError: true) without overwriting 001_plan
+        let p_collide = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            603i64,
+            "rollout_plan",
+            r#"{"name":"001_plan"}"#,
+        )?
+        assert_tool_is_error_containing(p_collide, "already exists")
+        assert std.sys.Fs.read_text(m1_path)? == m1_original
+
+        // Even dry_run on colliding explicit name is refused
+        let p_collide_dry = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            604i64,
+            "rollout_plan",
+            r#"{"name":"002_plan","dry_run":true}"#,
+        )?
+        assert_tool_is_error_containing(p_collide_dry, "already exists")
+
+        // Finding #3: duplicate JSON keys in tool arguments (top-level & nested `vars`) rejected
+        let dup_confirm = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            605i64,
+            "sync",
+            r#"{"confirm":true,"confirm":false}"#,
+        )?
+        assert_tool_is_error_containing(dup_confirm, "duplicate")
+
+        let dup_confirm_rev = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            606i64,
+            "sync",
+            r#"{"confirm":false,"confirm":true}"#,
+        )?
+        assert_tool_is_error_containing(dup_confirm_rev, "duplicate")
+
+        let dup_nested = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            607i64,
+            "project_info",
+            r#"{"vars":{"REGION":"us","REGION":"eu"}}"#,
+        )?
+        assert_tool_is_error_containing(dup_nested, "duplicate")
+
+        // Finding #4: project_info and surrealkit://config strip URL userinfo credentials
+        let info_target = mcp_test_call_tool(mut state, mut sess, 608i64, "project_info", r#"{}"#)?
+        let info_target_str = info_target.encode()
+        assert !info_target_str.contains("isError")
+        assert info_target_str.contains("https://db.example.com:8000")
+        assert !info_target_str.contains("top-secret-pw")
+        assert !info_target_str.contains("alice:")
+
+        let cfg_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut sess,
+            r#"{"jsonrpc":"2.0","id":609,"method":"resources/read","params":{"uri":"surrealkit://config"}}"#,
+        )
+        assert cfg_frames.len() == 1
+        assert !cfg_frames[0].contains("\"error\"")
+        assert cfg_frames[0].contains("https://db.example.com:8000")
+        assert !cfg_frames[0].contains("top-secret-pw")
+        assert !cfg_frames[0].contains("alice:")
+
+        // Fallback SURREALDB_HOST env var with userinfo (both ws://tok@... and bare user:pass@...)
+        let env_proj = outer.join("env_proj")?
+        std.sys.Fs.make_dir_all(std.path.join(env_proj, "database/schema"))?
+        let env_state1 = McpServerState.with_env(env_proj, [("SURREALDB_HOST", "ws://envtok999@127.0.0.1:8000")])
+        defer McpServerState.close(move env_state1)
+        let env_sess1 = mcp_test_open_session()?
+        mcp_test_handshake(mut env_state1, mut env_sess1)
+        let info_env1 = mcp_test_call_tool(mut env_state1, mut env_sess1, 610i64, "project_info", r#"{}"#)?
+        let info_env1_str = info_env1.encode()
+        assert !info_env1_str.contains("isError")
+        assert info_env1_str.contains("ws://127.0.0.1:8000")
+        assert !info_env1_str.contains("envtok999")
+
+        let env_state2 = McpServerState.with_env(env_proj, [("SURREALDB_HOST", "rawuser:rawpass888@127.0.0.1:8000")])
+        defer McpServerState.close(move env_state2)
+        let env_sess2 = mcp_test_open_session()?
+        mcp_test_handshake(mut env_state2, mut env_sess2)
+        let info_env2 = mcp_test_call_tool(mut env_state2, mut env_sess2, 611i64, "project_info", r#"{}"#)?
+        let info_env2_str = info_env2.encode()
+        assert !info_env2_str.contains("isError")
+        assert info_env2_str.contains("127.0.0.1:8000")
+        assert !info_env2_str.contains("rawpass888")
+        assert !info_env2_str.contains("rawuser:")
+
+        // Finding #5: allow_shared_prune: true is explicitly refused (never silently dropped)
+        // and sync tool description accurately documents allow_all_statements confirmation & allow_shared_prune refusal
+        let shared_no_confirm = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            612i64,
+            "sync",
+            r#"{"allow_shared_prune":true}"#,
+        )?
+        assert_tool_is_error_containing(shared_no_confirm, "allow_shared_prune")
+        assert_tool_is_error_containing(shared_no_confirm, "not yet supported")
+
+        let shared_with_confirm = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            613i64,
+            "sync",
+            r#"{"allow_shared_prune":true,"confirm":true}"#,
+        )?
+        assert_tool_is_error_containing(shared_with_confirm, "allow_shared_prune")
+        assert_tool_is_error_containing(shared_with_confirm, "not yet supported")
+
+        let list_tools_frames = mcp_test_feed_and_dispatch(
+            mut state,
+            mut sess,
+            r#"{"jsonrpc":"2.0","id":614,"method":"tools/list"}"#,
+        )
+        assert list_tools_frames.len() == 1
+        assert list_tools_frames[0].contains("allow_all_statements: true requires confirm: true")
+        assert list_tools_frames[0].contains("allow_shared_prune: true is not yet supported")
+    }
+}

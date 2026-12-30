@@ -192,6 +192,12 @@ priv fn migrate_validate_id(id: str) fails { MigrationError } {
     }
 }
 
+priv fn migrate_validate_seed_key(name: str) fails { MigrationError } {
+    if !rollout_seed_identity(name) {
+        fail MigrationError { kind: .InvalidInput }
+    }
+}
+
 priv fn migrate_checked_next_rev(current: u64) -> u64 fails { MigrationError } {
     if current >= MAX_REV_I64_AS_U64 {
         fail MigrationError { kind: .InvalidInput }
@@ -1450,7 +1456,7 @@ pub fn migrate_seed(
     needs { QueryExecutor }
     fails { MigrationError } {
     migrate_validate_scope(scope)?
-    migrate_validate_id(name)?
+    migrate_validate_seed_key(name)?
     migrate_reject_redacted_sql(sql)?
 
     let steps = schema_split(sql) catch {
