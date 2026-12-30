@@ -1,0 +1,452 @@
+namespace claret
+
+// ============================================================================
+// Helpers for Deterministic Compat Tests (K13–K14)
+// ============================================================================
+
+priv fn compat_k13_db_info(
+    tables: Vec<(str, Value)>,
+    compatibility: Option<Value>,
+) -> Value {
+    let pairs: Vec<(str, Value)> = []
+    if compatibility is .Some(c) {
+        pairs.push(("compatibility", c.clone()))
+    }
+    pairs.push(("tables", .Object(tables.clone())))
+    Value.Object(move pairs)
+}
+
+priv fn compat_k13_table_info(migrations: Option<Value> = .None) -> Value {
+    let pairs: Vec<(str, Value)> = [
+        ("events", .Object([])),
+        ("fields", .Object([])),
+        ("indexes", .Object([])),
+        ("lives", .Object([])),
+        ("tables", .Object([])),
+    ]
+    if migrations is .Some(m) {
+        pairs.push(("migrations", m.clone()))
+    }
+    Value.Object(move pairs)
+}
+
+priv fn compat_k13_assert_zero_writes(fake: FakeExecutor) {
+    let calls = fake.calls()
+    for c in calls {
+        assert !c.writes
+        assert c.kind != .TxBegin
+        assert c.kind != .TxStatement
+        assert c.kind != .TxCommit
+        assert c.kind != .TxCancel
+    }
+}
+
+priv fn compat_k13_assert_status_err(
+    res: Result<CompatStatusReport, MigrationError>,
+    expected_kind: MigrationErrorKind,
+) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.kind == expected_kind
+            assert err.write_state == .None
+        },
+    }
+}
+
+priv fn compat_k13_assert_raise_err(
+    res: Result<CompatRaiseReport, MigrationError>,
+    expected_kind: MigrationErrorKind,
+    expected_ws: WriteState,
+) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.kind == expected_kind
+            assert err.write_state == expected_ws
+        },
+    }
+}
+
+// ============================================================================
+// 1. K13: compat_status (Level 4, Level 3, and Fail-Closed Inaccessible Metadata)
+// ============================================================================
+
+test "compat_status reports level 4 and per-table schemafull and migration status while excluding metadata tables" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let db_info = compat_k13_db_info(
+        [
+            ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("__entity", .Str("DEFINE TABLE __entity TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("notes", .Str("DEFINE TABLE notes TYPE NORMAL SCHEMALESS PERMISSIONS FULL")),
+            ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ],
+        .Some(.Int(4)),
+    )
+    let person_migs = Value.Object([
+        ("generation", .Int(1)),
+        ("migrations", .Array([
+            .Object([
+                ("name", .Str("email_v2")),
+                ("field", .Str("email")),
+                ("generation", .Int(1)),
+                ("finished", .Bool(true)),
+                ("failures", .Int(0)),
+            ]),
+        ])),
+    ])
+
+    fake.push_reply(.Ok([move db_info]))
+    fake.push_reply(.Ok([compat_k13_table_info(.None)]))
+    fake.push_reply(.Ok([compat_k13_table_info(.Some(move person_migs))]))
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let report = compat_status()?
+        assert report.level == 4
+        assert report.ready_for_v4
+        assert report.tables.len() == 2
+
+        assert report.tables[0].table == "notes"
+        assert !report.tables[0].schemafull
+        assert report.tables[0].migrations.is_empty()
+        assert !report.tables[0].has_failures
+        assert report.tables[0].all_finished
+
+        assert report.tables[1].table == "person"
+        assert report.tables[1].schemafull
+        assert report.tables[1].migrations.len() == 1
+        assert report.tables[1].migrations[0].name == "email_v2"
+        assert !report.tables[1].has_failures
+        assert report.tables[1].all_finished
+    }
+    compat_k13_assert_zero_writes(fake)
+}
+
+test "compat_status reports level 3 with failing or running migrations as not ready_for_v4" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let db_info = compat_k13_db_info(
+        [
+            ("account", .Str("DEFINE TABLE account TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("audit", .Str("DEFINE TABLE audit TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ],
+        .Some(.Int(3)),
+    )
+    let account_migs = Value.Object([
+        ("generation", .Int(2)),
+        ("verification", .Array([
+            .Object([
+                ("field", .Str("age")),
+                ("finished", .Bool(true)),
+                ("failures", .Int(2)),
+            ]),
+        ])),
+    ])
+    let audit_migs = Value.Object([
+        ("generation", .Int(1)),
+        ("progress", .Object([
+            ("lap", .Int(1)),
+            ("scanned", .Int(50)),
+            ("rewritten", .Int(10)),
+            ("fallbacks", .Int(0)),
+        ])),
+    ])
+
+    fake.push_reply(.Ok([move db_info]))
+    fake.push_reply(.Ok([compat_k13_table_info(.Some(move account_migs))]))
+    fake.push_reply(.Ok([compat_k13_table_info(.Some(move audit_migs))]))
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let report = compat_status()?
+        assert report.level == 3
+        assert !report.ready_for_v4
+        assert report.tables.len() == 2
+        assert report.tables[0].table == "account"
+        assert report.tables[0].has_failures
+        assert report.tables[0].all_finished
+        assert report.tables[1].table == "audit"
+        assert !report.tables[1].has_failures
+        assert !report.tables[1].all_finished
+    }
+    compat_k13_assert_zero_writes(fake)
+}
+
+test "compat_status fails closed when INFO FOR DB or compatibility or table INFO is missing, invalid, or denied" {
+    // 1. Missing compatibility key -> MUST NOT guess 3 or 4
+    let f1 = FakeExecutor.new()
+    defer FakeExecutor.close(move f1)
+    f1.push_reply(.Ok([compat_k13_db_info([], .None)]))
+    provide { QueryExecutor.Fake(f1.handle()) } {
+        compat_k13_assert_status_err(try compat_status(), .Unobservable)
+    }
+    compat_k13_assert_zero_writes(f1)
+
+    // 2. Null compatibility key -> Unobservable
+    let f2 = FakeExecutor.new()
+    defer FakeExecutor.close(move f2)
+    f2.push_reply(.Ok([compat_k13_db_info([], .Some(.Null))]))
+    provide { QueryExecutor.Fake(f2.handle()) } {
+        compat_k13_assert_status_err(try compat_status(), .Unobservable)
+    }
+    compat_k13_assert_zero_writes(f2)
+
+    // 3. Invalid compatibility type or zero -> Unobservable
+    let f3 = FakeExecutor.new()
+    defer FakeExecutor.close(move f3)
+    f3.push_reply(.Ok([compat_k13_db_info([], .Some(.Str("4")))]))
+    provide { QueryExecutor.Fake(f3.handle()) } {
+        compat_k13_assert_status_err(try compat_status(), .Unobservable)
+    }
+    let f4 = FakeExecutor.new()
+    defer FakeExecutor.close(move f4)
+    f4.push_reply(.Ok([compat_k13_db_info([], .Some(.Int(0)))]))
+    provide { QueryExecutor.Fake(f4.handle()) } {
+        compat_k13_assert_status_err(try compat_status(), .Unobservable)
+    }
+
+    // 4. Denied on INFO FOR DB -> Denied
+    let f5 = FakeExecutor.new()
+    defer FakeExecutor.close(move f5)
+    f5.push_reply(.Denied)
+    provide { QueryExecutor.Fake(f5.handle()) } {
+        compat_k13_assert_status_err(try compat_status(), .Denied)
+    }
+
+    // 5. Denied on INFO FOR TABLE -> Denied
+    let f6 = FakeExecutor.new()
+    defer FakeExecutor.close(move f6)
+    f6.push_reply(.Ok([compat_k13_db_info(
+        [("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"))],
+        .Some(.Int(4)),
+    )]))
+    f6.push_reply(.Denied)
+    provide { QueryExecutor.Fake(f6.handle()) } {
+        compat_k13_assert_status_err(try compat_status(), .Denied)
+    }
+
+    // 6. Partial table INFO missing required fields object -> Unobservable
+    let f7 = FakeExecutor.new()
+    defer FakeExecutor.close(move f7)
+    f7.push_reply(.Ok([compat_k13_db_info(
+        [("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"))],
+        .Some(.Int(4)),
+    )]))
+    f7.push_reply(.Ok([Value.Object([("indexes", .Object([]))])]))
+    provide { QueryExecutor.Fake(f7.handle()) } {
+        compat_k13_assert_status_err(try compat_status(), .Unobservable)
+    }
+}
+
+// ============================================================================
+// 2. K14: compat_raise (No-Op at v4, Unconfirmed Refusal, Raise + Wait Polling)
+// ============================================================================
+
+test "compat_raise is a read-only no-op when already at compatibility level 4" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.push_reply(.Ok([compat_k13_db_info(
+        [("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"))],
+        .Some(.Int(4)),
+    )]))
+    fake.push_reply(.Ok([compat_k13_table_info(.None)]))
+
+    provide { QueryExecutor.Fake(fake.handle()), std.sys.Clock.Test } {
+        let rep = compat_raise(CompatRaiseOptions { confirm: false, wait: true })?
+        assert rep.previous_level == 4
+        assert rep.current_level == 4
+        assert !rep.raised
+        assert rep.tables.len() == 1
+    }
+    compat_k13_assert_zero_writes(fake)
+}
+
+test "compat_raise refuses level 3 raise without confirm and issues zero writes" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.push_reply(.Ok([compat_k13_db_info(
+        [("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"))],
+        .Some(.Int(3)),
+    )]))
+    fake.push_reply(.Ok([compat_k13_table_info(.None)]))
+
+    provide { QueryExecutor.Fake(fake.handle()), std.sys.Clock.Test } {
+        compat_k13_assert_raise_err(
+            try compat_raise(CompatRaiseOptions { confirm: false }),
+            .UnconfirmedDestructive,
+            .None,
+        )
+    }
+    compat_k13_assert_zero_writes(fake)
+}
+
+test "compat_raise executes ALTER DATABASE COMPATIBILITY 4 when confirmed without wait" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.push_reply(.Ok([compat_k13_db_info(
+        [("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"))],
+        .Some(.Int(3)),
+    )]))
+    fake.push_reply(.Ok([compat_k13_table_info(.None)]))
+    fake.push_reply(.Ok([.None]))
+
+    provide { QueryExecutor.Fake(fake.handle()), std.sys.Clock.Test } {
+        let rep = compat_raise(CompatRaiseOptions { confirm: true, wait: false })?
+        assert rep.previous_level == 3
+        assert rep.current_level == 4
+        assert rep.raised
+        assert rep.tables.len() == 1
+    }
+    let calls = fake.calls()
+    assert calls.len() == 3
+    assert calls[2].writes
+    assert calls[2].sql == "ALTER DATABASE COMPATIBILITY 4;"
+}
+
+test "compat_raise with wait polls only SCHEMAFULL tables until verification finishes" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.push_reply(.Ok([compat_k13_db_info(
+        [
+            ("notes", .Str("DEFINE TABLE notes TYPE NORMAL SCHEMALESS PERMISSIONS FULL")),
+            ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ],
+        .Some(.Int(3)),
+    )]))
+    // Initial status reads both notes and person
+    fake.push_reply(.Ok([compat_k13_table_info(.None)]))
+    fake.push_reply(.Ok([compat_k13_table_info(.None)]))
+    // ALTER DATABASE COMPATIBILITY 4;
+    fake.push_reply(.Ok([.None]))
+    // Wait poll 1: person still running
+    fake.push_reply(.Ok([compat_k13_table_info(.Some(Value.Object([
+        ("generation", .Int(1)),
+        ("progress", .Object([("lap", .Int(1)), ("scanned", .Int(25))])),
+    ])))]))
+    // Wait poll 2: person finished with 0 failures
+    fake.push_reply(.Ok([compat_k13_table_info(.Some(Value.Object([
+        ("generation", .Int(1)),
+        ("verification", .Array([
+            .Object([("field", .Str("email")), ("finished", .Bool(true)), ("failures", .Int(0))]),
+        ])),
+    ])))]))
+
+    provide { QueryExecutor.Fake(fake.handle()), std.sys.Clock.Test } {
+        let rep = compat_raise(CompatRaiseOptions {
+            confirm: true,
+            wait: true,
+            timeout_secs: 5,
+            poll_interval_ms: 100,
+        })?
+        assert rep.previous_level == 3
+        assert rep.current_level == 4
+        assert rep.raised
+        assert rep.tables.len() == 2
+        assert rep.tables[1].table == "person"
+        assert rep.tables[1].all_finished
+        assert !rep.tables[1].has_failures
+        assert rep.tables[1].migrations.len() == 1
+    }
+    let calls = fake.calls()
+    // 1 DB info + 2 initial table infos + 1 ALTER + 2 polls for person only = 6 calls
+    assert calls.len() == 6
+    assert calls[4].sql.contains("person")
+    assert calls[5].sql.contains("person")
+}
+
+test "compat_raise with wait fails immediately on failures > 0 with Committed write_state" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.push_reply(.Ok([compat_k13_db_info(
+        [("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"))],
+        .Some(.Int(3)),
+    )]))
+    fake.push_reply(.Ok([compat_k13_table_info(.None)]))
+    fake.push_reply(.Ok([.None]))
+    // Immediate failure reported during verification
+    fake.push_reply(.Ok([compat_k13_table_info(.Some(Value.Object([
+        ("generation", .Int(1)),
+        ("verification", .Array([
+            .Object([("field", .Str("age")), ("finished", .Bool(false)), ("failures", .Int(3))]),
+        ])),
+    ])))]))
+
+    provide { QueryExecutor.Fake(fake.handle()), std.sys.Clock.Test } {
+        compat_k13_assert_raise_err(
+            try compat_raise(CompatRaiseOptions {
+                confirm: true,
+                wait: true,
+                timeout_secs: 60,
+                poll_interval_ms: 500,
+            }),
+            .AssertionFailed,
+            .Committed,
+        )
+    }
+    // Stopped immediately on poll 1 without sleeping or retrying
+    assert fake.call_count() == 4
+}
+
+test "compat_raise with wait enforces timeout_secs and guards against u64 overflow" {
+    // 1. Timeout reached via Clock.Test virtual sleep
+    let f1 = FakeExecutor.new()
+    defer FakeExecutor.close(move f1)
+    f1.push_reply(.Ok([compat_k13_db_info(
+        [("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"))],
+        .Some(.Int(3)),
+    )]))
+    f1.push_reply(.Ok([compat_k13_table_info(.None)]))
+    f1.push_reply(.Ok([.None]))
+    let running = compat_k13_table_info(.Some(Value.Object([
+        ("generation", .Int(1)),
+        ("progress", .Object([("lap", .Int(1)), ("scanned", .Int(5))])),
+    ])))
+    f1.on_sql_contains("INFO FOR TABLE", .Ok([move running]))
+
+    provide { QueryExecutor.Fake(f1.handle()), std.sys.Clock.Test } {
+        compat_k13_assert_raise_err(
+            try compat_raise(CompatRaiseOptions {
+                confirm: true,
+                wait: true,
+                timeout_secs: 2,
+                poll_interval_ms: 1_000,
+            }),
+            .MigrationTimeout,
+            .Committed,
+        )
+    }
+
+    // 2. Huge timeout_secs = std.u64.MAX must not overflow when multiplying
+    let f2 = FakeExecutor.new()
+    defer FakeExecutor.close(move f2)
+    f2.push_reply(.Ok([compat_k13_db_info(
+        [("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"))],
+        .Some(.Int(3)),
+    )]))
+    f2.push_reply(.Ok([compat_k13_table_info(.None)]))
+    f2.push_reply(.Ok([.None]))
+    f2.push_reply(.Ok([compat_k13_table_info(.Some(Value.Object([
+        ("generation", .Int(1)),
+        ("verification", .Array([
+            .Object([("field", .Str("email")), ("finished", .Bool(true)), ("failures", .Int(0))]),
+        ])),
+    ])))]))
+
+    provide { QueryExecutor.Fake(f2.handle()), std.sys.Clock.Test } {
+        let rep = compat_raise(CompatRaiseOptions {
+            confirm: true,
+            wait: true,
+            timeout_secs: std.u64.MAX,
+            poll_interval_ms: 100,
+        })?
+        assert rep.raised
+        assert rep.current_level == 4
+    }
+}

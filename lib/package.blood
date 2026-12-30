@@ -8,5 +8,6 @@ Package {
         Dep { name: "pool", source: .Blood }
         Dep { name: "decimal", source: .Blood }
         Dep { name: "toml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
     ]
 }

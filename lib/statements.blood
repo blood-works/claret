@@ -1,0 +1,921 @@
+namespace claret
+
+// ============================================================================
+// Public Types: Authored Statement Analysis & Pinned Statement Verification (K35)
+// ============================================================================
+
+@derive(Eq)
+pub struct AuthoredStatementInput {
+    scope: str,
+    name: str,
+    file: str,
+    sql: str,
+}
+
+@derive(Eq)
+pub struct StatementAnalysis {
+    scope: str,
+    name: str,
+    file: str,
+    free_params: Vec<str>,
+    defines: Vec<str>,
+    binds: Vec<str>,
+    throws_at: Vec<(u64, u64)>,
+    diagnostics: Vec<SchemaDiagnostic>,
+}
+
+@derive(Eq)
+pub struct PinnedStatementReport {
+    changed: Vec<str> = [],
+    missing: Vec<str> = [],
+    stale: Vec<str> = [],
+}
+
+pub fn PinnedStatementReport.is_clean(r: PinnedStatementReport) -> bool {
+    r.changed.is_empty() && r.missing.is_empty() && r.stale.is_empty()
+}
+
+// ============================================================================
+// 1. Authored Statement Analysis Helpers
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum StmtFrameRole {
+    Root
+    Block
+    Function
+    Closure
+    Params
+    Other
+}
+
+priv struct StmtScopeFrame {
+    open: str,
+    role: StmtFrameRole,
+    vars: std.BTreeSet<str>,
+    statement_start: bool,
+    pending_let: Option<str> = .None,
+    pending_body_vars: Vec<str> = [],
+    pending_body_role: Option<StmtFrameRole> = .None,
+    await_params: bool = false,
+    params: Vec<str> = [],
+}
+
+priv struct StmtClosureScope {
+    depth: u64,
+    vars: std.BTreeSet<str>,
+}
+
+priv fn stmt_is_protected_param(name: str) -> bool {
+    name == "auth" || name == "access" || name == "session" || name == "token"
+}
+
+priv fn stmt_is_implicit_param(name: str) -> bool {
+    name == "this" || name == "self" || name == "parent"
+}
+
+priv fn stmt_is_contextual_param(name: str) -> bool {
+    name == "value" || name == "input" || name == "before" || name == "after" || name == "event"
+}
+
+priv fn stmt_is_param_at(tokens: Vec<SchemaToken>, i: u64) -> bool {
+    i + 1 < tokens.len() &&
+        tokens[i].kind == .Symbol &&
+        tokens[i].text == "$" &&
+        tokens[i + 1].kind == .Word &&
+        tokens[i].end == tokens[i + 1].start
+}
+
+priv fn stmt_is_visible(frames: Vec<StmtScopeFrame>, closures: Vec<StmtClosureScope>, name: str) -> bool {
+    for c in closures {
+        if c.vars.contains(name) { return true }
+    }
+    for f in frames {
+        if f.vars.contains(name) { return true }
+    }
+    false
+}
+
+priv fn stmt_end_closures(mut closures: Vec<StmtClosureScope>, depth: u64) {
+    while !closures.is_empty() && closures[closures.len() - 1].depth >= depth {
+        let _ = closures.pop() catch {
+            NotFound { .. } => break,
+        }
+    }
+}
+
+priv fn stmt_make_diag(
+    sql: str,
+    file: str,
+    offset: u64,
+    code: str,
+    statement: u64,
+    message: str,
+) -> SchemaDiagnostic {
+    let (line, col) = schema_offset_to_line_col(sql, offset)
+    SchemaDiagnostic {
+        code: code.clone(),
+        statement,
+        message: message.clone(),
+        file: file.clone(),
+        line,
+        col,
+    }
+}
+
+priv fn stmt_is_plain_str_tok(tok: SchemaToken) -> bool {
+    tok.kind == .Quoted && (tok.text.starts_with("'") || tok.text.starts_with("\""))
+}
+
+priv fn stmt_collect_record_locals(tokens: Vec<SchemaToken>) -> std.BTreeMap<str, str> {
+    let locals: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let let_counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let for_vars: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..tokens.len() {
+        if stmt_is_param_at(tokens, i) {
+            let pname = tokens[i + 1].text
+            if i > 0 && schema_kw(tokens, i - 1, "LET") {
+                let c = let_counts.get_view(pname) ?? 0u64
+                let_counts.insert(pname.clone(), c + 1)
+            } else if i > 0 && schema_kw(tokens, i - 1, "FOR") {
+                let _ = for_vars.insert(pname.clone())
+            }
+        }
+    }
+    // Pattern: LET $rec = type::record('table', ...); (or type::thing)
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.kind == .Symbol && (t.text == "(" || t.text == "[" || t.text == "{") {
+            depth += 1
+            continue
+        }
+        if t.kind == .Symbol && (t.text == ")" || t.text == "]" || t.text == "}") {
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        if depth == 0 && schema_kw(tokens, i, "LET") && i + 10 < tokens.len() && stmt_is_param_at(tokens, i + 1) {
+            let pname = tokens[i + 2].text
+            if stmt_is_protected_param(pname) || for_vars.contains(pname) { continue }
+            if (let_counts.get_view(pname) ?? 0u64) != 1 { continue }
+            if tokens[i + 3].kind == .Symbol && tokens[i + 3].text == "=" &&
+                tokens[i + 4].kind == .Word && std.text.ascii_lower_str(tokens[i + 4].text) == "type" &&
+                tokens[i + 5].kind == .Symbol && tokens[i + 5].text == "::" &&
+                tokens[i + 6].kind == .Word && (std.text.ascii_lower_str(tokens[i + 6].text) == "record" || std.text.ascii_lower_str(tokens[i + 6].text) == "thing") &&
+                tokens[i + 7].kind == .Symbol && tokens[i + 7].text == "(" &&
+                stmt_is_plain_str_tok(tokens[i + 8]) &&
+                tokens[i + 9].kind == .Symbol && tokens[i + 9].text == "," {
+                let tbl = schema_unquote_string_literal(tokens[i + 8].text) ?? schema_unquote_name(tokens[i + 8].text)
+                if !tbl.is_empty() {
+                    locals.insert(pname.clone(), move tbl)
+                }
+            }
+        }
+    }
+    locals
+}
+
+priv fn stmt_check_calls_and_record_binds(
+    sql: str,
+    file: str,
+    tokens: Vec<SchemaToken>,
+    catalog: CheckedCatalog,
+    declared_fns: std.BTreeMap<str, u64>,
+    free_set: std.BTreeSet<str>,
+    mut binds: std.BTreeSet<str>,
+    mut diagnostics: Vec<SchemaDiagnostic>,
+) {
+    let stmt_num: u64 = 1
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].kind == .Symbol && tokens[i].text == ";" {
+            stmt_num += 1
+            i += 1
+            continue
+        }
+        // Check `type::record('table', $key)` / `type::thing('table', $key)`.
+        if i + 6 < tokens.len() &&
+            tokens[i].kind == .Word && std.text.ascii_lower_str(tokens[i].text) == "type" &&
+            tokens[i + 1].kind == .Symbol && tokens[i + 1].text == "::" &&
+            tokens[i + 2].kind == .Word &&
+            (std.text.ascii_lower_str(tokens[i + 2].text) == "record" || std.text.ascii_lower_str(tokens[i + 2].text) == "thing") &&
+            tokens[i + 3].kind == .Symbol && tokens[i + 3].text == "(" &&
+            stmt_is_plain_str_tok(tokens[i + 4]) {
+            let tbl = schema_unquote_string_literal(tokens[i + 4].text) ?? schema_unquote_name(tokens[i + 4].text)
+            if !tbl.is_empty() && catalog_find_table(catalog, tbl).is_none() {
+                diagnostics.push(stmt_make_diag(
+                    sql,
+                    file,
+                    tokens[i + 4].start,
+                    "undeclaredTable",
+                    stmt_num,
+                    "references undeclared table $tbl",
+                ))
+            }
+            if tokens[i + 5].kind == .Symbol && tokens[i + 5].text == "," && stmt_is_param_at(tokens, i + 6) {
+                let pname = tokens[i + 7].text
+                if free_set.contains(pname) && catalog_find_table(catalog, tbl).is_some() {
+                    let _ = binds.insert(pname.clone())
+                }
+            }
+            i += 4
+            continue
+        }
+
+        // Check custom function calls: `fn::<name>(...)` (skipping DEFINE/REMOVE/ALTER FUNCTION headers).
+        if i + 2 < tokens.len() &&
+            tokens[i].kind == .Word && std.text.ascii_lower_str(tokens[i].text) == "fn" &&
+            tokens[i + 1].kind == .Symbol && tokens[i + 1].text == "::" {
+            let is_decl = i >= 1 && schema_kw(tokens, i - 1, "FUNCTION")
+            let is_decl_mod = i >= 2 && (schema_kw(tokens, i - 2, "FUNCTION") ||
+                (i >= 4 && schema_kw(tokens, i - 4, "FUNCTION")))
+            if is_decl || is_decl_mod {
+                i += 2
+                continue
+            }
+            let j = i + 2
+            let full = "fn::"
+            let segs_ok = false
+            while j < tokens.len() && schema_name_token(tokens[j]) {
+                full.push(schema_unquote_name(tokens[j].text))
+                segs_ok = true
+                j += 1
+                if j + 1 < tokens.len() && tokens[j].kind == .Symbol && tokens[j].text == "::" {
+                    full.push("::")
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if segs_ok && j < tokens.len() && tokens[j].kind == .Symbol && tokens[j].text == "(" {
+                // Parse comma-separated top-level argument ranges.
+                let arg_starts: Vec<u64> = []
+                let arg_ends: Vec<u64> = []
+                let k = j + 1
+                let adepth: u64 = 0
+                let cur_start = k
+                let has_tokens = false
+                while k < tokens.len() {
+                    let tok = tokens[k]
+                    if adepth == 0 && tok.kind == .Symbol && tok.text == ")" {
+                        if has_tokens {
+                            arg_starts.push(cur_start)
+                            arg_ends.push(k)
+                        }
+                        break
+                    }
+                    if adepth == 0 && tok.kind == .Symbol && tok.text == "," {
+                        arg_starts.push(cur_start)
+                        arg_ends.push(k)
+                        cur_start = k + 1
+                        has_tokens = false
+                        k += 1
+                        continue
+                    }
+                    has_tokens = true
+                    adepth = sdoc_step_depth(adepth, tok)
+                    k += 1
+                }
+                match declared_fns.get_view(full) {
+                    .None => {
+                        diagnostics.push(stmt_make_diag(
+                            sql,
+                            file,
+                            tokens[i].start,
+                            "undeclaredFunction",
+                            stmt_num,
+                            "calls undeclared function $full",
+                        ))
+                    },
+                    .Some(expected_arity) => {
+                        for aidx in 0..arg_starts.len() {
+                            if aidx >= expected_arity {
+                                let atok = tokens[arg_starts[aidx]]
+                                diagnostics.push(stmt_make_diag(
+                                    sql,
+                                    file,
+                                    atok.start,
+                                    "extraArgument",
+                                    stmt_num,
+                                    "passes extra argument ${aidx + 1} to $full (takes $expected_arity)",
+                                ))
+                            } else {
+                                let s = arg_starts[aidx]
+                                let e = arg_ends[aidx]
+                                if e == s + 2 && stmt_is_param_at(tokens, s) {
+                                    let pname = tokens[s + 1].text
+                                    if free_set.contains(pname) {
+                                        let _ = binds.insert(pname.clone())
+                                    }
+                                }
+                            }
+                        }
+                    },
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn stmt_collect_field_binds_and_local_targets(
+    sql: str,
+    file: str,
+    catalog: CheckedCatalog,
+    locals: std.BTreeMap<str, str>,
+    free_set: std.BTreeSet<str>,
+    mut binds: std.BTreeSet<str>,
+    mut diagnostics: Vec<SchemaDiagnostic>,
+) fails { SchemaDocError } {
+    let stmt_spans = schema_split_with_spans(sql) catch {
+        _ => fail SchemaDocError { kind: .InvalidDocument },
+    }
+    for sidx in 0..stmt_spans.len() {
+        let st = stmt_spans[sidx]
+        let tokens = schema_lex(st.text) catch {
+            _ => fail SchemaDocError { kind: .InvalidDocument },
+        }
+        if tokens.is_empty() { continue }
+        let span = SchemaSpanCtx { src: sql.clone(), file: file.clone(), stmt_offset: st.start }
+        let select = schema_kw(tokens, 0, "SELECT")
+        let delete = schema_kw(tokens, 0, "DELETE")
+        let insert = schema_kw(tokens, 0, "INSERT")
+        let create = schema_kw(tokens, 0, "CREATE")
+        let update = schema_kw(tokens, 0, "UPDATE")
+        let upsert = schema_kw(tokens, 0, "UPSERT")
+        let from: u64 = if select {
+            let pf = schema_find_keyword(tokens, 1, "FROM") catch {
+                SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => fail SchemaDocError { kind: .InvalidDocument },
+            }
+            pf + 1
+        } else if insert {
+            let into = schema_find_keyword(tokens, 1, "INTO") catch {
+                SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => fail SchemaDocError { kind: .InvalidDocument },
+            }
+            into + 1
+        } else if delete || create || update || upsert {
+            1
+        } else {
+            continue
+        }
+        while from < tokens.len() && (schema_kw(tokens, from, "ONLY") || (delete && schema_kw(tokens, from, "FROM"))) {
+            from += 1
+        }
+        if from >= tokens.len() { continue }
+
+        let target_table_opt: Option<CheckedTable> = .None
+        let via_local = false
+        if stmt_is_param_at(tokens, from) {
+            let lname = tokens[from + 1].text
+            if locals.get_view(lname) is .Some(tbl_name) {
+                target_table_opt = catalog_find_table(catalog, tbl_name)
+                via_local = true
+            }
+        } else if schema_name_token(tokens[from]) && !stmt_is_plain_str_tok(tokens[from]) {
+            if !(from + 1 < tokens.len() && (tokens[from + 1].text == "::" || tokens[from + 1].text == "(")) {
+                target_table_opt = catalog_find_table(catalog, schema_unquote_name(tokens[from].text))
+            }
+        }
+        let .Some(table) = target_table_opt else { continue }
+
+        // If targeted through a local record variable (`UPDATE $rec SET ...`), run field checks here
+        // since schema_check skips dynamic `$target` queries!
+        if via_local {
+            let local_findings: Vec<SchemaDiagnostic> = []
+            if select {
+                let pf = schema_find_keyword(tokens, 1, "FROM") catch {
+                    SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => fail SchemaDocError { kind: .InvalidDocument },
+                }
+                let proj: u64 = if schema_kw(tokens, 1, "VALUE") { 2 } else { 1 }
+                schema_check_projections(mut local_findings, span, catalog, table, tokens, proj, pf, sidx + 1) catch {
+                    SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => fail SchemaDocError { kind: .InvalidDocument },
+                }
+            }
+            if create || update || upsert {
+                let is_upd = update || upsert
+                schema_check_set(mut local_findings, span, catalog, table, tokens, is_upd, sidx + 1) catch {
+                    SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => fail SchemaDocError { kind: .InvalidDocument },
+                }
+                schema_check_unset(mut local_findings, span, catalog, table, tokens, is_upd, sidx + 1) catch {
+                    SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => fail SchemaDocError { kind: .InvalidDocument },
+                }
+            }
+            schema_check_where(mut local_findings, span, catalog, table, tokens, sidx + 1) catch {
+                SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => fail SchemaDocError { kind: .InvalidDocument },
+            }
+            for lf in move local_findings {
+                let mapped_code = match lf.code {
+                    "unknown-field" => "undeclaredField",
+                    "unknown-table" => "undeclaredTable",
+                    other => other,
+                }
+                diagnostics.push(SchemaDiagnostic { code: mapped_code, ..lf })
+            }
+        }
+
+        // Collect free parameter bindings in WHERE comparisons (`field <op> $p` or `$p <op> field`) and SET assignments (`field = $p`).
+        let where_pos = schema_find_keyword(tokens, 0, "WHERE") catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => fail SchemaDocError { kind: .InvalidDocument },
+        }
+        if where_pos + 1 < tokens.len() {
+            let k = where_pos + 1
+            while k < tokens.len() {
+                if schema_is_where_terminator(tokens, k) { break }
+                if schema_name_token(tokens[k]) && !stmt_is_plain_str_tok(tokens[k]) {
+                    if (try schema_parse_name(tokens, k, true, false, false)) is .Ok(fname) {
+                        if schema_match_comparison_op(tokens, fname.next) is .Some(rhs) {
+                            if stmt_is_param_at(tokens, rhs) {
+                                let pname = tokens[rhs + 1].text
+                                if free_set.contains(pname) && catalog_resolve_path(catalog, table, fname.canonical, 0) is .Found(_) {
+                                    let _ = binds.insert(pname.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+                if stmt_is_param_at(tokens, k) {
+                    if schema_match_comparison_op(tokens, k + 2) is .Some(rhs) {
+                        if rhs < tokens.len() && schema_name_token(tokens[rhs]) && !stmt_is_plain_str_tok(tokens[rhs]) {
+                            if (try schema_parse_name(tokens, rhs, true, false, false)) is .Ok(fname) {
+                                let pname = tokens[k + 1].text
+                                if free_set.contains(pname) && catalog_resolve_path(catalog, table, fname.canonical, 0) is .Found(_) {
+                                    let _ = binds.insert(pname.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+
+        let set_pos = schema_find_keyword(tokens, 1, "SET") catch {
+            SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => fail SchemaDocError { kind: .InvalidDocument },
+        }
+        if set_pos + 1 < tokens.len() {
+            let k = set_pos + 1
+            while k < tokens.len() {
+                if schema_is_set_terminator(tokens, k) { break }
+                if schema_name_token(tokens[k]) && !stmt_is_plain_str_tok(tokens[k]) {
+                    if (try schema_parse_name(tokens, k, true, false, false)) is .Ok(fname) {
+                        let op = fname.next
+                        if op < tokens.len() && tokens[op].kind == .Symbol && tokens[op].text == "=" && stmt_is_param_at(tokens, op + 1) {
+                            let pname = tokens[op + 2].text
+                            if free_set.contains(pname) && catalog_resolve_path(catalog, table, fname.canonical, 0) is .Found(_) {
+                                let _ = binds.insert(pname.clone())
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+    }
+}
+
+/// Analyzes an authored `.surql` statement against `schema_sql` (`K35`).
+/// Tracks `free_params`, top-level `defines`, schema-resolved `binds`, `throws_at` `(line, col)`
+/// locations, and accurate `file:line:col` diagnostics for undeclared tables/fields/functions,
+/// extra function arguments, protected `LET`, `RETURN` inside a transaction, and `dynamicThrow`.
+pub fn analyze_authored_statement(
+    schema_sql: str,
+    input: AuthoredStatementInput,
+) -> StatementAnalysis fails { SchemaDocError } {
+    let scope = input.scope
+    let name = input.name
+    let file = input.file
+    let sql = input.sql
+    let schema = schema_parse(schema_sql) catch {
+        _ => fail SchemaDocError { kind: .InvalidDocument },
+    }
+    let tokens = schema_lex(sql) catch {
+        _ => fail SchemaDocError { kind: .InvalidDocument },
+    }
+    if tokens.is_empty() {
+        fail SchemaDocError { kind: .InvalidDocument }
+    }
+
+    let catalog = catalog_build(schema)
+    let declared_fns: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for def in schema.definitions {
+        if def.kind == "FUNCTION" {
+            let full = if starts_with_ascii_ci(def.name, "fn::") { def.name.clone() } else { "fn::${def.name}" }
+            declared_fns.insert(move full, def.fn_params.len())
+        }
+    }
+    // Also recognize custom functions defined inside the authored script itself.
+    let self_stmts = schema_split(sql) catch {
+        SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => [],
+    }
+    for sstmt in self_stmts {
+        if (try schema_definition(sstmt)) is .Ok(local_def) {
+            if local_def.kind == "FUNCTION" {
+                let full = if starts_with_ascii_ci(local_def.name, "fn::") { local_def.name.clone() } else { "fn::${local_def.name}" }
+                declared_fns.insert(move full, local_def.fn_params.len())
+            }
+        }
+    }
+
+    let diagnostics: Vec<SchemaDiagnostic> = []
+
+    // 1. Run existing schema_check_with_file and normalize unknown-table/field codes to K35 names.
+    let base_diags = schema_check_with_file(schema_sql, sql, file) catch {
+        _ => fail SchemaDocError { kind: .InvalidDocument },
+    }
+    for d in move base_diags {
+        let mapped_code = match d.code {
+            "unknown-table" => "undeclaredTable",
+            "unknown-field" => "undeclaredField",
+            other => other,
+        }
+        diagnostics.push(SchemaDiagnostic { code: mapped_code, ..d })
+    }
+
+    // 2. Scope, parameter, LET, transaction RETURN, and THROW analysis.
+    let root_frame = StmtScopeFrame {
+        open: "root",
+        role: .Root,
+        vars: std.BTreeSet.new(),
+        statement_start: true,
+    }
+    let frames: Vec<StmtScopeFrame> = [move root_frame]
+    let closures: Vec<StmtClosureScope> = []
+    let free_set: std.BTreeSet<str> = std.BTreeSet.new()
+    let throws_set: std.BTreeSet<(u64, u64)> = std.BTreeSet.new()
+    let skip_indices: std.BTreeSet<u64> = std.BTreeSet.new()
+
+    let stmt_num: u64 = 1
+    let stmt_first_set = false
+    let in_definition = false
+    let in_transaction = false
+    let return_in_tx_offset: Option<u64> = .None
+    let return_in_tx_stmt: u64 = 0
+
+    let i: u64 = 0
+    while i < tokens.len() {
+        if skip_indices.contains(i) {
+            i += 1
+            continue
+        }
+        let tok = tokens[i]
+        let top_idx = frames.len() - 1
+        let is_root = top_idx == 0
+
+        if !(tok.kind == .Symbol && tok.text == ";") {
+            let starting = if is_root { !stmt_first_set } else { frames[top_idx].statement_start }
+            if starting {
+                if is_root {
+                    stmt_first_set = true
+                    let word = if tok.kind == .Word { schema_upper(tok.text) } else { "" }
+                    if return_in_tx_offset is .Some(ret_off) {
+                        if word != "COMMIT" && word != "CANCEL" {
+                            diagnostics.push(stmt_make_diag(
+                                sql,
+                                file,
+                                ret_off,
+                                "returnInTransaction",
+                                return_in_tx_stmt,
+                                "RETURN inside BEGIN ... COMMIT is followed by another statement",
+                            ))
+                        }
+                        return_in_tx_offset = .None
+                    }
+                    if word == "BEGIN" {
+                        in_transaction = true
+                    } else if word == "COMMIT" || word == "CANCEL" {
+                        in_transaction = false
+                    }
+                    if word == "DEFINE" {
+                        let next_is_fn_or_param = schema_kw(tokens, i + 1, "FUNCTION") || schema_kw(tokens, i + 1, "PARAM")
+                        in_definition = !next_is_fn_or_param
+                    }
+                }
+                if schema_kw(tokens, i, "RETURN") && in_transaction && return_in_tx_offset.is_none() {
+                    let all_root_or_block = true
+                    for f in frames {
+                        if f.role != .Root && f.role != .Block { all_root_or_block = false }
+                    }
+                    if all_root_or_block {
+                        return_in_tx_offset = .Some(tok.start)
+                        return_in_tx_stmt = stmt_num
+                    }
+                }
+            }
+            frames[top_idx].statement_start = false
+        }
+
+        // Parameter token `$name`.
+        if stmt_is_param_at(tokens, i) {
+            let pname = tokens[i + 1].text
+            let _ = skip_indices.insert(i + 1)
+            if frames[top_idx].role == .Params {
+                frames[top_idx].params.push(pname.clone())
+            } else if !stmt_is_visible(frames, closures, pname) &&
+                !stmt_is_protected_param(pname) &&
+                !stmt_is_implicit_param(pname) &&
+                !(in_definition && stmt_is_contextual_param(pname)) {
+                let _ = free_set.insert(pname.clone())
+            }
+            i += 1
+            continue
+        }
+
+        if tok.kind == .Word {
+            let word = schema_upper(tok.text)
+            let prev_is_member = i > 0 && tokens[i - 1].kind == .Symbol && (tokens[i - 1].text == "." || tokens[i - 1].text == ":")
+            let next_is_colon = i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol && tokens[i + 1].text == ":"
+            if !prev_is_member && !next_is_colon {
+                if word == "LET" && stmt_is_param_at(tokens, i + 1) {
+                    let pname = tokens[i + 2].text
+                    let _ = skip_indices.insert(i + 1)
+                    let _ = skip_indices.insert(i + 2)
+                    if stmt_is_protected_param(pname) {
+                        diagnostics.push(stmt_make_diag(
+                            sql,
+                            file,
+                            tokens[i + 1].start,
+                            "protectedLet",
+                            stmt_num,
+                            "cannot define protected engine parameter $${pname}",
+                        ))
+                    } else {
+                        frames[top_idx].pending_let = .Some(pname.clone())
+                    }
+                } else if word == "FOR" && stmt_is_param_at(tokens, i + 1) && schema_kw(tokens, i + 3, "IN") {
+                    let pname = tokens[i + 2].text
+                    let _ = skip_indices.insert(i + 1)
+                    let _ = skip_indices.insert(i + 2)
+                    frames[top_idx].pending_body_vars = [pname.clone()]
+                    frames[top_idx].pending_body_role = .Some(.Block)
+                } else if word == "DEFINE" && schema_kw(tokens, i + 1, "FUNCTION") {
+                    frames[top_idx].await_params = true
+                } else if (word == "DEFINE" || word == "REMOVE") && schema_kw(tokens, i + 1, "PARAM") {
+                    let look = i + 2
+                    while look < tokens.len() && look <= i + 6 {
+                        if stmt_is_param_at(tokens, look) {
+                            let _ = skip_indices.insert(look)
+                            let _ = skip_indices.insert(look + 1)
+                            break
+                        }
+                        look += 1
+                    }
+                } else if word == "THROW" {
+                    let (tline, tcol) = schema_offset_to_line_col(sql, tok.start)
+                    let _ = throws_set.insert((tline, tcol))
+                    let has_static_lit = i + 1 < tokens.len() && stmt_is_plain_str_tok(tokens[i + 1]) &&
+                        (i + 2 >= tokens.len() || (tokens[i + 2].kind == .Symbol && (tokens[i + 2].text == ";" || tokens[i + 2].text == "}" || tokens[i + 2].text == ")")))
+                    if !has_static_lit {
+                        diagnostics.push(stmt_make_diag(
+                            sql,
+                            file,
+                            tok.start,
+                            "dynamicThrow",
+                            stmt_num,
+                            "THROW of a non-literal expression is dynamic and cannot be statically declared",
+                        ))
+                    }
+                }
+            }
+        } else if tok.kind == .Symbol {
+            if tok.text == ";" {
+                if is_root {
+                    stmt_num += 1
+                    stmt_first_set = false
+                    in_definition = false
+                } else {
+                    frames[top_idx].statement_start = frames[top_idx].open == "{"
+                }
+                let pl_owned = frames[top_idx].pending_let.clone()
+                if pl_owned is .Some(pl) {
+                    let _ = frames[top_idx].vars.insert(pl.clone())
+                    frames[top_idx].pending_let = .None
+                }
+                frames[top_idx].pending_body_vars = []
+                frames[top_idx].pending_body_role = .None
+                frames[top_idx].await_params = false
+                stmt_end_closures(mut closures, frames.len())
+            } else if tok.text == "," {
+                stmt_end_closures(mut closures, frames.len())
+            } else if tok.text == "(" || tok.text == "[" || tok.text == "{" {
+                let is_params = tok.text == "(" && frames[top_idx].await_params
+                if is_params { frames[top_idx].await_params = false }
+                let new_vars: std.BTreeSet<str> = std.BTreeSet.new()
+                let new_role: StmtFrameRole = if is_params {
+                    .Params
+                } else if tok.text == "{" && frames[top_idx].pending_body_role is .Some(pr) {
+                    for pv in frames[top_idx].pending_body_vars {
+                        let _ = new_vars.insert(pv.clone())
+                    }
+                    frames[top_idx].pending_body_vars = []
+                    frames[top_idx].pending_body_role = .None
+                    pr
+                } else if tok.text == "{" {
+                    .Block
+                } else {
+                    .Other
+                }
+                frames.push(StmtScopeFrame {
+                    open: tok.text.clone(),
+                    role: new_role,
+                    vars: move new_vars,
+                    statement_start: tok.text == "{",
+                })
+            } else if tok.text == ")" || tok.text == "]" || tok.text == "}" {
+                if frames.len() > 1 {
+                    let closed = frames.pop() catch { _ => fail SchemaDocError { kind: .InvalidDocument } }
+                    stmt_end_closures(mut closures, frames.len() + 1)
+                    if closed.role == .Params {
+                        let parent_idx = frames.len() - 1
+                        frames[parent_idx].pending_body_vars = move closed.params
+                        frames[parent_idx].pending_body_role = .Some(.Function)
+                    }
+                }
+            } else if tok.text == "|" && stmt_is_param_at(tokens, i + 1) {
+                // Closure parameters: `|$a, $b: type| ...`
+                let cvars: std.BTreeSet<str> = std.BTreeSet.new()
+                let j = i + 1
+                let parsed_closure = false
+                while j < tokens.len() {
+                    if !stmt_is_param_at(tokens, j) { break }
+                    let _ = cvars.insert(tokens[j + 1].text.clone())
+                    j += 2
+                    if j < tokens.len() && tokens[j].kind == .Symbol && tokens[j].text == ":" {
+                        j += 1
+                        let angles: u64 = 0
+                        while j < tokens.len() {
+                            if tokens[j].kind == .Symbol && tokens[j].text == "<" { angles += 1 }
+                            else if tokens[j].kind == .Symbol && tokens[j].text == ">" && angles > 0 { angles -= 1 }
+                            else if angles == 0 && tokens[j].kind == .Symbol && (tokens[j].text == "," || tokens[j].text == "|") { break }
+                            j += 1
+                        }
+                    }
+                    if j < tokens.len() && tokens[j].kind == .Symbol && tokens[j].text == "," {
+                        j += 1
+                        continue
+                    }
+                    if j < tokens.len() && tokens[j].kind == .Symbol && tokens[j].text == "|" {
+                        parsed_closure = true
+                        break
+                    }
+                    break
+                }
+                if parsed_closure {
+                    closures.push(StmtClosureScope { depth: frames.len(), vars: move cvars })
+                    if j + 1 < tokens.len() && tokens[j + 1].kind == .Symbol && (tokens[j + 1].text == "{" || tokens[j + 1].text == "-") {
+                        frames[top_idx].pending_body_vars = []
+                        frames[top_idx].pending_body_role = .Some(.Closure)
+                    }
+                    i = j
+                }
+            }
+        }
+        i += 1
+    }
+
+    let root_pl = frames[0].pending_let.clone()
+    if root_pl is .Some(pl) {
+        let _ = frames[0].vars.insert(pl.clone())
+    }
+
+    // 3. Check custom function calls, extra args, record::/type::record binds, and field binds + local targets.
+    let binds_set: std.BTreeSet<str> = std.BTreeSet.new()
+    let locals = stmt_collect_record_locals(tokens)
+    stmt_check_calls_and_record_binds(sql, file, tokens, catalog, declared_fns, free_set, mut binds_set, mut diagnostics)
+    stmt_collect_field_binds_and_local_targets(sql, file, catalog, locals, free_set, mut binds_set, mut diagnostics)?
+
+    // Sort & deduplicate diagnostics deterministically by (line, col, code, message).
+    let diag_map: std.BTreeMap<str, SchemaDiagnostic> = std.BTreeMap.new()
+    for d in move diagnostics {
+        let key = "${d.line}:${d.col}:${d.code}:${d.message}"
+        diag_map.insert(move key, move d)
+    }
+    let sorted_diags: Vec<SchemaDiagnostic> = Vec.with_capacity(diag_map.len())
+    while diag_map.pop_first() is .Some(p) {
+        sorted_diags.push(move p.1)
+    }
+    sorted_diags.sort_by { a, b =>
+        if a.line != b.line {
+            if a.line < b.line { .Less } else { .Greater }
+        } else if a.col != b.col {
+            if a.col < b.col { .Less } else { .Greater }
+        } else {
+            a.code.cmp(b.code)
+        }
+    }
+
+    let free_params: Vec<str> = []
+    while free_set.pop_first() is .Some(p) { free_params.push(move p) }
+    let defines: Vec<str> = []
+    while frames[0].vars.pop_first() is .Some(v) { defines.push(move v) }
+    let binds: Vec<str> = []
+    while binds_set.pop_first() is .Some(b) { binds.push(move b) }
+    let throws_at: Vec<(u64, u64)> = []
+    while throws_set.pop_first() is .Some(pos) { throws_at.push(pos) }
+
+    StatementAnalysis {
+        scope: scope.clone(),
+        name: name.clone(),
+        file: file.clone(),
+        free_params: move free_params,
+        defines: move defines,
+        binds: move binds,
+        throws_at: move throws_at,
+        diagnostics: move sorted_diags,
+    }
+}
+
+// ============================================================================
+// 2. Pinned Statements Rendering & Verification (K35)
+// ============================================================================
+
+priv fn pin_is_valid_segment(seg: str) -> bool {
+    if seg.is_empty() { return false }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+/// Maps dotted statement names `(name, sql)` into deterministic pinned `.surql`
+/// relative paths `<seg>/.../<seg>.surql` with contents `sql + "\n"`, sorted by path (`K35`).
+/// Rejects empty/invalid segments with `UnsafePath` and exact or case-insensitive path
+/// collisions with `DuplicatePath`.
+pub fn render_pinned_statements(entries: Vec<(str, str)>) -> Vec<(str, str)> fails { SchemaDocError } {
+    let seen_names: std.BTreeSet<str> = std.BTreeSet.new()
+    let seen_lower_paths: std.BTreeSet<str> = std.BTreeSet.new()
+    let by_path: std.BTreeMap<str, str> = std.BTreeMap.new()
+
+    for entry in entries {
+        let name = entry.0
+        let sql = entry.1
+        if name.is_empty() {
+            fail SchemaDocError { kind: .UnsafePath }
+        }
+        if !seen_names.insert(name.clone()) {
+            fail SchemaDocError { kind: .DuplicatePath }
+        }
+        let segs = name.split(".")
+        for seg in segs {
+            if !pin_is_valid_segment(seg) {
+                fail SchemaDocError { kind: .UnsafePath }
+            }
+        }
+        let path = "${std.text.join(segs, "/")}.surql"
+        let lower_path = std.text.ascii_lower_str(path)
+        if !seen_lower_paths.insert(move lower_path) {
+            fail SchemaDocError { kind: .DuplicatePath }
+        }
+        by_path.insert(move path, "${sql}\n")
+    }
+
+    by_path.entries_cloned()
+}
+
+/// Compares expected pinned `.surql` `(path, content)` entries against actual files on disk (`K35`).
+/// Performs exact byte comparison (trailing newline included), ignores non-`.surql` files,
+/// and returns sorted `changed`, `missing`, and `stale` relative path lists.
+pub fn verify_pinned_statements(
+    expected: Vec<(str, str)>,
+    actual: Vec<(str, str)>,
+) -> PinnedStatementReport {
+    let expected_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for e in expected {
+        expected_map.insert(e.0.clone(), e.1.clone())
+    }
+    let actual_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for a in actual {
+        if a.0.ends_with(".surql") {
+            actual_map.insert(a.0.clone(), a.1.clone())
+        }
+    }
+
+    let changed: Vec<str> = []
+    let missing: Vec<str> = []
+    let stale: Vec<str> = []
+
+    for exp in expected_map.entries_cloned() {
+        match actual_map.get_view(exp.0) {
+            .None => missing.push(exp.0.clone()),
+            .Some(act_content) => {
+                if act_content != exp.1 {
+                    changed.push(exp.0.clone())
+                }
+            },
+        }
+    }
+    for act in actual_map.entries_cloned() {
+        if !expected_map.contains(act.0) {
+            stale.push(act.0.clone())
+        }
+    }
+
+    PinnedStatementReport {
+        changed: move changed,
+        missing: move missing,
+        stale: move stale,
+    }
+}

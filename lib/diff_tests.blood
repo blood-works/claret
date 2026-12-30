@@ -1243,4 +1243,17 @@ test "diff_catalogs final review regressions: explicit rename rejects VALUE targ
     assert rem_step.down_sql.contains("DEFINE FIELD OVERWRITE legacy ON product TYPE int")
 }
 
+test "diff_catalogs treats omitted TABLE TYPE as SurrealDB 4.1.5 default TYPE NORMAL and flags explicit TYPE ANY mismatch" {
+    let live_normal = schema_snapshot("DEFINE TABLE OVERWRITE user TYPE NORMAL SCHEMAFULL PERMISSIONS NONE;")?
+    let authored_omitted = schema_snapshot("DEFINE TABLE user SCHEMAFULL;")?
+    let no_diff = diff_catalogs(live_normal, authored_omitted, DiffOptions { allow_modified: true })?
+    assert no_diff.steps.is_empty()
+
+    let live_any = schema_snapshot("DEFINE TABLE OVERWRITE user TYPE ANY SCHEMAFULL PERMISSIONS NONE;")?
+    let any_diff = diff_catalogs(live_any, authored_omitted, DiffOptions { allow_modified: true })?
+    assert any_diff.steps.len() == 1
+    assert any_diff.steps[0].kind == .Modify
+}
+
+
 

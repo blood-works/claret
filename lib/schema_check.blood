@@ -550,8 +550,64 @@ priv fn typespec_accepts_scalar(ts: TypeSpec, operand: LiteralOperand, depth: u6
     }
 }
 
+priv struct SchemaSpanCtx {
+    src: str,
+    file: str,
+    stmt_offset: u64,
+}
+
+priv fn schema_offset_to_line_col(src: str, offset: u64) -> (u64, u64) {
+    let limit = std.num.min(offset, src.len())
+    let line: u64 = 1
+    let col: u64 = 1
+    let i: u64 = 0
+    while i < limit {
+        let b = src.byte(i)
+        if b == 13 {
+            if i + 1 < limit && src.byte(i + 1) == 10 {
+                line += 1
+                col = 1
+                i += 2
+            } else {
+                line += 1
+                col = 1
+                i += 1
+            }
+        } else if b == 10 {
+            line += 1
+            col = 1
+            i += 1
+        } else {
+            let step = schema_utf8_step(src, i)
+            i += if step == 0 { 1 } else { step }
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+priv fn schema_make_diag(
+    span: SchemaSpanCtx,
+    rel_offset: u64,
+    code: str,
+    statement: u64,
+    message: str,
+) -> SchemaDiagnostic {
+    let (line, col) = schema_offset_to_line_col(span.src, span.stmt_offset + rel_offset)
+    SchemaDiagnostic {
+        code: code.clone(),
+        statement,
+        message: message.clone(),
+        file: span.file.clone(),
+        line,
+        col,
+    }
+}
+
 priv fn schema_check_operand(
     mut findings: Vec<SchemaDiagnostic>,
+    span: SchemaSpanCtx,
+    rel_offset: u64,
     field_path: str,
     type_name: str,
     expected: TypeSpec,
@@ -562,44 +618,54 @@ priv fn schema_check_operand(
         .NonLiteral => (),
         .None => {
             if !TypeSpec.is_optional(expected) && !(expected is .Any) {
-                findings.push(SchemaDiagnostic {
-                    code: "type-mismatch",
+                findings.push(schema_make_diag(
+                    span,
+                    rel_offset,
+                    "type-mismatch",
                     statement,
-                    message: "NONE assigned or compared with required $field_path of type $type_name",
-                })
+                    "NONE assigned or compared with required $field_path of type $type_name",
+                ))
             }
         },
         .Null => {
             if !TypeSpec.allows_null(expected) {
-                findings.push(SchemaDiagnostic {
-                    code: "type-mismatch",
+                findings.push(schema_make_diag(
+                    span,
+                    rel_offset,
+                    "type-mismatch",
                     statement,
-                    message: "NULL assigned or compared with non-nullable $field_path of type $type_name",
-                })
+                    "NULL assigned or compared with non-nullable $field_path of type $type_name",
+                ))
             }
         },
         .Record(actual_table) => {
             match typespec_match_record(expected, actual_table, 0) {
                 .Accept => (),
-                .WrongTable => findings.push(SchemaDiagnostic {
-                    code: "wrong-record-table",
+                .WrongTable => findings.push(schema_make_diag(
+                    span,
+                    rel_offset,
+                    "wrong-record-table",
                     statement,
-                    message: "record from table $actual_table does not match $field_path of type $type_name",
-                }),
-                .NotRecord => findings.push(SchemaDiagnostic {
-                    code: "type-mismatch",
+                    "record from table $actual_table does not match $field_path of type $type_name",
+                )),
+                .NotRecord => findings.push(schema_make_diag(
+                    span,
+                    rel_offset,
+                    "type-mismatch",
                     statement,
-                    message: "record literal compared with $field_path of type $type_name",
-                }),
+                    "record literal compared with $field_path of type $type_name",
+                )),
             }
         },
         .Str | .Bool | .Int | .Float => {
             if !typespec_accepts_scalar(expected, operand, 0) {
-                findings.push(SchemaDiagnostic {
-                    code: "type-mismatch",
+                findings.push(schema_make_diag(
+                    span,
+                    rel_offset,
+                    "type-mismatch",
                     statement,
-                    message: "literal compared with $field_path of type $type_name",
-                })
+                    "literal compared with $field_path of type $type_name",
+                ))
             }
         },
     }
@@ -607,6 +673,8 @@ priv fn schema_check_operand(
 
 priv fn schema_check_field(
     mut findings: Vec<SchemaDiagnostic>,
+    span: SchemaSpanCtx,
+    rel_offset: u64,
     catalog: CheckedCatalog,
     table: CheckedTable,
     path: str,
@@ -616,11 +684,13 @@ priv fn schema_check_field(
         .Found(rf) => .Some(move rf),
         .Unknown => {
             if table.schemafull {
-                findings.push(SchemaDiagnostic {
-                    code: "unknown-field",
+                findings.push(schema_make_diag(
+                    span,
+                    rel_offset,
+                    "unknown-field",
                     statement,
-                    message: "unknown field $path on ${table.name}",
-                })
+                    "unknown field $path on ${table.name}",
+                ))
             }
             .None
         },
@@ -629,6 +699,7 @@ priv fn schema_check_field(
 
 priv fn schema_check_projections(
     mut findings: Vec<SchemaDiagnostic>,
+    span: SchemaSpanCtx,
     catalog: CheckedCatalog,
     table: CheckedTable,
     tokens: Vec<SchemaToken>,
@@ -647,7 +718,7 @@ priv fn schema_check_projections(
                 let name_token = schema_upper(name.canonical)
                 let literal = name_token == "TRUE" || name_token == "FALSE" || name_token == "NULL" || name_token == "NONE" || (!name.canonical.is_empty() && name.canonical.byte(0) >= 48 && name.canonical.byte(0) <= 57)
                 if !literal && (name.next == i || name.next + 2 == i && schema_kw(tokens, name.next, "AS")) {
-                    let _ = schema_check_field(mut findings, catalog, table, name.canonical, statement)
+                    let _ = schema_check_field(mut findings, span, tokens[first].start, catalog, table, name.canonical, statement)
                 }
             }
             first = i + 1
@@ -672,6 +743,7 @@ priv fn schema_match_comparison_op(tokens: Vec<SchemaToken>, at: u64) -> Option<
 
 priv fn schema_check_where(
     mut findings: Vec<SchemaDiagnostic>,
+    span: SchemaSpanCtx,
     catalog: CheckedCatalog,
     table: CheckedTable,
     tokens: Vec<SchemaToken>,
@@ -692,7 +764,7 @@ priv fn schema_check_where(
                 (!field.canonical.is_empty() && field.canonical.byte(0) >= 48 && field.canonical.byte(0) <= 57)
             if !is_kw_lit {
                 if schema_match_comparison_op(tokens, field.next) is .Some(rhs_start) {
-                    let resolved = schema_check_field(mut findings, catalog, table, field.canonical, statement)
+                    let resolved = schema_check_field(mut findings, span, tokens[i].start, catalog, table, field.canonical, statement)
                     let rhs_stack: Vec<str> = []
                     let rhs_end = rhs_start
                     while rhs_end < tokens.len() {
@@ -711,7 +783,8 @@ priv fn schema_check_where(
                         if !rf.dynamic {
                             if rf.type_spec is .Some(expected_ts) {
                                 let operand = schema_classify_operand(tokens, rhs_start, rhs_end)?
-                                schema_check_operand(mut findings, field.canonical, rf.type_name, expected_ts, operand, statement)
+                                let op_offset = if rhs_start < tokens.len() { tokens[rhs_start].start } else { tokens[i].start }
+                                schema_check_operand(mut findings, span, op_offset, field.canonical, rf.type_name, expected_ts, operand, statement)
                             }
                         }
                     }
@@ -727,6 +800,7 @@ priv fn schema_check_where(
 
 priv fn schema_check_assignments(
     mut findings: Vec<SchemaDiagnostic>,
+    span: SchemaSpanCtx,
     catalog: CheckedCatalog,
     table: CheckedTable,
     tokens: Vec<SchemaToken>,
@@ -764,24 +838,29 @@ priv fn schema_check_assignments(
             schema_balanced(mut rhs_stack, tokens[rhs_end])?
             rhs_end += 1
         }
-        let resolved = schema_check_field(mut findings, catalog, table, field.canonical, statement)
+        let resolved = schema_check_field(mut findings, span, tokens[i].start, catalog, table, field.canonical, statement)
         if resolved is .Some(rf) {
             if rf.computed {
-                findings.push(SchemaDiagnostic {
-                    code: "computed-field",
+                findings.push(schema_make_diag(
+                    span,
+                    tokens[i].start,
+                    "computed-field",
                     statement,
-                    message: "cannot write computed field ${field.canonical} on ${table.name}",
-                })
+                    "cannot write computed field ${field.canonical} on ${table.name}",
+                ))
             } else if is_update && (rf.read_only || rf.is_builtin_id || rf.is_builtin_edge_endpoint) {
-                findings.push(SchemaDiagnostic {
-                    code: "readonly-field",
+                findings.push(schema_make_diag(
+                    span,
+                    tokens[i].start,
+                    "readonly-field",
                     statement,
-                    message: "cannot update readonly field ${field.canonical} on ${table.name}",
-                })
+                    "cannot update readonly field ${field.canonical} on ${table.name}",
+                ))
             } else if is_plain_eq && !rf.dynamic {
                 if rf.type_spec is .Some(expected_ts) {
                     let operand = schema_classify_operand(tokens, rhs_start, rhs_end)?
-                    schema_check_operand(mut findings, field.canonical, rf.type_name, expected_ts, operand, statement)
+                    let op_offset = if rhs_start < tokens.len() { tokens[rhs_start].start } else { tokens[i].start }
+                    schema_check_operand(mut findings, span, op_offset, field.canonical, rf.type_name, expected_ts, operand, statement)
                 }
             }
         }
@@ -796,6 +875,7 @@ priv fn schema_check_assignments(
 
 priv fn schema_check_set(
     mut findings: Vec<SchemaDiagnostic>,
+    span: SchemaSpanCtx,
     catalog: CheckedCatalog,
     table: CheckedTable,
     tokens: Vec<SchemaToken>,
@@ -804,11 +884,12 @@ priv fn schema_check_set(
 ) fails { SchemaError } {
     let set_pos = schema_find_keyword(tokens, 1, "SET")?
     if set_pos + 1 >= tokens.len() { return }
-    schema_check_assignments(mut findings, catalog, table, tokens, set_pos + 1, is_update, statement)?
+    schema_check_assignments(mut findings, span, catalog, table, tokens, set_pos + 1, is_update, statement)?
 }
 
 priv fn schema_check_unset(
     mut findings: Vec<SchemaDiagnostic>,
+    span: SchemaSpanCtx,
     catalog: CheckedCatalog,
     table: CheckedTable,
     tokens: Vec<SchemaToken>,
@@ -824,28 +905,34 @@ priv fn schema_check_unset(
             break
         }
         let field = schema_parse_name(tokens, i, true, false, false)?
-        let resolved = schema_check_field(mut findings, catalog, table, field.canonical, statement)
+        let resolved = schema_check_field(mut findings, span, tokens[i].start, catalog, table, field.canonical, statement)
         if resolved is .Some(rf) {
             if rf.computed {
-                findings.push(SchemaDiagnostic {
-                    code: "computed-field",
+                findings.push(schema_make_diag(
+                    span,
+                    tokens[i].start,
+                    "computed-field",
                     statement,
-                    message: "cannot unset computed field ${field.canonical} on ${table.name}",
-                })
+                    "cannot unset computed field ${field.canonical} on ${table.name}",
+                ))
             } else if is_update && (rf.read_only || rf.is_builtin_id || rf.is_builtin_edge_endpoint) {
-                findings.push(SchemaDiagnostic {
-                    code: "readonly-field",
+                findings.push(schema_make_diag(
+                    span,
+                    tokens[i].start,
+                    "readonly-field",
                     statement,
-                    message: "cannot unset readonly field ${field.canonical} on ${table.name}",
-                })
+                    "cannot unset readonly field ${field.canonical} on ${table.name}",
+                ))
             } else if !rf.dynamic {
                 if rf.type_spec is .Some(expected_ts) {
                     if !TypeSpec.is_optional(expected_ts) && !(expected_ts is .Any) {
-                        findings.push(SchemaDiagnostic {
-                            code: "unset-required",
+                        findings.push(schema_make_diag(
+                            span,
+                            tokens[i].start,
+                            "unset-required",
                             statement,
-                            message: "cannot unset required field ${field.canonical} on ${table.name}",
-                        })
+                            "cannot unset required field ${field.canonical} on ${table.name}",
+                        ))
                     }
                 }
             }
@@ -871,6 +958,7 @@ priv fn schema_find_arrow(tokens: Vec<SchemaToken>, start: u64) -> u64 fails { S
 
 priv fn schema_check_endpoint_record(
     mut findings: Vec<SchemaDiagnostic>,
+    span: SchemaSpanCtx,
     catalog: CheckedCatalog,
     tokens: Vec<SchemaToken>,
     at: u64,
@@ -882,30 +970,31 @@ priv fn schema_check_endpoint_record(
     if tokens[at + 1].kind != .Symbol || tokens[at + 1].text != ":" { return }
     let name = schema_unquote_name(tok.text)
     if catalog_find_table(catalog, name).is_none() {
-        findings.push(SchemaDiagnostic { code: "unknown-table", statement, message: "unknown table $name" })
+        findings.push(schema_make_diag(span, tok.start, "unknown-table", statement, "unknown table $name"))
     }
 }
 
 priv fn schema_check_relate(
     mut findings: Vec<SchemaDiagnostic>,
+    span: SchemaSpanCtx,
     catalog: CheckedCatalog,
     tokens: Vec<SchemaToken>,
     statement: u64,
 ) fails { SchemaError } {
     let from_start: u64 = if schema_kw(tokens, 1, "ONLY") { 2 } else { 1 }
     if from_start >= tokens.len() {
-        findings.push(SchemaDiagnostic { code: "missing-source", statement, message: "expected record source" })
+        findings.push(schema_make_diag(span, tokens[0].start, "missing-source", statement, "expected record source"))
         return
     }
     let arrow1 = schema_find_arrow(tokens, from_start)?
     if arrow1 + 1 >= tokens.len() {
-        findings.push(SchemaDiagnostic { code: "missing-source", statement, message: "expected relation edge" })
+        findings.push(schema_make_diag(span, tokens[0].start, "missing-source", statement, "expected relation edge"))
         return
     }
-    schema_check_endpoint_record(mut findings, catalog, tokens, from_start, statement)
+    schema_check_endpoint_record(mut findings, span, catalog, tokens, from_start, statement)
     let arrow2 = schema_find_arrow(tokens, arrow1 + 1)?
     if arrow2 < tokens.len() && arrow2 + 1 < tokens.len() {
-        schema_check_endpoint_record(mut findings, catalog, tokens, arrow2 + 1, statement)
+        schema_check_endpoint_record(mut findings, span, catalog, tokens, arrow2 + 1, statement)
     }
     let edge_tok = tokens[arrow1 + 1]
     if !schema_name_token(edge_tok) || edge_tok.text.starts_with("'") || edge_tok.text.starts_with("\"") {
@@ -913,17 +1002,17 @@ priv fn schema_check_relate(
     }
     let edge_name = schema_unquote_name(edge_tok.text)
     let .Some(edge_table) = catalog_find_table(catalog, edge_name) else {
-        findings.push(SchemaDiagnostic { code: "unknown-table", statement, message: "unknown table $edge_name" })
+        findings.push(schema_make_diag(span, edge_tok.start, "unknown-table", statement, "unknown table $edge_name"))
         return
     }
-    schema_check_set(mut findings, catalog, edge_table, tokens, false, statement)?
-    schema_check_unset(mut findings, catalog, edge_table, tokens, false, statement)?
+    schema_check_set(mut findings, span, catalog, edge_table, tokens, false, statement)?
+    schema_check_unset(mut findings, span, catalog, edge_table, tokens, false, statement)?
 }
 
-pub fn schema_check(schema: Schema, sql: str) -> Vec<SchemaDiagnostic> fails { SchemaError } {
+priv fn schema_check_core(schema: Schema, sql: str, file_path: str) -> Vec<SchemaDiagnostic> fails { SchemaError } {
     let catalog = catalog_build(schema)
     let findings: Vec<SchemaDiagnostic> = []
-    let statements = schema_split(sql)?
+    let stmt_spans = schema_split_with_spans(sql)?
     for i in 0..schema.definitions.len() {
         let definition = schema.definitions[i]
         if schema_scope_kind(definition.kind) && catalog_find_table(catalog, definition.scope).is_none() {
@@ -931,12 +1020,21 @@ pub fn schema_check(schema: Schema, sql: str) -> Vec<SchemaDiagnostic> fails { S
                 code: "unknown-table",
                 statement: i + 1,
                 message: "${definition.kind} ${definition.name} uses an undeclared table ${definition.scope}",
+                file: file_path.clone(),
+                line: 1,
+                col: 1,
             })
         }
     }
-    for i in 0..statements.len() {
-        let tokens = schema_lex(statements[i])?
+    for i in 0..stmt_spans.len() {
+        let st = stmt_spans[i]
+        let tokens = schema_lex(st.text)?
         if tokens.is_empty() { continue }
+        let span = SchemaSpanCtx {
+            src: sql.clone(),
+            file: file_path.clone(),
+            stmt_offset: st.start,
+        }
         let select = schema_kw(tokens, 0, "SELECT")
         let delete = schema_kw(tokens, 0, "DELETE")
         let insert = schema_kw(tokens, 0, "INSERT")
@@ -945,7 +1043,7 @@ pub fn schema_check(schema: Schema, sql: str) -> Vec<SchemaDiagnostic> fails { S
         let upsert = schema_kw(tokens, 0, "UPSERT")
         let relate = schema_kw(tokens, 0, "RELATE")
         if relate {
-            schema_check_relate(mut findings, catalog, tokens, i + 1)?
+            schema_check_relate(mut findings, span, catalog, tokens, i + 1)?
             continue
         }
         let projected_from: u64 = 0
@@ -962,7 +1060,7 @@ pub fn schema_check(schema: Schema, sql: str) -> Vec<SchemaDiagnostic> fails { S
             from += 1
         }
         if from >= tokens.len() {
-            findings.push(SchemaDiagnostic { code: "missing-source", statement: i + 1, message: "expected record source" })
+            findings.push(schema_make_diag(span, tokens[0].start, "missing-source", i + 1, "expected record source"))
             continue
         }
         let token = tokens[from]
@@ -971,26 +1069,35 @@ pub fn schema_check(schema: Schema, sql: str) -> Vec<SchemaDiagnostic> fails { S
         if from + 1 < tokens.len() && (tokens[from + 1].text == "::" || tokens[from + 1].text == "(") { continue }
         let name = schema_unquote_name(token.text)
         let .Some(table) = catalog_find_table(catalog, name) else {
-            findings.push(SchemaDiagnostic { code: "unknown-table", statement: i + 1, message: "unknown table $name" })
+            findings.push(schema_make_diag(span, token.start, "unknown-table", i + 1, "unknown table $name"))
             continue
         }
         if select {
             let projection: u64 = if schema_kw(tokens, 1, "VALUE") { 2 } else { 1 }
-            schema_check_projections(mut findings, catalog, table, tokens, projection, projected_from, i + 1)?
+            schema_check_projections(mut findings, span, catalog, table, tokens, projection, projected_from, i + 1)?
         }
         if create || update || upsert {
             let is_update = update || upsert
-            schema_check_set(mut findings, catalog, table, tokens, is_update, i + 1)?
-            schema_check_unset(mut findings, catalog, table, tokens, is_update, i + 1)?
+            schema_check_set(mut findings, span, catalog, table, tokens, is_update, i + 1)?
+            schema_check_unset(mut findings, span, catalog, table, tokens, is_update, i + 1)?
         }
         if insert {
             let on_pos = schema_find_keyword(tokens, from + 1, "ON")?
             if on_pos + 3 < tokens.len() && schema_kw(tokens, on_pos + 1, "DUPLICATE") &&
                 schema_kw(tokens, on_pos + 2, "KEY") && schema_kw(tokens, on_pos + 3, "UPDATE") {
-                schema_check_assignments(mut findings, catalog, table, tokens, on_pos + 4, true, i + 1)?
+                schema_check_assignments(mut findings, span, catalog, table, tokens, on_pos + 4, true, i + 1)?
             }
         }
-        schema_check_where(mut findings, catalog, table, tokens, i + 1)?
+        schema_check_where(mut findings, span, catalog, table, tokens, i + 1)?
     }
     findings
+}
+
+pub fn schema_check(schema: Schema, sql: str) -> Vec<SchemaDiagnostic> fails { SchemaError } {
+    schema_check_core(schema, sql, "")?
+}
+
+pub fn schema_check_with_file(schema_sql: str, query_sql: str, file_path: str) -> Vec<SchemaDiagnostic> fails { SchemaError } {
+    let schema = schema_parse(schema_sql)?
+    schema_check_core(schema, query_sql, file_path)?
 }

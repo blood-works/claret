@@ -1,0 +1,291 @@
+namespace claret
+
+// ============================================================================
+// Constants & Public Types (K13–K14)
+// ============================================================================
+
+priv const COMPAT_NS_PER_SEC: u64 = 1_000_000_000u64
+priv const COMPAT_NS_PER_MS: u64 = 1_000_000u64
+priv const COMPAT_MAX_SAFE_TIMEOUT_SECS: u64 = 18_446_744_073u64
+priv const COMPAT_MAX_SAFE_SLEEP_MS: u64 = 9_000_000_000_000u64
+
+/// Per-table compatibility and row-migration status observed via `INFO FOR TABLE`.
+@derive(Eq)
+pub struct CompatTableReport {
+    table: str,
+    schemafull: bool,
+    migrations: Vec<TableMigrationProgress>,
+    has_failures: bool,
+    all_finished: bool,
+}
+
+/// Fail-closed database compatibility level and per-table verification status (`K13`).
+@derive(Eq)
+pub struct CompatStatusReport {
+    level: u64,
+    tables: Vec<CompatTableReport>,
+    ready_for_v4: bool,
+}
+
+/// Confirmation and optional verification polling options for `compat_raise` (`K14`).
+@derive(Copy, Eq)
+pub struct CompatRaiseOptions {
+    confirm: bool = false,
+    wait: bool = false,
+    timeout_secs: u64 = 3600,
+    poll_interval_ms: u64 = 2_000,
+}
+
+/// Outcome report returned by `compat_raise` (`K14`).
+@derive(Eq)
+pub struct CompatRaiseReport {
+    previous_level: u64,
+    current_level: u64,
+    raised: bool,
+    tables: Vec<CompatTableReport>,
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+priv fn compat_summarize_migrations(migrations: Vec<TableMigrationProgress>) -> (bool, bool) {
+    let has_failures = false
+    let all_finished = true
+    for m in migrations {
+        if m.failures > 0 {
+            has_failures = true
+        }
+        if !m.finished {
+            all_finished = false
+        }
+    }
+    (has_failures, all_finished)
+}
+
+priv fn compat_sat_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn compat_timeout_secs_to_ns(timeout_secs: u64) -> u64 {
+    if timeout_secs >= COMPAT_MAX_SAFE_TIMEOUT_SECS {
+        std.u64.MAX
+    } else {
+        timeout_secs * COMPAT_NS_PER_SEC
+    }
+}
+
+priv fn compat_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    if ms == 0 {
+        return
+    }
+    let clamped = std.num.min(ms, COMPAT_MAX_SAFE_SLEEP_MS)
+    std.sys.Clock.sleep(std.time.millis(clamped.to_i64()))
+}
+
+// ============================================================================
+// 1. compat_status (`K13`) — Strictly Read-Only & Fail-Closed
+// ============================================================================
+
+/// Inspects the database compatibility level and per-table migration progress via
+/// `INFO FOR DB;` and `INFO FOR TABLE <t>;`. Fails closed with `.Unobservable` or
+/// `.Denied` if `INFO FOR DB`, its `compatibility` level, or any table's `INFO`
+/// metadata is missing, malformed, or inaccessible — never guessing a default level.
+pub fn compat_status(
+    req_opts: RequestOptions = RequestOptions {},
+) -> CompatStatusReport
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    let db_map = introspect_exec_info_object("INFO FOR DB;", req_opts) catch {
+        e => fail migrate_map_introspect_error(e),
+    }
+
+    let compat_opt = introspect_parse_compatibility(db_map) catch {
+        e => fail migrate_map_introspect_error(e),
+    }
+    let .Some(level) = compat_opt else {
+        fail MigrationError { kind: .Unobservable, write_state: .None }
+    }
+    if level == 0 {
+        fail MigrationError { kind: .Unobservable, write_state: .None }
+    }
+
+    let .Some(tables_map) = (introspect_expect_object_section(db_map, "tables", true) catch {
+        e => fail migrate_map_introspect_error(e),
+    }) else {
+        fail MigrationError { kind: .Unobservable, write_state: .None }
+    }
+
+    let table_entries: Vec<(str, Value)> = []
+    tables_map.for_each { tk, tv =>
+        table_entries.push((tk.clone(), tv.clone()))
+    }
+
+    let reports: Vec<CompatTableReport> = []
+    let ready_for_v4 = true
+    for entry in table_entries {
+        let raw_sql = introspect_expect_str(entry.1) catch {
+            e => fail migrate_map_introspect_error(e),
+        }
+        let (tdef, _) = introspect_parse_db_section_def("tables", raw_sql) catch {
+            e => fail migrate_map_introspect_error(e),
+        }
+        let tname = tdef.name.clone()
+        if schema_unquote_name(entry.0.trim()) != tname {
+            fail MigrationError { kind: .Unobservable, write_state: .None }
+        }
+        if is_tool_metadata_table(tname) {
+            continue
+        }
+
+        let migs = introspect_table_migrations(tname, req_opts) catch {
+            e => fail migrate_map_introspect_error(e),
+        }
+        let (has_failures, all_finished) = compat_summarize_migrations(migs)
+        if has_failures || !all_finished {
+            ready_for_v4 = false
+        }
+        reports.push(CompatTableReport {
+            table: move tname,
+            schemafull: tdef.schemafull,
+            migrations: move migs,
+            has_failures,
+            all_finished,
+        })
+    }
+
+    CompatStatusReport {
+        level,
+        tables: move reports,
+        ready_for_v4,
+    }
+}
+
+// ============================================================================
+// 2. compat_raise (`K14`) — Confirmation-Gated Level 4 Raise + Optional Polling
+// ============================================================================
+
+/// Raises a database from compatibility level `< 4` to level `4`.
+/// - Returns a read-only no-op (`raised: false`) when current level is already `>= 4`.
+/// - Fails closed with `.UnconfirmedDestructive` (0 writes) when `level < 4 && !opts.confirm`.
+/// - Executes `ALTER DATABASE COMPATIBILITY 4;` when confirmed.
+/// - When `opts.wait == true`, polls every `SCHEMAFULL` table until all verifications finish,
+///   failing immediately on `failures > 0` (`.AssertionFailed`) or on `timeout_secs`
+///   (`.MigrationTimeout`), always reporting `write_state: .Committed`.
+pub fn compat_raise(
+    opts: CompatRaiseOptions = CompatRaiseOptions {},
+    req_opts: RequestOptions = RequestOptions {},
+) -> CompatRaiseReport
+    needs { QueryExecutor, std.sys.Clock }
+    fails { MigrationError } {
+    let initial = compat_status(req_opts)?
+    if initial.level >= 4 {
+        return CompatRaiseReport {
+            previous_level: initial.level,
+            current_level: initial.level,
+            raised: false,
+            tables: initial.tables,
+        }
+    }
+    if !opts.confirm {
+        fail MigrationError { kind: .UnconfirmedDestructive, write_state: .None }
+    }
+
+    let _ = exec_values(
+        Statement { sql: "ALTER DATABASE COMPATIBILITY 4;", writes: true },
+        req_opts,
+    ) catch {
+        e => fail migrate_map_db_error(e, true),
+    }
+
+    let tables = initial.tables
+    if !opts.wait {
+        return CompatRaiseReport {
+            previous_level: initial.level,
+            current_level: 4,
+            raised: true,
+            tables,
+        }
+    }
+
+    let has_schemafull = for t in tables {
+        if t.schemafull {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_schemafull {
+        return CompatRaiseReport {
+            previous_level: initial.level,
+            current_level: 4,
+            raised: true,
+            tables,
+        }
+    }
+
+    let timeout_ns = compat_timeout_secs_to_ns(opts.timeout_secs)
+    let start_ns = std.sys.Clock.now()
+    let fallback_ns: u64 = 0
+
+    loop () {
+        let all_done = true
+        for i in 0..tables.len() {
+            if !tables[i].schemafull {
+                continue
+            }
+            let migs = introspect_table_migrations(tables[i].table, req_opts) catch {
+                e => {
+                    let me = migrate_map_introspect_error(e)
+                    fail MigrationError { kind: me.kind, write_state: .Committed }
+                },
+            }
+            let (has_failures, all_finished) = compat_summarize_migrations(migs)
+            tables[i] = CompatTableReport {
+                table: tables[i].table.clone(),
+                schemafull: true,
+                migrations: move migs,
+                has_failures,
+                all_finished,
+            }
+            if has_failures {
+                fail MigrationError { kind: .AssertionFailed, write_state: .Committed }
+            }
+            if !all_finished {
+                all_done = false
+            }
+        }
+        if all_done {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        let clock_elapsed: u64 = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
+        let elapsed_ns = std.num.max(clock_elapsed, fallback_ns)
+        if elapsed_ns >= timeout_ns {
+            fail MigrationError { kind: .MigrationTimeout, write_state: .Committed }
+        }
+        let before_sleep = std.sys.Clock.now()
+        compat_sleep_ms(opts.poll_interval_ms)
+        let after_sleep = std.sys.Clock.now()
+        if after_sleep == before_sleep {
+            let step_ms = if opts.poll_interval_ms == 0 {
+                1u64
+            } else {
+                std.num.min(opts.poll_interval_ms, COMPAT_MAX_SAFE_SLEEP_MS)
+            }
+            fallback_ns = compat_sat_add(fallback_ns, step_ms * COMPAT_NS_PER_MS)
+        }
+        continue()
+    }
+
+    CompatRaiseReport {
+        previous_level: initial.level,
+        current_level: 4,
+        raised: true,
+        tables,
+    }
+}

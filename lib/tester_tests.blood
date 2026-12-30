@@ -1,0 +1,1204 @@
+namespace claret
+
+// ============================================================================
+// Helpers for Offline Declarative Test Runner Tests (K37–K39)
+// ============================================================================
+
+priv fn tester_test_assert_err<T>(res: Result<T, TesterError>, expected: TesterErrorKind) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind == expected,
+    }
+}
+
+priv fn tester_test_find_env(pairs: Vec<(str, str)>, key: str) -> Option<str> {
+    for p in pairs {
+        if p.0 == key {
+            return .Some(p.1.clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 1. K37: TOML Config & Suite Parsing + Validation (Hook XOR, $auth, Paths)
+// ============================================================================
+
+test "parse_test_config_toml parses defaults, rollouts, all actor kinds, native datetimes, and hooks" {
+    let raw = """
+[defaults]
+base_url = "http://127.0.0.1:8000"
+timeout_ms = 5000
+schema_from = "both"
+
+[rollouts]
+parity = false
+
+[actors.admin]
+kind = "root"
+username = "root"
+password = "secret"
+
+[actors.ns_ops]
+kind = "namespace"
+username = "ns_u"
+password = "ns_p"
+
+[actors.db_ops]
+kind = "database"
+username = "db_u"
+password = "db_p"
+
+[actors.alice]
+kind = "record"
+access = "account"
+
+[actors.alice.signup_params]
+email = "alice@example.test"
+birth_date = 1968-10-18T00:00:00Z
+dob = 1979-05-27
+quoted = '1968-10-18T00:00:00Z'
+
+[actors.alice.signin_params]
+email = "alice@example.test"
+
+[actors.jwt_user]
+kind = "token"
+access = "idp"
+claims = { sub = "u1", role = "editor" }
+
+[actors.hdr]
+kind = "headers"
+headers = { x-tenant = "acme" }
+
+[actors.anon]
+kind = "guest"
+
+[[fixtures]]
+name = "seed_rows"
+sql = "CREATE item:1 SET name = 'a';"
+
+[[before_all]]
+name = "prep"
+file = "fixtures/prep.surql"
+
+[[before_each]]
+sql = "DELETE scratch;"
+
+[[after_each]]
+sql = "DELETE temp_row;"
+
+[[after_all]]
+name = "cleanup"
+actor = "admin"
+sql = "DELETE item;"
+"""
+    let cfg = parse_test_config_toml(raw)?
+    assert cfg.base_url == .Some("http://127.0.0.1:8000")
+    assert cfg.timeout_ms == .Some(5000)
+    assert cfg.schema_from == .Some(.Both)
+    assert !cfg.rollout_parity
+    assert cfg.actors.len() == 7
+    assert cfg.fixtures.len() == 1
+    assert cfg.before_all.len() == 1
+    assert cfg.before_each.len() == 1
+    assert cfg.after_each.len() == 1
+    assert cfg.after_all.len() == 1
+
+    // Verify native TOML offset datetime preserved as Value.Datetime while local date & quoted stay Value.Str
+    let found_alice = false
+    for pair in cfg.actors {
+        if pair.0 == "alice" {
+            found_alice = true
+            let TestActorSpec.Record { signup_params, .. } = pair.1 else { assert false }
+            let .Some(.Object(fields)) = signup_params else { assert false }
+            let saw_dt = false
+            let saw_dob = false
+            let saw_quoted = false
+            for f in fields {
+                if f.0 == "birth_date" {
+                    assert f.1 is .Datetime { .. }
+                    saw_dt = true
+                } else if f.0 == "dob" {
+                    assert f.1 == .Str("1979-05-27")
+                    saw_dob = true
+                } else if f.0 == "quoted" {
+                    assert f.1 == .Str("1968-10-18T00:00:00Z")
+                    saw_quoted = true
+                }
+            }
+            assert saw_dt && saw_dob && saw_quoted
+        }
+    }
+    assert found_alice
+}
+
+test "parse_test_config_toml refuses unknown fields, hook XOR violations, path escapes, and bad actor claims" {
+    // Unknown key in [rollouts]
+    tester_test_assert_err(
+        try parse_test_config_toml("[rollouts]\nparty = true\n"),
+        .InvalidConfig,
+    )
+    // Unknown top-level hook key
+    tester_test_assert_err(
+        try parse_test_config_toml("[[before_every]]\nsql = \"RETURN 1;\"\n"),
+        .InvalidConfig,
+    )
+    // Hook missing both sql and file
+    tester_test_assert_err(
+        try parse_test_config_toml("[[before_each]]\nname = \"empty\"\n"),
+        .InvalidHook,
+    )
+    // Hook setting both sql and file
+    tester_test_assert_err(
+        try parse_test_config_toml("[[after_all]]\nsql = \"RETURN 1;\"\nfile = \"a.surql\"\n"),
+        .InvalidHook,
+    )
+    // Fixture path escapes
+    tester_test_assert_err(
+        try parse_test_config_toml("[[fixtures]]\nfile = \"../secret.surql\"\n"),
+        .InvalidPath,
+    )
+    tester_test_assert_err(
+        try parse_test_config_toml("[[fixtures]]\nfile = \"/etc/passwd\"\n"),
+        .InvalidPath,
+    )
+    tester_test_assert_err(
+        try parse_test_config_toml("[[fixtures]]\nfile = \"a\\\\b.surql\"\n"),
+        .InvalidPath,
+    )
+    // Non-token actor with claims
+    tester_test_assert_err(
+        try parse_test_config_toml("[actors.bad]\nkind = \"record\"\naccess = \"a\"\nclaims = { sub = \"1\" }\n"),
+        .InvalidActor,
+    )
+    // Token actor with both claims and token
+    tester_test_assert_err(
+        try parse_test_config_toml("[actors.bad]\nkind = \"token\"\naccess = \"a\"\ntoken = \"t\"\nclaims = { sub = \"1\" }\n"),
+        .InvalidActor,
+    )
+    // Token actor with claims missing access
+    tester_test_assert_err(
+        try parse_test_config_toml("[actors.bad]\nkind = \"token\"\nclaims = { sub = \"1\" }\n"),
+        .InvalidActor,
+    )
+}
+
+test "parse_test_suite_toml parses all 5 case kinds and refuses create on $auth and path escapes" {
+    let raw = """
+name = "security"
+schema_from = "rollouts"
+tags = ["auth", "rls"]
+
+[[cases]]
+name = "guest_denied"
+tags = ["guest"]
+kind = "sql_expect"
+actor = "anon"
+sql = "CREATE note CONTENT { title: 'x' };"
+allow = false
+error_contains = "permission"
+
+[[cases]]
+name = "own_record_perms"
+kind = "permissions_matrix"
+actor = "alice"
+table = "user"
+record_id = "$$auth"
+
+[[cases.rules]]
+name = "reads own record"
+action = "select"
+allow = true
+
+[[cases.rules]]
+action = "delete"
+
+[[cases]]
+name = "table_info"
+kind = "schema_metadata"
+table = "user"
+contains = ["email"]
+
+[[cases]]
+name = "unique_behavior"
+kind = "schema_behavior"
+setup_sql = ["CREATE user:1 SET email = 'a@b.test';"]
+action_sql = "CREATE user:2 SET email = 'a@b.test';"
+expect_success = false
+
+[[cases]]
+name = "health_api"
+kind = "api_request"
+method = "POST"
+path = "/ping"
+expected_status = 200
+headers = { x-req = "1" }
+body = { ok = true }
+
+[[cases.body_assertions]]
+path = "status"
+equals = "ok"
+
+[[cases.header_assertions]]
+name = "content-type"
+contains = "application/json"
+"""
+    let suite = parse_test_suite_toml("suites/security.toml", raw)?
+    assert suite.name == "security"
+    assert suite.path == "suites/security.toml"
+    assert suite.schema_from == .Some(.Rollouts)
+    assert suite.cases.len() == 5
+    assert suite.cases[0].kind is .SqlExpect(_)
+    assert suite.cases[1].kind is .PermissionsMatrix(_)
+    assert suite.cases[2].kind is .SchemaMetadata(_)
+    assert suite.cases[3].kind is .SchemaBehavior(_)
+    assert suite.cases[4].kind is .ApiRequest(_)
+
+    // permissions_matrix with record_id = "$$auth" and action = "create" MUST fail
+    let bad_auth_create = """
+name = "bad"
+[[cases]]
+name = "bad_create"
+kind = "permissions_matrix"
+table = "user"
+record_id = "$$auth"
+[[cases.rules]]
+action = "create"
+"""
+    tester_test_assert_err(
+        try parse_test_suite_toml("suites/bad.toml", bad_auth_create),
+        .InvalidSuite,
+    )
+
+    // Suite path escape MUST fail
+    tester_test_assert_err(
+        try parse_test_suite_toml("../escape.toml", "name = \"x\"\n"),
+        .InvalidPath,
+    )
+    tester_test_assert_err(
+        try parse_test_suite_toml("/abs/suite.toml", "name = \"x\"\n"),
+        .InvalidPath,
+    )
+
+    // Hook XOR failure inside suite
+    tester_test_assert_err(
+        try parse_test_suite_toml("suites/h.toml", "[[before_all]]\nsql = \"RETURN 1;\"\nfile = \"a.surql\"\n"),
+        .InvalidHook,
+    )
+}
+
+// ============================================================================
+// 2. K37: Glob Matching & Suite/Case/Tag Filtering
+// ============================================================================
+
+test "matches_glob handles wildcards, single-char matches, and Unicode" {
+    assert matches_glob("*", "anything")
+    assert matches_glob("*", "")
+    assert matches_glob("auth*", "auth_matrix")
+    assert !matches_glob("auth*", "user_auth")
+    assert matches_glob("*auth*", "user_auth_test")
+    assert matches_glob("a?c", "abc")
+    assert !matches_glob("a?d", "abc")
+    assert matches_glob("caf?", "café")
+    assert !matches_glob("caf?", "cafe1")
+    assert matches_glob("", "")
+    assert !matches_glob("", "a")
+}
+
+test "filter_test_suites filters by suite glob, case glob, AND tags, and preserves empty exec suites" {
+    let s1 = parse_test_suite_toml(
+        "suites/auth.toml",
+        """
+name = "auth"
+tags = ["security"]
+[[cases]]
+name = "alice_select"
+tags = ["read", "rls"]
+kind = "sql_expect"
+sql = "RETURN 1;"
+[[cases]]
+name = "bob_denied"
+tags = ["write", "rls"]
+kind = "sql_expect"
+sql = "RETURN 2;"
+""",
+    )?
+    let s2 = parse_test_suite_toml(
+        "suites/billing.toml",
+        """
+name = "billing"
+tags = ["money"]
+[[cases]]
+name = "invoice_create"
+tags = ["write"]
+kind = "sql_expect"
+sql = "RETURN 3;"
+""",
+    )?
+    let s_bare = parse_test_suite_toml("suites/exec_only.toml", "name = \"exec_only\"\n")?
+
+    // Filter by suite glob + case glob
+    let f1 = filter_test_suites(
+        [s1.clone(), s2.clone(), s_bare.clone()],
+        TestFilterOptions {
+            suite_globs: ["au*"],
+            case_globs: ["*_denied"],
+        },
+    )
+    assert f1.len() == 1
+    assert f1[0].name == "auth"
+    assert f1[0].cases.len() == 1
+    assert f1[0].cases[0].name == "bob_denied"
+
+    // AND tag filter across suite tags + case tags
+    let f2 = filter_test_suites(
+        [s1.clone(), s2.clone()],
+        TestFilterOptions {
+            tags: ["security", "read"],
+        },
+    )
+    assert f2.len() == 1
+    assert f2[0].cases.len() == 1
+    assert f2[0].cases[0].name == "alice_select"
+
+    // Non-matching tag combination drops suite
+    let f3 = filter_test_suites(
+        [s1.clone(), s2.clone()],
+        TestFilterOptions {
+            tags: ["security", "money"],
+        },
+    )
+    assert f3.is_empty()
+
+    // exec_mode retains originally empty suites while dropping filtered-out ones
+    let f4 = filter_test_suites(
+        [s1.clone(), s_bare.clone()],
+        TestFilterOptions {
+            case_globs: ["nothing*"],
+            exec_mode: true,
+        },
+    )
+    assert f4.len() == 1
+    assert f4[0].name == "exec_only"
+}
+
+// ============================================================================
+// 3. K38: HS512 JWT Minting & Access Rekeying
+// ============================================================================
+
+test "mint_hs512_jwt creates RFC 7519 HS512 token verifiable with hmac_sha512_verify and rejects short keys or bad claims" {
+    let key = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    assert key.len() == 32
+    let claims = "{\"NS\":\"ns1\",\"DB\":\"db1\",\"AC\":\"app\",\"sub\":\"user_1\",\"role\":\"admin\"}"
+    let jwt = mint_hs512_jwt(claims, key.view_of())?
+
+    let parts = jwt.split(".")
+    assert parts.len() == 3
+    assert !parts[0].contains("=")
+    assert !parts[1].contains("=")
+    assert !parts[2].contains("=")
+
+    let hdr_bytes = std.enc.base64_decode_vec(std.bytes.of_str(parts[0]).view_of(), .UrlNoPad)?
+    let hdr_str = std.text.from_utf8(hdr_bytes)?
+    assert hdr_str == "{\"alg\":\"HS512\",\"typ\":\"JWT\"}"
+
+    let body_bytes = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]).view_of(), .UrlNoPad)?
+    let body_str = std.text.from_utf8(body_bytes)?
+    let body_val = Value.from_json_str(body_str)?
+    let check_sub = evaluate_json_assertion(
+        body_val,
+        .None,
+        JsonAssertionSpec { path: "sub", equals: .Some(.Str("user_1")) },
+    )
+    assert check_sub.passed
+
+    let sig_bytes = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]).view_of(), .UrlNoPad)?
+    assert sig_bytes.len() == 64
+    let signing_input = "${parts[0]}.${parts[1]}"
+    assert std.crypto.hmac_sha512_verify(key.view_of(), std.bytes.of_str(signing_input).view_of(), sig_bytes.view_of())
+
+    // Tampered signing input must fail MAC verification
+    let tampered = "${parts[0]}.${parts[1]}x"
+    assert !std.crypto.hmac_sha512_verify(key.view_of(), std.bytes.of_str(tampered).view_of(), sig_bytes.view_of())
+
+    // Keys shorter than 32 bytes MUST be rejected
+    let short_key = std.bytes.of_str("0123456789abcdef0123456789abcde")
+    assert short_key.len() == 31
+    tester_test_assert_err(try mint_hs512_jwt(claims, short_key.view_of()), .InvalidJwtKey)
+    let empty_key: Vec<u8> = []
+    tester_test_assert_err(try mint_hs512_jwt(claims, empty_key.view_of()), .InvalidJwtKey)
+
+    // Non-object or malformed JSON claims MUST be rejected
+    tester_test_assert_err(try mint_hs512_jwt("[1, 2, 3]", key.view_of()), .InvalidClaims)
+    tester_test_assert_err(try mint_hs512_jwt("\"hello\"", key.view_of()), .InvalidClaims)
+    tester_test_assert_err(try mint_hs512_jwt("{bad json", key.view_of()), .InvalidClaims)
+}
+
+test "tester_rekey_access_definition rewrites JWT URL and ALGORITHM clauses while preserving AUTHENTICATE and AUDIENCE" {
+    let rec_jwks = "DEFINE ACCESS app ON DATABASE TYPE RECORD WITH JWT URL 'https://idp.invalid/jwks' AUTHENTICATE { RETURN $$token.sub } DURATION FOR SESSION 1h"
+    let rekeyed = tester_rekey_access_definition(rec_jwks, "deadbeef")?
+    assert rekeyed == "DEFINE ACCESS OVERWRITE app ON DATABASE TYPE RECORD WITH JWT ALGORITHM HS512 KEY 'deadbeef' AUTHENTICATE { RETURN $$token.sub } DURATION FOR SESSION 1h"
+
+    let jwt_issuer = "DEFINE ACCESS IF NOT EXISTS api ON DATABASE TYPE JWT ALGORITHM RS256 KEY '[REDACTED]' AUDIENCE 'a', 'b' WITH ISSUER KEY '[REDACTED]' DURATION FOR SESSION 1h"
+    let rekeyed2 = tester_rekey_access_definition(jwt_issuer, "cafebabe")?
+    assert rekeyed2 == "DEFINE ACCESS OVERWRITE api ON DATABASE TYPE JWT ALGORITHM HS512 KEY 'cafebabe' AUDIENCE 'a', 'b' DURATION FOR SESSION 1h"
+
+    let inside_block = "DEFINE ACCESS app ON DATABASE TYPE RECORD SIGNIN { RETURN 'WITH JWT URL'; } WITH JWT URL 'https://x/jwks'"
+    assert tester_rekey_access_definition(inside_block, "k")? ==
+        "DEFINE ACCESS OVERWRITE app ON DATABASE TYPE RECORD SIGNIN { RETURN 'WITH JWT URL'; } WITH JWT ALGORITHM HS512 KEY 'k'"
+
+    let already_ow = "DEFINE ACCESS OVERWRITE a ON DATABASE TYPE JWT URL 'u'"
+    assert tester_rekey_access_definition(already_ow, "k")? ==
+        "DEFINE ACCESS OVERWRITE a ON DATABASE TYPE JWT ALGORITHM HS512 KEY 'k'"
+
+    // Refuses BEARER access
+    tester_test_assert_err(
+        try tester_rekey_access_definition("DEFINE ACCESS b ON DATABASE TYPE BEARER FOR RECORD", "k"),
+        .InvalidActor,
+    )
+}
+
+// ============================================================================
+// 4. K38: JSON & Header Assertions with pkg/regex and equals_auth
+// ============================================================================
+
+test "evaluate_json_assertion evaluates dot paths, arrays, exists, equals, equals_auth, contains, and regex" {
+    let doc = Value.Object([
+        ("owner", .RecordId(RecordId.new("user", .Str("alice"))?)),
+        ("nested", .Object([
+            ("items", .Array([
+                .Object([("code", .Str("ORD-101")), ("qty", .Int(2))]),
+                .Object([("code", .Str("ORD-209")), ("qty", .Int(5))]),
+            ])),
+        ])),
+    ])
+
+    // Dot path + array index + equals
+    let r1 = evaluate_json_assertion(
+        doc,
+        .None,
+        JsonAssertionSpec { path: "nested.items.1.qty", equals: .Some(.Int(5)) },
+    )
+    assert r1.passed
+
+    // Missing path fails by default, passes when exists = false
+    let r2 = evaluate_json_assertion(
+        doc,
+        .None,
+        JsonAssertionSpec { path: "nested.missing", equals: .Some(.Int(1)) },
+    )
+    assert !r2.passed
+    let r3 = evaluate_json_assertion(
+        doc,
+        .None,
+        JsonAssertionSpec { path: "nested.missing", exists: .Some(false) },
+    )
+    assert r3.passed
+
+    // equals_auth with record id auth AND object auth
+    let auth_rec = Value.RecordId(RecordId.new("user", .Str("alice"))?)
+    let r4 = evaluate_json_assertion(
+        doc,
+        .Some(auth_rec),
+        JsonAssertionSpec { path: "owner", equals_auth: .Some("$$auth.id") },
+    )
+    assert r4.passed
+
+    let auth_obj = Value.Object([("id", .Str("user:alice")), ("email", .Str("alice@example.test"))])
+    let r5 = evaluate_json_assertion(
+        doc,
+        .Some(auth_obj),
+        JsonAssertionSpec { path: "owner", equals_auth: .Some("$$auth.id") },
+    )
+    assert r5.passed
+
+    let r6 = evaluate_json_assertion(
+        doc,
+        .None,
+        JsonAssertionSpec { path: "owner", equals_auth: .Some("$$auth.id") },
+    )
+    assert !r6.passed
+
+    // contains + pkg/regex match, mismatch, and invalid pattern refusal
+    let r7 = evaluate_json_assertion(
+        doc,
+        .None,
+        JsonAssertionSpec {
+            path: "nested.items.1.code",
+            contains: .Some("ORD-"),
+            regex: .Some("^ORD-[0-9]{3}$"),
+        },
+    )
+    assert r7.passed
+
+    let r8 = evaluate_json_assertion(
+        doc,
+        .None,
+        JsonAssertionSpec {
+            path: "nested.items.1.code",
+            regex: .Some("^INV-[0-9]+$"),
+        },
+    )
+    assert !r8.passed
+
+    let r9 = evaluate_json_assertion(
+        doc,
+        .None,
+        JsonAssertionSpec {
+            path: "nested.items.1.code",
+            regex: .Some("[unclosed"),
+        },
+    )
+    assert !r9.passed
+
+    // Header assertions
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json; charset=utf-8")]
+    let h1 = evaluate_header_assertion(
+        headers,
+        HeaderAssertionSpec { name: "content-type", contains: .Some("json"), regex: .Some("utf-8$") },
+    )
+    assert h1.passed
+    let h2 = evaluate_header_assertion(
+        headers,
+        HeaderAssertionSpec { name: "x-missing", exists: .Some(false) },
+    )
+    assert h2.passed
+}
+
+// ============================================================================
+// 5. K38 MANDATORY INVARIANT: Unique Collision != Access Denial (Review Focus #3)
+// ============================================================================
+
+test "classify_permissions_outcome ALWAYS returns Inconclusive on unique collision or Conflict/AlreadyExists even when allow is false" {
+    let denied_err = DbError { kind: .Denied, phase: .Query, write_state: .None }
+    let conflict_err = DbError { kind: .Conflict, phase: .Query, write_state: .None }
+    let exists_err = DbError { kind: .AlreadyExists, phase: .Query, write_state: .None }
+    let failed_err = DbError { kind: .Failed, phase: .Query, write_state: .None }
+    let timeout_err = DbError { kind: .Timeout, phase: .Query, write_state: .None }
+    let row_ok: Vec<Value> = [Value.Object([("id", .Str("user:1"))])]
+    let empty_ok: Vec<Value> = []
+
+    // Mandatory K38 rule: raw_unique_collision == true MUST NEVER count as denial when allow == false!
+    let (s1, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: false, raw_unique_collision: true },
+        .Err(failed_err),
+    )
+    assert s1 == .Inconclusive
+
+    let (s2, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: false, raw_unique_collision: true },
+        .Err(denied_err),
+    )
+    assert s2 == .Inconclusive
+
+    let (s3, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: true, raw_unique_collision: true },
+        .Err(failed_err),
+    )
+    assert s3 == .Inconclusive
+
+    // Conflict and AlreadyExists on create MUST ALSO be Inconclusive even when allow == false!
+    let (s4, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: false, raw_unique_collision: false },
+        .Err(conflict_err),
+    )
+    assert s4 == .Inconclusive
+
+    let (s5, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: false, raw_unique_collision: false },
+        .Err(exists_err),
+    )
+    assert s5 == .Inconclusive
+
+    let (s6, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: true, raw_unique_collision: false },
+        .Err(conflict_err),
+    )
+    assert s6 == .Inconclusive
+
+    // Transport / timeout errors are also Inconclusive (never a valid permission denial)
+    let (s7, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: false, raw_unique_collision: false },
+        .Err(timeout_err),
+    )
+    assert s7 == .Inconclusive
+
+    // Non-denial errors (Failed, InvalidInput, InvalidResponse, NotFound, StatementFailed,
+    // Unavailable, Cancelled, UnknownCommit) MUST NEVER falsely pass allow == false!
+    let non_denial_kinds: Vec<ErrorKind> = [
+        .Failed,
+        .InvalidInput,
+        .InvalidResponse,
+        .NotFound,
+        .StatementFailed,
+        .Unavailable,
+        .Cancelled,
+        .UnknownCommit,
+    ]
+    for kind in non_denial_kinds {
+        let non_denial = DbError { kind, phase: .Query, write_state: .None }
+        let (st_deny, _) = classify_permissions_outcome(
+            PermissionsCheckInput { allow: false, raw_unique_collision: false },
+            .Err(non_denial),
+        )
+        assert st_deny == .Inconclusive
+        let (st_allow, _) = classify_permissions_outcome(
+            PermissionsCheckInput { allow: true, raw_unique_collision: false },
+            .Err(non_denial),
+        )
+        assert st_allow == .Inconclusive
+    }
+
+    // Genuine permission denial passes when allow == false and fails when allow == true
+    let (s8, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: false, raw_unique_collision: false },
+        .Err(denied_err),
+    )
+    assert s8 == .Passed
+
+    let (s9, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: true, raw_unique_collision: false },
+        .Err(denied_err),
+    )
+    assert s9 == .Failed
+
+    // Empty rows (silent SurrealDB permission filter) counts as denial
+    let (s10, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: false, raw_unique_collision: false },
+        .Ok(empty_ok.clone()),
+    )
+    assert s10 == .Passed
+
+    let (s11, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: true, raw_unique_collision: false },
+        .Ok(empty_ok),
+    )
+    assert s11 == .Failed
+
+    // Non-empty rows counts as allowed
+    let (s12, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: true, raw_unique_collision: false },
+        .Ok(row_ok.clone()),
+    )
+    assert s12 == .Passed
+
+    let (s13, _) = classify_permissions_outcome(
+        PermissionsCheckInput { allow: false, raw_unique_collision: false },
+        .Ok(row_ok),
+    )
+    assert s13 == .Failed
+}
+
+test "tester_evaluate_permission_rule_outcome enforces error_contains and preserves Inconclusive" {
+    let denied_err = DbError { kind: .Denied, phase: .Query, write_state: .None }
+    let conflict_err = DbError { kind: .Conflict, phase: .Query, write_state: .None }
+    let exists_err = DbError { kind: .AlreadyExists, phase: .Query, write_state: .None }
+    let row_ok: Vec<Value> = [Value.Object([("id", .Str("user:1"))])]
+    let empty_ok: Vec<Value> = []
+
+    // Matching error_contains on Denied passes when allow == false
+    let (e1, _) = tester_evaluate_permission_rule_outcome(
+        PermissionsCheckInput { allow: false },
+        .Some("permission"),
+        .Err(denied_err),
+    )
+    assert e1 == .Passed
+
+    let (e2, _) = tester_evaluate_permission_rule_outcome(
+        PermissionsCheckInput { allow: false },
+        .Some("NOT_ALLOWED"),
+        .Err(denied_err),
+    )
+    assert e2 == .Passed
+
+    // Non-matching error_contains on Denied FAILS
+    let (e3, _) = tester_evaluate_permission_rule_outcome(
+        PermissionsCheckInput { allow: false },
+        .Some("quota_exceeded"),
+        .Err(denied_err),
+    )
+    assert e3 == .Failed
+
+    // Silent empty-row denial with error_contains FAILS (no error returned to match)
+    let (e4, _) = tester_evaluate_permission_rule_outcome(
+        PermissionsCheckInput { allow: false },
+        .Some("permission"),
+        .Ok(empty_ok),
+    )
+    assert e4 == .Failed
+
+    // Allowed success with error_contains specified FAILS
+    let (e5, _) = tester_evaluate_permission_rule_outcome(
+        PermissionsCheckInput { allow: true },
+        .Some("permission"),
+        .Ok(row_ok),
+    )
+    assert e5 == .Failed
+
+    // error_contains NEVER overrides Inconclusive (raw_unique_collision, Conflict, AlreadyExists)
+    let (e6, _) = tester_evaluate_permission_rule_outcome(
+        PermissionsCheckInput { allow: false, raw_unique_collision: true },
+        .Some("permission"),
+        .Err(denied_err),
+    )
+    assert e6 == .Inconclusive
+
+    let (e7, _) = tester_evaluate_permission_rule_outcome(
+        PermissionsCheckInput { allow: false },
+        .Some("conflict"),
+        .Err(conflict_err),
+    )
+    assert e7 == .Inconclusive
+
+    let (e8, _) = tester_evaluate_permission_rule_outcome(
+        PermissionsCheckInput { allow: false },
+        .Some("already_exists"),
+        .Err(exists_err),
+    )
+    assert e8 == .Inconclusive
+}
+
+test "tester_validate_actor_ready fails closed on unresolved *_env fields and partial Root credentials" {
+    // Valid resolved actors pass
+    tester_validate_actor_ready(.Root {})?
+    tester_validate_actor_ready(.Root { username: .Some("root"), password: .Some("pw") })?
+    tester_validate_actor_ready(.Namespace { username: .Some("ns_u"), password: .Some("ns_p") })?
+    tester_validate_actor_ready(.Database { username: .Some("db_u"), password: .Some("db_p") })?
+    tester_validate_actor_ready(.Record { access: .Some("account") })?
+    tester_validate_actor_ready(.Token { token: .Some("tok") })?
+    tester_validate_actor_ready(.Token { access: .Some("idp"), claims: .Some(.Object([])) })?
+    tester_validate_actor_ready(.Headers {})?
+    tester_validate_actor_ready(.Guest {})?
+
+    // Partial .Root credentials MUST fail closed (never silently fall back to root_auth)
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Root { username: .Some("admin"), password: .None }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Root { username: .None, password: .Some("secret") }),
+        .InvalidActor,
+    )
+
+    // Unresolved username_env / password_env on .Root MUST fail closed
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Root { username_env: .Some("ADMIN_USER") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Root { password_env: .Some("ADMIN_PASS") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Root { username: .Some("admin"), password_env: .Some("ADMIN_PASS") }),
+        .InvalidActor,
+    )
+
+    // Unresolved namespace_env / database_env across actor variants MUST fail closed
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Root { namespace_env: .Some("ACTOR_NS") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Root { database_env: .Some("ACTOR_DB") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Namespace { username: .Some("u"), password: .Some("p"), namespace_env: .Some("NS_ENV") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Database { username: .Some("u"), password: .Some("p"), database_env: .Some("DB_ENV") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Record { access: .Some("acc"), namespace_env: .Some("NS_ENV") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Record { access_env: .Some("ACC_ENV") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Token { token_env: .Some("TOK_ENV") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Token { access_env: .Some("ACC_ENV"), claims: .Some(.Object([])) }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Token { token: .Some("t"), database_env: .Some("DB_ENV") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Headers { namespace_env: .Some("NS_ENV") }),
+        .InvalidActor,
+    )
+    tester_test_assert_err(
+        try tester_validate_actor_ready(.Guest { database_env: .Some("DB_ENV") }),
+        .InvalidActor,
+    )
+}
+
+// ============================================================================
+// 6. K37: RunReport JSON & Human Output Formatting (incl. Inconclusive -> FAIL)
+// ============================================================================
+
+test "run_report_to_json and run_report_to_human render passing, failing, and inconclusive runs" {
+    let suite_ok = SuiteReport {
+        suite_file: "suites/ok.toml",
+        suite_name: "ok",
+        r#namespace: "ns_1",
+        database: "dev_claret_smoke_t_1_ok",
+        duration_ms: 42,
+        cases_total: 1,
+        cases_passed: 1,
+        cases_failed: 0,
+        cases_inconclusive: 0,
+        cases_skipped: 0,
+        cases: [
+            CaseReport {
+                name: "select_ok",
+                kind: "sql_expect",
+                status: .Passed,
+                passed: true,
+                duration_ms: 42,
+                assertions: [
+                    AssertionResult {
+                        name: "outcome",
+                        passed: true,
+                        status: .Passed,
+                        message: "query succeeded",
+                    },
+                ],
+            },
+        ],
+    }
+
+    let suite_inc = SuiteReport {
+        suite_file: "suites/perm.toml",
+        suite_name: "perm",
+        r#namespace: "ns_2",
+        database: "dev_claret_smoke_t_2_perm",
+        duration_ms: 15,
+        cases_total: 1,
+        cases_passed: 0,
+        cases_failed: 1,
+        cases_inconclusive: 1,
+        cases_skipped: 0,
+        cases: [
+            CaseReport {
+                name: "create_unique",
+                kind: "permissions_matrix",
+                status: .Inconclusive,
+                passed: false,
+                duration_ms: 15,
+                message: .Some("unique index collision is not a denial"),
+                assertions: [
+                    AssertionResult {
+                        name: "action:create (#1)",
+                        passed: false,
+                        status: .Inconclusive,
+                        message: "inconclusive: unique index collision",
+                    },
+                ],
+            },
+        ],
+    }
+
+    let pass_report = build_run_report([suite_ok.clone()], "2026-12-30T00:00:00Z", "2026-12-30T00:00:01Z", 42)
+    assert pass_report.suites_total == 1
+    assert pass_report.suites_failed == 0
+    assert pass_report.cases_passed == 1
+    assert pass_report.cases_failed == 0
+    let pass_human = run_report_to_human(pass_report)
+    assert pass_human.contains("Test run: PASS")
+
+    let fail_report = build_run_report([suite_ok, suite_inc], "2026-12-30T00:00:00Z", "2026-12-30T00:00:02Z", 57)
+    assert fail_report.suites_total == 2
+    assert fail_report.suites_failed == 1
+    assert fail_report.cases_total == 2
+    assert fail_report.cases_passed == 1
+    assert fail_report.cases_failed == 1
+    assert fail_report.cases_inconclusive == 1
+
+    let json_text = run_report_to_json(fail_report)
+    let parsed = Value.from_json_str(json_text)?
+    assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "suites_failed", equals: .Some(.Int(1)) }).passed
+    assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "cases_inconclusive", equals: .Some(.Int(1)) }).passed
+    assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "suites.1.namespace", equals: .Some(.Str("ns_2")) }).passed
+    assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "suites.1.cases.0.status", equals: .Some(.Str("inconclusive")) }).passed
+
+    let fail_human = run_report_to_human(fail_report)
+    assert fail_human.contains("Test run: FAIL")
+    assert fail_human.contains("Suite: perm")
+    assert fail_human.contains("create_unique")
+}
+
+// ============================================================================
+// 7. K39: ExecEnvPlan Credential Stripping, Root Isolation, & Collision Refusal
+// ============================================================================
+
+test "build_exec_env_plan strips ambient creds, isolates root token unless opted in, and refuses collisions" {
+    let ep = EndpointConfig.local(8000)
+
+    // Default: exec_root_token == false -> omits SURREALKIT_ROOT_TOKEN even if root_token provided
+    let plan = build_exec_env_plan(ExecEnvPlanInput {
+        endpoint: ep.clone(),
+        r#namespace: "ns_test",
+        database: "dev_claret_smoke_t_abc_auth",
+        exec_token: "ephemeral-exec-tok",
+        root_token: .Some("super-secret-root-tok"),
+        exec_root_token: false,
+        actor_tokens: [("alice", "tok-alice"), ("bob-2", "tok-bob")],
+        schema_digest: "sha256:abcd",
+        suite_name: "auth",
+        schema_from: "sync",
+        api_url: .Some("http://127.0.0.1:8000/api/ns_test/dev_claret_smoke_t_abc_auth"),
+    })?
+
+    assert plan.env_strip.contains("SURREALDB_USER")
+    assert plan.env_strip.contains("SURREALDB_PASSWORD")
+    assert plan.env_strip.contains("SURREALDB_TOKEN")
+    assert plan.env_strip.contains("DATABASE_USER")
+    assert plan.env_strip.contains("DATABASE_PASSWORD")
+    assert plan.schema_digest == "sha256:abcd"
+
+    assert tester_test_find_env(plan.env_set, "SURREALDB_URL") == .Some("http://127.0.0.1:8000")
+    assert tester_test_find_env(plan.env_set, "SURREALDB_NS") == .Some("ns_test")
+    assert tester_test_find_env(plan.env_set, "SURREALDB_DB") == .Some("dev_claret_smoke_t_abc_auth")
+    assert tester_test_find_env(plan.env_set, "SURREALDB_TOKEN") == .Some("ephemeral-exec-tok")
+    assert tester_test_find_env(plan.env_set, "SURREALKIT_SCHEMA_DIGEST") == .Some("sha256:abcd")
+    assert tester_test_find_env(plan.env_set, "SURREALKIT_SUITE") == .Some("auth")
+    assert tester_test_find_env(plan.env_set, "SURREALKIT_SCHEMA_FROM") == .Some("sync")
+    assert tester_test_find_env(plan.env_set, "SURREALKIT_API_URL") == .Some("http://127.0.0.1:8000/api/ns_test/dev_claret_smoke_t_abc_auth")
+    assert tester_test_find_env(plan.env_set, "SURREALKIT_ACTOR_ALICE_TOKEN") == .Some("tok-alice")
+    assert tester_test_find_env(plan.env_set, "SURREALKIT_ACTOR_BOB_2_TOKEN") == .Some("tok-bob")
+    assert tester_test_find_env(plan.env_set, "SURREALKIT_ROOT_TOKEN") == .None
+    for pair in plan.env_set {
+        assert pair.1 != "super-secret-root-tok"
+    }
+
+    // Opt-in exec_root_token == true with root_token sets SURREALKIT_ROOT_TOKEN
+    let plan_root = build_exec_env_plan(ExecEnvPlanInput {
+        endpoint: ep.clone(),
+        r#namespace: "ns_test",
+        database: "dev_claret_smoke_t_abc_auth",
+        exec_token: "ephemeral-exec-tok",
+        root_token: .Some("root-tok"),
+        exec_root_token: true,
+    })?
+    assert tester_test_find_env(plan_root.env_set, "SURREALKIT_ROOT_TOKEN") == .Some("root-tok")
+    assert tester_test_find_env(plan_root.env_set, "SURREALKIT_API_URL") == .None
+
+    // exec_root_token == true WITHOUT root_token MUST fail
+    tester_test_assert_err(
+        try build_exec_env_plan(ExecEnvPlanInput {
+            endpoint: ep.clone(),
+            r#namespace: "ns_test",
+            database: "dev_claret_smoke_t_abc_auth",
+            exec_token: "ephemeral-exec-tok",
+            root_token: .None,
+            exec_root_token: true,
+        }),
+        .InvalidExecEnv,
+    )
+
+    // Duplicate/colliding actor env names MUST fail
+    tester_test_assert_err(
+        try build_exec_env_plan(ExecEnvPlanInput {
+            endpoint: ep.clone(),
+            r#namespace: "ns_test",
+            database: "dev_claret_smoke_t_abc_auth",
+            exec_token: "ephemeral-exec-tok",
+            actor_tokens: [("alice-1", "t1"), ("alice_1", "t2")],
+        }),
+        .EnvCollision,
+    )
+    tester_test_assert_err(
+        try build_exec_env_plan(ExecEnvPlanInput {
+            endpoint: ep.clone(),
+            r#namespace: "ns_test",
+            database: "dev_claret_smoke_t_abc_auth",
+            exec_token: "ephemeral-exec-tok",
+            actor_tokens: [("bob", "t1"), ("BOB", "t2")],
+        }),
+        .EnvCollision,
+    )
+
+    // Reserved "root" actor in actor_tokens MUST fail as EnvCollision
+    tester_test_assert_err(
+        try build_exec_env_plan(ExecEnvPlanInput {
+            endpoint: ep.clone(),
+            r#namespace: "ns_test",
+            database: "dev_claret_smoke_t_abc_auth",
+            exec_token: "ephemeral-exec-tok",
+            actor_tokens: [("root", "sneaky-root")],
+        }),
+        .EnvCollision,
+    )
+}
+
+// ============================================================================
+// 8. K37–K38: Offline Live-Runner Preflight, Claims Builder, & Safe Hook Files
+// ============================================================================
+
+test "tester_build_token_claims_json merges defaults with custom overrides and tester_slugify normalizes names" {
+    assert tester_slugify("Hello World!") == "hello_world"
+    assert tester_slugify("***") == "suite"
+
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let custom = Value.Object([
+            ("sub", .Str("user_42")),
+            ("iss", .Str("https://custom.idp.invalid")),
+        ])
+        let json_str = tester_build_token_claims_json("ns_a", "db_a", "app", custom)?
+        let parsed = Value.from_json_str(json_str)?
+        assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "NS", equals: .Some(.Str("ns_a")) }).passed
+        assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "DB", equals: .Some(.Str("db_a")) }).passed
+        assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "AC", equals: .Some(.Str("app")) }).passed
+        assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "sub", equals: .Some(.Str("user_42")) }).passed
+        assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "iss", equals: .Some(.Str("https://custom.idp.invalid")) }).passed
+        assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "iat", equals: .Some(.Int(1_700_000_000)) }).passed
+        assert evaluate_json_assertion(parsed, .None, JsonAssertionSpec { path: "exp", equals: .Some(.Int(1_700_003_600)) }).passed
+    }
+}
+
+test "tester_read_hook_sql renders relative hook files with vars and rejects escapes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("claret_tester_hooks_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let root = dir.path()
+        let sub = std.path.join(root, "fixtures")
+        std.sys.Fs.make_dir_all(sub)?
+        let hook_path = std.path.join(sub, "seed.surql")
+        std.sys.write_text(hook_path, "CREATE item:1 SET tag = '$${ENV_TAG}';")?
+
+        let rendered = tester_read_hook_sql(
+            TestHook { file: .Some("fixtures/seed.surql") },
+            root,
+            [("ENV_TAG", "smoke")],
+        )?
+        assert rendered == "CREATE item:1 SET tag = 'smoke';"
+
+        tester_test_assert_err(
+            try tester_read_hook_sql(TestHook { file: .Some("../outside.surql") }, root, []),
+            .InvalidPath,
+        )
+        tester_test_assert_err(
+            try tester_read_hook_sql(TestHook { file: .Some("fixtures/missing.surql") }, root, []),
+            .IoFailure,
+        )
+
+        // Symlink escape regression: leaf symlink and symlinked parent dir pointing outside root MUST fail closed.
+        let outside_dir = std.r#test.TempDir.with_prefix("claret_tester_outside_")?
+        defer std.r#test.TempDir.close_quiet(move outside_dir)
+        let secret_file = std.path.join(outside_dir.path(), "secret.surql")
+        std.sys.write_text(secret_file, "RETURN 'secret';")?
+
+        let leaf_link = std.path.join(sub, "escape_leaf.surql")
+        std.sys.Fs.symlink(secret_file, leaf_link)?
+        tester_test_assert_err(
+            try tester_read_hook_sql(TestHook { file: .Some("fixtures/escape_leaf.surql") }, root, []),
+            .InvalidPath,
+        )
+
+        let dir_link = std.path.join(root, "linked_dir")
+        std.sys.Fs.symlink(outside_dir.path(), dir_link)?
+        tester_test_assert_err(
+            try tester_read_hook_sql(TestHook { file: .Some("linked_dir/secret.surql") }, root, []),
+            .InvalidPath,
+        )
+    }
+}
+
+test "tester_plan_exit_cleanup drops suite_ns on .Both pass-2 setup failure without leaking namespace" {
+    // .Both pass-2 fails during connect/auth before created_db = true: MUST still drop suite_ns!
+    let pass2_fail = tester_plan_exit_cleanup(TesterCleanupContext {
+        keep_db: false,
+        created_db: false,
+        ns_already_created: true,
+        drop_ns: true,
+    })
+    assert pass2_fail == TesterCleanupPlan { run_cleanup: true, drop_db: false, drop_ns: true }
+
+    // keep_db == true suppresses all cleanup even if ns_already_created and created_db
+    let kept = tester_plan_exit_cleanup(TesterCleanupContext {
+        keep_db: true,
+        created_db: true,
+        ns_already_created: true,
+        drop_ns: true,
+    })
+    assert kept == TesterCleanupPlan { run_cleanup: false, drop_db: false, drop_ns: false }
+
+    // Namespace-scoped auth (drop_ns == false): drops DB if created, NEVER drops caller namespace
+    let ns_scoped_fail = tester_plan_exit_cleanup(TesterCleanupContext {
+        keep_db: false,
+        created_db: false,
+        ns_already_created: true,
+        drop_ns: false,
+    })
+    assert ns_scoped_fail == TesterCleanupPlan { run_cleanup: false, drop_db: false, drop_ns: false }
+
+    let ns_scoped_ok = tester_plan_exit_cleanup(TesterCleanupContext {
+        keep_db: false,
+        created_db: true,
+        ns_already_created: true,
+        drop_ns: false,
+    })
+    assert ns_scoped_ok == TesterCleanupPlan { run_cleanup: true, drop_db: true, drop_ns: false }
+
+    // .Both pass-1 (drop_ns == false): drops sync_db while keeping suite_ns alive for pass 2
+    let pass1_ok = tester_plan_exit_cleanup(TesterCleanupContext {
+        keep_db: false,
+        created_db: true,
+        ns_already_created: false,
+        drop_ns: false,
+    })
+    assert pass1_ok == TesterCleanupPlan { run_cleanup: true, drop_db: true, drop_ns: false }
+
+    // .Both pass-2 normal completion: drops both roll_db and suite_ns
+    let pass2_ok = tester_plan_exit_cleanup(TesterCleanupContext {
+        keep_db: false,
+        created_db: true,
+        ns_already_created: true,
+        drop_ns: true,
+    })
+    assert pass2_ok == TesterCleanupPlan { run_cleanup: true, drop_db: true, drop_ns: true }
+
+    // Fresh single-source pass that never connected or created anything: no-op
+    let fresh_fail = tester_plan_exit_cleanup(TesterCleanupContext {
+        keep_db: false,
+        created_db: false,
+        ns_already_created: false,
+        drop_ns: true,
+    })
+    assert fresh_fail == TesterCleanupPlan { run_cleanup: false, drop_db: false, drop_ns: false }
+}
+
+test "run_test_suite_live refuses database-scoped auth offline with dev_claret_smoke_t_ naming" {
+    let suite = parse_test_suite_toml(
+        "suites/basic.toml",
+        "name = \"basic\"\n[[cases]]\nname = \"c1\"\nkind = \"sql_expect\"\nsql = \"RETURN 1;\"\n",
+    )?
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let report = run_test_suite_live(LiveTestSuiteRequest {
+            endpoint: EndpointConfig.local(8000),
+            root_auth: AuthSpec.database_user("ns", "db", "u", "p"),
+            cfg: TestConfig {},
+            suite,
+            project_root: ".",
+            schema_sql: "",
+        })
+        assert report.suite_name == "basic"
+        assert report.database.starts_with("dev_claret_smoke_t_")
+        assert report.cases_total == 1
+        assert report.cases_failed == 1
+        assert report.cases[0].name == "suite_auth"
+        assert !report.cases[0].passed
+    }
+}

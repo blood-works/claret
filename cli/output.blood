@@ -1,0 +1,221 @@
+namespace claret_cli
+
+// ============================================================================
+// CLI Framing, Exit Codes, Version, Redacted JSON Envelope, & Sanitization (K01)
+// ============================================================================
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_EXEC: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+pub const CLARET_VERSION: str = "0.1.0"
+pub const JSON_ENV_VAR: str = "SURREAL_KIT_JSON"
+pub const INVOKED_AS_ENV_VAR: str = "SURREAL_INVOKED_AS"
+
+/// Strictly redacted 10-key JSON stderr error envelope (`K01`).
+/// Deliberately carries no SQL, credentials, bound parameters, or raw server text.
+@derive(Eq)
+pub struct CliErrorEnvelope {
+    kind: str,
+    message: str,
+    status: Option<u16> = .None,
+    code: Option<str> = .None,
+    request_id: Option<str> = .None,
+    hint: Option<str> = .None,
+    command: Option<str> = .None,
+    docs: Option<str> = .None,
+    retry_after_secs: Option<u64> = .None,
+    exit_code: u8 = 1u8,
+}
+
+/// Returns the canonical lowercase OS label matching SurrealKit's version contract.
+pub fn host_os_label() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+}
+
+/// Returns the canonical CPU architecture label matching SurrealKit's version contract.
+pub fn host_arch_label() -> str {
+    match std.os.host_arch_raw() {
+        .Some(.Aarch64) => "aarch64",
+        .Some(.X86_64) => "x86_64",
+        .None => "unknown",
+    }
+}
+
+/// Formats `--version` as either `<version> for <os> on <arch>` or pinned-order
+/// JSON `{"arch", "os", "version"}` (`K01`).
+pub fn format_version(json: bool) -> str {
+    let os = host_os_label()
+    let arch = host_arch_label()
+    if !json {
+        return "$CLARET_VERSION for $os on $arch"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"arch\": ")
+    out.push_str(std.json.encode(arch))
+    out.push_str(",\n  \"os\": ")
+    out.push_str(std.json.encode(os))
+    out.push_str(",\n  \"version\": ")
+    out.push_str(std.json.encode(CLARET_VERSION))
+    out.push_str("\n}")
+    out.to_str() ?? "{}"
+}
+
+priv fn push_opt_str_field(mut out: std.bytes.Bytes, key: str, val: Option<str>) {
+    out.push_str("  \"")
+    out.push_str(key)
+    out.push_str("\": ")
+    match val {
+        .Some(s) => out.push_str(std.json.encode(s)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\n")
+}
+
+/// Formats `CliErrorEnvelope` as pretty-printed JSON with all 10 pinned keys in exact
+/// order (`kind`, `message`, `status`, `code`, `request_id`, `hint`, `command`,
+/// `docs`, `retry_after_secs`, `exit_code`), emitting `null` for absent fields (`K01`).
+pub fn format_json_error_envelope(env: CliErrorEnvelope) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    out.push_str("  \"kind\": ")
+    out.push_str(std.json.encode(env.kind))
+    out.push_str(",\n  \"message\": ")
+    out.push_str(std.json.encode(env.message))
+    out.push_str(",\n  \"status\": ")
+    match env.status {
+        .Some(st) => out.push_u64(st.to_u64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\n")
+    push_opt_str_field(mut out, "code", env.code)
+    push_opt_str_field(mut out, "request_id", env.request_id)
+    push_opt_str_field(mut out, "hint", env.hint)
+    push_opt_str_field(mut out, "command", env.command)
+    push_opt_str_field(mut out, "docs", env.docs)
+    out.push_str("  \"retry_after_secs\": ")
+    match env.retry_after_secs {
+        .Some(secs) => out.push_u64(secs),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\n  \"exit_code\": ")
+    out.push_u64(env.exit_code.to_u64())
+    out.push_str("\n}")
+    out.to_str() ?? "{}"
+}
+
+/// Emits the redacted 10-key JSON error envelope to stderr (`K01`).
+pub fn emit_json_error(env: CliErrorEnvelope) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(format_json_error_envelope(env))
+}
+
+/// Sanitizes `SURREAL_INVOKED_AS` for display in help/usage text (`K01`).
+/// Strips/rejects control characters, path separators, `..` traversal, shell
+/// metacharacters, empty strings, and oversized names (> 64 bytes), falling back to `"claret"`.
+pub fn sanitize_invoked_as(raw: Option<str>) -> str {
+    let .Some(value) = raw else {
+        return "claret"
+    }
+    let trimmed = value.trim()
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return "claret"
+    }
+    if trimmed.contains("..") || trimmed.starts_with(".") || trimmed.ends_with(".") {
+        return "claret"
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == ' '
+            || b == '-'
+            || b == '_'
+            || b == '.'
+        if !ok {
+            return "claret"
+        }
+    }
+    trimmed
+}
+
+/// Parses boolish environment flag values (`1`, `true`, `yes`, `y`, `t`, `on`).
+pub fn parse_boolish_env(val: Option<str>) -> bool {
+    let .Some(raw) = val else {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(raw.trim())
+    lower == "1"
+        || lower == "true"
+        || lower == "yes"
+        || lower == "y"
+        || lower == "t"
+        || lower == "on"
+}
+
+priv fn is_value_short_flag(b: u8) -> bool {
+    b == 's'
+        || b == 't'
+        || b == 'u'
+        || b == 'n'
+        || b == 'd'
+        || b == 'U'
+        || b == 'p'
+        || b == 'e'
+        || b == 'o'
+}
+
+/// Detects whether raw CLI arguments or `SURREAL_KIT_JSON` request JSON output (`K01`).
+/// Honors `--` terminator and avoids misreading value-taking short clusters like `-sj`.
+pub fn args_ask_for_json(args: Vec<str>, env_val: Option<str>) -> bool {
+    if parse_boolish_env(env_val) {
+        return true
+    }
+    for arg in args {
+        if arg == "--" {
+            break
+        }
+        if arg == "--json" {
+            return true
+        }
+        if arg.len() >= 2 && arg.byte(0) == '-' && arg.byte(1) != '-' {
+            let all_alpha = for i in 1..arg.len() {
+                let b = arg.byte(i)
+                let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                if !alpha {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_alpha {
+                for i in 1..arg.len() {
+                    let b = arg.byte(i)
+                    if is_value_short_flag(b) {
+                        break
+                    }
+                    if b == 'j' {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Writes progress/diagnostic messages to stderr when in `--json` mode so stdout stays
+/// pure JSON, or to stdout in human text mode (`K01`).
+pub fn emit_progress(msg: str, json_mode: bool)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if json_mode {
+        std.sys.Stdio.eprintln(msg)
+    } else {
+        std.sys.Stdio.write_out("$msg\n")?
+    }
+}

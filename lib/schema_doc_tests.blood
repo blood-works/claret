@@ -1,0 +1,1050 @@
+namespace claret
+
+priv fn assert_schema_doc_err<T>(res: Result<T, SchemaDocError>, expected: SchemaDocErrorKind) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind == expected,
+    }
+}
+
+// ============================================================================
+// 1. RFC 8785 Canonical JSON & Float Rejection
+// ============================================================================
+
+test "canonical_json_rfc8785 sorts keys by UTF-16 code unit order, escapes strings per JCS, and rejects floats" {
+    let del_ch = std.text.from_utf8_slice(b"\x7f")?
+    let input = r#"{"b":[1,-2,true,null],"a":"quote \" backslash \\ nl \n tab \t ctrl \u0001 del \u007f é 😀"}"#
+    let v = std.json.Value.parse(input)?
+    let canon = canonical_json_rfc8785(v)?
+    assert canon == "{\"a\":\"quote \\\" backslash \\\\ nl \\n tab \\t ctrl \\u0001 del ${del_ch} é 😀\",\"b\":[1,-2,true,null]}"
+
+    // UTF-16 code unit ordering: U+1F600 (surrogate pair 0xD83D 0xDE00) MUST sort BEFORE U+E000 (0xE000),
+    // even though UTF-8 byte order puts U+E000 (0xEE ...) before U+1F600 (0xF0 ...).
+    let bmp_pua = std.text.from_utf8_slice(b"\xee\x80\x80")?
+    let emoji = "😀"
+    let utf16_json = "{\"${bmp_pua}\":1,\"${emoji}\":2,\"z\":3}"
+    let utf16_val = std.json.Value.parse(utf16_json)?
+    assert canonical_json_rfc8785(utf16_val)? == "{\"z\":3,\"${emoji}\":2,\"${bmp_pua}\":1}"
+
+    // Max u64 integer is permitted; floats and exponents are strictly rejected as FloatNotAllowed.
+    let big_int = std.json.Value.parse("{\"u\":18446744073709551615,\"z\":-0}")?
+    assert canonical_json_rfc8785(big_int)? == "{\"u\":18446744073709551615,\"z\":0}"
+
+    assert_schema_doc_err(try canonical_json_rfc8785(std.json.Value.parse("{\"x\":1.5}")?), .FloatNotAllowed)
+    assert_schema_doc_err(try canonical_json_rfc8785(std.json.Value.parse("[0.0]")?), .FloatNotAllowed)
+    assert_schema_doc_err(try canonical_json_rfc8785(std.json.Value.parse("{\"e\":1e2}")?), .FloatNotAllowed)
+}
+
+// ============================================================================
+// 2. Schema Document v2 Static Compile, Observed Parity, & semanticDigest
+// ============================================================================
+
+test "compile_schema_doc_v2_static computes BOM/CRLF SHA-256, diagnostics, and invariant semanticDigest" {
+    let bom = std.text.from_utf8_slice(b"\xef\xbb\xbf")?
+    let sql_a = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD name ON person TYPE string;
+        DEFINE FIELD age ON person TYPE option<int>;
+        DEFINE FIELD created_at ON person TYPE datetime DEFAULT time::now() READONLY;
+        DEFINE INDEX uniq_name ON person FIELDS name UNIQUE;
+        DEFINE FUNCTION fn::greet($who: string) -> string { RETURN string::concat('hi ', $who); };
+        DEFINE PARAM $app_name VALUE 'claret';
+    "#
+    let sql_b = "${bom}-- extra comment\r\nDEFINE TABLE OVERWRITE person\r\n  SCHEMAFULL;\r\nDEFINE FIELD IF NOT EXISTS age ON person TYPE option<int>;\r\nDEFINE FIELD name ON person TYPE string;\r\nDEFINE FIELD created_at ON person TYPE datetime DEFAULT time::now() READONLY;\r\nDEFINE INDEX uniq_name ON person FIELDS name UNIQUE;\r\nDEFINE FUNCTION fn::greet($$who: string) -> string { RETURN string::concat('hi ', $$who); };\r\nDEFINE PARAM $$app_name VALUE 'claret';\r\n"
+
+    let doc_a = compile_schema_doc_v2_static(["core"], [("schema/01_person.surql", sql_a)], "4.1.5", false)?
+    let doc_b = compile_schema_doc_v2_static(["other_mod"], [("alt/person.surql", sql_b)], "4.1.5", false)?
+
+    assert doc_a.version == 2
+    assert doc_a.semantic_digest.starts_with("sha256:")
+    assert doc_a.semantic_digest.len() == 71
+    // semanticDigest ignores provenance, file paths, comments, formatting, and OVERWRITE / IF NOT EXISTS modifiers!
+    assert doc_a.semantic_digest == doc_b.semantic_digest
+
+    // BOM and CRLF are normalized before hashing provenance.source.files.
+    let lf_sql = "DEFINE TABLE t SCHEMAFULL;\n"
+    let bom_crlf_sql = "${bom}DEFINE TABLE t SCHEMAFULL;\r\n"
+    let doc_lf = compile_schema_doc_v2_static(["default"], [("a.surql", lf_sql)])?
+    let doc_crlf = compile_schema_doc_v2_static(["default"], [("a.surql", bom_crlf_sql)])?
+    let .Compile { files: f_lf, .. } = doc_lf.provenance.source else { assert false }
+    let .Compile { files: f_crlf, .. } = doc_crlf.provenance.source else { assert false }
+    assert f_lf.len() == 1 && f_crlf.len() == 1
+    assert f_lf[0].sha256 == f_crlf[0].sha256
+    assert doc_lf.semantic_digest == doc_crlf.semantic_digest
+
+    // Semantic schema change MUST change semanticDigest!
+    let sql_changed = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD name ON person TYPE string;
+        DEFINE FIELD age ON person TYPE int;
+        DEFINE FIELD created_at ON person TYPE datetime DEFAULT time::now() READONLY;
+        DEFINE INDEX uniq_name ON person FIELDS name UNIQUE;
+        DEFINE FUNCTION fn::greet($who: string) -> string { RETURN string::concat('hi ', $who); };
+        DEFINE PARAM $app_name VALUE 'claret';
+    "#
+    let doc_changed = compile_schema_doc_v2_static(["core"], [("schema/01_person.surql", sql_changed)])?
+    assert doc_changed.semantic_digest != doc_a.semantic_digest
+
+    // Duplicate definitions & non-DB-scoped definitions emit warnings without failing non-strict compile.
+    let diag_sql = r#"
+        DEFINE TABLE dup_tbl SCHEMAFULL;
+        DEFINE TABLE dup_tbl SCHEMAFULL;
+        DEFINE ACCESS root_acc ON ROOT TYPE BEARER FOR USER;
+        DEFINE USER ns_reader ON NAMESPACE PASSWORD 'synthetic-pass' ROLES VIEWER;
+        DEFINE FIELD dyn_comp ON dup_tbl COMPUTED 1 + 1;
+    "#
+    let doc_diag = compile_schema_doc_v2_static(["core"], [("schema/diag.surql", diag_sql)], "4.1.5", false)?
+    let has_dup = false
+    let has_unsupported = false
+    let has_comp_warn = false
+    for d in doc_diag.diagnostics {
+        if d.code == "definition-duplicate" && d.severity == "warning" { has_dup = true }
+        if d.code == "definition-unsupported" && d.severity == "warning" { has_unsupported = true }
+        if d.code == "field-computed-kind-undeclared" && d.severity == "warning" { has_comp_warn = true }
+    }
+    assert has_dup
+    assert has_unsupported
+    assert has_comp_warn
+    assert doc_diag.accesses.is_empty()
+    assert doc_diag.users.is_empty()
+
+    // Strict mode fails with StrictDiagnosticsFailed when an error diagnostic exists (e.g. nondeterministic param or unrecognized kind).
+    let nondet_sql = r#"DEFINE PARAM $now VALUE time::now();"#
+    let lenient_nondet = compile_schema_doc_v2_static(["core"], [("p.surql", nondet_sql.clone())], "4.1.5", false)?
+    assert !lenient_nondet.diagnostics.is_empty()
+    assert lenient_nondet.diagnostics[0].code == "param-value-nondeterministic"
+    assert lenient_nondet.diagnostics[0].severity == "error"
+    assert_schema_doc_err(
+        try compile_schema_doc_v2_static(["core"], [("p.surql", nondet_sql)], "4.1.5", true),
+        .StrictDiagnosticsFailed,
+    )
+
+    // String literal mentioning time::now() is deterministic; VALUE $value sets reads_input accurately.
+    let val_sql = r#"
+        DEFINE PARAM $note VALUE 'time::now()';
+        DEFINE TABLE user SCHEMAFULL;
+        DEFINE FIELD email ON user TYPE string VALUE string::lowercase($value);
+        DEFINE FIELD touched ON user TYPE datetime VALUE time::now();
+    "#
+    let val_doc = compile_schema_doc_v2_static(["core"], [("v.surql", val_sql)], "4.1.5", true)?
+    assert val_doc.tables.len() == 1
+    assert val_doc.tables[0].fields.len() == 2
+    let .Some(email_val) = val_doc.tables[0].fields[0].value_clause else { assert false }
+    let .Some(touched_val) = val_doc.tables[0].fields[1].value_clause else { assert false }
+    assert email_val.reads_input
+    assert !touched_val.reads_input
+}
+
+test "compile_schema_doc_v2_from_observed agrees with static semanticDigest and excludes tool metadata tables" {
+    let sql = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD email ON person TYPE string;
+        DEFINE FIELD bio ON person TYPE option<string>;
+        DEFINE INDEX idx_email ON person FIELDS email UNIQUE;
+    "#
+    let static_doc = compile_schema_doc_v2_static(["default"], [("schema/person.surql", sql.clone())], "4.1.5", false)?
+
+    let entities = schema_snapshot(sql)?
+    // Add tool metadata table that exists in live synced databases; observed compile must exclude it.
+    let meta_entities = schema_snapshot("DEFINE TABLE __rollout SCHEMAFULL; DEFINE FIELD id ON __rollout TYPE string;")?
+    for m in meta_entities {
+        entities.push(m.clone())
+    }
+    let observed = ObservedCatalog {
+        compatibility: .Some(4),
+        entities: move entities,
+        unmanaged_tables: [],
+        table_migrations: [],
+        redacted_accesses: [],
+    }
+    let live_doc = compile_schema_doc_v2_from_observed(observed, "test_ns", "dev_claret_smoke_1", "4.1.5")?
+    assert live_doc.provenance.engine.mode == "remote"
+    assert live_doc.provenance.source == .Introspect { r#namespace: "test_ns", database: "dev_claret_smoke_1" }
+    assert live_doc.tables.len() == 1
+    assert live_doc.tables[0].name == "person"
+    assert live_doc.semantic_digest == static_doc.semantic_digest
+}
+
+// ============================================================================
+// 3. v1/v2 JSON Round-Trips, Strict Decode, & Offline typegen --from
+// ============================================================================
+
+test "schema_doc v1/v2 JSON round-trips, rejects unknown fields, and powers offline typegen_from_schema_doc_json" {
+    let sql = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD name ON person TYPE string;
+        DEFINE FIELD age ON person TYPE option<int>;
+        DEFINE FIELD tags ON person TYPE array<string>;
+        DEFINE TABLE authored TYPE RELATION IN person OUT article ENFORCED SCHEMAFULL;
+        DEFINE TABLE article SCHEMAFULL;
+        DEFINE FIELD title ON article TYPE string;
+        DEFINE FIELD author ON article TYPE record<person>;
+        DEFINE FUNCTION fn::greet($who: string) -> string { RETURN string::concat('Hi ', $who); };
+        DEFINE PARAM $app VALUE 'claret';
+    "#
+    let v2 = compile_schema_doc_v2_static(["default"], [("schema/app.surql", sql)])?
+    let v2_json = schema_doc_v2_to_json(v2)?
+    let v2_roundtrip = schema_doc_v2_from_json(v2_json)?
+    assert v2_roundtrip == v2
+
+    // Strict decoding rejects unknown fields and unsupported version.
+    assert_schema_doc_err(try schema_doc_v2_from_json(r#"{"version":2,"unknownExtra":true}"#), .InvalidDocument)
+    assert_schema_doc_err(try schema_doc_v2_from_json(r#"{"version":99}"#), .InvalidDocument)
+
+    // v1 projection & deterministic JSON (omits generatedAt when None, includes when Some).
+    let v1_det = schema_doc_v1_from_v2(v2, .None)
+    let v1_det_json = schema_doc_v1_to_json(v1_det)?
+    assert !v1_det_json.contains("generatedAt")
+    assert v1_det_json.contains("\"version\":1")
+
+    let v1_stamped = schema_doc_v1_from_v2(v2, .Some("2026-12-30T00:00:00Z"))
+    let v1_stamped_json = schema_doc_v1_to_json(v1_stamped)?
+    assert v1_stamped_json.contains("\"generatedAt\":\"2026-12-30T00:00:00Z\"")
+
+    // Offline typegen auto-detects BOTH v2 and v1 JSON without connecting and emits deterministic Blood/TS/JSON!
+    let opts = TypegenOptions { namespace_name: "demo_models", strict_unknown_fields: true, emit_orm: true }
+    let blood_from_v2 = typegen_from_schema_doc_json(v2_json, "blood", opts)?
+    let blood_from_v1 = typegen_from_schema_doc_json(v1_det_json, "blood", opts)?
+    assert blood_from_v2.contains("namespace demo_models")
+    assert blood_from_v2.contains("pub struct Person {")
+    assert blood_from_v2.contains("pub struct Article {")
+    assert blood_from_v2.contains("pub struct Authored {")
+    assert blood_from_v2.contains("pub fn fn_greet(")
+    assert blood_from_v1.contains("namespace demo_models")
+    assert blood_from_v1.contains("pub struct Person {")
+    assert blood_from_v1.contains("pub struct Article {")
+
+    let ts_from_v2 = typegen_from_schema_doc_json(v2_json, "ts", opts)?
+    let ts_from_v1 = typegen_from_schema_doc_json(v1_det_json, "typescript", opts)?
+    assert ts_from_v2.contains("export interface Tables")
+    assert ts_from_v2.contains("\"age\"?: number | undefined")
+    assert ts_from_v1.contains("export interface Tables")
+
+    let json_from_v2 = typegen_from_schema_doc_json(v2_json, "json", opts)?
+    let json_from_v1 = typegen_from_schema_doc_json(v1_det_json, "json", opts)?
+    assert json_from_v2.contains("\"name\":\"person\"")
+    assert json_from_v1.contains("\"name\":\"person\"")
+
+    // Deterministic repeatability.
+    assert typegen_from_schema_doc_json(v2_json, "blood", opts)? == blood_from_v2
+    assert typegen_from_schema_doc_json(v2_json, "ts", opts)? == ts_from_v2
+
+    // Invalid format or invalid doc version refused.
+    assert_schema_doc_err(try typegen_from_schema_doc_json(v2_json, "python", opts), .InvalidDocument)
+    assert_schema_doc_err(try typegen_from_schema_doc_json(r#"{"version":3}"#, "ts", opts), .InvalidDocument)
+}
+
+// ============================================================================
+// 4. External Emitter Protocol 1 Validator & Disk Ownership Sync (K33)
+// ============================================================================
+
+test "parse_and_validate_emitter_response enforces Protocol 1, strict fields, paths, and diagnostics" {
+    let ok_json = r#"{"protocol":1,"files":[{"path":"tables/person.ts","contents":"export type Person = {};\n"},{"path":"index.ts","contents":"export * from './tables/person';\n"}],"diagnostics":[{"code":"warn-1","severity":"warning","message":"minor note"}]}"#
+    let resp = parse_and_validate_emitter_response(ok_json, [], true)?
+    assert resp.protocol == 1
+    assert resp.files.len() == 2
+    // Sorted by path.
+    assert resp.files[0].path == "index.ts"
+    assert resp.files[1].path == "tables/person.ts"
+    assert resp.diagnostics.len() == 1
+
+    // Unsupported protocol version.
+    assert_schema_doc_err(
+        try parse_and_validate_emitter_response(r#"{"protocol":2,"files":[]}"#, [], false),
+        .UnsupportedProtocol,
+    )
+    assert_schema_doc_err(
+        try parse_and_validate_emitter_response(r#"{"protocol":0,"files":[]}"#, [], false),
+        .UnsupportedProtocol,
+    )
+
+    // Unknown top-level / file / diagnostic fields rejected.
+    assert_schema_doc_err(
+        try parse_and_validate_emitter_response(r#"{"protocol":1,"files":[],"extra":1}"#, [], false),
+        .InvalidDocument,
+    )
+    assert_schema_doc_err(
+        try parse_and_validate_emitter_response(r#"{"protocol":1,"files":[{"path":"a.ts","contents":"x","mode":644}]}"#, [], false),
+        .InvalidDocument,
+    )
+    assert_schema_doc_err(
+        try parse_and_validate_emitter_response(r#"{"protocol":1,"files":[],"diagnostics":[{"code":"c","severity":"warning","message":"m","bogus":1}]}"#, [], false),
+        .InvalidDocument,
+    )
+
+    // Duplicate paths rejected.
+    assert_schema_doc_err(
+        try parse_and_validate_emitter_response(r#"{"protocol":1,"files":[{"path":"a.ts","contents":"1"},{"path":"a.ts","contents":"2"}]}"#, [], false),
+        .DuplicatePath,
+    )
+
+    // Unsafe & reserved manifest paths rejected.
+    let bad_paths: Vec<str> = [
+        "",
+        "/abs.ts",
+        "../escape.ts",
+        "sub/../escape.ts",
+        "./dot.ts",
+        "a//b.ts",
+        "a\\b.ts",
+        "C:drive.ts",
+        "dir/",
+        ".surrealkit-emit.json",
+    ]
+    for bad in bad_paths {
+        let payload = "{\"protocol\":1,\"files\":[{\"path\":${std.json.encode(bad)},\"contents\":\"x\"}]}"
+        assert_schema_doc_err(
+            try parse_and_validate_emitter_response(payload, [], false),
+            .UnsafePath,
+        )
+    }
+
+    // File-vs-directory collision in same response rejected.
+    assert_schema_doc_err(
+        try parse_and_validate_emitter_response(r#"{"protocol":1,"files":[{"path":"sub","contents":"1"},{"path":"sub/a.ts","contents":"2"}]}"#, [], false),
+        .UnsafePath,
+    )
+
+    // Strict mode fails on unacknowledged error diagnostics, passes when acknowledged or non-strict.
+    let err_diag_json = r#"{"protocol":1,"files":[{"path":"a.ts","contents":"x"}],"diagnostics":[{"code":"unsupported-kind","severity":"error","message":"cannot emit"}]}"#
+    assert_schema_doc_err(
+        try parse_and_validate_emitter_response(err_diag_json, [], true),
+        .StrictDiagnosticsFailed,
+    )
+    let ack_ok = parse_and_validate_emitter_response(err_diag_json, [("unsupported-kind", "tracked in issue #1")], true)?
+    assert ack_ok.files.len() == 1
+    let lenient_ok = parse_and_validate_emitter_response(err_diag_json, [], false)?
+    assert lenient_ok.files.len() == 1
+}
+
+test "plan_and_sync_emitter_output_on_disk manages ownership manifest, prunes stale files + empty dirs, refuses foreign conflicts and symlinks, and writes nothing on check_only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_emit_sync_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let out_dir = std.path.join(root, "gen")
+
+        let files_v1: Vec<EmitterFile> = [
+            EmitterFile { path: "index.ts", contents: "export * from './nested/deep/a';\n" },
+            EmitterFile { path: "nested/deep/a.ts", contents: "export type A = 1;\n" },
+        ]
+
+        // 1. check_only on non-existent directory performs ZERO writes and reports missing files.
+        let check0 = plan_and_sync_emitter_output_on_disk(
+            out_dir,
+            files_v1,
+            EmitterSyncOptions { check_only: true, strict: true },
+        )?
+        assert !check0.up_to_date
+        assert check0.written.is_empty()
+        assert check0.removed.is_empty()
+        assert check0.missing.contains("index.ts")
+        assert check0.missing.contains("nested/deep/a.ts")
+        assert !std.sys.Fs.exists(out_dir)?
+
+        // 2. First publish writes all files and manifest.
+        let pub1 = plan_and_sync_emitter_output_on_disk(
+            out_dir,
+            files_v1,
+            EmitterSyncOptions { check_only: false, strict: true },
+        )?
+        assert pub1.written == ["index.ts", "nested/deep/a.ts"]
+        assert pub1.unchanged.is_empty()
+        assert pub1.removed.is_empty()
+        assert std.sys.Fs.read_text(std.path.join(out_dir, "nested/deep/a.ts"))? == "export type A = 1;\n"
+        assert std.sys.Fs.exists(std.path.join(out_dir, ".surrealkit-emit.json"))?
+
+        // 3. Re-checking immediately is clean and up_to_date.
+        let check1 = plan_and_sync_emitter_output_on_disk(
+            out_dir,
+            files_v1,
+            EmitterSyncOptions { check_only: true, strict: true },
+        )?
+        assert check1.up_to_date
+        assert check1.unchanged == ["index.ts", "nested/deep/a.ts"]
+        assert check1.missing.is_empty()
+        assert check1.stale.is_empty()
+        assert check1.extra.is_empty()
+
+        // 4. Publishing v2 prunes stale owned file nested/deep/a.ts AND removes now-empty parent dirs nested/deep and nested!
+        let files_v2: Vec<EmitterFile> = [
+            EmitterFile { path: "index.ts", contents: "export * from './b';\n" },
+            EmitterFile { path: "b.ts", contents: "export type B = 2;\n" },
+        ]
+        // First verify check_only sees stale + missing + extra without modifying disk.
+        let check2 = plan_and_sync_emitter_output_on_disk(
+            out_dir,
+            files_v2,
+            EmitterSyncOptions { check_only: true, strict: false },
+        )?
+        assert !check2.up_to_date
+        assert check2.stale.contains("index.ts")
+        assert check2.missing.contains("b.ts")
+        assert check2.extra.contains("nested/deep/a.ts")
+        assert std.sys.Fs.exists(std.path.join(out_dir, "nested/deep/a.ts"))?
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "b.ts"))?
+
+        // Now publish v2.
+        let pub2 = plan_and_sync_emitter_output_on_disk(
+            out_dir,
+            files_v2,
+            EmitterSyncOptions { check_only: false, strict: true },
+        )?
+        assert pub2.written == ["b.ts", "index.ts"]
+        assert pub2.removed == ["nested/deep/a.ts"]
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "nested/deep/a.ts"))?
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "nested/deep"))?
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "nested"))?
+
+        // 5. Foreign unowned differing file at a target path MUST fail ForeignFileConflict and stay untouched!
+        let foreign_target = std.path.join(out_dir, "handwritten.ts")
+        std.sys.write_text(foreign_target, "// hand-written by user\n")?
+        let files_v3: Vec<EmitterFile> = [
+            EmitterFile { path: "b.ts", contents: "export type B = 2;\n" },
+            EmitterFile { path: "handwritten.ts", contents: "// generated overwrite attempt\n" },
+            EmitterFile { path: "index.ts", contents: "export * from './b';\n" },
+        ]
+        assert_schema_doc_err(
+            try plan_and_sync_emitter_output_on_disk(
+                out_dir,
+                files_v3,
+                EmitterSyncOptions { check_only: false, strict: false },
+            ),
+            .ForeignFileConflict,
+        )
+        assert std.sys.Fs.read_text(foreign_target)? == "// hand-written by user\n"
+
+        // 6. Foreign sibling file fails ForeignFileConflict in strict mode, and is preserved (never deleted) in non-strict mode!
+        assert_schema_doc_err(
+            try plan_and_sync_emitter_output_on_disk(
+                out_dir,
+                files_v2,
+                EmitterSyncOptions { check_only: false, strict: true },
+            ),
+            .ForeignFileConflict,
+        )
+        let pub_lenient = plan_and_sync_emitter_output_on_disk(
+            out_dir,
+            files_v2,
+            EmitterSyncOptions { check_only: false, strict: false },
+        )?
+        assert pub_lenient.extra == ["handwritten.ts"]
+        assert std.sys.Fs.read_text(foreign_target)? == "// hand-written by user\n"
+
+        // 7. Symlinked out_dir or symlinked file inside out_dir is rejected with UnsafePath.
+        let sym_out = std.path.join(root, "sym_gen")
+        std.sys.Fs.symlink(out_dir, sym_out)?
+        assert_schema_doc_err(
+            try plan_and_sync_emitter_output_on_disk(sym_out, files_v2, EmitterSyncOptions {}),
+            .UnsafePath,
+        )
+
+        let outside = std.path.join(root, "outside.ts")
+        std.sys.write_text(outside, "safe")?
+        let link_inside = std.path.join(out_dir, "escape.ts")
+        std.sys.Fs.symlink(outside, link_inside)?
+        assert_schema_doc_err(
+            try plan_and_sync_emitter_output_on_disk(out_dir, files_v2, EmitterSyncOptions {}),
+            .UnsafePath,
+        )
+        assert std.sys.Fs.read_text(outside)? == "safe"
+        std.sys.Fs.remove(link_inside)?
+
+        // 8. Tampered manifest on disk (escaping path) is rejected with UnsafePath without deleting anything.
+        let manifest_path = std.path.join(out_dir, ".surrealkit-emit.json")
+        std.sys.write_text(manifest_path, "{\"protocol\":1,\"files\":[\"../outside.ts\"]}\n")?
+        assert_schema_doc_err(
+            try plan_and_sync_emitter_output_on_disk(out_dir, [], EmitterSyncOptions {}),
+            .UnsafePath,
+        )
+        assert std.sys.Fs.read_text(outside)? == "safe"
+
+        // 9. Corrupt manifest JSON rejected with InvalidDocument; protocol != 1 rejected with UnsupportedProtocol.
+        std.sys.write_text(manifest_path, "{broken")?
+        assert_schema_doc_err(
+            try plan_and_sync_emitter_output_on_disk(out_dir, [], EmitterSyncOptions {}),
+            .InvalidDocument,
+        )
+        std.sys.write_text(manifest_path, "{\"protocol\":2,\"files\":[]}\n")?
+        assert_schema_doc_err(
+            try plan_and_sync_emitter_output_on_disk(out_dir, [], EmitterSyncOptions {}),
+            .UnsupportedProtocol,
+        )
+    }
+}
+
+test "schema_doc_v2 round-trips rich v2 JSON sections and semanticDigest ignores provenance, diagnostics, define, readsInput, and recognized" {
+    let base_v2 = r#"{
+        "version": 2,
+        "semanticDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "provenance": {
+            "generator": { "name": "surrealkit", "version": "1.0.0", "commit": "abc" },
+            "engine": { "version": "4.1.5", "build": "surrealdb-4.1.5", "mode": "embedded" },
+            "adapter": "structure-4.0",
+            "source": { "kind": "compile", "modules": ["default"], "files": [{ "path": "a.surql", "sha256": "deadbeef" }] },
+            "capabilities": { "experimental": ["files"], "network": false }
+        },
+        "tables": [{
+            "name": "doc",
+            "type": { "kind": "normal" },
+            "schemafull": true,
+            "drop": false,
+            "view": { "select": "SELECT * FROM src" },
+            "changefeed": { "expiry": "1h", "includeOriginal": true },
+            "permissions": { "select": true, "create": "$auth.id = id", "update": false, "delete": false },
+            "idKey": { "kind": "uuid" },
+            "comment": "docs",
+            "define": "DEFINE TABLE doc SCHEMAFULL;",
+            "fields": [{
+                "path": ["email"],
+                "kind": { "kind": "string" },
+                "optional": false,
+                "flexible": false,
+                "readonly": false,
+                "inline": false,
+                "value": { "expr": "string::lowercase($value)", "readsInput": true },
+                "assert": { "expr": "string::is_email($value)", "recognized": [{ "type": "email" }] },
+                "reference": { "onDelete": "then", "expr": "(UPDATE $this SET ok = false)" },
+                "permissions": { "select": true, "create": true, "update": true },
+                "define": "DEFINE FIELD email ON doc TYPE string;"
+            }],
+            "indexes": [{
+                "name": "ft_email",
+                "columns": [["email"]],
+                "type": "fulltext",
+                "clause": "FULLTEXT ANALYZER simple HIGHLIGHTS",
+                "fulltext": { "analyzer": "simple", "highlights": true },
+                "where": "email != NONE"
+            }, {
+                "name": "vec_emb",
+                "columns": [["emb"]],
+                "type": "hnsw",
+                "clause": "HNSW DIMENSION 4",
+                "vector": { "dimension": 4, "distance": "COSINE", "elementType": "F32" }
+            }],
+            "events": [{
+                "name": "on_ins",
+                "when": "$event = 'CREATE'",
+                "then": ["RETURN 1"],
+                "async": true,
+                "retry": 3,
+                "maxDepth": 2
+            }]
+        }],
+        "functions": [],
+        "params": [],
+        "accesses": [{
+            "name": "jwt_acc",
+            "method": "jwt",
+            "verify": { "alg": "HS512" },
+            "durations": { "token": "15m", "session": "12h" }
+        }],
+        "analyzers": [{ "name": "simple", "tokenizers": ["BLANK"], "filters": ["LOWERCASE"] }],
+        "sequences": [{ "name": "seq1", "batch": "10", "start": "1", "timeout": "5s" }],
+        "buckets": [{ "name": "b1", "backend": "memory", "readonly": true, "permissions": true }],
+        "apis": [{
+            "path": "/health",
+            "actions": [{
+                "methods": ["get"],
+                "middleware": [{ "name": "api::timeout", "args": ["1s"] }],
+                "permissions": true,
+                "action": "{ RETURN { status: 200 } }"
+            }],
+            "middleware": [],
+            "permissions": true
+        }],
+        "modules": [{ "name": "mod::m1", "executable": { "type": "surrealism", "bucket": "b1", "key": "/m.wasm" }, "permissions": true }],
+        "configs": [
+            { "type": "graphql", "tables": "AUTO", "functions": "AUTO" },
+            { "type": "api", "middleware": [], "permissions": false }
+        ],
+        "users": [{ "name": "reader", "roles": ["VIEWER"], "durations": { "token": "1h" } }],
+        "diagnostics": [{
+            "severity": "info",
+            "code": "table-view-shape",
+            "table": "doc",
+            "source": "SELECT * FROM src",
+            "span": { "start": 0, "end": 6 },
+            "reason": "view"
+        }]
+    }"#
+
+    let parsed_a = schema_doc_v2_from_json(base_v2)?
+    assert parsed_a.tables.len() == 1
+    assert parsed_a.tables[0].id_key == .Some(.Uuid)
+    assert parsed_a.tables[0].indexes.len() == 2
+    assert parsed_a.tables[0].events.len() == 1
+    assert parsed_a.accesses.len() == 1
+    assert parsed_a.apis.len() == 1
+    assert parsed_a.modules.len() == 1
+    assert parsed_a.configs.len() == 2
+    assert parsed_a.users.len() == 1
+    assert parsed_a.diagnostics.len() == 1
+
+    // Mutate ONLY non-semantic metadata (provenance, diagnostics, define, readsInput) and confirm semanticDigest matches!
+    let alt = parsed_a.clone()
+    alt.provenance.adapter = "different-adapter"
+    alt.diagnostics = []
+    alt.tables[0].define = .None
+    alt.tables[0].fields[0].define = .None
+    let vc_opt = alt.tables[0].fields[0].value_clause.clone()
+    if vc_opt is .Some(vc) {
+        alt.tables[0].fields[0].value_clause = .Some(SchemaDocValueClause { expr: vc.expr.clone(), reads_input: false })
+    }
+    let digest_a = sdoc_compute_semantic_digest(parsed_a)?
+    let digest_b = sdoc_compute_semantic_digest(alt)?
+    assert digest_a == digest_b
+
+    // Mutate semantic field (change idKey from Uuid to Int) and confirm semanticDigest changes!
+    let drifted = parsed_a.clone()
+    drifted.tables[0].id_key = .Some(.Int)
+    assert sdoc_compute_semantic_digest(drifted)? != digest_a
+
+    // Round-trip serialization preserves every field cleanly.
+    let reencoded = schema_doc_v2_to_json(parsed_a)?
+    assert schema_doc_v2_from_json(reencoded)? == parsed_a
+}
+
+// ============================================================================
+// 5. Round 1 Review Regressions (Fixes 1–5)
+// ============================================================================
+
+test "Round 1 Fix 1: compile_schema_doc_v2_static captures all semantic DDL clauses and detects digest drift on every clause" {
+    let full_sql = r#"
+        DEFINE TABLE src SCHEMAFULL CHANGEFEED 1h INCLUDE ORIGINAL;
+        DEFINE FIELD status ON src TYPE string;
+        DEFINE FIELD body ON src TYPE string;
+        DEFINE FIELD emb ON src TYPE array<float>;
+        DEFINE FIELD parent ON src TYPE option<record<src>> REFERENCE ON DELETE CASCADE;
+        DEFINE FIELD mentor ON src TYPE option<record<src>> REFERENCE ON DELETE THEN (UPDATE $this SET status = 'flagged');
+        DEFINE INDEX ft_body ON src FIELDS body FULLTEXT ANALYZER simple HIGHLIGHTS WHERE status = 'open';
+        DEFINE INDEX vec_emb ON src FIELDS emb HNSW DIMENSION 128 DIST COSINE TYPE F32;
+        DEFINE EVENT on_ins ON src WHEN $event = 'CREATE' THEN { CREATE audit SET ref = $after.id; } ASYNC RETRY 3 MAXDEPTH 2;
+        DEFINE TABLE audit SCHEMAFULL DROP;
+        DEFINE TABLE src_view AS SELECT status FROM src;
+        DEFINE TABLE link_edge TYPE RELATION IN src OUT audit ENFORCED LIGHTWEIGHT SCHEMAFULL;
+        DEFINE ACCESS account ON DATABASE TYPE RECORD SIGNUP (CREATE src SET status = $s) SIGNIN (SELECT * FROM src WHERE status = $s) WITH REFRESH WITH JWT ALGORITHM HS512 KEY 'synthetic-jwt-secret-999' DURATION FOR GRANT 4w, FOR TOKEN 15m, FOR SESSION 12h;
+        DEFINE ANALYZER simple FUNCTION fn::norm TOKENIZERS BLANK, CLASS FILTERS LOWERCASE, SNOWBALL(ENGLISH);
+        DEFINE FUNCTION fn::norm($s: string) -> string { RETURN string::lowercase($s); };
+        DEFINE SEQUENCE order_seq BATCH 100 START 1000 TIMEOUT 5s;
+        DEFINE BUCKET avatars BACKEND 'memory' READONLY;
+        DEFINE API '/docs' FOR get, post MIDDLEWARE api::timeout(1s) PERMISSIONS FULL THEN { RETURN { status: 200 }; };
+        DEFINE MODULE mod::demo AS f"avatars:/demo.wasm";
+        DEFINE CONFIG GRAPHQL TABLES INCLUDE src FUNCTIONS NONE;
+        DEFINE CONFIG API MIDDLEWARE api::timeout(2s) PERMISSIONS FULL;
+        DEFINE USER reader ON DATABASE PASSWORD 'synthetic-user-pass-999' ROLES VIEWER, EDITOR DURATION FOR TOKEN 1h, FOR SESSION 2h;
+    "#
+    let doc = compile_schema_doc_v2_static(["core"], [("schema/full.surql", full_sql.clone())], "4.1.5", false)?
+    let json = schema_doc_v2_to_json(doc)?
+    assert !json.contains("synthetic-jwt-secret-999")
+    assert !json.contains("synthetic-user-pass-999")
+    assert schema_doc_v2_from_json(json)? == doc
+
+    // Verify structured fields extracted accurately.
+    let found_src = false
+    let found_view = false
+    let found_edge = false
+    for t in doc.tables {
+        if t.name == "src" {
+            found_src = true
+            assert t.changefeed == .Some(SchemaDocChangefeed { expiry: "1h", include_original: true })
+            assert t.indexes.len() == 2
+            assert t.indexes[0].name == "ft_body"
+            assert t.indexes[0].fulltext == .Some(SchemaDocFulltext { analyzer: "simple", highlights: true })
+            assert t.indexes[0].where_clause.is_some()
+            assert t.indexes[1].name == "vec_emb"
+            assert t.indexes[1].vector == .Some(SchemaDocVector { dimension: 128, distance: "COSINE", element_type: "F32" })
+            assert t.events.len() == 1
+            assert t.events[0].is_async
+            assert t.events[0].retry == .Some(3)
+            assert t.events[0].max_depth == .Some(2)
+            assert t.events[0].then.len() == 1
+            let found_parent_ref = false
+            let found_mentor_ref = false
+            for f in t.fields {
+                if f.path == ["parent"] && f.reference == .Some(SchemaDocReference { on_delete: "cascade", expr: .None }) {
+                    found_parent_ref = true
+                }
+                if f.path == ["mentor"] {
+                    if f.reference is .Some(rf) {
+                        assert rf.on_delete == "then"
+                        assert rf.expr.is_some()
+                        found_mentor_ref = true
+                    }
+                }
+            }
+            assert found_parent_ref && found_mentor_ref
+        } else if t.name == "src_view" {
+            found_view = true
+            assert t.view.is_some()
+        } else if t.name == "link_edge" {
+            found_edge = true
+            assert t.table_type == .Relation { from: ["src"], to: ["audit"], enforced: true, lightweight: true }
+        }
+    }
+    assert found_src && found_view && found_edge
+    assert doc.accesses.len() == 1
+    assert doc.accesses[0].signup.is_some()
+    assert doc.accesses[0].signin.is_some()
+    assert doc.accesses[0].refresh == .Some(true)
+    assert doc.accesses[0].verify_alg == .Some("HS512")
+    assert doc.accesses[0].durations == SchemaDocDurations { grant: .Some("4w"), token: .Some("15m"), session: .Some("12h") }
+    assert doc.analyzers.len() == 1
+    assert doc.analyzers[0].function == .Some("fn::norm")
+    assert doc.analyzers[0].tokenizers == ["BLANK", "CLASS"]
+    assert doc.analyzers[0].filters.len() == 2
+    assert doc.sequences == [SchemaDocV2Sequence { name: "order_seq", batch: "100", start: "1000", timeout: .Some("5s") }]
+    assert doc.buckets.len() == 1 && doc.buckets[0].backend == "memory" && doc.buckets[0].readonly
+    assert doc.apis.len() == 1 && doc.apis[0].actions.len() == 1 && doc.apis[0].actions[0].methods == ["get", "post"]
+    assert doc.modules.len() == 1 && doc.modules[0].bucket == .Some("avatars") && doc.modules[0].key == .Some("/demo.wasm")
+    assert doc.configs.len() == 2
+    assert doc.users.len() == 1 && doc.users[0].durations == SchemaDocDurations { grant: .None, token: .Some("1h"), session: .Some("2h") }
+
+    // Mutating ANY of these semantic clauses MUST change semanticDigest!
+    let mutations: Vec<(str, str)> = [
+        ("DIMENSION 128", "DIMENSION 256"),
+        ("WHERE status = 'open'", "WHERE status = 'closed'"),
+        ("RETRY 3", "RETRY 5"),
+        ("AS SELECT status FROM src", "AS SELECT body FROM src"),
+        ("START 1000", "START 2000"),
+        ("TOKENIZERS BLANK, CLASS", "TOKENIZERS BLANK"),
+        ("FOR SESSION 12h", "FOR SESSION 24h"),
+        ("ON DELETE CASCADE", "ON DELETE REJECT"),
+        ("CHANGEFEED 1h INCLUDE ORIGINAL", "CHANGEFEED 2h"),
+        ("BACKEND 'memory' READONLY", "BACKEND 'memory'"),
+        ("TABLES INCLUDE src FUNCTIONS NONE", "TABLES AUTO FUNCTIONS AUTO"),
+    ]
+    for m in mutations {
+        let mutated_sql = full_sql.replace(m.0, m.1)
+        assert mutated_sql != full_sql
+        let mdoc = compile_schema_doc_v2_static(["core"], [("schema/full.surql", mutated_sql)], "4.1.5", false)?
+        assert mdoc.semantic_digest != doc.semantic_digest
+    }
+}
+
+test "Round 1 Fix 2: scoped header/clause parsing prevents false flags and rejects contradictory access verify" {
+    let tricky_sql = r#"
+        DEFINE TABLE drop SCHEMAFULL PERMISSIONS FOR select WHERE lightweight = true;
+        DEFINE FIELD inline ON drop TYPE string VALUE inline + 'x' ASSERT inline != NONE;
+        DEFINE FIELD real_inline ON drop TYPE string INLINE;
+        DEFINE ACCESS acc ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM drop WHERE url = 'https://a' AND algorithm = 'none') WITH JWT ALGORITHM HS256 KEY 'synthetic-k';
+    "#
+    let doc = compile_schema_doc_v2_static(["core"], [("schema/tricky.surql", tricky_sql)], "4.1.5", false)?
+    assert doc.tables.len() == 1
+    assert doc.tables[0].name == "drop"
+    assert !doc.tables[0].drop
+    assert doc.tables[0].table_type == .Normal
+    assert doc.tables[0].fields.len() == 2
+    assert doc.tables[0].fields[0].path == ["inline"] && !doc.tables[0].fields[0].inline
+    assert doc.tables[0].fields[1].path == ["real_inline"] && doc.tables[0].fields[1].inline
+    assert doc.accesses.len() == 1
+    assert doc.accesses[0].verify_alg == .Some("HS256")
+    assert doc.accesses[0].verify_url.is_none()
+
+    // Encoder rejects a SchemaDocV2Access with BOTH verify_alg and verify_url set instead of silently dropping one.
+    let bad_doc = doc.clone()
+    bad_doc.accesses[0].verify_url = .Some("https://example.com/jwks.json")
+    assert_schema_doc_err(try schema_doc_v2_to_json(bad_doc), .InvalidDocument)
+}
+
+test "Round 1 Fix 3: compile_schema_doc_v2_static dependency-orders tables, functions, and params with deterministic cycle breaking" {
+    let dep_sql = r#"
+        DEFINE TABLE alpha SCHEMAFULL;
+        DEFINE FIELD zref ON alpha TYPE record<zebra>;
+        DEFINE TABLE edge_mid TYPE RELATION IN zebra OUT alpha ENFORCED SCHEMAFULL;
+        DEFINE TABLE view_top AS SELECT * FROM alpha;
+        DEFINE TABLE zebra SCHEMAFULL;
+        DEFINE FIELD self_ref ON zebra TYPE option<record<zebra>>;
+
+        DEFINE FUNCTION fn::alpha($x: int) -> int { RETURN fn::zebra($x) + 1; };
+        DEFINE FUNCTION fn::zebra($x: int) -> int { RETURN $x * 2; };
+
+        DEFINE PARAM $alpha VALUE $zebra + 1;
+        DEFINE PARAM $zebra VALUE 10;
+    "#
+    let doc = compile_schema_doc_v2_static(["core"], [("schema/deps.surql", dep_sql)], "4.1.5", false)?
+    let tnames: Vec<str> = []
+    for t in doc.tables { tnames.push(t.name.clone()) }
+    // zebra must precede alpha; alpha must precede edge_mid and view_top (tie-broken alphabetically: edge_mid before view_top).
+    assert tnames == ["zebra", "alpha", "edge_mid", "view_top"]
+
+    let fnames: Vec<str> = []
+    for f in doc.functions { fnames.push(f.name.clone()) }
+    assert fnames == ["fn::zebra", "fn::alpha"]
+
+    let pnames: Vec<str> = []
+    for p in doc.params { pnames.push(p.name.clone()) }
+    assert pnames == ["zebra", "alpha"]
+
+    // Mutual cycle terminates deterministically in lexicographical order.
+    let cycle_sql = r#"
+        DEFINE TABLE cycle_b SCHEMAFULL;
+        DEFINE FIELD a ON cycle_b TYPE record<cycle_a>;
+        DEFINE TABLE cycle_a SCHEMAFULL;
+        DEFINE FIELD b ON cycle_a TYPE record<cycle_b>;
+    "#
+    let cdoc = compile_schema_doc_v2_static(["core"], [("schema/cycle.surql", cycle_sql)], "4.1.5", false)?
+    let cnames: Vec<str> = []
+    for t in cdoc.tables { cnames.push(t.name.clone()) }
+    assert cnames == ["cycle_a", "cycle_b"]
+}
+
+test "Round 1 Fix 4: parse_and_validate_emitter_response strictly validates optional diagnostic field types" {
+    // Valid SurrealKit-style diagnostic with all optional fields properly typed passes.
+    let ok_diag = r#"{"protocol":1,"files":[{"path":"a.ts","contents":"x"}],"diagnostics":[{"code":"kind-unrecognized","severity":"warning","reason":"fallback","source":"foo","table":"person","field":["meta","tag"],"function":"fn::x","span":{"start":1,"end":4}}]}"#
+    let ok_resp = parse_and_validate_emitter_response(ok_diag, [], true)?
+    assert ok_resp.diagnostics.len() == 1
+    assert ok_resp.diagnostics[0].message == "fallback"
+
+    // Malformed optional diagnostic field types must fail with InvalidDocument.
+    let bad_payloads: Vec<str> = [
+        r#"{"protocol":1,"files":[],"diagnostics":[{"code":"c","severity":"warning","message":"m","table":123}]}"#,
+        r#"{"protocol":1,"files":[],"diagnostics":[{"code":"c","severity":"warning","message":"m","span":"bogus"}]}"#,
+        r#"{"protocol":1,"files":[],"diagnostics":[{"code":"c","severity":"warning","message":"m","span":{"start":5,"end":1}}]}"#,
+        r#"{"protocol":1,"files":[],"diagnostics":[{"code":"c","severity":"warning","message":"m","span":{"start":1,"end":2,"extra":3}}]}"#,
+        r#"{"protocol":1,"files":[],"diagnostics":[{"code":"c","severity":"warning","message":"m","field":"not_array"}]}"#,
+        r#"{"protocol":1,"files":[],"diagnostics":[{"code":"c","severity":"warning","message":"m","field":[123]}]}"#,
+        r#"{"protocol":1,"files":[],"diagnostics":[{"code":"c","severity":"warning","message":"m","source":true}]}"#,
+        r#"{"protocol":1,"files":[],"diagnostics":[{"code":"c","severity":"warning","message":"m","function":42}]}"#,
+        r#"{"protocol":1,"files":[],"diagnostics":[{"code":"c","severity":"warning","message":"m","reason":99}]}"#,
+    ]
+    for bad in bad_payloads {
+        assert_schema_doc_err(try parse_and_validate_emitter_response(bad, [], false), .InvalidDocument)
+    }
+}
+
+test "Round 1 Fix 5: plan_and_sync_emitter_output_on_disk preflights stale owned path replaced by directory before writing any new files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_emit_stale_dir_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out_dir = std.path.join(tmp.path(), "gen")
+
+        // Initial publish owns old.ts and keep.ts.
+        let _ = plan_and_sync_emitter_output_on_disk(
+            out_dir,
+            [
+                EmitterFile { path: "old.ts", contents: "export const OLD = 1;\n" },
+                EmitterFile { path: "keep.ts", contents: "export const KEEP = 1;\n" },
+            ],
+            EmitterSyncOptions { check_only: false, strict: true },
+        )?
+
+        // Replace stale owned file old.ts with a directory on disk.
+        let old_abs = std.path.join(out_dir, "old.ts")
+        std.sys.Fs.remove(old_abs)?
+        std.sys.Fs.make_dir_all(old_abs)?
+
+        // Publish v2 dropping old.ts and adding brand_new.ts MUST fail preflight with ForeignFileConflict
+        // and leave ZERO new files written on disk!
+        assert_schema_doc_err(
+            try plan_and_sync_emitter_output_on_disk(
+                out_dir,
+                [
+                    EmitterFile { path: "keep.ts", contents: "export const KEEP = 2;\n" },
+                    EmitterFile { path: "brand_new.ts", contents: "export const NEW = 1;\n" },
+                ],
+                EmitterSyncOptions { check_only: false, strict: false },
+            ),
+            .ForeignFileConflict,
+        )
+        assert !std.sys.Fs.exists(std.path.join(out_dir, "brand_new.ts"))?
+        assert std.sys.Fs.read_text(std.path.join(out_dir, "keep.ts"))? == "export const KEEP = 1;\n"
+    }
+}
+
+test "Round 2 Fix 1: relation table lists named lightweight/drop and bare inline VALUE/ASSERT expressions do not flip flags" {
+    let sql = r#"
+        DEFINE TABLE user SCHEMAFULL;
+        DEFINE TABLE post SCHEMAFULL;
+        DEFINE TABLE lightweight SCHEMAFULL;
+        DEFINE TABLE drop SCHEMAFULL;
+        DEFINE TABLE edge_lw TYPE RELATION IN lightweight OUT user;
+        DEFINE TABLE edge_drop TYPE RELATION IN drop OUT user;
+        DEFINE TABLE edge_union TYPE RELATION IN user | drop OUT post;
+        DEFINE TABLE edge_real_lw TYPE RELATION IN user OUT post LIGHTWEIGHT;
+        DEFINE FIELD f_val ON user TYPE string VALUE inline COMMENT 'c';
+        DEFINE FIELD f_assert ON user TYPE string ASSERT inline;
+        DEFINE FIELD f_real_inline ON user TYPE string DEFAULT 'x' INLINE COMMENT 'ic';
+    "#
+    let doc = compile_schema_doc_v2_static(["core"], [("schema/r2_1.surql", sql)], "4.1.5", false)?
+
+    let saw_lw = false
+    let saw_drop = false
+    let saw_union = false
+    let saw_real_lw = false
+    let saw_user = false
+
+    for t in doc.tables {
+        if t.name == "edge_lw" {
+            saw_lw = true
+            assert !t.drop
+            let .Relation { from, to, lightweight, .. } = t.table_type else { assert false; return }
+            assert !lightweight
+            assert from == ["lightweight"]
+            assert to == ["user"]
+        }
+        if t.name == "edge_drop" {
+            saw_drop = true
+            assert !t.drop
+            let .Relation { from, to, lightweight, .. } = t.table_type else { assert false; return }
+            assert !lightweight
+            assert from == ["drop"]
+            assert to == ["user"]
+        }
+        if t.name == "edge_union" {
+            saw_union = true
+            assert !t.drop
+            let .Relation { from, to, lightweight, .. } = t.table_type else { assert false; return }
+            assert !lightweight
+            assert from == ["drop", "user"]
+            assert to == ["post"]
+        }
+        if t.name == "edge_real_lw" {
+            saw_real_lw = true
+            assert !t.drop
+            let .Relation { lightweight, .. } = t.table_type else { assert false; return }
+            assert lightweight
+        }
+        if t.name == "user" {
+            saw_user = true
+            for f in t.fields {
+                if f.path == ["f_val"] {
+                    assert !f.inline
+                    let .Some(vc) = f.value_clause else { assert false; return }
+                    assert vc.expr == "inline"
+                    assert f.comment == .Some("c")
+                }
+                if f.path == ["f_assert"] {
+                    assert !f.inline
+                    let .Some(ac) = f.assert_clause else { assert false; return }
+                    assert ac.expr == "inline"
+                }
+                if f.path == ["f_real_inline"] {
+                    assert f.inline
+                    let .Some(dc) = f.default_clause else { assert false; return }
+                    assert dc.expr == "'x'"
+                    assert f.comment == .Some("ic")
+                }
+            }
+        }
+    }
+    assert saw_lw && saw_drop && saw_union && saw_real_lw && saw_user
+}
+
+test "Round 2 Fix 2: multi-clause DEFINE FIELD preserves prefix-started subsequent DEFAULT/VALUE/ASSERT/COMPUTED clauses" {
+    let sql = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD age ON person TYPE int DEFAULT 0 ASSERT ($value > 0);
+        DEFINE FIELD score ON person TYPE int DEFAULT 0 VALUE ($value + 1) ASSERT NOT ($value < 0);
+        DEFINE FIELD fallback_num ON person TYPE string VALUE 'x' DEFAULT -1;
+        DEFINE FIELD tags ON person TYPE array<int> DEFAULT [1] ASSERT !$value.is_empty();
+        DEFINE FIELD cast_val ON person TYPE string VALUE <string>$value ASSERT $value != '';
+        DEFINE FIELD comp_rel ON person TYPE any DEFAULT 0 COMPUTED <~wrote<-person COMMENT 'links';
+    "#
+    let doc = compile_schema_doc_v2_static(["core"], [("schema/r2_2.surql", sql)], "4.1.5", false)?
+    assert doc.tables.len() == 1
+    let tbl = doc.tables[0]
+
+    let checked: u64 = 0
+    for f in tbl.fields {
+        if f.path == ["age"] {
+            let .Some(dc) = f.default_clause else { assert false; return }
+            assert dc.expr == "0"
+            let .Some(ac) = f.assert_clause else { assert false; return }
+            assert ac.expr == "( $$ value > 0 )"
+            checked += 1
+        }
+        if f.path == ["score"] {
+            let .Some(dc) = f.default_clause else { assert false; return }
+            assert dc.expr == "0"
+            let .Some(vc) = f.value_clause else { assert false; return }
+            assert vc.expr == "( $$ value + 1 )"
+            assert vc.reads_input
+            let .Some(ac) = f.assert_clause else { assert false; return }
+            assert ac.expr == "NOT ( $$ value < 0 )"
+            checked += 1
+        }
+        if f.path == ["fallback_num"] {
+            let .Some(vc) = f.value_clause else { assert false; return }
+            assert vc.expr == "'x'"
+            let .Some(dc) = f.default_clause else { assert false; return }
+            assert dc.expr == "- 1"
+            checked += 1
+        }
+        if f.path == ["tags"] {
+            let .Some(dc) = f.default_clause else { assert false; return }
+            assert dc.expr == "[ 1 ]"
+            let .Some(ac) = f.assert_clause else { assert false; return }
+            assert ac.expr == "! $$ value . is_empty ( )"
+            checked += 1
+        }
+        if f.path == ["cast_val"] {
+            let .Some(vc) = f.value_clause else { assert false; return }
+            assert vc.expr == "< string > $$ value"
+            assert vc.reads_input
+            let .Some(ac) = f.assert_clause else { assert false; return }
+            assert ac.expr == "$$ value ! = ''"
+            checked += 1
+        }
+        if f.path == ["comp_rel"] {
+            let .Some(dc) = f.default_clause else { assert false; return }
+            assert dc.expr == "0"
+            assert f.computed == .Some("< ~ wrote <- person")
+            assert f.comment == .Some("links")
+            checked += 1
+        }
+    }
+    assert checked == 6
+}
+
+test "SurrealDB 4.1.5 live INFO parity: comma-separated PERMISSIONS and trailing semicolon in DEFINE FUNCTION preserve semanticDigest" {
+    let static_sql = """
+DEFINE TABLE account TYPE NORMAL SCHEMAFULL
+    PERMISSIONS
+        FOR select WHERE id = $$auth.id
+        FOR create, update, delete NONE;
+DEFINE FIELD display_name ON TABLE account TYPE option<string>;
+DEFINE FUNCTION fn::account_tag($$email: string) -> string {
+    RETURN string::lowercase($$email);
+};
+"""
+    let live_info_sql = """
+DEFINE TABLE OVERWRITE account TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select WHERE id = $$auth.id, FOR create, update, delete NONE;
+DEFINE FIELD OVERWRITE display_name ON account TYPE none | string PERMISSIONS FULL;
+DEFINE FUNCTION OVERWRITE fn::account_tag($$email: string) -> string { RETURN string::lowercase($$email) } PERMISSIONS FULL;
+"""
+    let static_doc = compile_schema_doc_v2_static(["default"], [("schema/app.surql", static_sql)], "4.1.5", false)?
+    let obs = ObservedCatalog {
+        entities: schema_snapshot(live_info_sql)?,
+        unmanaged_tables: [],
+        table_migrations: [],
+        redacted_accesses: [],
+        compatibility: .Some(4),
+    }
+    let live_doc = compile_schema_doc_v2_from_observed(obs, "ns_live", "dev_claret_smoke_1", "4.1.5")?
+    assert live_doc.tables.len() == 1
+    assert live_doc.functions.len() == 1
+    assert live_doc.tables[0].permissions == static_doc.tables[0].permissions
+    assert live_doc.functions[0].block == static_doc.functions[0].block
+    assert live_doc.semantic_digest == static_doc.semantic_digest
+}
+
+test "plan_and_sync_emitter_output_on_disk refuses root-only out_dir paths ('/' and '///')" {
+    provide { std.sys.Host } {
+        let files: Vec<EmitterFile> = [EmitterFile { path: "models.ts", contents: "export type X = number;\n" }]
+        let res_root = try plan_and_sync_emitter_output_on_disk(
+            "/",
+            files,
+            EmitterSyncOptions { check_only: true, strict: false },
+        )
+        assert res_root == .Err(SchemaDocError { kind: .UnsafePath })
+
+        let res_slashes = try plan_and_sync_emitter_output_on_disk(
+            "///",
+            files,
+            EmitterSyncOptions { check_only: true, strict: false },
+        )
+        assert res_slashes == .Err(SchemaDocError { kind: .UnsafePath })
+    }
+}
+

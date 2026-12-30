@@ -307,3 +307,1442 @@ test "compiled claret_cli_models round-trip lossless Values, Option 1A inputs, p
     assert greet_st.sql == "RETURN fn::greet($$q0)"
     assert greet_st.vars.lookup("q0") == .Some(.Str("Ada"))
 }
+
+// ============================================================================
+// Milestone 4 Task 4 Tests (K01–K02, K09, K11–K12, K17, K33, K39, M05–M10)
+// ============================================================================
+
+test "K01 exit codes, version text and JSON key ordering, and asks_for_json detection" {
+    assert EXIT_OK == 0u8
+    assert EXIT_EXEC == 1u8
+    assert EXIT_USAGE == 2u8
+
+    let ver_line = format_version(false)
+    assert ver_line.starts_with("$CLARET_VERSION for ")
+    assert ver_line.contains(" on ")
+
+    let ver_json = format_version(true)
+    let parsed = std.json.Value.parse(ver_json)?
+    assert parsed.is_object()
+    let arch_pos = ver_json.find("\"arch\"")?
+    let os_pos = ver_json.find("\"os\"")?
+    let ver_pos = ver_json.find("\"version\"")?
+    assert arch_pos < os_pos
+    assert os_pos < ver_pos
+    assert parsed.get_view("version") == .Some(std.json.Value.Str { value: CLARET_VERSION })
+
+    assert args_ask_for_json(["--json", "status"], .None)
+    assert args_ask_for_json(["status", "-j"], .None)
+    assert args_ask_for_json(["-vj"], .None)
+    assert args_ask_for_json(["init", "-yj"], .None)
+    assert !args_ask_for_json(["status"], .None)
+    assert !args_ask_for_json(["status", "--", "--json"], .None)
+    assert !args_ask_for_json(["-sj"], .None)
+    assert !args_ask_for_json(["-tj"], .None)
+    assert args_ask_for_json(["status"], .Some("1"))
+    assert args_ask_for_json(["status"], .Some("TRUE"))
+    assert args_ask_for_json(["status"], .Some("yes"))
+    assert !args_ask_for_json(["status"], .Some("0"))
+    assert !args_ask_for_json(["status"], .Some("false"))
+}
+
+test "K01 10-key redacted JSON stderr error envelope preserves pinned key order and nulls" {
+    let usage_env = CliErrorEnvelope {
+        kind: "usage",
+        message: "unknown flag",
+        hint: .Some("See the usage with:"),
+        command: .Some("surreal kit apply --help"),
+        exit_code: EXIT_USAGE,
+    }
+    let rendered = format_json_error_envelope(usage_env)
+    let parsed = std.json.Value.parse(rendered)?
+    match parsed {
+        .Object { keys, values } => {
+            assert keys.len() == 10
+            assert values.len() == 10
+            assert keys[0] == "kind"
+            assert keys[1] == "message"
+            assert keys[2] == "status"
+            assert keys[3] == "code"
+            assert keys[4] == "request_id"
+            assert keys[5] == "hint"
+            assert keys[6] == "command"
+            assert keys[7] == "docs"
+            assert keys[8] == "retry_after_secs"
+            assert keys[9] == "exit_code"
+        },
+        _ => assert false,
+    }
+    assert parsed.get_view("kind") == .Some(std.json.Value.Str { value: "usage" })
+    assert parsed.get_view("message") == .Some(std.json.Value.Str { value: "unknown flag" })
+    assert parsed.get_view("status") == .Some(std.json.Value.Null)
+    assert parsed.get_view("code") == .Some(std.json.Value.Null)
+    assert parsed.get_view("request_id") == .Some(std.json.Value.Null)
+    assert parsed.get_view("hint") == .Some(std.json.Value.Str { value: "See the usage with:" })
+    assert parsed.get_view("command") == .Some(std.json.Value.Str { value: "surreal kit apply --help" })
+    assert parsed.get_view("docs") == .Some(std.json.Value.Null)
+    assert parsed.get_view("retry_after_secs") == .Some(std.json.Value.Null)
+    assert parsed.get_view("exit_code") == .Some(std.json.Value.Number { value: std.json.Number { text: "2" } })
+
+    let exec_env = CliErrorEnvelope {
+        kind: "unknown",
+        message: "operation failed",
+        exit_code: EXIT_EXEC,
+    }
+    let exec_rendered = format_json_error_envelope(exec_env)
+    let exec_parsed = std.json.Value.parse(exec_rendered)?
+    assert exec_parsed.get_view("hint") == .Some(std.json.Value.Null)
+    assert exec_parsed.get_view("command") == .Some(std.json.Value.Null)
+    assert exec_parsed.get_view("exit_code") == .Some(std.json.Value.Number { value: std.json.Number { text: "1" } })
+}
+
+test "K01 SURREAL_INVOKED_AS sanitization strips traversal, control chars, and shell metachars" {
+    assert sanitize_invoked_as(.Some("surreal kit")) == "surreal kit"
+    assert sanitize_invoked_as(.Some("  surreal-kit  ")) == "surreal-kit"
+    assert sanitize_invoked_as(.Some("claret_v1.0")) == "claret_v1.0"
+    assert sanitize_invoked_as(.None) == "claret"
+    assert sanitize_invoked_as(.Some("")) == "claret"
+    assert sanitize_invoked_as(.Some("   ")) == "claret"
+    assert sanitize_invoked_as(.Some("surreal\nkit")) == "claret"
+    assert sanitize_invoked_as(.Some("surreal\tkit")) == "claret"
+    assert sanitize_invoked_as(.Some("surreal \x1b[31mkit")) == "claret"
+    assert sanitize_invoked_as(.Some("../bin/claret")) == "claret"
+    assert sanitize_invoked_as(.Some("/usr/local/bin/claret")) == "claret"
+    assert sanitize_invoked_as(.Some("a\\b")) == "claret"
+    assert sanitize_invoked_as(.Some("claret;rm -rf /")) == "claret"
+    assert sanitize_invoked_as(.Some("$$(whoami)")) == "claret"
+    assert sanitize_invoked_as(.Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) == "claret"
+}
+
+test "K02 orphaned DATABASE_* rejection and auth/timeout flag parsing" {
+    let orphaned = find_orphaned_legacy_env([("DATABASE_HOST", "http://127.0.0.1:8000")])
+    assert orphaned.len() == 1
+    assert orphaned[0] == "DATABASE_HOST"
+
+    let paired = find_orphaned_legacy_env([
+        ("DATABASE_HOST", "http://127.0.0.1:8000"),
+        ("SURREALDB_HOST", "http://127.0.0.1:8000"),
+    ])
+    assert paired.is_empty()
+
+    let multi = find_orphaned_legacy_env([
+        ("DATABASE_USER", "root"),
+        ("DATABASE_PASSWORD", "secret"),
+        ("DATABASE_AUTH_LEVEL", "root"),
+    ])
+    assert multi.len() == 3
+
+    assert parse_cli_auth_level("root")? == .Root
+    assert parse_cli_auth_level("namespace")? == .Namespace
+    assert parse_cli_auth_level("ns")? == .Namespace
+    assert parse_cli_auth_level("database")? == .Database
+    assert parse_cli_auth_level("db")? == .Database
+    assert parse_cli_auth_level("none")? == .None
+    assert (try parse_cli_auth_level("bogus")) is .Err
+
+    let parsed = parse_global_flags([
+        "--host", "http://127.0.0.1:8123",
+        "--ns", "ns1",
+        "--db", "dev_alpha",
+        "--user", "admin",
+        "--pass", "pw",
+        "--auth-level", "namespace",
+        "--connect-timeout", "12",
+        "--query-timeout", "45",
+        "--var", "env=dev",
+        "status",
+    ])?
+    assert parsed.host == .Some("http://127.0.0.1:8123")
+    assert parsed.ns == .Some("ns1")
+    assert parsed.db == .Some("dev_alpha")
+    assert parsed.auth_level == .Some(.Namespace)
+    assert parsed.connect_timeout_secs == .Some(12)
+    assert parsed.query_timeout_secs == .Some(45)
+    assert parsed.vars == [("env", "dev")]
+    assert parsed.rest == ["status"]
+}
+
+test "K17 rollout positional ROLLOUT_ID never shadows -t/--target in any argument order" {
+    let r1 = parse_rollout_cli_args(["rollout", "start", "001_add_users", "-t", "prod"])?
+    assert r1.subcommand == "start"
+    assert r1.rollout_id == .Some("001_add_users")
+    assert r1.targets == ["prod"]
+
+    let r2 = parse_rollout_cli_args(["rollout", "start", "-t", "prod", "001_add_users"])?
+    assert r2.subcommand == "start"
+    assert r2.rollout_id == .Some("001_add_users")
+    assert r2.targets == ["prod"]
+
+    let r3 = parse_rollout_cli_args(["-t", "prod", "rollout", "complete", "002_drop_legacy", "--yes"])?
+    assert r3.subcommand == "complete"
+    assert r3.rollout_id == .Some("002_drop_legacy")
+    assert r3.targets == ["prod"]
+    assert r3.yes
+
+    let r4 = parse_rollout_cli_args(["rollout", "status", "--target=staging"])?
+    assert r4.subcommand == "status"
+    assert r4.rollout_id == .None
+    assert r4.targets == ["staging"]
+
+    // Reject multiple targets, --all, named schema modules, or missing required ID
+    assert (try parse_rollout_cli_args(["rollout", "start", "001_a", "-t", "a", "-t", "b"])) is .Err
+    assert (try parse_rollout_cli_args(["rollout", "start", "001_a", "--all"])) is .Err
+    assert (try parse_rollout_cli_args(["rollout", "start", "001_a", "-s", "core"])) is .Err
+    assert (try parse_rollout_cli_args(["rollout", "start"])) is .Err
+}
+
+test "K01, K06, K31, K32, K35 offline CLI commands: version, exit codes, init, compile, typegen --from, statements" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_cli_offline_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Exit codes: 0 for version/help, 2 for usage/unknown
+        assert run_cli_args(["--version"]) == EXIT_OK
+        assert run_cli_args(["--version", "--json"]) == EXIT_OK
+        assert run_cli_args(["--help"]) == EXIT_OK
+        assert run_cli_args([]) == EXIT_USAGE
+        assert run_cli_args(["nonexistent-command"]) == EXIT_USAGE
+        assert run_cli_args(["apply"]) == EXIT_USAGE
+        assert run_cli_args(["test", "--exec-root-token"]) == EXIT_USAGE
+
+        // init --minimal into temp project
+        let db_folder = td.join("database")?
+        assert run_cli_args(["init", "--minimal", "--folder", db_folder.clone(), "--root", td.path()]) == EXIT_OK
+        assert std.sys.Fs.exists(td.join("surrealkit.toml")?)?
+
+        // Write schema and compile to schema.v2.json
+        let schema_file = td.join("database/schema/person.surql")?
+        std.sys.Fs.make_dir_all(td.join("database/schema")?)?
+        std.sys.write_text(
+            schema_file,
+            "DEFINE TABLE person SCHEMAFULL PERMISSIONS NONE;\nDEFINE FIELD name ON TABLE person TYPE string;\n",
+        )?
+        let v2_out = td.join("out/schema.v2.json")?
+        assert run_cli_args(["compile", "--root", td.path(), "--folder", "database", "--out", v2_out.clone()]) == EXIT_OK
+        assert std.sys.Fs.exists(v2_out)?
+        let v2_text = std.sys.Fs.read_text(v2_out)?
+        assert v2_text.contains("\"version\": 2") || v2_text.contains("\"version\":2")
+
+        // compile --check passes when up to date, fails with exit 1 when stale without modifying file
+        assert run_cli_args(["compile", "--root", td.path(), "--folder", "database", "--out", v2_out.clone(), "--check"]) == EXIT_OK
+        std.sys.write_text(v2_out, "{\"stale\":true}\n")?
+        assert run_cli_args(["compile", "--root", td.path(), "--folder", "database", "--out", v2_out.clone(), "--check"]) == EXIT_EXEC
+        assert std.sys.Fs.read_text(v2_out)? == "{\"stale\":true}\n"
+
+        // Re-compile fresh v2 and run offline typegen --from
+        assert run_cli_args(["compile", "--root", td.path(), "--folder", "database", "--out", v2_out.clone()]) == EXIT_OK
+        let blood_out = td.join("out/models.blood")?
+        assert run_cli_args([
+            "typegen",
+            "--from", v2_out.clone(),
+            "--format", "blood",
+            "--namespace", "gen_test",
+            "--out", blood_out.clone(),
+        ]) == EXIT_OK
+        let blood_code = std.sys.Fs.read_text(blood_out)?
+        assert blood_code.contains("namespace gen_test")
+        assert blood_code.contains("pub struct Person")
+        assert run_cli_args([
+            "typegen",
+            "--from", v2_out.clone(),
+            "--format", "blood",
+            "--namespace", "gen_test",
+            "--out", blood_out.clone(),
+            "--check",
+        ]) == EXIT_OK
+
+        // statements check and statements pin --check
+        let queries_dir = td.join("queries")?
+        std.sys.Fs.make_dir_all(queries_dir)?
+        let good_q = td.join("queries/get_person.surql")?
+        std.sys.write_text(good_q, "SELECT name FROM person WHERE name = $$target;\n")?
+        assert run_cli_args(["statements", "check", "--schema", schema_file.clone(), "--file", good_q.clone()]) == EXIT_OK
+
+        let pins_dir = td.join("pins")?
+        assert run_cli_args(["statements", "pin", "--dir", queries_dir.clone(), "--out", pins_dir.clone()]) == EXIT_OK
+        assert run_cli_args(["statements", "pin", "--dir", queries_dir.clone(), "--out", pins_dir.clone(), "--check"]) == EXIT_OK
+    }
+}
+
+test "K33 external emitter protocol 1 adapter succeeds, verifies env/stdin, and never overwrites good output on failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_emitter_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let out_dir = td.join("emit_out")?
+        let stdin_capture = td.join("captured_stdin.json")?
+        let doc_json = "{\"version\":2,\"tables\":[]}"
+
+        // 1. Passing emitter verifies protocol env vars and stdin payload
+        let ok_script = r#"/bin/cat > "$1"; printf '{"protocol":%s,"files":[{"path":"models.txt","contents":"name=%s\\n"}]}' "$SURREALKIT_EMIT_PROTOCOL" "$SURREALKIT_EMIT_NAME""#
+        let cfg_ok = claret.EmitterConfig {
+            name: "sample",
+            command: ["/bin/sh", "-c", ok_script, "emitter", stdin_capture.clone()],
+            out: out_dir.clone(),
+        }
+        let rep = run_external_emitter_protocol_1(
+            cfg_ok,
+            doc_json,
+            [("warn-code", "acknowledged")],
+            claret.EmitterSyncOptions { check_only: false, strict: true },
+        )?
+        assert !rep.written.is_empty()
+        assert std.sys.Fs.read_text(stdin_capture)? == doc_json
+        let good_file = td.join("emit_out/models.txt")?
+        assert std.sys.Fs.read_text(good_file)? == "name=sample\n"
+
+        // Second run with check_only reports up_to_date
+        let chk = run_external_emitter_protocol_1(
+            cfg_ok,
+            doc_json,
+            [("warn-code", "acknowledged")],
+            claret.EmitterSyncOptions { check_only: true, strict: true },
+        )?
+        assert chk.up_to_date
+
+        // 2. Failing protocol-2 emitter leaves prior output untouched
+        let cfg_proto2 = claret.EmitterConfig {
+            name: "sample",
+            command: ["/bin/sh", "-c", "printf '{\"protocol\":2,\"files\":[{\"path\":\"models.txt\",\"contents\":\"bad\"}]}'"],
+            out: out_dir.clone(),
+        }
+        let res_p2 = try run_external_emitter_protocol_1(
+            cfg_proto2,
+            doc_json,
+            [],
+            claret.EmitterSyncOptions { check_only: false, strict: true },
+        )
+        assert res_p2 is .Err
+        assert std.sys.Fs.read_text(good_file)? == "name=sample\n"
+
+        // 3. Path-escaping emitter leaves prior output untouched and writes nothing outside out_dir
+        let cfg_escape = claret.EmitterConfig {
+            name: "sample",
+            command: ["/bin/sh", "-c", "printf '{\"protocol\":1,\"files\":[{\"path\":\"../escaped.txt\",\"contents\":\"pwn\"}]}'"],
+            out: out_dir.clone(),
+        }
+        let res_esc = try run_external_emitter_protocol_1(
+            cfg_escape,
+            doc_json,
+            [],
+            claret.EmitterSyncOptions { check_only: false, strict: true },
+        )
+        assert res_esc is .Err
+        assert !std.sys.Fs.exists(td.join("escaped.txt")?)?
+        assert std.sys.Fs.read_text(good_file)? == "name=sample\n"
+
+        // 4. Non-zero exit emitter leaves prior output untouched
+        let cfg_fail = claret.EmitterConfig {
+            name: "sample",
+            command: ["/bin/sh", "-c", "exit 7"],
+            out: out_dir.clone(),
+        }
+        let res_fail = try run_external_emitter_protocol_1(
+            cfg_fail,
+            doc_json,
+            [],
+            claret.EmitterSyncOptions { check_only: false, strict: true },
+        )
+        assert res_fail is .Err
+        assert std.sys.Fs.read_text(good_file)? == "name=sample\n"
+    }
+}
+
+test "K39 exec host adapter enforces env isolation, exit status, and timeout termination" {
+    provide { std.sys.Host } {
+        let plan = claret.build_exec_env_plan(claret.ExecEnvPlanInput {
+            endpoint: claret.EndpointConfig.local(8000),
+            r#namespace: "ns_test",
+            database: "dev_claret_smoke_exec",
+            exec_token: "db_scoped_tok_123",
+            root_token: .Some("root_secret_must_not_leak"),
+            exec_root_token: false,
+            actor_tokens: [("alice", "alice_tok")],
+            schema_digest: "sha256:abc123",
+            suite_name: "auth_suite",
+            schema_from: "sync",
+        })?
+
+        // Verify env_strip removes SURREALDB_PASSWORD and root token is absent while DB token is present
+        let ok_case = run_exec_host_adapter(
+            [
+                "/bin/sh",
+                "-c",
+                r#"test "$SURREALDB_TOKEN" = "db_scoped_tok_123" && test "$SURREALKIT_ACTOR_ALICE_TOKEN" = "alice_tok" && test -z "$SURREALKIT_ROOT_TOKEN" && test -z "$SURREALDB_PASSWORD""#,
+            ],
+            plan,
+            5_000,
+        )
+        assert ok_case.kind == "exec"
+        assert ok_case.passed
+        assert ok_case.status == .Passed
+
+        // Non-zero exit reported accurately
+        let fail_case = run_exec_host_adapter(["/bin/sh", "-c", "exit 3"], plan, 5_000)
+        assert fail_case.kind == "exec"
+        assert !fail_case.passed
+        assert fail_case.status == .Failed
+        assert fail_case.message is .Some(_)
+
+        // Timeout terminates child before returning
+        let to_case = run_exec_host_adapter(["/bin/sh", "-c", "/bin/sleep 10"], plan, 150)
+        assert to_case.kind == "exec"
+        assert !to_case.passed
+        assert to_case.status == .Failed
+        assert to_case.message == .Some("exec command timed out")
+    }
+
+    // Actor *_env resolution populates concrete fields and fails closed when env is missing
+    let raw_actor = claret.TestActorSpec.Database {
+        username_env: .Some("TEST_USER_VAR"),
+        password_env: .Some("TEST_PASS_VAR"),
+        namespace_env: .Some("TEST_NS_VAR"),
+        database_env: .Some("TEST_DB_VAR"),
+    }
+    let resolved = resolve_actor_env_fields(
+        raw_actor,
+        [
+            ("TEST_USER_VAR", "db_u"),
+            ("TEST_PASS_VAR", "db_p"),
+            ("TEST_NS_VAR", "ns_a"),
+            ("TEST_DB_VAR", "dev_a"),
+        ],
+    )?
+    assert resolved == claret.TestActorSpec.Database {
+        username: .Some("db_u"),
+        password: .Some("db_p"),
+        r#namespace: .Some("ns_a"),
+        database: .Some("dev_a"),
+    }
+    assert (try resolve_actor_env_fields(raw_actor, [])) is .Err
+
+    let tok_actor = claret.TestActorSpec.Token {
+        access_env: .Some("ACC_VAR"),
+        token_env: .Some("TOK_VAR"),
+    }
+    let resolved_tok = resolve_actor_env_fields(
+        tok_actor,
+        [("ACC_VAR", "jwt_acc"), ("TOK_VAR", "tok_val")],
+    )?
+    assert resolved_tok == claret.TestActorSpec.Token {
+        access: .Some("jwt_acc"),
+        token: .Some("tok_val"),
+    }
+    assert (try resolve_actor_env_fields(tok_actor, [("ACC_VAR", "jwt_acc")])) is .Err
+}
+
+test "M09-M10 surqlize config masks password, rejects unknown env, and routes init/validate offline" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_surqlize_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let cfg_path = td.join("surqlize.toml")?
+        std.sys.write_text(
+            cfg_path,
+            """
+schema = "schema"
+url = "ws://127.0.0.1:8000"
+namespace = "dev"
+database = "dev_main"
+username = "root"
+password = "super-secret-password-999"
+
+[environments.staging]
+database = "dev_staging"
+password = "staging-secret-password-888"
+""",
+        )?
+
+        let rendered = render_surqlize_config_output(
+            .Some(std.sys.Fs.read_text(cfg_path)?),
+            .Some("staging"),
+            [],
+            claret.SurqlizeFlagOverrides {},
+        )?
+        assert rendered.contains("********")
+        assert rendered.contains("dev_staging")
+        assert rendered.contains("staging")
+        assert !rendered.contains("super-secret-password-999")
+        assert !rendered.contains("staging-secret-password-888")
+
+        // Unknown environment fails
+        assert run_cli_args(["surqlize", "config", "--config", cfg_path.clone(), "--env", "does_not_exist"]) == EXIT_EXEC
+
+        // Unknown surqlize subcommand exits 2 (usage)
+        assert run_cli_args(["surqlize", "bogus"]) == EXIT_USAGE
+
+        // surqlize init + validate offline
+        let sq_schema_dir = td.join("sq_schema")?
+        assert run_cli_args(["surqlize", "init", "--root", td.path(), "--schema", "sq_schema"]) == EXIT_OK
+        assert std.sys.Fs.exists(sq_schema_dir)?
+        assert run_cli_args(["surqlize", "validate", "--schema", sq_schema_dir]) == EXIT_OK
+    }
+}
+
+test "K09 watch debounce clamping, clean signal shutdown, and temp dir change detection" {
+    assert normalize_watch_debounce_ms(0) == 250
+    assert normalize_watch_debounce_ms(100) == 250
+    assert normalize_watch_debounce_ms(250) == 250
+    assert normalize_watch_debounce_ms(750) == 750
+
+    // 1. Clean zero-cycle exit and defer cleanup via Signals.Test
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Signals.Test, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("claret_watch_zero_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let summary = run_sync_watch_loop([td.path()], 250, .Some(0)) { true }?
+        assert summary.stopped_by_max_cycles
+        assert !summary.stopped_by_signal
+        assert summary.cycles_run == 0
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+
+    // 2. Live temp directory edit triggers debounced cycle (>= 250ms) and clean signal shutdown
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Test, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("claret_watch_sig_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let target_file = td.join("schema.surql")?
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = [
+            "-c",
+            r#"/bin/sleep 0.25 && printf 'DEFINE TABLE a;\n' > "$1" && /bin/sleep 0.05 && printf 'DEFINE TABLE b;\n' > "$1""#,
+            "toucher",
+            target_file,
+        ]
+        let writer = std.sys.spawn_io(
+            cmd,
+            std.sys.SpawnOptions {
+                stdin: .Null,
+                stdout: .Null,
+                stderr: .Null,
+                own_group: true,
+                reset_sigpipe: true,
+            },
+        )?
+        defer std.sys.IoChild.abort(move writer)
+
+        let seen: u64 = 0
+        let t0 = std.sys.Clock.now()
+        let summary = run_sync_watch_loop([td.path()], 100, .Some(5)) {
+            assert std.sys.Signals.Test.is_watching(.Int)
+            seen += 1
+            std.sys.Signals.Test.inject(.Int)
+            true
+        }?
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        assert seen == 1
+        assert summary.cycles_run == 1
+        assert summary.stopped_by_signal
+        assert !summary.stopped_by_max_cycles
+        assert elapsed_ms >= 250
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+
+    // 3. Live temp directory edit with real Host signals stops cleanly at max_cycles = 1
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("claret_watch_dir_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let target_file = td.join("schema.surql")?
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = [
+            "-c",
+            r#"/bin/sleep 0.25 && printf 'DEFINE TABLE c;\n' > "$1""#,
+            "toucher",
+            target_file,
+        ]
+        let writer = std.sys.spawn_io(
+            cmd,
+            std.sys.SpawnOptions {
+                stdin: .Null,
+                stdout: .Null,
+                stderr: .Null,
+                own_group: true,
+                reset_sigpipe: true,
+            },
+        )?
+        defer std.sys.IoChild.abort(move writer)
+
+        let seen: u64 = 0
+        let summary = run_sync_watch_loop([td.path()], 250, .Some(1)) {
+            seen += 1
+            true
+        }?
+        assert seen == 1
+        assert summary.cycles_run == 1
+        assert summary.stopped_by_max_cycles
+        assert !summary.stopped_by_signal
+    }
+}
+
+test "R1 fixes: --var usage exit 2, --exec >128KiB pipe drain, quoted argv, dev_ safeguard, and sync JSON framing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        // Fix #1: malformed --var exits 2 (EXIT_USAGE) in both plain and --json modes
+        assert run_cli_args(["--var", "NOEQUALS", "status"]) == EXIT_USAGE
+        assert run_cli_args(["--json", "--var", "NOEQUALS", "status"]) == EXIT_USAGE
+        assert run_cli_args(["--var", "=empty_key", "status"]) == EXIT_USAGE
+
+        // Fix #3b: POSIX-like shell tokenizer for --exec supports single/double quotes and escapes
+        let argv1 = parse_exec_argv("/bin/sh -c 'echo hello world'")?
+        assert argv1 == ["/bin/sh", "-c", "echo hello world"]
+        let argv2 = parse_exec_argv("runner \"two words\" a\\ b 'lit\\n'")?
+        assert argv2 == ["runner", "two words", "a b", "lit\\n"]
+        assert (try parse_exec_argv("")).err() is .Some(CliFailure { exit_code: 2u8, .. })
+        assert (try parse_exec_argv("   ")).err() is .Some(CliFailure { exit_code: 2u8, .. })
+        assert (try parse_exec_argv("echo 'unclosed")).err() is .Some(CliFailure { exit_code: 2u8, .. })
+        assert (try parse_exec_argv("echo \"unclosed")).err() is .Some(CliFailure { exit_code: 2u8, .. })
+        assert (try parse_exec_argv("echo trailing\\")).err() is .Some(CliFailure { exit_code: 2u8, .. })
+        assert run_cli_args(["test", "--exec", "echo 'unclosed"]) == EXIT_USAGE
+
+        // Fix #3a: cmd_test enforces AGENTS.md dev_ DB name safeguard
+        assert run_cli_args([
+            "test",
+            "--host", "http://127.0.0.1:1",
+            "--ns", "ns_test",
+            "--db", "prod_forbidden",
+            "--user", "root",
+            "--pass", "pw",
+        ]) == EXIT_EXEC
+
+        // Fix #2: run_exec_host_adapter drains >128 KiB stdout and >64 KiB stderr without pipe deadlock
+        let plan = claret.build_exec_env_plan(claret.ExecEnvPlanInput {
+            endpoint: claret.EndpointConfig.local(8000),
+            r#namespace: "ns_test",
+            database: "dev_claret_smoke_bigpipe",
+            exec_token: "db_tok_bigpipe",
+            suite_name: "pipe_suite",
+            schema_from: "sync",
+        })?
+        let big_case = run_exec_host_adapter(
+            [
+                "/bin/sh",
+                "-c",
+                r#"/bin/dd if=/dev/zero bs=4096 count=40 2>/dev/null | /usr/bin/tr '\0' 'A'; /bin/dd if=/dev/zero bs=4096 count=20 2>/dev/null | /usr/bin/tr '\0' 'B' >&2"#,
+            ],
+            plan,
+            5_000,
+        )
+        assert big_case.kind == "exec"
+        assert big_case.passed
+        assert big_case.status == .Passed
+        assert big_case.duration_ms < 4_000
+
+        // Fix #7: sync --allow-all-statements JSON stdout embeds warning cleanly without plain-text stderr
+        let sync_json = format_sync_allow_all_json(SyncAllowAllJsonReport {
+            dry_run: true,
+            files: 2u64,
+            statements: 0u64,
+            warning: "--allow-all-statements disables catalog entity tracking and pruning",
+        })
+        let parsed = std.json.Value.parse(sync_json)?
+        assert parsed.get_view("command") == .Some(std.json.Value.Str { value: "sync" })
+        assert parsed.get_view("allow_all_statements") == .Some(std.json.Value.Bool { value: true })
+        assert parsed.get_view("dry_run") == .Some(std.json.Value.Bool { value: true })
+        assert parsed.get_view("warning") == .Some(std.json.Value.Str {
+            value: "--allow-all-statements disables catalog entity tracking and pruning",
+        })
+    }
+}
+
+test "R1 fixes: rollout ID/path confinement, symlink escape refusal, incremental rollout plan, and global flags before surqlize" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_r1_fixes_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Fix #4a: strict rollout ID validation rejects traversal, separators, leading dots, and control chars
+        assert validate_safe_rollout_id("001_add_users")? == "001_add_users"
+        assert (try validate_safe_rollout_id("../escape")) is .Err
+        assert (try validate_safe_rollout_id("a/b")) is .Err
+        assert (try validate_safe_rollout_id("a\\b")) is .Err
+        assert (try validate_safe_rollout_id("")) is .Err
+        assert (try validate_safe_rollout_id(".")) is .Err
+        assert (try validate_safe_rollout_id("..")) is .Err
+        assert (try validate_safe_rollout_id(".hidden")) is .Err
+        assert (try validate_safe_rollout_id("bad\x00id")) is .Err
+
+        // Fix #4b: symlink escape refused by resolve_confined_child_path
+        let confined_root = td.join("confined")?
+        std.sys.Fs.make_dir_all(confined_root)?
+        let outside_file = td.join("outside_secret.surql")?
+        std.sys.write_text(outside_file, "DEFINE TABLE secret;\n")?
+        let escape_link = std.path.join(confined_root, "link.surql")
+        std.sys.Fs.symlink(outside_file, escape_link)?
+        assert (try resolve_confined_child_path(confined_root, "link.surql", true)) is .Err
+        assert (try resolve_confined_child_path(confined_root, "../outside_secret.surql", true)) is .Err
+
+        // Fix #4c + #8: incremental rollout plan diffs against snapshots_dir and refuses escaping IDs
+        let proj = td.join("proj")?
+        let snap_dir = std.path.join(proj, "database/snapshots")
+        let schema_dir = std.path.join(proj, "database/schema")
+        let rollouts_dir = std.path.join(proj, "database/rollouts")
+        std.sys.Fs.make_dir_all(snap_dir)?
+        std.sys.Fs.make_dir_all(schema_dir)?
+        std.sys.Fs.make_dir_all(rollouts_dir)?
+        std.sys.write_text(
+            std.path.join(snap_dir, "person.surql"),
+            "DEFINE TABLE person SCHEMAFULL PERMISSIONS NONE;\nDEFINE FIELD name ON TABLE person TYPE string;\n",
+        )?
+        std.sys.write_text(
+            std.path.join(schema_dir, "person.surql"),
+            "DEFINE TABLE person SCHEMAFULL PERMISSIONS NONE;\nDEFINE FIELD name ON TABLE person TYPE string;\nDEFINE FIELD email ON TABLE person TYPE string;\n",
+        )?
+
+        // Escaping rollout plan ID fails without writing outside rollouts_dir
+        assert run_cli_args(["--root", proj.clone(), "rollout", "plan", "--name", "../escape"]) == EXIT_EXEC
+        assert !std.sys.Fs.exists(std.path.join(proj, "database/escape.manifest.json"))?
+
+        // Escaping rollout freeze ID fails cleanly
+        assert run_cli_args(["--root", proj.clone(), "rollout", "freeze", "../escape"]) == EXIT_EXEC
+
+        // Escaping LivePath inside a manifest fails cleanly during rollout freeze
+        let bad_manifest = std.path.join(rollouts_dir, "001_bad_path.toml")
+        std.sys.write_text(
+            bad_manifest,
+            """
+id = "001_bad_path"
+name = "bad_path"
+source_schema_hash = "aaa"
+target_schema_hash = "bbb"
+
+[[steps]]
+kind = "apply_files"
+files = ["../outside_secret.surql"]
+""",
+        )?
+        assert run_cli_args(["--root", proj.clone(), "rollout", "freeze", "001_bad_path"]) == EXIT_EXEC
+
+        // Incremental rollout plan creates ONLY the new `email` field (not existing `person`/`name`)
+        assert run_cli_args(["--root", proj.clone(), "rollout", "plan", "--name", "002_add_email"]) == EXIT_OK
+        let manifest_json = std.sys.Fs.read_text(std.path.join(rollouts_dir, "002_add_email.manifest.json"))?
+        let dm = std.json.decode<claret.DurableManifest>(manifest_json)?
+        assert dm.plan.id == "002_add_email"
+        assert dm.plan.before.len() == 2
+        assert dm.plan.after.len() == 3
+        let preview = claret.preview_rollout(dm.plan)?
+        assert preview.expand.len() == 1
+        assert preview.expand[0].sql.contains("email")
+
+        // Fix #5: global flags before `surqlize` route cleanly through match cmd
+        let sq_proj = td.join("sq_proj")?
+        std.sys.Fs.make_dir_all(sq_proj)?
+        assert run_cli_args(["--root", sq_proj.clone(), "surqlize", "init", "--schema", "sq_global"]) == EXIT_OK
+        assert std.sys.Fs.exists(std.path.join(sq_proj, "sq_global"))?
+        assert run_cli_args(["--verbose", "--root", sq_proj.clone(), "surqlize", "validate", "--schema", "sq_global"]) == EXIT_OK
+        let sq_cfg = std.path.join(sq_proj, "surqlize.toml")
+        std.sys.write_text(sq_cfg, "schema = \"sq_global\"\ndatabase = \"dev_sq\"\npassword = \"secret-r1\"\n")?
+        assert run_cli_args(["--root", sq_proj.clone(), "--json", "surqlize", "config", "--config", sq_cfg.clone()]) == EXIT_OK
+    }
+}
+
+test "R2 fixes: chained rollout plan precedence over snapshots_dir, lazy --exec template prep, actor validation, and JWT access rekey" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_r2_fixes_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Fix #2: chained `rollout plan` diffs against latest prior manifest BEFORE `snapshots_dir`
+        let proj = td.join("chain_proj")?
+        let snap_dir = std.path.join(proj, "database/snapshots")
+        let schema_dir = std.path.join(proj, "database/schema")
+        let rollouts_dir = std.path.join(proj, "database/rollouts")
+        std.sys.Fs.make_dir_all(snap_dir)?
+        std.sys.Fs.make_dir_all(schema_dir)?
+        std.sys.Fs.make_dir_all(rollouts_dir)?
+
+        let snap_path = std.path.join(snap_dir, "person.surql")
+        let schema_path = std.path.join(schema_dir, "person.surql")
+        std.sys.write_text(
+            snap_path,
+            "DEFINE TABLE person SCHEMAFULL PERMISSIONS NONE;\nDEFINE FIELD name ON TABLE person TYPE string;\n",
+        )?
+        std.sys.write_text(
+            schema_path,
+            "DEFINE TABLE person SCHEMAFULL PERMISSIONS NONE;\nDEFINE FIELD name ON TABLE person TYPE string;\nDEFINE FIELD email ON TABLE person TYPE string;\n",
+        )?
+
+        // Plan 001: no prior manifests -> diffs against snapshots_dir (2 -> 3, adding email)
+        assert run_cli_args(["--root", proj.clone(), "rollout", "plan", "--name", "001_add_email"]) == EXIT_OK
+        let dm1 = std.json.decode<claret.DurableManifest>(
+            std.sys.Fs.read_text(std.path.join(rollouts_dir, "001_add_email.manifest.json"))?,
+        )?
+        assert dm1.plan.before.len() == 2
+        assert dm1.plan.after.len() == 3
+        let prev1 = claret.preview_rollout(dm1.plan)?
+        assert prev1.expand.len() == 1
+        assert prev1.expand[0].sql.contains("email")
+
+        // Plan 002: snapshots_dir stays stale at (person, name), schema adds age ->
+        // MUST diff from 001_add_email's plan.after (3 -> 4, adding age ONLY, NOT email!)
+        std.sys.write_text(
+            schema_path,
+            "DEFINE TABLE person SCHEMAFULL PERMISSIONS NONE;\nDEFINE FIELD name ON TABLE person TYPE string;\nDEFINE FIELD email ON TABLE person TYPE string;\nDEFINE FIELD age ON TABLE person TYPE int;\n",
+        )?
+        assert run_cli_args(["--root", proj.clone(), "rollout", "plan", "--name", "002_add_age"]) == EXIT_OK
+        let dm2 = std.json.decode<claret.DurableManifest>(
+            std.sys.Fs.read_text(std.path.join(rollouts_dir, "002_add_age.manifest.json"))?,
+        )?
+        assert dm2.plan.id == "002_add_age"
+        assert dm2.plan.before.len() == 3
+        assert dm2.plan.after.len() == 4
+        assert dm2.plan.before == dm1.plan.after
+        let prev2 = claret.preview_rollout(dm2.plan)?
+        assert prev2.expand.len() == 1
+        assert prev2.expand[0].sql.contains("age")
+        assert !prev2.expand[0].sql.contains("email")
+
+        // Explicit --before PATH still overrides prior manifests
+        assert run_cli_args([
+            "--root", proj.clone(),
+            "rollout", "plan",
+            "--name", "003_explicit",
+            "--before", snap_path.clone(),
+            "--dry-run",
+        ]) == EXIT_OK
+        assert !std.sys.Fs.exists(std.path.join(rollouts_dir, "003_explicit.manifest.json"))?
+
+        // Fix #3: prepare_exec_templates renders lazily and fails closed on empty rollouts
+        let bad_schema = "DEFINE TABLE t_$${MISSING_SCHEMA_VAR};"
+        let bad_seeds: Vec<(str, str)> = [("01_seed.surql", "CREATE item:1 SET tag = '$${MISSING_SEED_VAR}';")]
+
+        // Unset schema var ignored when no_sync == true
+        let prep_no_sync = prepare_exec_templates(
+            bad_schema,
+            [("01_ok.surql", "CREATE item:1 SET tag = 'ok';")],
+            [],
+            ExecTemplatePrepOptions { source: .Sync, no_sync: true, no_seed: false },
+            0u64,
+        )?
+        assert prep_no_sync.schema_sql.is_empty()
+        assert prep_no_sync.seeds.len() == 1
+
+        // Unset schema var ignored when source == .Rollouts (with >=1 rollout)
+        let prep_rollouts = prepare_exec_templates(
+            bad_schema,
+            bad_seeds,
+            [],
+            ExecTemplatePrepOptions { source: .Rollouts, no_sync: false, no_seed: true },
+            1u64,
+        )?
+        assert prep_rollouts.schema_sql.is_empty()
+        assert prep_rollouts.seeds.is_empty()
+
+        // Unset seed var ignored when no_seed == true
+        let prep_no_seed = prepare_exec_templates(
+            "DEFINE TABLE item_$${ENV};",
+            bad_seeds,
+            [("ENV", "dev")],
+            ExecTemplatePrepOptions { source: .Sync, no_sync: false, no_seed: true },
+            0u64,
+        )?
+        assert prep_no_seed.schema_sql == "DEFINE TABLE item_dev;"
+        assert prep_no_seed.seeds.is_empty()
+
+        // Active schema or seed with unset var still fails closed
+        assert (try prepare_exec_templates(
+            bad_schema,
+            [],
+            [],
+            ExecTemplatePrepOptions { source: .Sync, no_sync: false, no_seed: true },
+            0u64,
+        )) is .Err
+        assert (try prepare_exec_templates(
+            "",
+            bad_seeds,
+            [],
+            ExecTemplatePrepOptions { source: .Sync, no_sync: true, no_seed: false },
+            0u64,
+        )) is .Err
+
+        // Fix #1c: empty rollouts fails closed in .Rollouts mode when !no_sync
+        assert (try prepare_exec_templates(
+            "",
+            [],
+            [],
+            ExecTemplatePrepOptions { source: .Rollouts, no_sync: false, no_seed: true },
+            0u64,
+        )) is .Err
+        // When no_sync == true, empty rollouts is allowed
+        let prep_rollouts_nosync = prepare_exec_templates(
+            bad_schema,
+            bad_seeds,
+            [],
+            ExecTemplatePrepOptions { source: .Rollouts, no_sync: true, no_seed: true },
+            0u64,
+        )?
+        assert prep_rollouts_nosync.schema_sql.is_empty()
+        assert prep_rollouts_nosync.seeds.is_empty()
+
+        // Fix #1a: validate_exec_actor_spec accepts valid specs and fails closed on invalid/unresolved ones
+        validate_exec_actor_spec(.Root {})?
+        validate_exec_actor_spec(.Namespace { username: .Some("ns_u"), password: .Some("ns_p") })?
+        validate_exec_actor_spec(.Database { username: .Some("db_u"), password: .Some("db_p") })?
+        validate_exec_actor_spec(.Record {
+            access: .Some("user_acc"),
+            signup_params: .Some(.Object([("email", .Str("a@example.test"))])),
+            signin_params: .Some(.Object([("email", .Str("a@example.test"))])),
+        })?
+        validate_exec_actor_spec(.Record {
+            access: .Some("user_acc"),
+            signup_params: .Some(.Object([("email", .Str("a@example.test"))])),
+        })?
+        validate_exec_actor_spec(.Record {
+            access: .Some("user_acc"),
+            params: .Some(.Object([("email", .Str("a@example.test"))])),
+        })?
+        validate_exec_actor_spec(.Record { access: .Some("user_acc") })?
+        validate_exec_actor_spec(.Token { token: .Some("raw.jwt.tok") })?
+        validate_exec_actor_spec(.Token {
+            access: .Some("jwt_acc"),
+            claims: .Some(.Object([("sub", .Str("user:1"))])),
+        })?
+        validate_exec_actor_spec(.Headers {})?
+        validate_exec_actor_spec(.Guest {})?
+
+        // Reject unresolved *_env, partial creds, missing Record access or non-object params, bad Token combos
+        assert (try validate_exec_actor_spec(.Database {
+            username: .Some("db_u"),
+            password_env: .Some("MISSING_PW_ENV"),
+        })) is .Err
+        assert (try validate_exec_actor_spec(.Root { username: .Some("only_user") })) is .Err
+        assert (try validate_exec_actor_spec(.Namespace { username: .Some("only_user") })) is .Err
+        assert (try validate_exec_actor_spec(.Record {})) is .Err
+        assert (try validate_exec_actor_spec(.Record { access_env: .Some("MISSING_ACC_ENV") })) is .Err
+        assert (try validate_exec_actor_spec(.Record {
+            access: .Some("user_acc"),
+            signin_params: .Some(.Str("not-an-object")),
+        })) is .Err
+        assert (try validate_exec_actor_spec(.Record {
+            access: .Some("user_acc"),
+            signup_params: .Some(.Int(42)),
+            signin_params: .Some(.Object([("email", .Str("a@example.test"))])),
+        })) is .Err
+        assert (try validate_exec_actor_spec(.Token {})) is .Err
+        assert (try validate_exec_actor_spec(.Token {
+            claims: .Some(.Object([("sub", .Str("user:1"))])),
+        })) is .Err
+        assert (try validate_exec_actor_spec(.Token {
+            access: .Some("jwt_acc"),
+            token: .Some("conflict"),
+            claims: .Some(.Object([("sub", .Str("user:1"))])),
+        })) is .Err
+        assert (try validate_exec_actor_spec(.Token {
+            access: .Some("jwt_acc"),
+            claims: .Some(.Str("not-an-object")),
+        })) is .Err
+
+        // Fix #1a: rekey_exec_jwt_access_ddl rewrites JWT & Record-with-JWT definitions and refuses BEARER/non-JWT
+        let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let rekeyed_hs = rekey_exec_jwt_access_ddl(
+            "DEFINE ACCESS jwt_acc ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'old-secret' AUDIENCE 'aud1', 'aud2' WITH ISSUER KEY 'old-iss' DURATION FOR TOKEN 15m, FOR SESSION 1h;",
+            key_hex,
+        )?
+        assert rekeyed_hs.starts_with("DEFINE ACCESS OVERWRITE jwt_acc ON DATABASE TYPE JWT ALGORITHM HS512 KEY '$key_hex'")
+        assert rekeyed_hs.contains("AUDIENCE 'aud1', 'aud2'")
+        assert rekeyed_hs.contains("DURATION FOR TOKEN 15m, FOR SESSION 1h")
+        assert !rekeyed_hs.contains("old-secret")
+        assert !rekeyed_hs.contains("old-iss")
+        assert !rekeyed_hs.contains("WITH ISSUER")
+
+        let rekeyed_jwks = rekey_exec_jwt_access_ddl(
+            "DEFINE ACCESS IF NOT EXISTS jwks_acc ON DATABASE TYPE JWT URL 'https://example.test/jwks.json' AUTHENTICATE { RETURN $$auth; };",
+            key_hex,
+        )?
+        assert rekeyed_jwks.starts_with("DEFINE ACCESS OVERWRITE jwks_acc ON DATABASE TYPE JWT ALGORITHM HS512 KEY '$key_hex'")
+        assert rekeyed_jwks.contains("AUTHENTICATE { RETURN $$auth; }")
+        assert !rekeyed_jwks.contains("IF NOT EXISTS")
+        assert !rekeyed_jwks.contains("jwks.json")
+
+        let rekeyed_rec = rekey_exec_jwt_access_ddl(
+            "DEFINE ACCESS rec_acc ON DATABASE TYPE RECORD SIGNUP (CREATE user) SIGNIN (SELECT * FROM user) WITH JWT ALGORITHM HS256 KEY 'old' DURATION FOR SESSION 1h;",
+            key_hex,
+        )?
+        assert rekeyed_rec.contains("SIGNUP (CREATE user)")
+        assert rekeyed_rec.contains("SIGNIN (SELECT * FROM user)")
+        assert rekeyed_rec.contains("WITH JWT ALGORITHM HS512 KEY '$key_hex'")
+        assert rekeyed_rec.contains("DURATION FOR SESSION 1h")
+
+        // Refuses TYPE BEARER, non-JWT TYPE RECORD, multi-statement, and invalid key_hex
+        assert (try rekey_exec_jwt_access_ddl("DEFINE ACCESS b ON DATABASE TYPE BEARER FOR USER;", key_hex)) is .Err
+        assert (try rekey_exec_jwt_access_ddl("DEFINE ACCESS r ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM user);", key_hex)) is .Err
+        assert (try rekey_exec_jwt_access_ddl("DEFINE ACCESS a ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'k'; DEFINE TABLE x;", key_hex)) is .Err
+        assert (try rekey_exec_jwt_access_ddl("DEFINE ACCESS a ON DATABASE TYPE JWT ALGORITHM HS256 KEY 'k';", "not-hex!")) is .Err
+    }
+}
+
+test "M4 live 4.1.5 regressions: effective_project_root resolves '.', surqlize.config.toml auto-discovery, and scaffolded tests layout" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        // 1. effective_project_root resolves omitted --root and --root . to canonical path accepted by discover_project_config
+        let resolved_default = effective_project_root(ParsedGlobalFlags {})
+        assert resolved_default != "."
+        assert resolved_default.starts_with("/")
+        assert effective_project_root(ParsedGlobalFlags { root_dir: .Some(".") }) == resolved_default
+        let _ = claret.discover_project_config(resolved_default)?
+
+        // 2. surqlize init creates surqlize.config.toml which `surqlize config` auto-discovers without --config
+        let td = std.r#test.TempDir.with_prefix("claret_m4_cli_reg_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert run_cli_args(["surqlize", "init", "--root", td.path(), "--schema", "my_schema"]) == EXIT_OK
+        assert std.sys.Fs.exists(td.join("surqlize.config.toml")?)?
+        assert run_cli_args(["surqlize", "config", "--root", td.path(), "--json"]) == EXIT_OK
+
+        // 3. `claret init --minimal` creates database/tests/config.toml + suites/smoke.toml parseable as TestConfig & TestSuite
+        let proj = td.join("kit_proj")?
+        std.sys.Fs.make_dir_all(proj)?
+        assert run_cli_args(["--root", proj.clone(), "init", "--minimal"]) == EXIT_OK
+        let cfg_raw = std.sys.Fs.read_text(std.path.join(proj, "database/tests/config.toml"))?
+        let tcfg = claret.parse_test_config_toml(cfg_raw)?
+        assert tcfg.timeout_ms == .Some(10000)
+        let smoke_raw = std.sys.Fs.read_text(std.path.join(proj, "database/tests/suites/smoke.toml"))?
+        let smoke_suite = claret.parse_test_suite_toml("suites/smoke.toml", smoke_raw)?
+        assert smoke_suite.name == "smoke"
+    }
+}
+
+test "Task 5 Round 1 Fix #1: execute_surqlize_migrate validates candidate manifest before finalizing prev_active" {
+    let v1_cat = claret.schema_snapshot("""
+DEFINE TABLE sq_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE sq_item TYPE string;
+""")?
+    let v2_desired = claret.schema_snapshot("""
+DEFINE TABLE sq_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE sq_item TYPE string;
+DEFINE FIELD summary ON TABLE sq_item TYPE option<string>;
+""")?
+    let active_plan = claret.RolloutPlan {
+        id: "sq_1",
+        before: [],
+        after: v1_cat.clone(),
+        allow_modified: true,
+    }
+    let stored_state = claret.RolloutState {
+        revision: 1,
+        catalog: v1_cat,
+        history: [],
+        active: .Some(active_plan),
+        seeds: [],
+    }
+    let state_json = std.json.encode(stored_state)
+    let setup_ddls: Vec<str> = [
+        "DEFINE TABLE IF NOT EXISTS _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+        "DEFINE FIELD IF NOT EXISTS scope ON TABLE _claret_rollout TYPE string",
+        "DEFINE FIELD IF NOT EXISTS revision ON TABLE _claret_rollout TYPE int",
+        "DEFINE FIELD IF NOT EXISTS state_json ON TABLE _claret_rollout TYPE string",
+        "DEFINE FIELD IF NOT EXISTS setup_hash ON TABLE _claret_rollout TYPE string",
+        "DEFINE FIELD IF NOT EXISTS ledger_json ON TABLE _claret_rollout TYPE string",
+        "DEFINE FIELD IF NOT EXISTS updated_at ON TABLE _claret_rollout TYPE datetime",
+        "DEFINE INDEX IF NOT EXISTS _claret_rollout_scope_idx ON TABLE _claret_rollout FIELDS scope UNIQUE",
+    ]
+    let hash_payload = std.bytes.Bytes.new()
+    hash_payload.push_str("claret.rollout.setup.v1\n")
+    for ddl in setup_ddls {
+        hash_payload.push_u64(ddl.len())
+        hash_payload.push_str(":")
+        hash_payload.push_str(ddl)
+        hash_payload.push_str("\n")
+    }
+    let setup_hash = std.enc.hex_32(std.crypto.sha256(hash_payload.view_of()))
+
+    let rollout_row = claret.Value.Array([
+        claret.Value.Object([
+            ("scope", .Str("surqlize")),
+            ("revision", .Int(1)),
+            ("state_json", .Str(state_json)),
+            ("setup_hash", .Str(setup_hash)),
+            ("ledger_json", .Str("[]")),
+        ]),
+    ])
+    // Live DB has a redacted ACCESS entry: `diff_catalogs(obs_before, v2_desired)` succeeds with
+    // 1 non-destructive Create step (`summary`), and THEN `build_durable_manifest(plan)` fails
+    // with `RedactedInput` — proving manifest validation runs strictly BEFORE finalizing `sq_1`!
+    let db_info = claret.Value.Object([
+        ("compatibility", .Int(4)),
+        ("accesses", .Object([
+            ("existing_jwt", .Str("DEFINE ACCESS existing_jwt ON DATABASE TYPE JWT ALGORITHM HS512 KEY '[REDACTED]' DURATION FOR TOKEN 1h, FOR SESSION NONE")),
+        ])),
+        ("tables", .Object([
+            ("_claret_rollout", .Str("DEFINE TABLE OVERWRITE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("sq_item", .Str("DEFINE TABLE OVERWRITE sq_item TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ])),
+    ])
+    let rollout_tbl_info = claret.Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("scope", .Str("DEFINE FIELD scope ON _claret_rollout TYPE string PERMISSIONS FULL")),
+            ("revision", .Str("DEFINE FIELD revision ON _claret_rollout TYPE int PERMISSIONS FULL")),
+            ("state_json", .Str("DEFINE FIELD state_json ON _claret_rollout TYPE string PERMISSIONS FULL")),
+            ("setup_hash", .Str("DEFINE FIELD setup_hash ON _claret_rollout TYPE string PERMISSIONS FULL")),
+            ("ledger_json", .Str("DEFINE FIELD ledger_json ON _claret_rollout TYPE string PERMISSIONS FULL")),
+            ("updated_at", .Str("DEFINE FIELD updated_at ON _claret_rollout TYPE datetime PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([
+            ("_claret_rollout_scope_idx", .Str("DEFINE INDEX _claret_rollout_scope_idx ON _claret_rollout FIELDS scope UNIQUE")),
+        ])),
+        ("lives", .Object([])),
+        ("tables", .Object([])),
+    ])
+    let item_tbl_info = claret.Value.Object([
+        ("events", .Object([])),
+        ("fields", .Object([
+            ("title", .Str("DEFINE FIELD OVERWRITE title ON sq_item TYPE string PERMISSIONS FULL")),
+        ])),
+        ("indexes", .Object([])),
+        ("lives", .Object([])),
+        ("tables", .Object([])),
+    ])
+
+    let fake = claret.FakeExecutor.new()
+    defer claret.FakeExecutor.close(move fake)
+    // 1. migrate_setup("surqlize") fast path (hash matches -> 0 writes): INFO FOR DB, INFO FOR TABLE _claret_rollout, SELECT row
+    fake.push_reply(.Ok([db_info.clone()]))
+    fake.push_reply(.Ok([rollout_tbl_info]))
+    fake.push_reply(.Ok([rollout_row.clone()]))
+    // 2. migrate_status("surqlize"): INFO FOR DB + SELECT row
+    fake.push_reply(.Ok([db_info.clone()]))
+    fake.push_reply(.Ok([rollout_row]))
+    // 3. introspect_database(): INFO FOR DB + INFO FOR TABLE sq_item
+    fake.push_reply(.Ok([db_info]))
+    fake.push_reply(.Ok([item_tbl_info]))
+
+    let res = provide { claret.QueryExecutor.Fake(fake.handle()) } {
+        try execute_surqlize_migrate(v2_desired, SurqlizeMigrateOptions {})
+    }
+    assert res == .Err(exec_fail("redacted markers are not allowed in executable DDL"))
+    assert fake.calls().len() == 7
+
+    // Strict zero-write / zero-tx proof: `migrate_complete("surqlize", "sq_1", ...)` was NEVER called!
+    for call in fake.calls() {
+        assert !call.writes
+        assert call.kind != .TxBegin
+        assert call.kind != .TxCommit
+        assert !call.sql.contains("\"Completed\"")
+    }
+}
+
+test "M4 final review fixes #1-#2: unset target pass_env/token_env fails closed and --auth-level none overrides ambient token" {
+    let base_flags = ParsedGlobalFlags {
+        ns: .Some("ns_staging"),
+        db: .Some("dev_staging"),
+    }
+    let ambient_env: Vec<(str, str)> = [
+        ("SURREALDB_USER", "ambient_root"),
+        ("SURREALDB_PASSWORD", "ambient_pw"),
+        ("SURREALDB_TOKEN", "ambient_tok"),
+    ]
+
+    // #1a: Unset target.pass_env MUST fail closed even when SURREALDB_PASSWORD is set in env
+    let target_pass = claret.TargetConfig {
+        name: "staging",
+        host: "127.0.0.1:8000",
+        ns: "ns_staging",
+        db: "dev_staging",
+        auth_level: .Root,
+        user: .Some("staging_root"),
+        pass_env: .Some("STAGING_PASS"),
+    }
+    let res_missing_pass = try resolve_live_conn_from_env(base_flags, .Some(target_pass.clone()), ambient_env, true)
+    assert res_missing_pass.err() == .Some(exec_fail("required environment variable is not set"))
+
+    // Empty target.pass_env MUST also fail closed
+    let empty_pass_env: Vec<(str, str)> = [
+        ("STAGING_PASS", ""),
+        ("SURREALDB_PASSWORD", "ambient_pw"),
+    ]
+    let res_empty_pass = try resolve_live_conn_from_env(base_flags, .Some(target_pass.clone()), empty_pass_env, true)
+    assert res_empty_pass.err() == .Some(exec_fail("required environment variable is not set"))
+
+    // When target.pass_env IS set, it resolves cleanly and ignores ambient SURREALDB_TOKEN
+    let set_pass_env: Vec<(str, str)> = [
+        ("STAGING_PASS", "real_staging_pw"),
+        ("SURREALDB_PASSWORD", "ambient_pw"),
+        ("SURREALDB_TOKEN", "ambient_tok"),
+    ]
+    let conn_pass = resolve_live_conn_from_env(base_flags, .Some(target_pass), set_pass_env, true)?
+    defer wipe_live_conn(mut conn_pass)
+    assert conn_pass.auth_level == .Root
+    assert conn_pass.user == .Some("staging_root")
+    assert conn_pass.token_bytes.is_empty()
+    assert std.text.from_utf8(conn_pass.pass_bytes)? == "real_staging_pw"
+    let .Some(auth_pass) = live_conn_auth_spec(conn_pass)? else { assert false; return }
+    defer claret.AuthSpec.wipe(mut auth_pass)
+
+    // #1b: Unset or whitespace-only target.token_env MUST fail closed even when SURREALDB_TOKEN is set
+    let target_tok = claret.TargetConfig {
+        name: "staging_tok",
+        host: "127.0.0.1:8000",
+        ns: "ns_staging",
+        db: "dev_staging",
+        auth_level: .Root,
+        token_env: .Some("STAGING_TOK"),
+    }
+    let res_missing_tok = try resolve_live_conn_from_env(base_flags, .Some(target_tok.clone()), ambient_env, true)
+    assert res_missing_tok.err() == .Some(exec_fail("required environment variable is not set"))
+
+    let ws_tok_env: Vec<(str, str)> = [
+        ("STAGING_TOK", "   "),
+        ("SURREALDB_TOKEN", "ambient_tok"),
+    ]
+    let res_ws_tok = try resolve_live_conn_from_env(base_flags, .Some(target_tok.clone()), ws_tok_env, true)
+    assert res_ws_tok.err() == .Some(exec_fail("required environment variable is not set"))
+
+    // #2: Explicit `--auth-level none` MUST produce `.None` auth even when SURREALDB_TOKEN or target.token_env is set
+    let none_flags = ParsedGlobalFlags {
+        ns: .Some("ns_staging"),
+        db: .Some("dev_staging"),
+        auth_level: .Some(.None),
+    }
+    let conn_none_amb = resolve_live_conn_from_env(none_flags, .None, ambient_env, true)?
+    defer wipe_live_conn(mut conn_none_amb)
+    assert conn_none_amb.auth_level == .None
+    assert conn_none_amb.token_bytes.is_empty()
+    assert live_conn_auth_spec(conn_none_amb)?.is_none()
+
+    let set_tok_env: Vec<(str, str)> = [
+        ("STAGING_TOK", "target_tok_value"),
+        ("SURREALDB_TOKEN", "ambient_tok"),
+    ]
+    let conn_none_target = resolve_live_conn_from_env(none_flags, .Some(target_tok), set_tok_env, true)?
+    defer wipe_live_conn(mut conn_none_target)
+    assert conn_none_target.auth_level == .None
+    assert conn_none_target.token_bytes.is_empty()
+    assert live_conn_auth_spec(conn_none_target)?.is_none()
+
+    // Direct LiveConnSpec guard: live_conn_auth_spec checks auth_level == .None BEFORE token_bytes
+    let direct_none = LiveConnSpec {
+        host: "127.0.0.1",
+        port: 8000u16,
+        ns: "ns_staging",
+        db: "dev_staging",
+        auth_level: .None,
+        user: .None,
+        pass_bytes: [],
+        token_bytes: std.bytes.of_str("must_be_ignored"),
+        connect_timeout_ms: 5_000u64,
+        query_timeout_ms: 15_000u64,
+    }
+    defer wipe_live_conn(mut direct_none)
+    assert live_conn_auth_spec(direct_none)?.is_none()
+}
+
+test "M4 final review fix #3: statements check formats human diagnostics and statements pin maps nested .surql paths cleanly" {
+    // Pure human-mode diagnostic formatting
+    let formatted = format_statement_diagnostics_human([
+        claret.SchemaDiagnostic {
+            code: "unknown-field",
+            statement: 1,
+            message: "unknown field nope on table person",
+            file: "queries/users/get.surql",
+            line: 2,
+            col: 8,
+        },
+        claret.SchemaDiagnostic {
+            code: "undeclaredTable",
+            statement: 2,
+            message: "references undeclared table ghost",
+            file: "",
+            line: 0,
+            col: 0,
+        },
+    ])
+    assert formatted == "queries/users/get.surql:2:8 unknown-field: unknown field nope on table person\nstatement 2 undeclaredTable: references undeclared table ghost"
+
+    // Pure path-to-dotted-name derivation & rejection of embedded dots / escapes
+    assert statement_path_to_pinned_name("users/get.surql")? == "users.get"
+    assert statement_path_to_pinned_name("get_user.surql")? == "get_user"
+    assert statement_path_to_pinned_name("a/b/c-1.surql")? == "a.b.c-1"
+    assert (try statement_path_to_pinned_name("users/v1.get.surql")) is .Err
+    assert (try statement_path_to_pinned_name("../escape.surql")) is .Err
+    assert (try statement_path_to_pinned_name("./get_user.surql")) is .Err
+    assert (try statement_path_to_pinned_name("/abs/get_user.surql")) is .Err
+    assert (try statement_path_to_pinned_name("plain.txt")) is .Err
+    assert (try statement_path_to_pinned_name(".surql")) is .Err
+
+    // End-to-end CLI test on nested `users/get.surql` + `get_user.surql`
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_stmt_pin_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let schema_file = td.join("schema.surql")?
+        std.sys.write_text(
+            schema_file,
+            "DEFINE TABLE user SCHEMAFULL;\nDEFINE FIELD name ON TABLE user TYPE string;\n",
+        )?
+
+        let queries_dir = td.join("queries")?
+        let users_dir = td.join("queries/users")?
+        std.sys.Fs.make_dir_all(users_dir)?
+        let q_root = td.join("queries/get_user.surql")?
+        let q_nested = td.join("queries/users/get.surql")?
+        let q_bad = td.join("queries/bad.surql")?
+        std.sys.write_text(q_root, "SELECT name FROM user;")?
+        std.sys.write_text(q_nested, "SELECT name FROM user WHERE name = $$target;")?
+        std.sys.write_text(q_bad, "SELECT missing_col FROM user;")?
+
+        // Human-mode statements check reports failure cleanly on invalid statement
+        assert run_cli_args(["statements", "check", "--schema", schema_file, "--file", q_bad.clone()]) == EXIT_EXEC
+        std.sys.Fs.remove(q_bad)?
+
+        // statements pin creates exact pinned/get_user.surql and pinned/users/get.surql (NOT get_user/surql.surql)
+        let pinned_dir = td.join("pinned")?
+        assert run_cli_args(["statements", "pin", "--dir", queries_dir.clone(), "--out", pinned_dir.clone()]) == EXIT_OK
+        assert std.sys.Fs.exists(td.join("pinned/get_user.surql")?)?
+        assert std.sys.Fs.exists(td.join("pinned/users/get.surql")?)?
+        assert !std.sys.Fs.exists(td.join("pinned/get_user/surql.surql")?)?
+        assert std.sys.Fs.read_text(td.join("pinned/get_user.surql")?)? == "SELECT name FROM user;\n"
+        assert std.sys.Fs.read_text(td.join("pinned/users/get.surql")?)? == "SELECT name FROM user WHERE name = $$target;\n"
+        assert run_cli_args(["statements", "pin", "--dir", queries_dir, "--out", pinned_dir, "--check"]) == EXIT_OK
+    }
+}
+
+test "M4 final review fixes #4-#5: typegen --stdout skips emitters, propagates config errors, and surqlize init rejects escaping --schema" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_typegen_surqlize_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Prepare a valid Schema Document v2 file
+        let doc = claret.compile_schema_doc_v2_static(
+            ["default"],
+            [("schema/app.surql", "DEFINE TABLE user SCHEMAFULL;\nDEFINE FIELD name ON TABLE user TYPE string;\n")],
+            "4.1.5",
+            false,
+        )?
+        let doc_json = claret.schema_doc_v2_to_json(doc)?
+        let doc_path = td.join("schema.v2.json")?
+        std.sys.write_text(doc_path, doc_json)?
+
+        // #4a: Project with external emitter -> `typegen --from ... --stdout` MUST NOT invoke emitter or write files
+        let proj_ok = td.join("proj_ok")?
+        std.sys.Fs.make_dir_all(proj_ok)?
+        let marker_file = td.join("emitter_was_invoked.marker")?
+        let emitter_out = td.join("proj_ok/gen_emit")?
+        let emitter_script = r#"touch "$1"; printf '{"protocol":1,"files":[{"path":"emitted.txt","contents":"ran\\n"}]}'"#
+        let ok_toml = """
+[typegen.emit.probe]
+command = ["/bin/sh", "-c", ${toml.format_toml_string(emitter_script)}, "probe", ${toml.format_toml_string(marker_file)}]
+out = "gen_emit"
+"""
+        std.sys.write_text(std.path.join(proj_ok, "surrealkit.toml"), ok_toml)?
+
+        assert run_cli_args([
+            "--root", proj_ok.clone(),
+            "typegen", "--from", doc_path.clone(), "--format", "ts", "--stdout",
+        ]) == EXIT_OK
+        assert !std.sys.Fs.exists(marker_file)?
+        assert !std.sys.Fs.exists(emitter_out)?
+
+        // Without --stdout (with --out), emitter DOES run
+        let ts_out = td.join("proj_ok/models.ts")?
+        assert run_cli_args([
+            "--root", proj_ok,
+            "typegen", "--from", doc_path.clone(), "--format", "ts", "--out", ts_out.clone(),
+        ]) == EXIT_OK
+        assert std.sys.Fs.exists(ts_out)?
+        assert std.sys.Fs.exists(marker_file)?
+        assert std.sys.Fs.read_text(std.path.join(emitter_out, "emitted.txt"))? == "ran\n"
+
+        // #4b: Project with forbidden inline password in surrealkit.toml MUST fail `typegen` cleanly
+        let proj_bad = td.join("proj_bad")?
+        std.sys.Fs.make_dir_all(proj_bad)?
+        std.sys.write_text(
+            std.path.join(proj_bad, "surrealkit.toml"),
+            """
+[target.prod]
+host = "127.0.0.1:8000"
+ns = "prod"
+db = "dev_prod"
+password = "inline-secret-forbidden"
+""",
+        )?
+        let bad_ts_out = td.join("proj_bad/models.ts")?
+        assert run_cli_args([
+            "--root", proj_bad.clone(),
+            "typegen", "--from", doc_path.clone(), "--format", "ts", "--out", bad_ts_out.clone(),
+        ]) == EXIT_EXEC
+        assert !std.sys.Fs.exists(bad_ts_out)?
+        assert run_cli_args([
+            "--root", proj_bad,
+            "typegen", "--from", doc_path, "--format", "ts", "--stdout",
+        ]) == EXIT_EXEC
+
+        // #5: `claret surqlize init --schema ../../etc` MUST fail closed with zero files created
+        let sq_root = td.join("sq_empty")?
+        std.sys.Fs.make_dir_all(sq_root)?
+        assert run_cli_args(["surqlize", "init", "--root", sq_root.clone(), "--schema", "../../etc"]) == EXIT_EXEC
+        assert std.sys.Fs.list(sq_root)?.is_empty()
+    }
+}
+
+test "M4 final review fix #9: external emitter handles >100 KiB multibyte UTF-8 JSON without deadlock or corruption and enforces timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("claret_emitter_big_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let out_dir = td.join("emit_utf8_out")?
+        let response_file = td.join("big_response.json")?
+
+        // Build >120 KiB of valid Protocol 1 JSON with multibyte UTF-8 ("é🎉日本語") spanning chunk boundaries
+        let unit = "é🎉日本語_chunk_boundary_padding_0123456789abcdef_"
+        let big_body = std.bytes.Bytes.with_capacity(140_000u64)
+        for _ in 0..2200u64 {
+            big_body.push_str(unit)
+        }
+        let expected_contents = big_body.to_str()?
+        assert expected_contents.len() > 110_000u64
+
+        let resp_buf = std.bytes.Bytes.with_capacity(expected_contents.len() + 128u64)
+        resp_buf.push_str("{\"protocol\":1,\"files\":[{\"path\":\"utf8_large.txt\",\"contents\":")
+        resp_buf.push_str(std.json.encode(expected_contents))
+        resp_buf.push_str("}]}")
+        let resp_json = resp_buf.to_str()?
+        std.sys.write_text(response_file, resp_json)?
+
+        // Send a >80 KiB stdin payload while child concurrently writes >110 KiB multibyte UTF-8 stdout + stderr
+        let big_stdin = std.bytes.Bytes.with_capacity(90_000u64)
+        big_stdin.push_str("{\"version\":2,\"pad\":\"")
+        for _ in 0..2500u64 {
+            big_stdin.push_str("0123456789abcdef0123456789abcdef")
+        }
+        big_stdin.push_str("\"}")
+        let stdin_payload = big_stdin.to_str()?
+
+        // Child outputs the >110 KiB UTF-8 response BEFORE draining stdin (would deadlock naive pipe loops!)
+        let cfg_big = claret.EmitterConfig {
+            name: "big_utf8",
+            command: [
+                "/bin/sh",
+                "-c",
+                r#"/bin/cat "$1"; printf 'stderr noise\n' >&2; /bin/cat > /dev/null"#,
+                "big_emitter",
+                response_file,
+            ],
+            out: out_dir.clone(),
+        }
+        let rep = run_external_emitter_protocol_1(
+            cfg_big,
+            stdin_payload,
+            [],
+            claret.EmitterSyncOptions { check_only: false, strict: true },
+        )?
+        assert rep.written == ["utf8_large.txt"]
+        let synced = std.sys.Fs.read_text(td.join("emit_utf8_out/utf8_large.txt")?)?
+        assert synced == expected_contents
+
+        // Timeout test: hung emitter is aborted cleanly with .TimedOut and leaves existing output untouched
+        let cfg_hung = claret.EmitterConfig {
+            name: "hung",
+            command: ["/bin/sh", "-c", "/bin/sleep 10"],
+            out: out_dir,
+        }
+        let res_timeout = try run_external_emitter_protocol_1(
+            cfg_hung,
+            "{\"version\":2}",
+            [],
+            claret.EmitterSyncOptions { check_only: false, strict: true },
+            150u64,
+        )
+        assert res_timeout == .Err(ExecAdapterError { kind: .TimedOut })
+        assert std.sys.Fs.read_text(td.join("emit_utf8_out/utf8_large.txt")?)? == expected_contents
+    }
+}
+
+
+

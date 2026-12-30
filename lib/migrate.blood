@@ -355,7 +355,7 @@ priv fn migrate_normalize_table_default_type(sql: str) -> str {
     let insert_at = tokens[parsed_name.next - 1].end
     let prefix: view str = sql[0..insert_at]
     let suffix: view str = sql[insert_at..sql.len()]
-    "${prefix} TYPE ANY${suffix}"
+    "${prefix} TYPE NORMAL${suffix}"
 }
 
 priv fn migrate_entities_equivalent(exp_ent: SchemaEntity, obs_ent: SchemaEntity) -> bool fails { MigrationError } {

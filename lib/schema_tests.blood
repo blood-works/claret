@@ -2008,3 +2008,55 @@ test "schema_create refuses non-DATABASE scope on USER and ACCESS entities while
     }
     assert schema_create(ok_db_acc)? == "DEFINE ACCESS db_tok ON DATABASE TYPE BEARER FOR USER"
 }
+
+test "schema_check and schema_check_with_file report accurate 1-based file:line:col spans" {
+    let schema_sql = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD name ON person TYPE string;
+        DEFINE FIELD age ON person TYPE int;
+        DEFINE FIELD created_at ON person TYPE datetime READONLY;
+    "#
+    let schema = schema_parse(schema_sql)?
+    let query_sql = "SELECT bogus_col\nFROM person\nWHERE age = 'oops';\nUPDATE person:p1\n  SET created_at = 'now';\nSELECT * FROM ghost_tbl;"
+
+    // schema_check preserves empty default file while populating accurate 1-based line and col.
+    let raw = schema_check(schema, query_sql)?
+    assert raw.len() == 4
+    assert raw[0].code == "unknown-field"
+    assert raw[0].file == ""
+    assert raw[0].line == 1
+    assert raw[0].col == 8
+    assert raw[1].code == "type-mismatch"
+    assert raw[1].line == 3
+    assert raw[1].col == 13
+    assert raw[2].code == "readonly-field"
+    assert raw[2].line == 5
+    assert raw[2].col == 7
+    assert raw[3].code == "unknown-table"
+    assert raw[3].line == 6
+    assert raw[3].col == 15
+
+    // schema_check_with_file attaches file_path and handles CRLF line endings accurately.
+    let crlf_query = "SELECT name FROM person;\r\nSELECT missing_field FROM person;"
+    let with_file = schema_check_with_file(schema_sql, crlf_query, "queries/users.surql")?
+    assert with_file.len() == 1
+    assert with_file[0].code == "unknown-field"
+    assert with_file[0].file == "queries/users.surql"
+    assert with_file[0].line == 2
+    assert with_file[0].col == 8
+    assert with_file[0].statement == 2
+
+    // Backwards-compatible default constructor for SchemaDiagnostic still works.
+    let compat_diag = SchemaDiagnostic { code: "custom", statement: 1, message: "ok" }
+    assert compat_diag.file == ""
+    assert compat_diag.line == 0
+    assert compat_diag.col == 0
+
+    // UTF-8 multi-byte characters count by Unicode scalar column, not raw UTF-8 byte length.
+    let utf8_query = "SELECT 'café', bad_col FROM person;"
+    let utf8_diags = schema_check_with_file(schema_sql, utf8_query, "queries/utf8.surql")?
+    assert utf8_diags.len() == 1
+    assert utf8_diags[0].code == "unknown-field"
+    assert utf8_diags[0].line == 1
+    assert utf8_diags[0].col == 16
+}

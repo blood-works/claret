@@ -1,0 +1,962 @@
+namespace claret
+
+// ============================================================================
+// Constants & Public Scaffolding Types (K06, M09)
+// ============================================================================
+
+priv const SCAFFOLD_SUPPORTED_SCHEMA_VERSION: u64 = 1u64
+priv const SCAFFOLD_MAX_TEMPLATE_FILE_BYTES: u64 = 16_777_216u64
+
+@derive(Eq)
+pub struct TemplateFeature {
+    id: str,
+    name: str,
+    description: str,
+    is_default: bool = false,
+    r#requires: Vec<str> = [],
+    schema_files: Vec<(str, str)> = [],
+    seed_files: Vec<(str, str)> = [],
+    suite_files: Vec<(str, str)> = [],
+    fixture_files: Vec<(str, str)> = [],
+}
+
+@derive(Eq)
+pub struct TemplateManifest {
+    schema_version: u64,
+    features: Vec<TemplateFeature>,
+}
+
+/// Feature selection options for `plan_init_scaffold` (`K06`).
+/// Selection precedence: `minimal` > non-empty `selected_features` > `use_defaults`.
+@derive(Eq)
+pub struct InitScaffoldOptions {
+    minimal: bool = false,
+    selected_features: Vec<str> = [],
+    use_defaults: bool = false,
+}
+
+// ============================================================================
+// Bundled Starter Files (K06)
+// ============================================================================
+
+priv const SCAFFOLD_DEFAULT_PROJECT_CONFIG: str = r#"# Template variables for use in .surql schema and seed files.
+# Precedence: --var KEY=VALUE > SURREALKIT_VAR_KEY > .env.local / .env > [variables]
+#
+# [variables]
+# schema_prefix = "myapp"
+# environment   = "development"
+
+# [typegen]
+# typescript = "src/types"
+# json       = "src/types"
+# blood      = "gen/schema.blood"
+"#
+
+priv const SCAFFOLD_DEFAULT_SETUP_SURQL: str = r#"DEFINE TABLE OVERWRITE __entity SCHEMAFULL
+	PERMISSIONS NONE;
+
+DEFINE FIELD OVERWRITE ns ON __entity TYPE string;
+DEFINE FIELD OVERWRITE key ON __entity TYPE string;
+DEFINE FIELD OVERWRITE val ON __entity TYPE any;
+DEFINE FIELD OVERWRITE updated_at ON __entity TYPE datetime DEFAULT time::now();
+DEFINE INDEX OVERWRITE by_ns_key ON __entity FIELDS ns, key UNIQUE;
+
+DEFINE TABLE OVERWRITE __rollout SCHEMAFULL
+	PERMISSIONS NONE;
+
+DEFINE FIELD OVERWRITE id ON __rollout TYPE string;
+DEFINE FIELD OVERWRITE name ON __rollout TYPE string;
+DEFINE FIELD OVERWRITE manifest_path ON __rollout TYPE string;
+DEFINE FIELD OVERWRITE manifest_checksum ON __rollout TYPE string;
+DEFINE FIELD OVERWRITE source_schema_hash ON __rollout TYPE string;
+DEFINE FIELD OVERWRITE target_schema_hash ON __rollout TYPE string;
+DEFINE FIELD OVERWRITE status ON __rollout TYPE string;
+DEFINE FIELD OVERWRITE source_entities ON __rollout TYPE any;
+DEFINE FIELD OVERWRITE target_entities ON __rollout TYPE any;
+DEFINE FIELD OVERWRITE steps ON __rollout TYPE any DEFAULT [];
+DEFINE FIELD OVERWRITE restore_definitions ON __rollout TYPE any DEFAULT {};
+DEFINE FIELD OVERWRITE reversibility ON __rollout TYPE option<string>;
+DEFINE FIELD OVERWRITE started_at ON __rollout TYPE datetime DEFAULT time::now();
+DEFINE FIELD OVERWRITE completed_at ON __rollout TYPE option<datetime>;
+DEFINE FIELD OVERWRITE updated_at ON __rollout TYPE datetime DEFAULT time::now();
+DEFINE FIELD OVERWRITE last_error ON __rollout TYPE option<string>;
+DEFINE INDEX OVERWRITE by_rollout_id ON __rollout FIELDS id UNIQUE;
+
+DEFINE TABLE OVERWRITE __seed SCHEMAFULL
+	PERMISSIONS NONE;
+
+DEFINE FIELD OVERWRITE key ON __seed TYPE string;
+DEFINE FIELD OVERWRITE hash ON __seed TYPE string;
+DEFINE FIELD OVERWRITE applied_at ON __seed TYPE datetime DEFAULT time::now();
+DEFINE INDEX OVERWRITE by_seed_key ON __seed FIELDS key UNIQUE;
+"#
+
+priv const SCAFFOLD_DEFAULT_SEED_SURQL: str = "--- SEED\n"
+
+priv const SCAFFOLD_DEFAULT_TEST_CONFIG: str = r#"[defaults]
+timeout_ms = 10000
+
+[actors.root]
+kind = "root"
+"#
+
+priv const SCAFFOLD_DEFAULT_SMOKE_SUITE: str = r#"name = "smoke"
+tags = ["smoke"]
+
+[[cases]]
+name = "rollout_table_visible"
+kind = "schema_metadata"
+sql = "INFO FOR TABLE __rollout;"
+contains = ["__rollout"]
+"#
+
+priv const SCAFFOLD_TPL_USER_SURQL: str = r#"DEFINE TABLE OVERWRITE user SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE id = $auth.id
+		FOR create, update, delete NONE;
+
+DEFINE FIELD OVERWRITE email ON user TYPE string
+	ASSERT string::is_email($value);
+DEFINE FIELD OVERWRITE name ON user TYPE option<string>;
+DEFINE FIELD OVERWRITE created_at ON user TYPE datetime DEFAULT time::now();
+DEFINE INDEX OVERWRITE user_email_unique ON user FIELDS email UNIQUE;
+"#
+
+priv const SCAFFOLD_TPL_ORG_FUNCTIONS_SURQL: str = r#"DEFINE FUNCTION OVERWRITE fn::organization::employee($user: option<record<user>>, $org: record<organization>) -> bool {
+	IF $user == NONE { RETURN false; };
+	RETURN count(SELECT id FROM employee_of WHERE in = $user AND out = $org AND status = "active") > 0;
+};
+
+DEFINE FUNCTION OVERWRITE fn::organization::permissible($user: option<record<user>>, $org: record<organization>, $perm: string) -> bool {
+	IF $user == NONE { RETURN false; };
+	RETURN count(SELECT id FROM employee_of WHERE in = $user AND out = $org AND status = "active" AND $perm IN role.permissions.name) > 0;
+};
+"#
+
+priv const SCAFFOLD_TPL_ORG_SURQL: str = r#"DEFINE TABLE OVERWRITE organization SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE fn::organization::employee($auth, id)
+		FOR create WHERE $auth != NONE
+		FOR update WHERE fn::organization::permissible($auth, id, "organization/manage")
+		FOR delete NONE;
+
+DEFINE FIELD OVERWRITE name ON organization TYPE string;
+DEFINE FIELD OVERWRITE slug ON organization TYPE string ASSERT $value = string::slug($value);
+DEFINE FIELD OVERWRITE owner ON organization TYPE record<user> DEFAULT $auth;
+DEFINE FIELD OVERWRITE created_at ON organization TYPE datetime DEFAULT time::now();
+DEFINE INDEX OVERWRITE organization_slug_unique ON organization FIELDS slug UNIQUE;
+"#
+
+priv const SCAFFOLD_TPL_ORG_PERMISSION_SURQL: str = r#"DEFINE TABLE OVERWRITE organization_permission SCHEMAFULL
+	PERMISSIONS FOR select FULL FOR create, update, delete NONE;
+
+DEFINE FIELD OVERWRITE name ON organization_permission TYPE string;
+DEFINE FIELD OVERWRITE description ON organization_permission TYPE string;
+DEFINE INDEX OVERWRITE organization_permission_name_unique ON organization_permission FIELDS name UNIQUE;
+"#
+
+priv const SCAFFOLD_TPL_ORG_ROLE_SURQL: str = r#"DEFINE TABLE OVERWRITE organization_role SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE fn::organization::employee($auth, organization)
+		FOR create, update, delete WHERE fn::organization::permissible($auth, organization, "roles/manage");
+
+DEFINE FIELD OVERWRITE name ON organization_role TYPE string;
+DEFINE FIELD OVERWRITE organization ON organization_role TYPE record<organization>;
+DEFINE FIELD OVERWRITE description ON organization_role TYPE option<string>;
+DEFINE FIELD OVERWRITE permissions ON organization_role TYPE array<record<organization_permission>> DEFAULT [];
+"#
+
+priv const SCAFFOLD_TPL_EMPLOYEE_OF_SURQL: str = r#"DEFINE TABLE OVERWRITE employee_of TYPE RELATION IN user OUT organization SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE in = $auth OR fn::organization::permissible($auth, out, "employees/view")
+		FOR create, update, delete WHERE fn::organization::permissible($auth, out, "employees/manage");
+
+DEFINE FIELD OVERWRITE role ON employee_of TYPE record<organization_role>;
+DEFINE FIELD OVERWRITE title ON employee_of TYPE option<string>;
+DEFINE FIELD OVERWRITE status ON employee_of TYPE string DEFAULT "active";
+"#
+
+priv const SCAFFOLD_TPL_ORG_INVITATION_SURQL: str = r#"DEFINE TABLE OVERWRITE organization_invitation SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE fn::organization::permissible($auth, organization, "employees/view")
+		FOR create, update, delete WHERE fn::organization::permissible($auth, organization, "employees/manage");
+
+DEFINE FIELD OVERWRITE organization ON organization_invitation TYPE record<organization>;
+DEFINE FIELD OVERWRITE email ON organization_invitation TYPE string ASSERT string::is_email($value);
+DEFINE FIELD OVERWRITE role ON organization_invitation TYPE record<organization_role>;
+DEFINE FIELD OVERWRITE status ON organization_invitation TYPE string DEFAULT "pending";
+"#
+
+priv const SCAFFOLD_TPL_ORG_SEED_SURQL: str = r#"UPSERT organization_permission:organization_manage SET name = "organization/manage", description = "Full control of the organization";
+UPSERT organization_permission:employees_view SET name = "employees/view", description = "View employees";
+UPSERT organization_permission:employees_manage SET name = "employees/manage", description = "Manage employees";
+UPSERT organization_permission:roles_manage SET name = "roles/manage", description = "Manage roles";
+"#
+
+priv const SCAFFOLD_TPL_ORG_FIXTURE_SURQL: str = r#"CREATE user:alice SET email = "alice@example.com", name = "Alice";
+CREATE user:bob SET email = "bob@example.com", name = "Bob";
+CREATE organization:acme SET name = "Acme", slug = "acme", owner = user:alice;
+"#
+
+priv const SCAFFOLD_TPL_ORG_SUITE_TOML: str = r#"name = "organization"
+tags = ["organization"]
+fixtures = ["organization_seed.surql"]
+
+[[cases]]
+name = "organization_table_defined"
+kind = "schema_metadata"
+sql = "INFO FOR TABLE organization;"
+contains = ["organization"]
+"#
+
+priv const SCAFFOLD_TPL_TEAM_SURQL: str = r#"DEFINE TABLE OVERWRITE team SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE fn::organization::employee($auth, organization)
+		FOR create WHERE fn::organization::permissible($auth, organization, "team/create")
+		FOR update WHERE fn::organization::permissible($auth, organization, "team/update")
+		FOR delete WHERE fn::organization::permissible($auth, organization, "team/delete");
+
+DEFINE FIELD OVERWRITE name ON team TYPE string;
+DEFINE FIELD OVERWRITE organization ON team TYPE record<organization>;
+"#
+
+priv const SCAFFOLD_TPL_MEMBER_OF_SURQL: str = r#"DEFINE TABLE OVERWRITE member_of TYPE RELATION IN user OUT team SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE in = $auth OR fn::organization::employee($auth, out.organization)
+		FOR create, update, delete WHERE fn::organization::permissible($auth, out.organization, "team/manage");
+
+DEFINE FIELD OVERWRITE role ON member_of TYPE string DEFAULT "member";
+"#
+
+priv const SCAFFOLD_TPL_TEAM_FUNCTIONS_SURQL: str = r#"DEFINE FUNCTION OVERWRITE fn::team::member($user: option<record<user>>, $team: record<team>) -> bool {
+	IF $user == NONE { RETURN false; };
+	RETURN count(SELECT id FROM member_of WHERE in = $user AND out = $team) > 0;
+};
+"#
+
+priv const SCAFFOLD_TPL_TEAM_SEED_SURQL: str = r#"UPSERT organization_permission:team_view SET name = "team/view", description = "View teams";
+UPSERT organization_permission:team_create SET name = "team/create", description = "Create teams";
+UPSERT organization_permission:team_update SET name = "team/update", description = "Update teams";
+UPSERT organization_permission:team_delete SET name = "team/delete", description = "Delete teams";
+UPSERT organization_permission:team_manage SET name = "team/manage", description = "Manage teams";
+"#
+
+priv const SCAFFOLD_TPL_TEAM_SUITE_TOML: str = r#"name = "teams"
+tags = ["teams"]
+
+[[cases]]
+name = "team_table_defined"
+kind = "schema_metadata"
+sql = "INFO FOR TABLE team;"
+contains = ["team"]
+"#
+
+priv const SCAFFOLD_TPL_UNIT_SURQL: str = r#"DEFINE TABLE OVERWRITE organization_unit SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE fn::organization::employee($auth, organization)
+		FOR create, update, delete WHERE fn::organization::permissible($auth, organization, "organization/manage");
+
+DEFINE FIELD OVERWRITE name ON organization_unit TYPE string;
+DEFINE FIELD OVERWRITE organization ON organization_unit TYPE record<organization>;
+DEFINE FIELD OVERWRITE parent ON organization_unit TYPE option<record<organization_unit>>;
+"#
+
+priv const SCAFFOLD_TPL_UNIT_FUNCTIONS_SURQL: str = r#"DEFINE FUNCTION OVERWRITE fn::units::in_org($unit: record<organization_unit>, $org: record<organization>) -> bool {
+	RETURN (SELECT VALUE organization FROM ONLY $unit) == $org;
+};
+"#
+
+priv const SCAFFOLD_TPL_UNIT_SUITE_TOML: str = r#"name = "units"
+tags = ["units"]
+
+[[cases]]
+name = "unit_table_defined"
+kind = "schema_metadata"
+sql = "INFO FOR TABLE organization_unit;"
+contains = ["organization_unit"]
+"#
+
+priv const SCAFFOLD_TPL_HAS_SUBSIDIARY_SURQL: str = r#"DEFINE TABLE OVERWRITE has_subsidiary TYPE RELATION IN organization OUT organization SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE fn::organization::employee($auth, in) OR fn::organization::employee($auth, out)
+		FOR create, update, delete WHERE fn::organization::permissible($auth, in, "organization/subsidiaries");
+"#
+
+priv const SCAFFOLD_TPL_DELEGATION_GRANT_SURQL: str = r#"DEFINE TABLE OVERWRITE organization_delegation_grant SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE fn::organization::employee($auth, parent_org) OR fn::organization::employee($auth, child_org)
+		FOR create, update, delete WHERE fn::organization::permissible($auth, parent_org, "organization/subsidiaries");
+
+DEFINE FIELD OVERWRITE parent_org ON organization_delegation_grant TYPE record<organization>;
+DEFINE FIELD OVERWRITE child_org ON organization_delegation_grant TYPE record<organization>;
+DEFINE FIELD OVERWRITE permission ON organization_delegation_grant TYPE record<organization_permission>;
+"#
+
+priv const SCAFFOLD_TPL_SUBSIDIARY_FUNCTIONS_SURQL: str = r#"DEFINE FUNCTION OVERWRITE fn::subsidiaries::is_child($parent: record<organization>, $child: record<organization>) -> bool {
+	RETURN count(SELECT id FROM has_subsidiary WHERE in = $parent AND out = $child) > 0;
+};
+"#
+
+priv const SCAFFOLD_TPL_SUBSIDIARY_SUITE_TOML: str = r#"name = "subsidiaries"
+tags = ["subsidiaries"]
+
+[[cases]]
+name = "subsidiary_table_defined"
+kind = "schema_metadata"
+sql = "INFO FOR TABLE has_subsidiary;"
+contains = ["has_subsidiary"]
+"#
+
+/// Returns the bundled default SurrealKit template manifest (`K06`) with its 4 opt-in features:
+/// `organizations`, `teams`, `units`, and `subsidiaries`.
+pub fn bundled_default_template() -> TemplateManifest {
+    TemplateManifest {
+        schema_version: SCAFFOLD_SUPPORTED_SCHEMA_VERSION,
+        features: [
+            TemplateFeature {
+                id: "organizations",
+                name: "Organizations",
+                description: "Orgs, roles, per-app permissions, employees, and invitations",
+                is_default: false,
+                r#requires: [],
+                schema_files: [
+                    ("schema/user.surql", SCAFFOLD_TPL_USER_SURQL),
+                    ("schema/organization/functions.surql", SCAFFOLD_TPL_ORG_FUNCTIONS_SURQL),
+                    ("schema/organization/organization.surql", SCAFFOLD_TPL_ORG_SURQL),
+                    ("schema/organization/organization_permission.surql", SCAFFOLD_TPL_ORG_PERMISSION_SURQL),
+                    ("schema/organization/organization_role.surql", SCAFFOLD_TPL_ORG_ROLE_SURQL),
+                    ("schema/organization/employee_of.surql", SCAFFOLD_TPL_EMPLOYEE_OF_SURQL),
+                    ("schema/organization/organization_invitation.surql", SCAFFOLD_TPL_ORG_INVITATION_SURQL),
+                ],
+                seed_files: [
+                    ("seed/organization_permissions.surql", SCAFFOLD_TPL_ORG_SEED_SURQL),
+                ],
+                suite_files: [
+                    ("tests/suites/organization.toml", SCAFFOLD_TPL_ORG_SUITE_TOML),
+                ],
+                fixture_files: [
+                    ("tests/fixtures/organization_seed.surql", SCAFFOLD_TPL_ORG_FIXTURE_SURQL),
+                ],
+            },
+            TemplateFeature {
+                id: "teams",
+                name: "Teams",
+                description: "Teams with per-member roles (maintainer/member)",
+                is_default: false,
+                r#requires: ["organizations"],
+                schema_files: [
+                    ("schema/team/team.surql", SCAFFOLD_TPL_TEAM_SURQL),
+                    ("schema/team/member_of.surql", SCAFFOLD_TPL_MEMBER_OF_SURQL),
+                    ("schema/team/functions.surql", SCAFFOLD_TPL_TEAM_FUNCTIONS_SURQL),
+                ],
+                seed_files: [
+                    ("seed/team_permissions.surql", SCAFFOLD_TPL_TEAM_SEED_SURQL),
+                ],
+                suite_files: [
+                    ("tests/suites/teams.toml", SCAFFOLD_TPL_TEAM_SUITE_TOML),
+                ],
+                fixture_files: [],
+            },
+            TemplateFeature {
+                id: "units",
+                name: "Organization units",
+                description: "Departments/regions in a hierarchy, with unit-scoped permissions",
+                is_default: false,
+                r#requires: ["organizations"],
+                schema_files: [
+                    ("schema/units/organization_unit.surql", SCAFFOLD_TPL_UNIT_SURQL),
+                    ("schema/units/functions.surql", SCAFFOLD_TPL_UNIT_FUNCTIONS_SURQL),
+                ],
+                seed_files: [],
+                suite_files: [
+                    ("tests/suites/units.toml", SCAFFOLD_TPL_UNIT_SUITE_TOML),
+                ],
+                fixture_files: [],
+            },
+            TemplateFeature {
+                id: "subsidiaries",
+                name: "Subsidiaries & delegation",
+                description: "Parent/child orgs with cross-org delegated permissions",
+                is_default: false,
+                r#requires: ["organizations"],
+                schema_files: [
+                    ("schema/subsidiaries/has_subsidiary.surql", SCAFFOLD_TPL_HAS_SUBSIDIARY_SURQL),
+                    ("schema/subsidiaries/organization_delegation_grant.surql", SCAFFOLD_TPL_DELEGATION_GRANT_SURQL),
+                    ("schema/subsidiaries/functions.surql", SCAFFOLD_TPL_SUBSIDIARY_FUNCTIONS_SURQL),
+                ],
+                seed_files: [],
+                suite_files: [
+                    ("tests/suites/subsidiaries.toml", SCAFFOLD_TPL_SUBSIDIARY_SUITE_TOML),
+                ],
+                fixture_files: [],
+            },
+        ],
+    }
+}
+
+// ============================================================================
+// Template Manifest Validation & Safe Local Loading (K06)
+// ============================================================================
+
+priv fn scaffold_visit_feature_cycle(
+    id: str,
+    deps_map: std.BTreeMap<str, Vec<str>>,
+    mut state: std.BTreeMap<str, u8>,
+) fails { ProjectError } {
+    let cur_state = state.get_cloned(id) ?? 0u8
+    if cur_state == 2u8 {
+        return
+    }
+    if cur_state == 1u8 {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+    state.insert(id.clone(), 1u8)
+    if deps_map.get_cloned(id) is .Some(reqs) {
+        for dep in reqs {
+            scaffold_visit_feature_cycle(dep, deps_map, mut state)?
+        }
+    }
+    state.insert(id.clone(), 2u8)
+}
+
+priv fn scaffold_validate_manifest_structure(manifest: TemplateManifest) fails { ProjectError } {
+    if manifest.schema_version != SCAFFOLD_SUPPORTED_SCHEMA_VERSION {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+    let seen_ids: std.BTreeSet<str> = std.BTreeSet.new()
+    let deps_map: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for f in manifest.features {
+        if f.id.trim().is_empty() || f.name.trim().is_empty() ||
+            compat_has_control_byte(f.id) || compat_has_control_byte(f.name) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        if !seen_ids.insert(f.id.clone()) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        deps_map.insert(f.id.clone(), f.r#requires.clone())
+    }
+    for f in manifest.features {
+        for dep in f.r#requires {
+            if !seen_ids.contains(dep) {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        }
+    }
+    let state: std.BTreeMap<str, u8> = std.BTreeMap.new()
+    for f in manifest.features {
+        scaffold_visit_feature_cycle(f.id, deps_map, mut state)?
+    }
+}
+
+priv fn scaffold_read_template_file_safe(
+    clean_root: str,
+    canon_root: str,
+    rel: str,
+) -> str needs { std.sys.Fs } fails { ProjectError } {
+    if !project_is_safe_rel_path(rel) {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    let segs = rel.split("/")
+    let cur = clean_root.clone()
+    for i in 0..segs.len() {
+        cur = std.path.join(cur, segs[i])
+        let st = std.sys.Fs.lstat(cur) catch {
+            e => fail project_map_io_error(e),
+        }
+        let is_leaf = i + 1 == segs.len()
+        if st.kind == .Symlink || st.kind == .Other {
+            fail ProjectError { kind: .InvalidPath }
+        }
+        if is_leaf {
+            if st.kind != .File {
+                fail ProjectError { kind: .InvalidPath }
+            }
+        } else {
+            if st.kind != .Dir {
+                fail ProjectError { kind: .InvalidPath }
+            }
+        }
+        let resolved = std.sys.Fs.resolve(cur) catch {
+            e => fail project_map_io_error(e),
+        }
+        if !compat_is_within_root(canon_root, resolved) {
+            fail ProjectError { kind: .InvalidPath }
+        }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(cur, SCAFFOLD_MAX_TEMPLATE_FILE_BYTES) catch {
+        e => fail project_map_io_error(e),
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail ProjectError { kind: .InvalidConfig },
+    }
+}
+
+priv fn scaffold_load_feature_file_list(
+    clean_root: str,
+    canon_root: str,
+    rels: Vec<str>,
+) -> Vec<(str, str)> needs { std.sys.Fs } fails { ProjectError } {
+    let out: Vec<(str, str)> = Vec.with_capacity(rels.len())
+    for rel in rels {
+        let content = scaffold_read_template_file_safe(clean_root, canon_root, rel)?
+        out.push((rel.clone(), move content))
+    }
+    out
+}
+
+/// Parses and validates a local `template.toml` manifest and loads every referenced feature
+/// file from `template_root`, refusing `schema_version != 1`, duplicate IDs, cycles,
+/// path escapes, and symlinks (`K06`).
+pub fn parse_template_manifest_toml(
+    toml_text: str,
+    template_root: str,
+) -> TemplateManifest needs { std.sys.Fs } fails { ProjectError } {
+    let (clean_root, canon_root) = project_validate_dir_root(template_root)?
+
+    let doc = toml.parse_with(toml_text, .V1_1) catch {
+        _ => fail ProjectError { kind: .InvalidConfig },
+    }
+    let toml.Value.Table { entries: root_entries } = move doc else {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+
+    let schema_version_opt: Option<u64> = .None
+    let feature_tables: Vec<Vec<toml.Entry>> = []
+
+    for e in root_entries {
+        if e.key == "schema_version" {
+            let toml.Value.Int { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            if v < 0 {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            schema_version_opt = .Some(v.to_u64())
+        } else if e.key == "name" || e.key == "display_name" || e.key == "description" {
+            let toml.Value.Str { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            if e.key == "name" && v.trim().is_empty() {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            if compat_has_control_byte(v) {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        } else if e.key == "features" {
+            let toml.Value.Array { items } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            for item in items {
+                let toml.Value.Table { entries: f_entries } = item else {
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                feature_tables.push(f_entries.clone())
+            }
+        } else {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+    }
+
+    let .Some(schema_version) = schema_version_opt else {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+    if schema_version != SCAFFOLD_SUPPORTED_SCHEMA_VERSION {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+
+    // First parse metadata + path lists without disk reads so bad paths/cycles fail before IO.
+    let features: Vec<TemplateFeature> = Vec.with_capacity(feature_tables.len())
+    let raw_schema_lists: Vec<Vec<str>> = Vec.with_capacity(feature_tables.len())
+    let raw_seed_lists: Vec<Vec<str>> = Vec.with_capacity(feature_tables.len())
+    let raw_suite_lists: Vec<Vec<str>> = Vec.with_capacity(feature_tables.len())
+    let raw_fixture_lists: Vec<Vec<str>> = Vec.with_capacity(feature_tables.len())
+
+    for fields in feature_tables {
+        let id_opt: Option<str> = .None
+        let name_opt: Option<str> = .None
+        let description = ""
+        let is_default = false
+        let reqs: Vec<str> = []
+        let schema_paths: Vec<str> = []
+        let seed_paths: Vec<str> = []
+        let suite_paths: Vec<str> = []
+        let fixture_paths: Vec<str> = []
+
+        for f in fields {
+            if f.key == "id" {
+                let toml.Value.Str { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                id_opt = .Some(v.clone())
+            } else if f.key == "name" {
+                let toml.Value.Str { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                name_opt = .Some(v.clone())
+            } else if f.key == "description" {
+                let toml.Value.Str { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                if compat_has_control_byte(v) { fail ProjectError { kind: .InvalidConfig } }
+                description = v.clone()
+            } else if f.key == "default" {
+                let toml.Value.Bool { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                is_default = v
+            } else if f.key == "requires" {
+                reqs = project_parse_str_array(f.value)?
+            } else if f.key == "schema" {
+                schema_paths = project_parse_str_array(f.value)?
+            } else if f.key == "seed" {
+                seed_paths = project_parse_str_array(f.value)?
+            } else if f.key == "suites" {
+                suite_paths = project_parse_str_array(f.value)?
+            } else if f.key == "fixtures" {
+                fixture_paths = project_parse_str_array(f.value)?
+            } else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        }
+        let (.Some(id), .Some(name)) = (id_opt, name_opt) else {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        for p in schema_paths { if !project_is_safe_rel_path(p) { fail ProjectError { kind: .InvalidPath } } }
+        for p in seed_paths { if !project_is_safe_rel_path(p) { fail ProjectError { kind: .InvalidPath } } }
+        for p in suite_paths { if !project_is_safe_rel_path(p) { fail ProjectError { kind: .InvalidPath } } }
+        for p in fixture_paths { if !project_is_safe_rel_path(p) { fail ProjectError { kind: .InvalidPath } } }
+
+        features.push(TemplateFeature {
+            id,
+            name,
+            description,
+            is_default,
+            r#requires: move reqs,
+        })
+        raw_schema_lists.push(move schema_paths)
+        raw_seed_lists.push(move seed_paths)
+        raw_suite_lists.push(move suite_paths)
+        raw_fixture_lists.push(move fixture_paths)
+    }
+
+    let skeleton = TemplateManifest { schema_version, features: move features }
+    scaffold_validate_manifest_structure(skeleton)?
+
+    let loaded_features: Vec<TemplateFeature> = Vec.with_capacity(skeleton.features.len())
+    for i in 0..skeleton.features.len() {
+        let f = skeleton.features[i]
+        let schema_files = scaffold_load_feature_file_list(clean_root, canon_root, raw_schema_lists[i])?
+        let seed_files = scaffold_load_feature_file_list(clean_root, canon_root, raw_seed_lists[i])?
+        let suite_files = scaffold_load_feature_file_list(clean_root, canon_root, raw_suite_lists[i])?
+        let fixture_files = scaffold_load_feature_file_list(clean_root, canon_root, raw_fixture_lists[i])?
+        loaded_features.push(TemplateFeature {
+            id: f.id.clone(),
+            name: f.name.clone(),
+            description: f.description.clone(),
+            is_default: f.is_default,
+            r#requires: f.r#requires.clone(),
+            schema_files: move schema_files,
+            seed_files: move seed_files,
+            suite_files: move suite_files,
+            fixture_files: move fixture_files,
+        })
+    }
+
+    TemplateManifest {
+        schema_version,
+        features: move loaded_features,
+    }
+}
+
+// ============================================================================
+// Scaffold Planning & Atomic Disk Application (K06)
+// ============================================================================
+
+priv fn scaffold_collect_closure(
+    manifest: TemplateManifest,
+    requested: Vec<str>,
+) -> Vec<str> fails { ProjectError } {
+    let feature_map: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for f in manifest.features {
+        feature_map.insert(f.id.clone(), f.r#requires.clone())
+    }
+    let included: std.BTreeSet<str> = std.BTreeSet.new()
+    let stack: Vec<str> = []
+    for req in requested {
+        if !feature_map.contains(req) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        stack.push(req.clone())
+    }
+    while !stack.is_empty() {
+        let id = stack.pop() catch {
+            NotFound { .. } => break,
+        }
+        if !included.insert(id.clone()) {
+            continue
+        }
+        if feature_map.get_view(id) is .Some(reqs) {
+            for dep in reqs {
+                stack.push(dep.clone())
+            }
+        }
+    }
+    // Preserve manifest declaration order for deterministic emission.
+    let ordered: Vec<str> = []
+    for f in manifest.features {
+        if included.contains(f.id) {
+            ordered.push(f.id.clone())
+        }
+    }
+    ordered
+}
+
+priv fn scaffold_strip_leading_prefix(rel: str, prefix: str) -> str {
+    if rel.starts_with(prefix) && rel.len() > prefix.len() {
+        let tail: view str = rel[prefix.len()..rel.len()]
+        return tail.to_owned()
+    }
+    rel.clone()
+}
+
+priv fn scaffold_plan_add_file(
+    mut planned: std.BTreeMap<str, str>,
+    dest: str,
+    content: str,
+) fails { ProjectError } {
+    if !project_is_safe_rel_path(dest) {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    match planned.get_view(dest) {
+        .Some(existing) => {
+            if existing != content {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        },
+        .None => planned.insert(dest.clone(), content.clone()),
+    }
+}
+
+/// Plans all files to emit for `claret init` (`K06`).
+/// Selection precedence: `options.minimal` > `options.selected_features` (transitive closure
+/// of `r#requires`) > `options.use_defaults`. Detects cross-feature content conflicts before writes.
+pub fn plan_init_scaffold(
+    folder: str,
+    manifest: TemplateManifest,
+    options: InitScaffoldOptions = InitScaffoldOptions {},
+) -> Vec<(str, str)> fails { ProjectError } {
+    let norm_folder = project_normalize_rel_path(folder)?
+    scaffold_validate_manifest_structure(manifest)?
+
+    let planned: std.BTreeMap<str, str> = std.BTreeMap.new()
+    // Base SurrealKit starter scaffold.
+    scaffold_plan_add_file(mut planned, "surrealkit.toml", SCAFFOLD_DEFAULT_PROJECT_CONFIG)?
+    scaffold_plan_add_file(mut planned, std.path.join(norm_folder, "setup.surql"), SCAFFOLD_DEFAULT_SETUP_SURQL)?
+    scaffold_plan_add_file(mut planned, std.path.join(norm_folder, "seed/seed.surql"), SCAFFOLD_DEFAULT_SEED_SURQL)?
+    scaffold_plan_add_file(mut planned, std.path.join(norm_folder, "tests/config.toml"), SCAFFOLD_DEFAULT_TEST_CONFIG)?
+    scaffold_plan_add_file(mut planned, std.path.join(norm_folder, "tests/suites/smoke.toml"), SCAFFOLD_DEFAULT_SMOKE_SUITE)?
+
+    let chosen_ids: Vec<str> = if options.minimal {
+        []
+    } else if !options.selected_features.is_empty() {
+        scaffold_collect_closure(manifest, options.selected_features)?
+    } else if options.use_defaults {
+        let def_ids: Vec<str> = []
+        for f in manifest.features {
+            if f.is_default {
+                def_ids.push(f.id.clone())
+            }
+        }
+        scaffold_collect_closure(manifest, def_ids)?
+    } else {
+        []
+    }
+
+    let chosen_set: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in chosen_ids {
+        let _ = chosen_set.insert(id.clone())
+    }
+
+    let schema_base = std.path.join(norm_folder, "schema")
+    let seed_base = std.path.join(norm_folder, "seed")
+    let suites_base = std.path.join(norm_folder, "tests/suites")
+    let fixtures_base = std.path.join(norm_folder, "tests/fixtures")
+
+    for f in manifest.features {
+        if !chosen_set.contains(f.id) {
+            continue
+        }
+        for pair in f.schema_files {
+            if !project_is_safe_rel_path(pair.0) { fail ProjectError { kind: .InvalidPath } }
+            let leaf = scaffold_strip_leading_prefix(pair.0, "schema/")
+            scaffold_plan_add_file(mut planned, std.path.join(schema_base, leaf), pair.1)?
+        }
+        for pair in f.seed_files {
+            if !project_is_safe_rel_path(pair.0) { fail ProjectError { kind: .InvalidPath } }
+            let leaf = scaffold_strip_leading_prefix(pair.0, "seed/")
+            scaffold_plan_add_file(mut planned, std.path.join(seed_base, leaf), pair.1)?
+        }
+        for pair in f.suite_files {
+            if !project_is_safe_rel_path(pair.0) { fail ProjectError { kind: .InvalidPath } }
+            let leaf = scaffold_strip_leading_prefix(pair.0, "tests/suites/")
+            scaffold_plan_add_file(mut planned, std.path.join(suites_base, leaf), pair.1)?
+        }
+        for pair in f.fixture_files {
+            if !project_is_safe_rel_path(pair.0) { fail ProjectError { kind: .InvalidPath } }
+            let leaf = scaffold_strip_leading_prefix(pair.0, "tests/fixtures/")
+            scaffold_plan_add_file(mut planned, std.path.join(fixtures_base, leaf), pair.1)?
+        }
+    }
+
+    let planned_entries = planned.entries_cloned()
+    scaffold_check_no_dir_file_collisions(planned_entries)?
+    planned_entries
+}
+
+priv fn scaffold_preflight_dest(
+    clean_root: str,
+    canon_root: str,
+    rel: str,
+    force: bool,
+) needs { std.sys.Fs } fails { ProjectError } {
+    let segs = rel.split("/")
+    let cur = clean_root.clone()
+    for i in 0..segs.len() {
+        cur = std.path.join(cur, segs[i])
+        let is_leaf = i + 1 == segs.len()
+        if project_fs_lstat_opt(cur)? is .Some(st) {
+            if st.kind == .Symlink || st.kind == .Other {
+                fail ProjectError { kind: .InvalidPath }
+            }
+            let resolved = std.sys.Fs.resolve(cur) catch {
+                e => fail project_map_io_error(e),
+            }
+            if !compat_is_within_root(canon_root, resolved) {
+                fail ProjectError { kind: .InvalidPath }
+            }
+            if is_leaf {
+                if st.kind != .File {
+                    fail ProjectError { kind: .InvalidPath }
+                }
+                if !force {
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+            } else {
+                if st.kind != .Dir {
+                    fail ProjectError { kind: .InvalidPath }
+                }
+            }
+        }
+    }
+}
+
+priv fn scaffold_ensure_parent_dirs(
+    clean_root: str,
+    canon_root: str,
+    rel: str,
+) needs { std.sys.Fs } fails { ProjectError } {
+    let segs = rel.split("/")
+    if segs.len() <= 1 {
+        return
+    }
+    let cur = clean_root.clone()
+    for i in 0..(segs.len() - 1) {
+        cur = std.path.join(cur, segs[i])
+        match project_fs_lstat_opt(cur)? {
+            .Some(st) => {
+                if st.kind != .Dir {
+                    fail ProjectError { kind: .InvalidPath }
+                }
+                let resolved = std.sys.Fs.resolve(cur) catch {
+                    e => fail project_map_io_error(e),
+                }
+                if !compat_is_within_root(canon_root, resolved) {
+                    fail ProjectError { kind: .InvalidPath }
+                }
+            },
+            .None => {
+                std.sys.Fs.create_dir(cur) catch {
+                    e => fail project_map_io_error(e),
+                }
+                let resolved = std.sys.Fs.resolve(cur) catch {
+                    e => fail project_map_io_error(e),
+                }
+                if !compat_is_within_root(canon_root, resolved) {
+                    fail ProjectError { kind: .InvalidPath }
+                }
+            },
+        }
+    }
+}
+
+priv fn scaffold_check_no_dir_file_collisions(ordered: Vec<(str, str)>) fails { ProjectError } {
+    let ancestor_dirs: std.BTreeSet<str> = std.BTreeSet.new()
+    for pair in ordered {
+        let segs = pair.0.split("/")
+        if segs.len() > 1 {
+            let prefix = segs[0].clone()
+            let _ = ancestor_dirs.insert(prefix.clone())
+            for i in 1..(segs.len() - 1) {
+                prefix = std.path.join(prefix, segs[i])
+                let _ = ancestor_dirs.insert(prefix.clone())
+            }
+        }
+    }
+    for pair in ordered {
+        if ancestor_dirs.contains(pair.0) {
+            fail ProjectError { kind: .InvalidPath }
+        }
+    }
+}
+
+/// Applies a planned scaffold onto disk atomically inside `root` (`K06`).
+/// Preflights every path first: refuses symlinked roots/parents/targets, path escapes,
+/// intra-plan file-vs-directory prefix collisions, conflicting entries, and
+/// (when `force == false`) any existing target file before writing.
+pub fn apply_init_scaffold_on_disk(
+    root: str,
+    planned_files: Vec<(str, str)>,
+    force: bool = false,
+) -> Vec<str> needs { std.sys.Fs } fails { ProjectError } {
+    let (clean_root, canon_root) = project_validate_dir_root(root)?
+
+    // Deduplicate & verify all entries (including intra-plan prefix collisions) before touching disk.
+    let deduped: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for pair in planned_files {
+        scaffold_plan_add_file(mut deduped, pair.0, pair.1)?
+    }
+    let ordered = deduped.entries_cloned()
+    scaffold_check_no_dir_file_collisions(ordered)?
+    for pair in ordered {
+        scaffold_preflight_dest(clean_root, canon_root, pair.0, force)?
+    }
+
+    let written: Vec<str> = Vec.with_capacity(ordered.len())
+    for pair in ordered {
+        scaffold_ensure_parent_dirs(clean_root, canon_root, pair.0)?
+        let dst = std.path.join(clean_root, pair.0)
+        std.sys.Fs.write_atomic(dst, std.bytes.of_str(pair.1).view_of()) catch {
+            e => fail project_map_io_error(e),
+        }
+        written.push(pair.0.clone())
+    }
+    written
+}
+
+// ============================================================================
+// Surqlize Init Scaffold (M09)
+// ============================================================================
+
+priv const SCAFFOLD_SURQLIZE_STARTER_DDL: str = r#"-- Starter Surqlize schema managed by Claret.
+DEFINE TABLE user SCHEMAFULL;
+DEFINE FIELD name ON user TYPE string ASSERT string::len($value) > 0;
+DEFINE FIELD email ON user TYPE string ASSERT string::is_email($value);
+DEFINE FIELD created_at ON user TYPE datetime DEFAULT time::now() READONLY;
+DEFINE INDEX email_idx ON user FIELDS email UNIQUE;
+"#
+
+/// Plans a clean Surqlize `.surql` + `surqlize.config.toml` starter scaffold (`M09`).
+/// Safely normalizes `schema_dir` (failing `ProjectError { kind: .InvalidPath }` on empty,
+/// absolute, or escaping paths) and escapes the TOML string literal via `toml.format_toml_string`.
+pub fn plan_surqlize_init_scaffold(schema_dir: str) -> Vec<(str, str)> fails { ProjectError } {
+    let norm_dir = project_normalize_rel_path(schema_dir)?
+    let schema_file = std.path.join(norm_dir, "schema.surql")
+    let formatted_dir = toml.format_toml_string(norm_dir)
+    let cfg_toml = "# Surqlize CLI configuration (separate from surrealkit.toml).\n# Set SURREAL_PASSWORD in the environment for non-local databases.\nschema = ${formatted_dir}\nurl = \"ws://localhost:8000\"\nnamespace = \"test\"\ndatabase = \"test\"\nusername = \"root\"\n\n# [environments.staging]\n# url = \"wss://staging.example.com\"\n# database = \"app\"\n"
+    let planned: std.BTreeMap<str, str> = std.BTreeMap.new()
+    planned.insert(move schema_file, SCAFFOLD_SURQLIZE_STARTER_DDL.clone())
+    planned.insert("surqlize.config.toml", move cfg_toml)
+    planned.entries_cloned()
+}

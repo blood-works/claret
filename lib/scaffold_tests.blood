@@ -1,0 +1,430 @@
+namespace claret
+
+// ============================================================================
+// Test Helpers
+// ============================================================================
+
+priv fn assert_scaffold_err<T>(res: Result<T, ProjectError>, expected: ProjectErrorKind) needs { std.r#test.Asserts } {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind == expected,
+    }
+}
+
+priv fn scaffold_has_file(planned: Vec<(str, str)>, path: str) -> bool {
+    for pair in planned {
+        if pair.0 == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scaffold_find_content(planned: Vec<(str, str)>, path: str) -> Option<str> {
+    for pair in planned {
+        if pair.0 == path {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 1. Bundled Default Template & Init Planning (K06)
+// ============================================================================
+
+test "bundled_default_template exposes 4 opt-in features with valid dependency graph" {
+    let manifest = bundled_default_template()
+    assert manifest.schema_version == 1
+    assert manifest.features.len() == 4
+    assert manifest.features[0].id == "organizations"
+    assert !manifest.features[0].is_default
+    assert manifest.features[0].r#requires == []
+    assert !manifest.features[0].schema_files.is_empty()
+    assert !manifest.features[0].seed_files.is_empty()
+    assert !manifest.features[0].suite_files.is_empty()
+    assert !manifest.features[0].fixture_files.is_empty()
+
+    assert manifest.features[1].id == "teams"
+    assert !manifest.features[1].is_default
+    assert manifest.features[1].r#requires == ["organizations"]
+
+    assert manifest.features[2].id == "units"
+    assert !manifest.features[2].is_default
+    assert manifest.features[2].r#requires == ["organizations"]
+
+    assert manifest.features[3].id == "subsidiaries"
+    assert !manifest.features[3].is_default
+    assert manifest.features[3].r#requires == ["organizations"]
+}
+
+test "plan_init_scaffold follows minimal > selected_features (transitive closure) > use_defaults and detects conflicts" {
+    let manifest = bundled_default_template()
+
+    // Base minimal scaffold has the 5 starter files and valid surrealkit.toml / setup.surql / TOML.
+    let minimal_plan = plan_init_scaffold(
+        "database",
+        manifest,
+        InitScaffoldOptions { minimal: true, selected_features: ["teams"], use_defaults: true },
+    )?
+    assert minimal_plan.len() == 5
+    assert scaffold_has_file(minimal_plan, "surrealkit.toml")
+    assert scaffold_has_file(minimal_plan, "database/setup.surql")
+    assert scaffold_has_file(minimal_plan, "database/seed/seed.surql")
+    assert scaffold_has_file(minimal_plan, "database/tests/config.toml")
+    assert scaffold_has_file(minimal_plan, "database/tests/suites/smoke.toml")
+    let .Some(kit_toml) = scaffold_find_content(minimal_plan, "surrealkit.toml") else { assert false }
+    let parsed_kit = parse_project_config_toml("/proj", kit_toml)?
+    assert parsed_kit.folder == "database"
+    let .Some(setup_sql) = scaffold_find_content(minimal_plan, "database/setup.surql") else { assert false }
+    let setup_entities = schema_snapshot(setup_sql)?
+    assert !setup_entities.is_empty()
+    let .Some(test_cfg_toml) = scaffold_find_content(minimal_plan, "database/tests/config.toml") else { assert false }
+    let _ = toml.parse_with(test_cfg_toml, .V1_1)?
+    let .Some(smoke_toml) = scaffold_find_content(minimal_plan, "database/tests/suites/smoke.toml") else { assert false }
+    let _ = toml.parse_with(smoke_toml, .V1_1)?
+
+    // Selecting "teams" pulls in "organizations" transitively.
+    let teams_plan = plan_init_scaffold(
+        "database",
+        manifest,
+        InitScaffoldOptions { selected_features: ["teams"] },
+    )?
+    assert scaffold_has_file(teams_plan, "database/schema/user.surql")
+    assert scaffold_has_file(teams_plan, "database/schema/organization/organization.surql")
+    assert scaffold_has_file(teams_plan, "database/schema/team/team.surql")
+    assert scaffold_has_file(teams_plan, "database/seed/organization_permissions.surql")
+    assert scaffold_has_file(teams_plan, "database/seed/team_permissions.surql")
+    assert scaffold_has_file(teams_plan, "database/tests/suites/organization.toml")
+    assert scaffold_has_file(teams_plan, "database/tests/suites/teams.toml")
+    assert scaffold_has_file(teams_plan, "database/tests/fixtures/organization_seed.surql")
+    // Unselected features are not included.
+    assert !scaffold_has_file(teams_plan, "database/schema/units/organization_unit.surql")
+
+    // use_defaults = true on bundled template (all opt-in) yields base only;
+    // on a custom manifest with default = true, includes default features + requires.
+    let bundled_defaults = plan_init_scaffold("database", manifest, InitScaffoldOptions { use_defaults: true })?
+    assert bundled_defaults.len() == 5
+
+    let custom_defaults = TemplateManifest {
+        schema_version: 1,
+        features: [
+            TemplateFeature {
+                id: "base_mod",
+                name: "Base",
+                description: "Base feature",
+                is_default: false,
+                schema_files: [("schema/base.surql", "DEFINE TABLE base SCHEMAFULL;\n")],
+            },
+            TemplateFeature {
+                id: "app_mod",
+                name: "App",
+                description: "Default app feature",
+                is_default: true,
+                r#requires: ["base_mod"],
+                schema_files: [("schema/app.surql", "DEFINE TABLE app SCHEMAFULL;\n")],
+            },
+        ],
+    }
+    let with_defs = plan_init_scaffold("./db", custom_defaults, InitScaffoldOptions { use_defaults: true })?
+    assert scaffold_has_file(with_defs, "db/schema/base.surql")
+    assert scaffold_has_file(with_defs, "db/schema/app.surql")
+
+    // Unknown feature rejected.
+    assert_scaffold_err(
+        try plan_init_scaffold("database", manifest, InitScaffoldOptions { selected_features: ["ghost"] }),
+        .InvalidConfig,
+    )
+
+    // Identical shared file across two features is allowed and deduplicated.
+    let shared_ok = TemplateManifest {
+        schema_version: 1,
+        features: [
+            TemplateFeature {
+                id: "a",
+                name: "A",
+                description: "",
+                schema_files: [("schema/shared.surql", "DEFINE TABLE shared;\n")],
+            },
+            TemplateFeature {
+                id: "b",
+                name: "B",
+                description: "",
+                schema_files: [("schema/shared.surql", "DEFINE TABLE shared;\n")],
+            },
+        ],
+    }
+    let merged_ok = plan_init_scaffold("database", shared_ok, InitScaffoldOptions { selected_features: ["a", "b"] })?
+    assert scaffold_has_file(merged_ok, "database/schema/shared.surql")
+
+    // Conflicting content at the same destination fails InvalidConfig BEFORE any write.
+    let conflict = TemplateManifest {
+        schema_version: 1,
+        features: [
+            TemplateFeature {
+                id: "a",
+                name: "A",
+                description: "",
+                schema_files: [("schema/shared.surql", "DEFINE TABLE one;\n")],
+            },
+            TemplateFeature {
+                id: "b",
+                name: "B",
+                description: "",
+                schema_files: [("schema/shared.surql", "DEFINE TABLE two;\n")],
+            },
+        ],
+    }
+    assert_scaffold_err(
+        try plan_init_scaffold("database", conflict, InitScaffoldOptions { selected_features: ["a", "b"] }),
+        .InvalidConfig,
+    )
+
+    // Unsafe folder path rejected.
+    assert_scaffold_err(try plan_init_scaffold("../escape", manifest, InitScaffoldOptions { minimal: true }), .InvalidPath)
+    assert_scaffold_err(try plan_init_scaffold("/abs/db", manifest, InitScaffoldOptions { minimal: true }), .InvalidPath)
+}
+
+// ============================================================================
+// 2. Local template.toml Parsing & Symlink / Path Escape Refusal (K06)
+// ============================================================================
+
+test "parse_template_manifest_toml loads valid local template and refuses bad version, cycles, escapes, and symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_tpl_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(root, "schema"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "seed"))?
+        std.sys.write_text(std.path.join(root, "schema/item.surql"), "DEFINE TABLE item SCHEMAFULL;\n")?
+        std.sys.write_text(std.path.join(root, "seed/item.surql"), "UPSERT item:1 SET name = 'a';\n")?
+
+        let valid_toml = """
+schema_version = 1
+name = "custom"
+
+[[features]]
+id = "items"
+name = "Items"
+description = "Item table"
+default = true
+schema = ["schema/item.surql"]
+seed = ["seed/item.surql"]
+"""
+        let parsed = parse_template_manifest_toml(valid_toml, root)?
+        assert parsed.schema_version == 1
+        assert parsed.features.len() == 1
+        assert parsed.features[0].id == "items"
+        assert parsed.features[0].is_default
+        assert parsed.features[0].schema_files == [("schema/item.surql", "DEFINE TABLE item SCHEMAFULL;\n")]
+        assert parsed.features[0].seed_files == [("seed/item.surql", "UPSERT item:1 SET name = 'a';\n")]
+
+        // Reject schema_version != 1.
+        assert_scaffold_err(try parse_template_manifest_toml("schema_version = 2\nname = \"x\"\n", root), .InvalidConfig)
+        assert_scaffold_err(try parse_template_manifest_toml("schema_version = 0\nname = \"x\"\n", root), .InvalidConfig)
+
+        // Reject duplicate feature IDs and unknown requires.
+        let dup_toml = """
+schema_version = 1
+name = "x"
+[[features]]
+id = "a"
+name = "A"
+[[features]]
+id = "a"
+name = "A2"
+"""
+        assert_scaffold_err(try parse_template_manifest_toml(dup_toml, root), .InvalidConfig)
+
+        let unknown_req = """
+schema_version = 1
+name = "x"
+[[features]]
+id = "a"
+name = "A"
+requires = ["missing"]
+"""
+        assert_scaffold_err(try parse_template_manifest_toml(unknown_req, root), .InvalidConfig)
+
+        // Reject dependency cycles.
+        let cycle_toml = """
+schema_version = 1
+name = "x"
+[[features]]
+id = "a"
+name = "A"
+requires = ["b"]
+[[features]]
+id = "b"
+name = "B"
+requires = ["a"]
+"""
+        assert_scaffold_err(try parse_template_manifest_toml(cycle_toml, root), .InvalidConfig)
+
+        // Reject path traversal and absolute paths in manifest.
+        let escape_toml = """
+schema_version = 1
+name = "x"
+[[features]]
+id = "a"
+name = "A"
+schema = ["../../etc/passwd"]
+"""
+        assert_scaffold_err(try parse_template_manifest_toml(escape_toml, root), .InvalidPath)
+
+        let abs_toml = """
+schema_version = 1
+name = "x"
+[[features]]
+id = "a"
+name = "A"
+schema = ["/etc/passwd"]
+"""
+        assert_scaffold_err(try parse_template_manifest_toml(abs_toml, root), .InvalidPath)
+
+        // Reject symlinked feature file inside template_root.
+        let outside = std.path.join(root, "outside_secret.surql")
+        std.sys.write_text(outside, "-- secret\n")?
+        std.sys.Fs.symlink(outside, std.path.join(root, "schema/link.surql"))?
+        let sym_file_toml = """
+schema_version = 1
+name = "x"
+[[features]]
+id = "a"
+name = "A"
+schema = ["schema/link.surql"]
+"""
+        assert_scaffold_err(try parse_template_manifest_toml(sym_file_toml, root), .InvalidPath)
+
+        // Reject symlinked template_root.
+        let link_root = std.path.join(root, "link_root")
+        std.sys.Fs.symlink(root, link_root)?
+        assert_scaffold_err(try parse_template_manifest_toml(valid_toml, link_root), .InvalidPath)
+    }
+}
+
+// ============================================================================
+// 3. Atomic Disk Emission & Overwrite / Symlink Guards (K06)
+// ============================================================================
+
+test "apply_init_scaffold_on_disk writes atomically, refuses overwrites when force=false, and refuses symlinks/escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_apply_init_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let proj_dir = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(proj_dir)?
+
+        let plan = plan_init_scaffold("database", bundled_default_template(), InitScaffoldOptions { minimal: true })?
+        let written = apply_init_scaffold_on_disk(proj_dir, plan, false)?
+        assert written.len() == 5
+        assert std.sys.Fs.read_text(std.path.join(proj_dir, "database/seed/seed.surql"))? == "--- SEED\n"
+
+        // Re-applying with force = false must refuse overwrite AND write zero new files (all-or-nothing).
+        let second_plan: Vec<(str, str)> = [
+            ("database/brand_new.surql", "-- should not be written\n"),
+            ("surrealkit.toml", "# overwritten\n"),
+        ]
+        assert_scaffold_err(try apply_init_scaffold_on_disk(proj_dir, second_plan, false), .InvalidConfig)
+        assert !std.sys.Fs.exists(std.path.join(proj_dir, "database/brand_new.surql"))?
+
+        // With force = true, regular files can be overwritten cleanly.
+        let forced = apply_init_scaffold_on_disk(proj_dir, second_plan, true)?
+        assert forced.len() == 2
+        assert std.sys.Fs.read_text(std.path.join(proj_dir, "surrealkit.toml"))? == "# overwritten\n"
+        assert std.sys.Fs.read_text(std.path.join(proj_dir, "database/brand_new.surql"))? == "-- should not be written\n"
+
+        // Path escapes in planned_files refused without writing.
+        assert_scaffold_err(
+            try apply_init_scaffold_on_disk(proj_dir, [("../escape.txt", "x")], true),
+            .InvalidPath,
+        )
+        assert_scaffold_err(
+            try apply_init_scaffold_on_disk(proj_dir, [("/tmp/abs.txt", "x")], true),
+            .InvalidPath,
+        )
+
+        // Symlinked root and trailing /. /.. refused.
+        let link_proj = std.path.join(root, "link_proj")
+        std.sys.Fs.symlink(proj_dir, link_proj)?
+        assert_scaffold_err(try apply_init_scaffold_on_disk(link_proj, [("ok.txt", "x")], true), .InvalidPath)
+        assert_scaffold_err(try apply_init_scaffold_on_disk("${link_proj}/.", [("ok.txt", "x")], true), .InvalidPath)
+        assert_scaffold_err(try apply_init_scaffold_on_disk("${link_proj}/..", [("ok.txt", "x")], true), .InvalidPath)
+
+        // Symlinked target file refused EVEN when force = true; external target stays untouched.
+        let outside = std.path.join(root, "outside.txt")
+        std.sys.write_text(outside, "untouched")?
+        std.sys.Fs.symlink(outside, std.path.join(proj_dir, "sym_target.txt"))?
+        assert_scaffold_err(
+            try apply_init_scaffold_on_disk(proj_dir, [("sym_target.txt", "clobber")], true),
+            .InvalidPath,
+        )
+        assert std.sys.Fs.read_text(outside)? == "untouched"
+
+        // Intra-plan file-vs-directory prefix collisions must fail preflight with 0 files written.
+        let clean_collision_dir = std.path.join(root, "collision_proj")
+        std.sys.Fs.make_dir_all(clean_collision_dir)?
+        assert_scaffold_err(
+            try apply_init_scaffold_on_disk(
+                clean_collision_dir,
+                [("a", "file"), ("a/b.txt", "nested")],
+                false,
+            ),
+            .InvalidPath,
+        )
+        assert !std.sys.Fs.exists(std.path.join(clean_collision_dir, "a"))?
+        assert !std.sys.Fs.exists(std.path.join(clean_collision_dir, "a/b.txt"))?
+        assert std.sys.Fs.list(clean_collision_dir)?.is_empty()
+
+        // Symlinked intermediate directory refused even when force = true.
+        let outside_dir = std.path.join(root, "outside_dir")
+        std.sys.Fs.make_dir_all(outside_dir)?
+        std.sys.Fs.symlink(outside_dir, std.path.join(proj_dir, "sym_sub"))?
+        assert_scaffold_err(
+            try apply_init_scaffold_on_disk(proj_dir, [("sym_sub/pwn.txt", "clobber")], true),
+            .InvalidPath,
+        )
+        assert !std.sys.Fs.exists(std.path.join(outside_dir, "pwn.txt"))?
+    }
+}
+
+// ============================================================================
+// 4. Surqlize Init Scaffold (M09)
+// ============================================================================
+
+test "plan_surqlize_init_scaffold emits valid Surqlize starter DDL and config parseable by resolve_surqlize_config" {
+    let planned = plan_surqlize_init_scaffold("./schema")?
+    assert planned.len() == 2
+    assert scaffold_has_file(planned, "schema/schema.surql")
+    assert scaffold_has_file(planned, "surqlize.config.toml")
+
+    let .Some(ddl) = scaffold_find_content(planned, "schema/schema.surql") else { assert false }
+    let entities = schema_snapshot(ddl)?
+    assert !entities.is_empty()
+
+    let .Some(cfg_toml) = scaffold_find_content(planned, "surqlize.config.toml") else { assert false }
+    let resolved = resolve_surqlize_config(.Some(cfg_toml), .None, [])?
+    defer SurqlizeConfig.wipe(mut resolved)
+    assert resolved.schema == "schema"
+    assert resolved.url == "ws://localhost:8000"
+    assert resolved.r#namespace == "test"
+    assert resolved.database == "test"
+    assert resolved.username == "root"
+
+    // Escaping, absolute, or empty schema_dir MUST fail closed (never silently fall back to "schema").
+    assert (try plan_surqlize_init_scaffold("../../etc")) == .Err(ProjectError { kind: .InvalidPath })
+    assert (try plan_surqlize_init_scaffold("../escape")) == .Err(ProjectError { kind: .InvalidPath })
+    assert (try plan_surqlize_init_scaffold("")) == .Err(ProjectError { kind: .InvalidPath })
+    assert (try plan_surqlize_init_scaffold("/abs/schema")) == .Err(ProjectError { kind: .InvalidPath })
+
+    // Quoted characters in schema_dir are escaped so generated TOML remains valid.
+    let quoted_dir = "custom\"schema"
+    let quoted_plan = plan_surqlize_init_scaffold(quoted_dir)?
+    assert scaffold_has_file(quoted_plan, "custom\"schema/schema.surql")
+    let .Some(quoted_cfg_toml) = scaffold_find_content(quoted_plan, "surqlize.config.toml") else { assert false }
+    let resolved_quoted = resolve_surqlize_config(.Some(quoted_cfg_toml), .None, [])?
+    defer SurqlizeConfig.wipe(mut resolved_quoted)
+    assert resolved_quoted.schema == quoted_dir
+}

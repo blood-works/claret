@@ -1,0 +1,536 @@
+namespace claret_cli
+
+// ============================================================================
+// Host Subprocess Adapters: External Emitter Protocol 1 (K33) & --exec (K39)
+// ============================================================================
+
+priv const EMITTER_WRITE_CHUNK_BYTES: u64 = 16_384u64
+priv const EMITTER_DEFAULT_TIMEOUT_MS: u64 = 60_000u64
+priv const EMITTER_MAX_STDOUT_BYTES: u64 = 33_554_432u64
+priv const EXEC_POLL_SLICE_NS: u64 = 25_000_000u64
+priv const EXEC_DRAIN_PASSES_PER_TICK: u64 = 16u64
+
+/// Redacted error category for host subprocess adapters (`K33`).
+@derive(Copy, Eq)
+pub enum ExecAdapterErrorKind {
+    EmptyCommand
+    SpawnFailed
+    TimedOut
+    NonZeroExit { code: u8 }
+    SignalTerminated { number: u8 }
+    SchemaDocFailed { kind: claret.SchemaDocErrorKind }
+    IoFailure
+}
+
+/// Strictly redacted subprocess adapter error (carries no secrets, SQL, or stdout).
+@derive(Copy, Eq)
+pub struct ExecAdapterError {
+    kind: ExecAdapterErrorKind,
+}
+
+priv fn adapter_elapsed_ms(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now <= start_ns {
+        0u64
+    } else {
+        (now - start_ns) / 1_000_000u64
+    }
+}
+
+priv fn adapter_encode_acknowledge_json(acknowledged: Vec<(str, str)>) -> str {
+    let map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for pair in acknowledged {
+        map.insert(pair.0.clone(), pair.1.clone())
+    }
+    let entries = map.entries_cloned()
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..entries.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(std.json.encode(entries[i].0))
+        out.push_byte(':')
+        out.push_str(std.json.encode(entries[i].1))
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn adapter_build_env(
+    strip_keys: Vec<str>,
+    set_pairs: Vec<(str, str)>,
+) -> Vec<str> needs { std.sys.Env } {
+    let blocked: std.BTreeSet<str> = std.BTreeSet.new()
+    for k in strip_keys {
+        let _ = blocked.insert(k.clone())
+    }
+    for pair in set_pairs {
+        let _ = blocked.insert(pair.0.clone())
+    }
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if !blocked.contains(pair.0) {
+            entries.push("${pair.0}=${pair.1}")
+        }
+    }
+    for pair in set_pairs {
+        entries.push("${pair.0}=${pair.1}")
+    }
+    entries
+}
+
+priv fn adapter_drain_emitter_nonblocking(
+    mut child: std.sys.IoChild,
+    mut raw_stdout: std.bytes.Bytes,
+    mut discard_err: std.bytes.Bytes,
+) fails { ExecAdapterError } {
+    let pass: u64 = 0u64
+    while pass < EXEC_DRAIN_PASSES_PER_TICK {
+        let out_n = child.read_stdout_within(mut raw_stdout, 0u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if raw_stdout.len() > EMITTER_MAX_STDOUT_BYTES {
+            fail ExecAdapterError { kind: .IoFailure }
+        }
+        discard_err.clear()
+        let err_n = child.read_stderr_within(mut discard_err, 0u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if out_n == 0u64 && err_n == 0u64 {
+            break
+        }
+        pass += 1u64
+    }
+}
+
+priv fn adapter_write_stdin_and_drain(
+    mut child: std.sys.IoChild,
+    payload: [u8],
+    mut raw_stdout: std.bytes.Bytes,
+    deadline_ns: Option<u64>,
+) needs { std.sys.Clock } fails { ExecAdapterError } {
+    let offset: u64 = 0u64
+    let discard_err = std.bytes.Bytes.with_capacity(4_096u64)
+    while offset < payload.len {
+        if deadline_ns is .Some(limit) && std.sys.Clock.now() >= limit {
+            fail ExecAdapterError { kind: .TimedOut }
+        }
+        let end = std.num.min(offset + EMITTER_WRITE_CHUNK_BYTES, payload.len)
+        match try child.write_all(payload[offset..end]) {
+            .Ok(()) => {
+                offset = end
+            },
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+                fail ExecAdapterError { kind: .TimedOut }
+            },
+            .Err(std.sys.IoError { .. }) => {
+                // Child closed stdin early; drain output and let its exit status report any failure.
+                adapter_drain_emitter_nonblocking(mut child, mut raw_stdout, mut discard_err)?
+                break
+            },
+        }
+        adapter_drain_emitter_nonblocking(mut child, mut raw_stdout, mut discard_err)?
+    }
+}
+
+priv fn adapter_drain_emitter_to_eof(
+    mut child: std.sys.IoChild,
+    mut raw_stdout: std.bytes.Bytes,
+    deadline_ns: Option<u64>,
+) -> std.sys.Exit needs { std.sys.Clock } fails { ExecAdapterError } {
+    let discard_err = std.bytes.Bytes.with_capacity(4_096u64)
+    let stdout_eof = false
+    let stderr_eof = false
+
+    while !stdout_eof || !stderr_eof {
+        let slice_ns = match deadline_ns {
+            .Some(limit) => {
+                let now = std.sys.Clock.now()
+                if now >= limit {
+                    fail ExecAdapterError { kind: .TimedOut }
+                }
+                std.num.min(EXEC_POLL_SLICE_NS, limit - now)
+            },
+            .None => EXEC_POLL_SLICE_NS,
+        }
+        let made_progress = false
+        if !stdout_eof {
+            let wait_ns = if stderr_eof { slice_ns } else { 0u64 }
+            match try child.read_stdout_within(mut raw_stdout, wait_ns) {
+                .Ok(0u64) => {
+                    stdout_eof = true
+                    made_progress = true
+                },
+                .Ok(_) => {
+                    if raw_stdout.len() > EMITTER_MAX_STDOUT_BYTES {
+                        fail ExecAdapterError { kind: .IoFailure }
+                    }
+                    made_progress = true
+                },
+                .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => (),
+                .Err(std.sys.IoError { .. }) => fail ExecAdapterError { kind: .IoFailure },
+            }
+        }
+        if !stderr_eof {
+            discard_err.clear()
+            let wait_ns = if !made_progress && stdout_eof { slice_ns } else { 0u64 }
+            match try child.read_stderr_within(mut discard_err, wait_ns) {
+                .Ok(0u64) => {
+                    stderr_eof = true
+                    made_progress = true
+                },
+                .Ok(_) => {
+                    made_progress = true
+                },
+                .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => (),
+                .Err(std.sys.IoError { .. }) => fail ExecAdapterError { kind: .IoFailure },
+            }
+        }
+        if !made_progress && !stdout_eof && !stderr_eof {
+            // Wait up to slice_ns on stdout (IoChild internally drains stderr while polling).
+            match try child.read_stdout_within(mut raw_stdout, slice_ns) {
+                .Ok(0u64) => { stdout_eof = true },
+                .Ok(_) => {
+                    if raw_stdout.len() > EMITTER_MAX_STDOUT_BYTES {
+                        fail ExecAdapterError { kind: .IoFailure }
+                    }
+                },
+                .Err(std.sys.IoError { kind: .TimedOut | .WouldBlock, .. }) => (),
+                .Err(std.sys.IoError { .. }) => fail ExecAdapterError { kind: .IoFailure },
+            }
+        }
+    }
+
+    loop () {
+        let slice_ns = match deadline_ns {
+            .Some(limit) => {
+                let now = std.sys.Clock.now()
+                if now >= limit {
+                    fail ExecAdapterError { kind: .TimedOut }
+                }
+                std.num.min(EXEC_POLL_SLICE_NS, limit - now)
+            },
+            .None => EXEC_POLL_SLICE_NS,
+        }
+        match try child.wait_within(slice_ns) {
+            .Ok(.Some(exit)) => return exit,
+            .Ok(.None) => continue(),
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => fail ExecAdapterError { kind: .TimedOut },
+            .Err(std.sys.IoError { .. }) => fail ExecAdapterError { kind: .IoFailure },
+        }
+    }
+}
+
+/// Runs an external Protocol 1 emitter over `doc_v2_json` (`K33`):
+/// - Pipes schema document v2 JSON on stdin while draining raw stdout/stderr bytes
+/// - Enforces `timeout_ms` (killing the child's process group on timeout)
+/// - Decodes raw stdout bytes as UTF-8 exactly once after EOF (preventing multibyte splits)
+/// - Sets `SURREALKIT_EMIT_PROTOCOL=1`, `SURREALKIT_EMIT_NAME`, `SURREALKIT_EMIT_OUT`,
+///   and `SURREALKIT_EMIT_ACKNOWLEDGE`
+/// - Fails before touching `cfg.out` on timeout, non-zero exit, protocol mismatch,
+///   unsafe/escaping paths, duplicate paths, or unacknowledged strict diagnostics
+/// - Atomically syncs (or checks when `options.check_only == true`) via
+///   `claret.plan_and_sync_emitter_output_on_disk`.
+pub fn run_external_emitter_protocol_1(
+    cfg: claret.EmitterConfig,
+    doc_v2_json: str,
+    acknowledged: Vec<(str, str)>,
+    options: claret.EmitterSyncOptions = claret.EmitterSyncOptions {},
+    timeout_ms: u64 = EMITTER_DEFAULT_TIMEOUT_MS,
+) -> claret.ArtifactSyncReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { ExecAdapterError } {
+    if cfg.command.is_empty() || cfg.command[0].trim().is_empty() {
+        fail ExecAdapterError { kind: .EmptyCommand }
+    }
+    let timeout_ns = timeout_ms.saturating_mul(1_000_000u64)
+    let cmd = std.sys.command(cfg.command[0].clone())
+    let args: Vec<str> = Vec.with_capacity(cfg.command.len())
+    for i in 1..cfg.command.len() {
+        args.push(cfg.command[i].clone())
+    }
+    cmd.args = move args
+    cmd.timeout_ns = timeout_ns
+    cmd.env = .Some(adapter_build_env(
+        [],
+        [
+            ("SURREALKIT_EMIT_PROTOCOL", "${claret.EMITTER_PROTOCOL_VERSION}"),
+            ("SURREALKIT_EMIT_NAME", cfg.name.clone()),
+            ("SURREALKIT_EMIT_OUT", cfg.out.clone()),
+            ("SURREALKIT_EMIT_ACKNOWLEDGE", adapter_encode_acknowledge_json(acknowledged)),
+        ],
+    ))
+
+    let t0 = std.sys.Clock.now()
+    let deadline_ns: Option<u64> = if timeout_ns > 0u64 {
+        .Some(t0.saturating_add(timeout_ns))
+    } else {
+        .None
+    }
+
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        },
+    ) catch {
+        std.sys.IoError { .. } => fail ExecAdapterError { kind: .SpawnFailed },
+    }
+
+    let raw_stdout = std.bytes.Bytes.new()
+    let payload_bytes = std.bytes.of_str(doc_v2_json)
+    let io_res: Result<std.sys.Exit, ExecAdapterError> = try {
+        adapter_write_stdin_and_drain(mut child, payload_bytes.view_of(), mut raw_stdout, deadline_ns)?
+        child.close_stdin()
+        adapter_drain_emitter_to_eof(mut child, mut raw_stdout, deadline_ns)?
+    }
+
+    let exit_status = match move io_res {
+        .Ok(exit) => {
+            let _ = std.sys.IoChild.close_exit(move child) catch {
+                std.sys.IoError { .. } => exit,
+            }
+            exit
+        },
+        .Err(err) => {
+            std.sys.IoChild.abort(move child)
+            fail err
+        },
+    }
+
+    match exit_status {
+        .Code { code: 0u8 } => (),
+        .Code { code } => fail ExecAdapterError { kind: .NonZeroExit { code } },
+        .Signal { number } => fail ExecAdapterError { kind: .SignalTerminated { number } },
+        .Unknown => fail ExecAdapterError { kind: .NonZeroExit { code: 1u8 } },
+    }
+
+    let stdout_vec = std.bytes.Bytes.into_vec(move raw_stdout)
+    let stdout_text = std.text.from_utf8(stdout_vec) catch {
+        std.Malformed { .. } => fail ExecAdapterError { kind: .SchemaDocFailed { kind: .InvalidDocument } },
+    }
+
+    // Validate response completely BEFORE touching cfg.out on disk.
+    let parsed = claret.parse_and_validate_emitter_response(
+        stdout_text,
+        acknowledged,
+        options.strict,
+    ) catch {
+        claret.SchemaDocError { kind } => fail ExecAdapterError { kind: .SchemaDocFailed { kind } },
+    }
+
+    claret.plan_and_sync_emitter_output_on_disk(cfg.out, parsed.files, options) catch {
+        claret.SchemaDocError { kind } => fail ExecAdapterError { kind: .SchemaDocFailed { kind } },
+    }
+}
+
+priv fn adapter_exit_to_case_report(
+    move name: str,
+    exit: std.sys.Exit,
+    duration_ms: u64,
+) -> claret.CaseReport {
+    match exit {
+        .Code { code: 0u8 } => claret.CaseReport {
+            name: move name,
+            kind: "exec",
+            status: .Passed,
+            passed: true,
+            duration_ms,
+            message: .None,
+        },
+        .Code { code } => claret.CaseReport {
+            name: move name,
+            kind: "exec",
+            status: .Failed,
+            passed: false,
+            duration_ms,
+            message: .Some("exec command exited with status $code"),
+        },
+        .Signal { number } => claret.CaseReport {
+            name: move name,
+            kind: "exec",
+            status: .Failed,
+            passed: false,
+            duration_ms,
+            message: .Some("exec command terminated by signal $number"),
+        },
+        .Unknown => claret.CaseReport {
+            name: move name,
+            kind: "exec",
+            status: .Failed,
+            passed: false,
+            duration_ms,
+            message: .Some("exec command exited with unknown status"),
+        },
+    }
+}
+
+priv fn adapter_drain_exec_pipes(
+    mut child: std.sys.IoChild,
+    mut scratch: std.bytes.Bytes,
+) {
+    let pass: u64 = 0u64
+    while pass < EXEC_DRAIN_PASSES_PER_TICK {
+        scratch.clear()
+        let out_n = child.read_stdout_within(mut scratch, 0u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        scratch.clear()
+        let err_n = child.read_stderr_within(mut scratch, 0u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if out_n == 0u64 && err_n == 0u64 {
+            break
+        }
+        pass += 1u64
+    }
+    scratch.clear()
+}
+
+/// Runs an external `--exec` command against a prepared suite database (`K39`):
+/// - Strips ambient credentials listed in `plan.env_strip`
+/// - Injects `plan.env_set` (scoped DB token, suite metadata, actor tokens, optional root token)
+/// - Polls exit while enforcing `timeout_ms` and `SIGINT`/`SIGTERM`, guaranteeing the child
+///   process group is killed and reaped BEFORE returning (so suite DB teardown never races it)
+/// - Returns a `claret.CaseReport` with `kind = "exec"`.
+pub fn run_exec_host_adapter(
+    cmd_argv: Vec<str>,
+    plan: claret.ExecEnvPlan,
+    timeout_ms: u64,
+) -> claret.CaseReport
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let t0 = std.sys.Clock.now()
+    if cmd_argv.is_empty() || cmd_argv[0].trim().is_empty() {
+        return claret.CaseReport {
+            name: "exec",
+            kind: "exec",
+            status: .Failed,
+            passed: false,
+            duration_ms: 0u64,
+            message: .Some("empty --exec command"),
+        }
+    }
+    let case_name = "exec: ${std.text.join(cmd_argv, " ")}"
+    let cmd = std.sys.command(cmd_argv[0].clone())
+    let args: Vec<str> = Vec.with_capacity(cmd_argv.len())
+    for i in 1..cmd_argv.len() {
+        args.push(cmd_argv[i].clone())
+    }
+    cmd.args = move args
+    cmd.env = .Some(adapter_build_env(plan.env_strip, plan.env_set))
+
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        },
+    ) catch {
+        std.sys.IoError { .. } => return claret.CaseReport {
+            name: move case_name,
+            kind: "exec",
+            status: .Failed,
+            passed: false,
+            duration_ms: adapter_elapsed_ms(t0),
+            message: .Some("failed to spawn --exec command"),
+        },
+    }
+
+    let sigs = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            return claret.CaseReport {
+                name: move case_name,
+                kind: "exec",
+                status: .Failed,
+                passed: false,
+                duration_ms: adapter_elapsed_ms(t0),
+                message: .Some("failed to register signal handler for --exec"),
+            }
+        },
+    }
+    defer {
+        let _ = try std.sys.Signals.close(move sigs)
+    }
+
+    let deadline_ns: Option<u64> = if timeout_ms > 0u64 {
+        .Some(t0.saturating_add(timeout_ms.saturating_mul(1_000_000u64)))
+    } else {
+        .None
+    }
+    let drain_buf = std.bytes.Bytes.with_capacity(8_192u64)
+
+    loop () {
+        adapter_drain_exec_pipes(mut child, mut drain_buf)
+
+        let sig_opt = (try std.sys.Signals.try_recv(sigs)).ok() ?? .None
+        if sig_opt.is_some() {
+            std.sys.IoChild.abort(move child)
+            return claret.CaseReport {
+                name: move case_name,
+                kind: "exec",
+                status: .Failed,
+                passed: false,
+                duration_ms: adapter_elapsed_ms(t0),
+                message: .Some("exec command interrupted"),
+            }
+        }
+
+        if deadline_ns is .Some(limit) {
+            if std.sys.Clock.now() >= limit {
+                std.sys.IoChild.abort(move child)
+                return claret.CaseReport {
+                    name: move case_name,
+                    kind: "exec",
+                    status: .Failed,
+                    passed: false,
+                    duration_ms: adapter_elapsed_ms(t0),
+                    message: .Some("exec command timed out"),
+                }
+            }
+        }
+
+        let wait_res = try child.wait_within(EXEC_POLL_SLICE_NS)
+        adapter_drain_exec_pipes(mut child, mut drain_buf)
+        match move wait_res {
+            .Ok(.Some(exit)) => {
+                let closed = std.sys.IoChild.close(move child) catch {
+                    std.sys.IoError { .. } => return adapter_exit_to_case_report(move case_name, exit, adapter_elapsed_ms(t0)),
+                }
+                let _ = closed.elapsed_ms
+                return adapter_exit_to_case_report(move case_name, exit, adapter_elapsed_ms(t0))
+            },
+            .Ok(.None) => continue(),
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+                std.sys.IoChild.abort(move child)
+                return claret.CaseReport {
+                    name: move case_name,
+                    kind: "exec",
+                    status: .Failed,
+                    passed: false,
+                    duration_ms: adapter_elapsed_ms(t0),
+                    message: .Some("exec command timed out"),
+                }
+            },
+            .Err(std.sys.IoError { .. }) => {
+                std.sys.IoChild.abort(move child)
+                return claret.CaseReport {
+                    name: move case_name,
+                    kind: "exec",
+                    status: .Failed,
+                    passed: false,
+                    duration_ms: adapter_elapsed_ms(t0),
+                    message: .Some("failed while waiting for --exec command"),
+                }
+            },
+        }
+    }
+}

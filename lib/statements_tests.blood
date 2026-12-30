@@ -1,0 +1,221 @@
+namespace claret
+
+priv fn assert_stmt_err<T>(res: Result<T, SchemaDocError>, expected: SchemaDocErrorKind) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind == expected,
+    }
+}
+
+priv fn has_diag_at(diags: Vec<SchemaDiagnostic>, code: str, file: str, line: u64, col: u64) -> bool {
+    for d in diags {
+        if d.code == code && d.file == file && d.line == line && d.col == col {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 1. Authored Statement Static Analysis (K35)
+// ============================================================================
+
+test "analyze_authored_statement tracks free_params, defines, binds, local scopes, and throws_at" {
+    let schema_sql = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD name ON person TYPE string;
+        DEFINE FIELD age ON person TYPE int;
+        DEFINE FUNCTION fn::greet($who: string, $times: option<int>) -> string { RETURN $who; };
+    "#
+    let sql = "LET $$min = $$min_age;\nIF $$min < 0 {\n  THROW 'negative_age';\n};\nLET $$greeting = fn::greet($$who, $$count);\nSELECT name\nFROM person\nWHERE age >= $$min_age AND name = $$target_name;"
+
+    let analysis = analyze_authored_statement(
+        schema_sql,
+        AuthoredStatementInput {
+            scope: "people",
+            name: "find_adults",
+            file: "statements/people/find_adults.surql",
+            sql,
+        },
+    )?
+    assert analysis.scope == "people"
+    assert analysis.name == "find_adults"
+    assert analysis.file == "statements/people/find_adults.surql"
+    assert analysis.defines == ["greeting", "min"]
+    assert analysis.free_params == ["count", "min_age", "target_name", "who"]
+    assert analysis.binds == ["count", "min_age", "target_name", "who"]
+    assert analysis.throws_at == [(3u64, 3u64)]
+    assert analysis.diagnostics.is_empty()
+
+    // FOR loop variable, closure parameter, and engine-protected/implicit names ($auth, $this) are NEVER free.
+    let scoped_sql = "FOR $$item IN $$items {\n  RETURN array::map([$$item], |$$x| $$x + $$offset);\n};\nSELECT name FROM person WHERE id = $$auth.id AND name = $$this.name;"
+    let scoped = analyze_authored_statement(
+        schema_sql,
+        AuthoredStatementInput {
+            scope: "people",
+            name: "scoped",
+            file: "statements/scoped.surql",
+            sql: scoped_sql,
+        },
+    )?
+    assert scoped.free_params == ["items", "offset"]
+    assert scoped.defines.is_empty()
+    assert scoped.diagnostics.is_empty()
+}
+
+test "analyze_authored_statement reports accurate file:line:col diagnostics for undeclared names, extra args, protected LET, tx RETURN, and dynamicThrow" {
+    let schema_sql = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD name ON person TYPE string;
+        DEFINE FIELD age ON person TYPE int;
+        DEFINE FUNCTION fn::greet($who: string) -> string { RETURN $who; };
+    "#
+    let file = "statements/bad.surql"
+    let bad_sql = "SELECT missing_field FROM person;\nSELECT * FROM ghost_table;\nRETURN fn::no_such_fn($$x);\nRETURN fn::greet($$a, $$extra);\nLET $$auth = 'spoof';\nBEGIN TRANSACTION;\nRETURN 1;\nSELECT name FROM person;\nCOMMIT TRANSACTION;\nTHROW $$dyn_err;"
+
+    let analysis = analyze_authored_statement(
+        schema_sql,
+        AuthoredStatementInput { scope: "bad", name: "all_issues", file: file.clone(), sql: bad_sql },
+    )?
+    assert has_diag_at(analysis.diagnostics, "undeclaredField", file, 1, 8)
+    assert has_diag_at(analysis.diagnostics, "undeclaredTable", file, 2, 15)
+    assert has_diag_at(analysis.diagnostics, "undeclaredFunction", file, 3, 8)
+    assert has_diag_at(analysis.diagnostics, "extraArgument", file, 4, 22)
+    assert has_diag_at(analysis.diagnostics, "protectedLet", file, 5, 5)
+    assert has_diag_at(analysis.diagnostics, "returnInTransaction", file, 7, 1)
+    assert has_diag_at(analysis.diagnostics, "dynamicThrow", file, 10, 1)
+    assert analysis.throws_at == [(10u64, 1u64)]
+
+    // RETURN immediately followed by COMMIT or CANCEL is valid (no returnInTransaction diagnostic).
+    let ok_tx = "BEGIN TRANSACTION;\nSELECT name FROM person;\nRETURN 1;\nCOMMIT TRANSACTION;"
+    let tx_analysis = analyze_authored_statement(
+        schema_sql,
+        AuthoredStatementInput { scope: "ok", name: "tx_ok", file: "statements/tx.surql", sql: ok_tx },
+    )?
+    assert tx_analysis.diagnostics.is_empty()
+    let ok_cancel = "BEGIN TRANSACTION;\nRETURN 1;\nCANCEL TRANSACTION;"
+    assert analyze_authored_statement(
+        schema_sql,
+        AuthoredStatementInput { scope: "ok", name: "tx_cancel", file: "statements/cancel.surql", sql: ok_cancel },
+    )?.diagnostics.is_empty()
+
+    // Self-referencing LET ($x used on RHS before semicolon) is BOTH free and defined.
+    let self_let = "LET $$x = $$x + 1;\nRETURN $$x;"
+    let self_analysis = analyze_authored_statement(
+        schema_sql,
+        AuthoredStatementInput { scope: "ok", name: "self_let", file: "statements/self.surql", sql: self_let },
+    )?
+    assert self_analysis.free_params == ["x"]
+    assert self_analysis.defines == ["x"]
+    assert self_analysis.diagnostics.is_empty()
+
+    // Local DEFINE FUNCTION inside the script is recognized as declared.
+    let local_fn = "DEFINE FUNCTION fn::local_add($$a: int, $$b: int) -> int { RETURN $$a + $$b; };\nRETURN fn::local_add(1, 2);"
+    let local_fn_analysis = analyze_authored_statement(
+        schema_sql,
+        AuthoredStatementInput { scope: "ok", name: "local_fn", file: "statements/fn.surql", sql: local_fn },
+    )?
+    assert local_fn_analysis.diagnostics.is_empty()
+
+    // Local record target `LET $rec = type::record('person', $pid);` binds $pid and checks fields on person.
+    let rec_sql = "LET $$rec = type::record('person', $$pid);\nUPDATE $$rec SET bogus = 1;"
+    let rec_analysis = analyze_authored_statement(
+        schema_sql,
+        AuthoredStatementInput { scope: "ok", name: "rec_local", file: "statements/rec.surql", sql: rec_sql },
+    )?
+    assert rec_analysis.binds == ["pid"]
+    assert has_diag_at(rec_analysis.diagnostics, "undeclaredField", "statements/rec.surql", 2, 17)
+
+    // Empty SQL or invalid schema fails with InvalidDocument.
+    assert_stmt_err(
+        try analyze_authored_statement(
+            schema_sql,
+            AuthoredStatementInput { scope: "s", name: "empty", file: "a.surql", sql: "   -- only comment\n" },
+        ),
+        .InvalidDocument,
+    )
+    assert_stmt_err(
+        try analyze_authored_statement(
+            "DELETE invalid;",
+            AuthoredStatementInput { scope: "s", name: "x", file: "a.surql", sql: "RETURN 1;" },
+        ),
+        .InvalidDocument,
+    )
+}
+
+// ============================================================================
+// 2. Pinned Statements Rendering & Verification (K35)
+// ============================================================================
+
+test "render_pinned_statements maps dotted names deterministically and rejects invalid, duplicate, or case-colliding names" {
+    let entries: Vec<(str, str)> = [
+        ("ledger.openEntries", "SELECT * FROM entry WHERE open;"),
+        ("audit", "RETURN 1;"),
+        ("ledger.v-2.close_all", "RETURN 2;\n"),
+    ]
+    let rendered = render_pinned_statements(entries)?
+    assert rendered == [
+        ("audit.surql", "RETURN 1;\n"),
+        ("ledger/openEntries.surql", "SELECT * FROM entry WHERE open;\n"),
+        ("ledger/v-2/close_all.surql", "RETURN 2;\n\n"),
+    ]
+
+    // Invalid names & segments rejected.
+    assert_stmt_err(try render_pinned_statements([("", "RETURN 1;")]), .UnsafePath)
+    assert_stmt_err(try render_pinned_statements([(".audit", "RETURN 1;")]), .UnsafePath)
+    assert_stmt_err(try render_pinned_statements([("ledger..open", "RETURN 1;")]), .UnsafePath)
+    assert_stmt_err(try render_pinned_statements([("ledger.open entries", "RETURN 1;")]), .UnsafePath)
+    assert_stmt_err(try render_pinned_statements([("ledger/slash", "RETURN 1;")]), .UnsafePath)
+
+    // Exact duplicate and case-insensitive path collision rejected.
+    assert_stmt_err(
+        try render_pinned_statements([("audit", "RETURN 1;"), ("audit", "RETURN 2;")]),
+        .DuplicatePath,
+    )
+    assert_stmt_err(
+        try render_pinned_statements([("ledger.openEntries", "RETURN 1;"), ("Ledger.openentries", "RETURN 2;")]),
+        .DuplicatePath,
+    )
+}
+
+test "verify_pinned_statements checks exact bytes including trailing newline and ignores non-.surql files" {
+    let expected = render_pinned_statements([
+        ("ledger.openEntries", "SELECT * FROM entry WHERE open;"),
+        ("audit", "RETURN 1;"),
+    ])?
+
+    // Clean match ignores non-.surql files (README.md, notes.txt).
+    let actual_clean: Vec<(str, str)> = [
+        ("audit.surql", "RETURN 1;\n"),
+        ("ledger/openEntries.surql", "SELECT * FROM entry WHERE open;\n"),
+        ("README.md", "documentation\n"),
+        ("nested/.gitkeep", ""),
+    ]
+    let clean_report = verify_pinned_statements(expected, actual_clean)
+    assert clean_report.is_clean()
+    assert clean_report.changed.is_empty()
+    assert clean_report.missing.is_empty()
+    assert clean_report.stale.is_empty()
+
+    // Trailing newline mismatch counts as changed; missing and stale are sorted; non-.surql ignored.
+    let actual_drift: Vec<(str, str)> = [
+        ("audit.surql", "RETURN 1;"),
+        ("ledger/z_old.surql", "RETURN 9;\n"),
+        ("ledger/a_old.surql", "RETURN 8;\n"),
+        ("ignored.txt", "whatever"),
+    ]
+    let drift_report = verify_pinned_statements(expected, actual_drift)
+    assert !drift_report.is_clean()
+    assert drift_report.changed == ["audit.surql"]
+    assert drift_report.missing == ["ledger/openEntries.surql"]
+    assert drift_report.stale == ["ledger/a_old.surql", "ledger/z_old.surql"]
+
+    // Extra trailing newline also counts as changed.
+    let extra_nl = verify_pinned_statements(
+        [("audit.surql", "RETURN 1;\n")],
+        [("audit.surql", "RETURN 1;\n\n")],
+    )
+    assert extra_nl.changed == ["audit.surql"]
+    assert extra_nl.missing.is_empty()
+    assert extra_nl.stale.is_empty()
+}

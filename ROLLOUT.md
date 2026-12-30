@@ -74,4 +74,30 @@ let (rev_done, _) = claret.migrate_complete("default", "001_add_label", false)?
 | `freeze_surrealkit_manifest_toml(toml_text, file_hashes)` | Comment-preserving lossless CST rewrite of live file paths to `{ path = "...", hash = "..." }` |
 | `discard_latest_manifest_on_disk(project_root, rollout_id, keep_snapshots)` | Symlink- and escape-safe discard of the strictly newest manifest on disk with snapshot restoration |
 
-Use `resolve_schema_modules` to resolve an ordered set of schema modules and their dependencies, and `expand_schema_template` for trusted authoring placeholders (`${TABLE}`; `$${TABLE}` escapes a placeholder). SurrealKit project config (`surreal.toml`), filesystem watch mode (`pkg/watch`), CLI migration subcommands, and declarative TOML testing are scheduled for Milestone 4.
+Use `resolve_schema_modules` to resolve an ordered set of schema modules and their dependencies, and `expand_schema_template` for trusted authoring placeholders (`${TABLE}`; `$${TABLE}` escapes a placeholder).
+
+## Projects, CLI, Code Generation, & Declarative Test Runner (Milestone 4)
+
+Milestone 4 adds full project orchestration, code generation, compatibility management, filesystem watch sync, and declarative multi-actor testing on top of the durable migration engine while keeping `lib/` 100% pure Blood (zero FFI, zero subprocesses):
+
+| Area | Library / CLI modules | Capabilities |
+| --- | --- | --- |
+| Project config & scaffolding (`K03–K06`, `M09–M10`) | `lib/project.blood`, `lib/scaffold.blood` | `surrealkit.toml` discovery (`deny_unknown_fields`, refusing inline credentials), Kahn topological module DAG (`--no-deps`), multi-target selection with pre-connect preflight & `--keep-going`, template variable precedence (`--var` > `SURREALKIT_VAR_*` > `.env.local` > `.env` > `[variables]`), bundled/local `init` scaffolding, and separate `SurqlizeConfig` (`defaults < file < env profile < SURREAL_* < flags`, password masked as `********`) |
+| Schema Document v1/v2, `compile`, emitters, & `statements` (`K31–K35`) | `lib/schema_doc.blood`, `lib/statements.blood`, `cli/exec_adapter.blood` | RFC 8785 canonical JSON & `semanticDigest` matching static DDL and live SurrealDB `4.1.5` `INFO` introspection, deterministic offline `typegen --from` (Blood/TS/JSON, `--check`, `--strict`), Protocol 1 external emitter subprocess adapter with `.surrealkit-emit.json` ownership sync and broken-emitter preservation, `file:line:col` authored `.surql` scope diagnostics, and byte-exact pinned statement verification |
+| Compatibility & multi-actor testing (`K13–K14`, `K37–K39`) | `lib/compat.blood`, `lib/tester.blood`, `cli/exec_adapter.blood` | Fail-closed `compat_status` and confirmation-gated `compat_raise` (`--yes --wait`), declarative TOML test suites (`tests/config.toml` + `tests/suites/*.toml`), per-suite isolated DB/NS teardown, `--schema-from sync\|rollouts\|both` rollout parity, 7 actor kinds (including two `record` users & wiped ephemeral HS512 JWT rekeying), mandatory `K38` unique-index collision -> `Inconclusive` FAIL classification, `pkg/regex` JSON/header assertions, live `DEFINE API` requests, and isolated `--exec` host adapter (scoped DB token, no root token by default, child reap before DB drop) |
+| Production CLI & watch (`K01–K02`, `K09`, `K11–K12`, `K17`, `M05–M10`) | `cli/output.blood`, `cli/watch.blood`, `cli/main.blood` | Strict `0`/`2`/`1` exit codes, `--version`, `--json` stdout purity + 10-key stderr error envelope, all 5 auth modes & timeouts, `sync --watch` over first-party `pkg/watch` (`>= 250 ms` debounce + clean signal shutdown), full `claret` command routing (`init`/`setup`/`sync`/`seed`/`apply`/`status`/`compat`/`rollout`/`compile`/`typegen`/`statements`/`test`/`check`/`plan`/`query`), and separate `claret surqlize` (`init`/`validate`/`plan`/`diff`/`migrate`/`status`/`rollback`/`config`) |
+
+```sh
+# Project init, sync (with watch), compile, offline typegen, statements, and tests
+./build/claret init --minimal
+./build/claret sync --watch --debounce-ms 500
+./build/claret compile --out database/types/schema.json --check
+./build/claret typegen --from database/types/schema.json --format blood --out gen/models.blood --check
+./build/claret statements check --schema database/schema/app.surql --dir queries
+./build/claret test --schema-from both --json-out report.json
+
+# Separate Surqlize CLI workflow
+./build/claret surqlize init --schema schema
+./build/claret surqlize config --env live
+./build/claret surqlize plan && ./build/claret surqlize migrate && ./build/claret surqlize rollback --yes
+```

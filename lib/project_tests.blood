@@ -1,0 +1,735 @@
+namespace claret
+
+// ============================================================================
+// Test Helpers
+// ============================================================================
+
+priv fn assert_project_err<T>(res: Result<T, ProjectError>, expected: ProjectErrorKind) needs { std.r#test.Asserts } {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind == expected,
+    }
+}
+
+// ============================================================================
+// 1. surrealkit.toml Parsing, Validation, & Inline-Secret Refusal (K03)
+// ============================================================================
+
+test "parse_project_config_toml accepts empty, pre-v1, and full multi-module/target configs" {
+    let empty = parse_project_config_toml("/proj", "")?
+    assert empty.root == "/proj"
+    assert empty.folder == "database"
+    assert empty.variables == []
+    assert empty.modules == []
+    assert empty.targets == []
+    assert empty.typegen == TypegenConfig {}
+
+    let pre_v1 = parse_project_config_toml(
+        "/proj",
+        """
+[variables]
+app_name = "acme"
+env = "dev"
+
+[typegen]
+typescript = "src/types"
+json = "src/types/schema.json"
+blood = "gen/schema.blood"
+engine = "4.1"
+acknowledge = { "kind-unrecognized" = "custom type" }
+""",
+    )?
+    assert pre_v1.variables == [("app_name", "acme"), ("env", "dev")]
+    assert pre_v1.typegen.ts_out == .Some("src/types")
+    assert pre_v1.typegen.json_out == .Some("src/types/schema.json")
+    assert pre_v1.typegen.blood_out == .Some("gen/schema.blood")
+    assert pre_v1.typegen.engine == .Some("4.1")
+    assert pre_v1.typegen.acknowledge == [("kind-unrecognized", "custom type")]
+
+    let full = parse_project_config_toml(
+        "/proj",
+        """
+folder = "./db"
+
+[variables]
+tenant = "acme"
+
+[typegen]
+json = "out/schema.json"
+
+[typegen.emit.effect]
+command = "effect-surrealkit --profile safe"
+out = "out/effect"
+
+[typegen.emit.docs]
+command = ["bun", "x", "my emitter"]
+out = "docs/gen"
+
+[schema.core]
+
+[schema.billing]
+path = "custom/billing"
+depends_on = ["core"]
+
+[target.acme]
+host = "ws://127.0.0.1:8000"
+ns = "acme"
+db = "prod"
+user = "acme_admin"
+pass_env = "ACME_DB_PASSWORD"
+auth_level = "ns"
+schemas = ["core", "billing"]
+connect_timeout_secs = 15
+query_timeout_secs = 60
+primary = true
+
+[target.warehouse]
+ns = "wh"
+db = "analytics"
+token_env = "WH_TOKEN"
+auth_level = "database"
+schemas = ["core"]
+
+[target.local_mem]
+auth_level = "no-auth"
+""",
+    )?
+    assert full.folder == "db"
+    assert full.modules.len() == 2
+    assert full.modules[0] == ModuleConfig { name: "billing", path: .Some("custom/billing"), depends_on: ["core"] }
+    assert full.modules[1] == ModuleConfig { name: "core" }
+    assert full.targets.len() == 3
+    assert full.targets[0].name == "acme"
+    assert full.targets[0].host == "ws://127.0.0.1:8000"
+    assert full.targets[0].ns == "acme"
+    assert full.targets[0].db == "prod"
+    assert full.targets[0].user == .Some("acme_admin")
+    assert full.targets[0].pass_env == .Some("ACME_DB_PASSWORD")
+    assert full.targets[0].auth_level == .Namespace
+    assert full.targets[0].schemas == ["core", "billing"]
+    assert full.targets[0].connect_timeout_secs == .Some(15)
+    assert full.targets[0].query_timeout_secs == .Some(60)
+    assert full.targets[0].primary
+    assert full.targets[1].name == "local_mem"
+    assert full.targets[1].auth_level == .None
+    assert full.targets[2].name == "warehouse"
+    assert full.targets[2].token_env == .Some("WH_TOKEN")
+    assert full.targets[2].auth_level == .Database
+    assert full.typegen.emitters.len() == 2
+    assert full.typegen.emitters[0] == EmitterConfig { name: "docs", command: ["bun", "x", "my emitter"], out: "docs/gen" }
+    assert full.typegen.emitters[1] == EmitterConfig { name: "effect", command: ["effect-surrealkit", "--profile", "safe"], out: "out/effect" }
+}
+
+test "parse_project_config_toml enforces deny_unknown_fields across root and every section" {
+    assert_project_err(try parse_project_config_toml("/p", "unknown_root = 1\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[typegen]\njsn = \"out\"\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[typegen.emit.e]\ncommand = \"x\"\nout = \"a\"\nextra = true\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[schema.core]\ntypo = 1\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[target.acme]\ntypo = \"x\"\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[variables]\nnum = 42\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[target.acme]\nauth_level = \"bogus\"\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "not valid toml [[[\n"), .InvalidConfig)
+}
+
+test "parse_project_config_toml refuses inline pass, password, and token in target sections" {
+    assert_project_err(
+        try parse_project_config_toml("/p", "[target.acme]\npass = \"synthetic-secret\"\n"),
+        .InlineSecretForbidden,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[target.acme]\npassword = \"synthetic-secret\"\n"),
+        .InlineSecretForbidden,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[target.acme]\ntoken = \"eyJ.x.y\"\n"),
+        .InlineSecretForbidden,
+    )
+    // Inline table syntax and dotted-key syntax must also be caught.
+    assert_project_err(
+        try parse_project_config_toml("/p", "target = { acme = { password = \"x\" } }\n"),
+        .InlineSecretForbidden,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "target.acme.token = \"tok\"\n"),
+        .InlineSecretForbidden,
+    )
+    // Even alongside an unknown key, inline secret refusal takes precedence.
+    assert_project_err(
+        try parse_project_config_toml("/p", "[target.acme]\ntypo = 1\npass = \"x\"\n"),
+        .InlineSecretForbidden,
+    )
+}
+
+test "parse_project_config_toml validates module names, cycles, unknown refs, primary uniqueness, and emitter collisions" {
+    // Module name rules: [a-z0-9][a-z0-9_-]*, len <= 64, "meta" reserved.
+    assert_project_err(try parse_project_config_toml("/p", "[schema.Billing]\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[schema._lead]\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[schema.\"-lead\"]\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[schema.meta]\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[schema.\"has.dot\"]\n"), .InvalidConfig)
+    assert_project_err(try parse_project_config_toml("/p", "[schema.\"a/b\"]\n"), .InvalidConfig)
+    let len64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let len65 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let _ = parse_project_config_toml("/p", "[schema.${len64}]\n")?
+    assert_project_err(try parse_project_config_toml("/p", "[schema.${len65}]\n"), .InvalidConfig)
+
+    // Unknown module dependency, unknown target schema, and explicit empty schemas = [].
+    assert_project_err(
+        try parse_project_config_toml("/p", "[schema.a]\ndepends_on = [\"ghost\"]\n"),
+        .UnknownModule,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[target.a]\nschemas = [\"ghost\"]\n"),
+        .UnknownModule,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[schema.core]\n[target.a]\nschemas = []\n"),
+        .InvalidConfig,
+    )
+
+    // Self-dependency and cycles.
+    assert_project_err(
+        try parse_project_config_toml("/p", "[schema.a]\ndepends_on = [\"a\"]\n"),
+        .ModuleCycle,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[schema.a]\ndepends_on = [\"b\"]\n[schema.b]\ndepends_on = [\"a\"]\n"),
+        .ModuleCycle,
+    )
+    assert_project_err(
+        try parse_project_config_toml(
+            "/p",
+            "[schema.a]\ndepends_on = [\"c\"]\n[schema.b]\ndepends_on = [\"a\"]\n[schema.c]\ndepends_on = [\"b\"]\n",
+        ),
+        .ModuleCycle,
+    )
+
+    // At most one primary target.
+    assert_project_err(
+        try parse_project_config_toml("/p", "[target.a]\nprimary = true\n[target.b]\nprimary = true\n"),
+        .MultiplePrimaryTargets,
+    )
+
+    // Emitter name validation and output directory collisions.
+    assert_project_err(
+        try parse_project_config_toml("/p", "[typegen.emit.\"bad name\"]\ncommand = \"x\"\nout = \"gen\"\n"),
+        .InvalidConfig,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[typegen.emit.a]\ncommand = \"\"\nout = \"gen\"\n"),
+        .InvalidConfig,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[typegen.emit.a]\ncommand = \"x\"\nout = \"gen\"\n[typegen.emit.b]\ncommand = \"y\"\nout = \"gen/sub\"\n"),
+        .InvalidConfig,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[typegen.emit.a]\ncommand = \"x\"\nout = \"gen\"\n[typegen.emit.b]\ncommand = \"y\"\nout = \"./gen\"\n"),
+        .InvalidConfig,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[typegen]\njson = \"gen/schema.json\"\n[typegen.emit.a]\ncommand = \"x\"\nout = \"./gen\"\n"),
+        .InvalidConfig,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[typegen]\ntypescript = \"gen/ts\"\n[typegen.emit.a]\ncommand = \"x\"\nout = \"gen\"\n"),
+        .InvalidConfig,
+    )
+    assert_project_err(
+        try parse_project_config_toml("/p", "[typegen]\nblood = \"gen/blood\"\n[typegen.emit.a]\ncommand = \"x\"\nout = \"gen/blood\"\n"),
+        .InvalidConfig,
+    )
+    // Sibling prefix with distinct segment name is NOT a collision.
+    let ok_sib = parse_project_config_toml(
+        "/p",
+        "[typegen.emit.a]\ncommand = \"x\"\nout = \"gen/foo\"\n[typegen.emit.b]\ncommand = \"y\"\nout = \"gen/foobar\"\n",
+    )?
+    assert ok_sib.typegen.emitters.len() == 2
+
+    // Escaping schema path or folder rejected with InvalidPath.
+    assert_project_err(try parse_project_config_toml("/p", "[schema.a]\npath = \"../escape\"\n"), .InvalidPath)
+    assert_project_err(try parse_project_config_toml("/p", "[schema.a]\npath = \"/etc/passwd\"\n"), .InvalidPath)
+    assert_project_err(try parse_project_config_toml("/p", "[schema.a]\npath = \"a\\\\b\"\n"), .InvalidPath)
+    assert_project_err(try parse_project_config_toml("/p", "folder = \"../outside\"\n"), .InvalidPath)
+}
+
+// ============================================================================
+// 2. Project Discovery (K03)
+// ============================================================================
+
+test "discover_project_config walks upward, returns None when absent, and refuses symlinks and unsafe paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_discover_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let empty_dir = std.path.join(root, "empty")
+        std.sys.Fs.make_dir_all(empty_dir)?
+        assert discover_project_config(empty_dir)? == .None
+
+        let proj_root = std.path.join(root, "proj")
+        let nested = std.path.join(proj_root, "a/b/c")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.write_text(
+            std.path.join(proj_root, "surrealkit.toml"),
+            "[variables]\napp = \"claret\"\n[schema.core]\n",
+        )?
+
+        let found = discover_project_config(nested)?
+        let .Some(cfg) = found else { assert false }
+        assert cfg.root == std.sys.Fs.resolve(proj_root)?
+        assert cfg.variables == [("app", "claret")]
+        assert cfg.modules.len() == 1
+        assert cfg.modules[0].name == "core"
+
+        // Symlinked surrealkit.toml must be refused.
+        let sym_proj = std.path.join(root, "sym_proj")
+        std.sys.Fs.make_dir_all(sym_proj)?
+        std.sys.Fs.symlink(
+            std.path.join(proj_root, "surrealkit.toml"),
+            std.path.join(sym_proj, "surrealkit.toml"),
+        )?
+        assert_project_err(try discover_project_config(sym_proj), .InvalidPath)
+
+        // Symlinked start_dir and /. /.. forms must be refused.
+        let link_dir = std.path.join(root, "link_dir")
+        std.sys.Fs.symlink(proj_root, link_dir)?
+        assert_project_err(try discover_project_config(link_dir), .InvalidPath)
+        assert_project_err(try discover_project_config("${link_dir}/."), .InvalidPath)
+        assert_project_err(try discover_project_config("${link_dir}/.."), .InvalidPath)
+        assert_project_err(try discover_project_config(""), .InvalidPath)
+    }
+}
+
+// ============================================================================
+// 3. Module Resolution, Layouts, & Target/Module Matrix (K03–K04)
+// ============================================================================
+
+test "resolve_project_modules runs alphabetical Kahn sort, honors no_deps, and detects cycles" {
+    let empty_cfg = ProjectConfig { root: "/proj" }
+    assert resolve_project_modules(empty_cfg, [])? == ["default"]
+
+    let cfg = parse_project_config_toml(
+        "/proj",
+        """
+[schema.zebra]
+[schema.core]
+[schema.billing]
+depends_on = ["core"]
+[schema.analytics]
+depends_on = ["billing"]
+[schema.alpha]
+""",
+    )?
+    // Full alphabetical Kahn order: alpha, core, billing, analytics, zebra.
+    assert resolve_project_modules(cfg, [])? == ["alpha", "core", "billing", "analytics", "zebra"]
+    // Selecting leaf pulls transitive dependencies in topological order.
+    assert resolve_project_modules(cfg, ["analytics"])? == ["core", "billing", "analytics"]
+    // --no-deps returns only explicitly selected modules in alphabetical order.
+    assert resolve_project_modules(cfg, ["zebra", "analytics"], true)? == ["analytics", "zebra"]
+    // Unknown module fails.
+    assert_project_err(try resolve_project_modules(cfg, ["ghost"]), .UnknownModule)
+
+    // Manually constructed cyclic config fails with ModuleCycle.
+    let cyclic = ProjectConfig {
+        root: "/proj",
+        modules: [
+            ModuleConfig { name: "a", depends_on: ["b"] },
+            ModuleConfig { name: "b", depends_on: ["a"] },
+        ],
+    }
+    assert_project_err(try resolve_project_modules(cyclic, []), .ModuleCycle)
+}
+
+test "project_module_paths computes default, named, and custom-override layouts and rejects escapes" {
+    let cfg = parse_project_config_toml(
+        "/proj",
+        """
+folder = "database"
+[schema.core]
+[schema.billing]
+path = "custom/billing_schema"
+""",
+    )?
+
+    let def_layout = project_module_paths(cfg, "default")?
+    assert def_layout == ModuleLayout {
+        module_name: "default",
+        schema_dir: "database/schema",
+        rollouts_dir: "database/rollouts",
+        snapshots_dir: "database/snapshots",
+        seed_dir: "database/seed",
+        partition_suffix: "",
+    }
+
+    let core_layout = project_module_paths(cfg, "core")?
+    assert core_layout == ModuleLayout {
+        module_name: "core",
+        schema_dir: "database/modules/core/schema",
+        rollouts_dir: "database/modules/core/rollouts",
+        snapshots_dir: "database/modules/core/snapshots",
+        seed_dir: "database/modules/core/seed",
+        partition_suffix: "@core",
+    }
+
+    let billing_layout = project_module_paths(cfg, "billing")?
+    assert billing_layout == ModuleLayout {
+        module_name: "billing",
+        schema_dir: "database/custom/billing_schema",
+        rollouts_dir: "database/modules/billing/rollouts",
+        snapshots_dir: "database/modules/billing/snapshots",
+        seed_dir: "database/modules/billing/seed",
+        partition_suffix: "@billing",
+    }
+
+    // Reject path escapes on manually constructed configs too.
+    let bad_path_cfg = ProjectConfig {
+        root: "/proj",
+        modules: [ModuleConfig { name: "evil", path: .Some("../outside") }],
+    }
+    assert_project_err(try project_module_paths(bad_path_cfg, "evil"), .InvalidPath)
+
+    let bad_abs_cfg = ProjectConfig {
+        root: "/proj",
+        modules: [ModuleConfig { name: "evil", path: .Some("/etc/passwd") }],
+    }
+    assert_project_err(try project_module_paths(bad_abs_cfg, "evil"), .InvalidPath)
+
+    let bad_bs_cfg = ProjectConfig {
+        root: "/proj",
+        modules: [ModuleConfig { name: "evil", path: .Some("a\\b") }],
+    }
+    assert_project_err(try project_module_paths(bad_bs_cfg, "evil"), .InvalidPath)
+
+    assert_project_err(try project_module_paths(cfg, "../escape"), .InvalidPath)
+    assert_project_err(try project_module_paths(cfg, "meta"), .InvalidConfig)
+}
+
+test "select_execution_pairs follows K04 target/module precedence, filtering, and zero-pair refusal" {
+    let empty_cfg = ProjectConfig { root: "/proj" }
+    assert select_execution_pairs(empty_cfg, [], [])? == [("default", "default")]
+
+    let cfg = parse_project_config_toml(
+        "/proj",
+        """
+[schema.core]
+[schema.billing]
+depends_on = ["core"]
+
+[target.acme]
+ns = "acme"
+
+[target.prod]
+ns = "prod"
+primary = true
+
+[target.warehouse]
+ns = "wh"
+schemas = ["core"]
+""",
+    )?
+
+    // Default (no flags): primary target ("prod") x all modules in topo order.
+    assert select_execution_pairs(cfg, [], [])? == [
+        ("prod", "core"),
+        ("prod", "billing"),
+    ]
+
+    // ambient_flags_set beats primary target.
+    assert select_execution_pairs(cfg, [], [], ExecutionSelectOptions { ambient_flags_set: true })? == [
+        ("default", "core"),
+        ("default", "billing"),
+    ]
+
+    // Explicit --target beats ambient_flags_set and primary.
+    assert select_execution_pairs(cfg, ["acme"], [], ExecutionSelectOptions { ambient_flags_set: true })? == [
+        ("acme", "core"),
+        ("acme", "billing"),
+    ]
+
+    // --all expands full deterministic matrix, respecting warehouse.schemas = ["core"].
+    assert select_execution_pairs(cfg, [], [], ExecutionSelectOptions { all: true })? == [
+        ("acme", "core"),
+        ("acme", "billing"),
+        ("prod", "core"),
+        ("prod", "billing"),
+        ("warehouse", "core"),
+    ]
+
+    // Sole declared target without primary is selected automatically.
+    let sole_cfg = parse_project_config_toml("/proj", "[target.only]\nns = \"x\"\n")?
+    assert select_execution_pairs(sole_cfg, [], [])? == [("only", "default")]
+    assert select_execution_pairs(sole_cfg, [], [], ExecutionSelectOptions { ambient_flags_set: true })? == [("default", "default")]
+
+    // Multiple targets without primary fall back to ambient "default".
+    let multi_no_primary = parse_project_config_toml("/proj", "[target.a]\n[target.b]\n")?
+    assert select_execution_pairs(multi_no_primary, [], [])? == [("default", "default")]
+
+    // Zero resulting pairs (warehouse only allows core, selected billing with no_deps) fails InvalidConfig.
+    assert_project_err(
+        try select_execution_pairs(cfg, ["warehouse"], ["billing"], ExecutionSelectOptions { no_deps: true }),
+        .InvalidConfig,
+    )
+
+    // Unknown target / unknown module fail with typed kinds.
+    assert_project_err(try select_execution_pairs(cfg, ["ghost"], []), .UnknownTarget)
+    assert_project_err(try select_execution_pairs(cfg, [], ["ghost"]), .UnknownModule)
+}
+
+test "resolve_target_auth_spec enforces pass_env/token_env lookup and MissingEnvVar" {
+    let t_pass = TargetConfig { name: "acme", ns: "a", db: "b", user: .Some("admin"), pass_env: .Some("ACME_PW"), auth_level: .Database }
+    assert_project_err(try resolve_target_auth_spec(t_pass, []), .MissingEnvVar)
+    let auth_opt = resolve_target_auth_spec(t_pass, [("ACME_PW", "synthetic-pw")])?
+    assert auth_opt.is_some()
+    if auth_opt is .Some(a) {
+        let mut_a = a
+        AuthSpec.wipe(mut mut_a)
+    }
+
+    let t_tok = TargetConfig { name: "wh", token_env: .Some("WH_TOK") }
+    assert_project_err(try resolve_target_auth_spec(t_tok, [("WH_TOK", "   ")]), .MissingEnvVar)
+    let tok_opt = resolve_target_auth_spec(t_tok, [("WH_TOK", "synthetic.jwt.tok")])?
+    assert tok_opt.is_some()
+    if tok_opt is .Some(a) {
+        let mut_a = a
+        AuthSpec.wipe(mut mut_a)
+    }
+
+    let t_none = TargetConfig { name: "mem", auth_level: .None }
+    let none_opt = resolve_target_auth_spec(t_none, [])?
+    assert none_opt.is_none()
+}
+
+// ============================================================================
+// 4. Template Variable Precedence & Substitution (K05)
+// ============================================================================
+
+test "resolve_template_vars enforces flags > SURREALKIT_VAR_* > .env.local (replaces .env) > TOML" {
+    let toml_vars: Vec<(str, str)> = [
+        ("a", "toml_a"),
+        ("b", "toml_b"),
+        ("c", "toml_c"),
+        ("d", "toml_d"),
+        ("only_env", "toml_only_env"),
+    ]
+    let dotenv = "# comment\n\nA=env_a\nB=\"env_b\"\nC='env_c'\nONLY_ENV=from_dotenv\nEMPTY_KEY=\n"
+    let dotenv_local = "A=local_a\nB=local_b\nD=\n"
+    let env_vars: Vec<(str, str)> = [
+        ("SURREALKIT_VAR_A", "prefixed_a"),
+        ("B", "plain_shell_must_be_ignored"),
+        ("SURREALKIT_VAR_", "empty_suffix_ignored"),
+    ]
+    let flag_vars: Vec<(str, str)> = [("a", "flag_a")]
+
+    // When .env.local is present, it REPLACES .env completely (ONLY_ENV stays toml_only_env, not from_dotenv;
+    // D= in .env.local is empty = unset so falls through to toml_d!).
+    let resolved = resolve_template_vars(
+        flag_vars,
+        env_vars,
+        .Some(dotenv.clone()),
+        .Some(dotenv_local.clone()),
+        toml_vars,
+        true,
+    )?
+    assert resolved == [
+        ("A", "flag_a"),
+        ("B", "local_b"),
+        ("C", "toml_c"),
+        ("D", "toml_d"),
+        ("ONLY_ENV", "toml_only_env"),
+    ]
+
+    // When .env.local is absent, .env is used (strip matching quotes, empty value falls through).
+    let with_dotenv = resolve_template_vars(
+        [],
+        [("SURREALKIT_VAR_A", "prefixed_a"), ("C", "ignored_plain_env")],
+        .Some(dotenv.clone()),
+        .None,
+        toml_vars,
+        true,
+    )?
+    assert with_dotenv == [
+        ("A", "prefixed_a"),
+        ("B", "env_b"),
+        ("C", "env_c"),
+        ("D", "toml_d"),
+        ("ONLY_ENV", "from_dotenv"),
+    ]
+
+    // include_env_and_dotenv = false (compile mode): uses ONLY flags > TOML.
+    let compile_vars = resolve_template_vars(
+        [("b", "flag_b")],
+        [("SURREALKIT_VAR_A", "prefixed_a")],
+        .Some(dotenv.clone()),
+        .Some(dotenv_local.clone()),
+        toml_vars,
+        false,
+    )?
+    assert compile_vars == [
+        ("A", "toml_a"),
+        ("B", "flag_b"),
+        ("C", "toml_c"),
+        ("D", "toml_d"),
+        ("ONLY_ENV", "toml_only_env"),
+    ]
+
+    // Even an empty .env.local replaces .env completely (never falls back to .env).
+    let empty_local = resolve_template_vars(
+        [],
+        [],
+        .Some(dotenv.clone()),
+        .Some(""),
+        toml_vars,
+        true,
+    )?
+    assert empty_local == [
+        ("A", "toml_a"),
+        ("B", "toml_b"),
+        ("C", "toml_c"),
+        ("D", "toml_d"),
+        ("ONLY_ENV", "toml_only_env"),
+    ]
+
+    // Dotenv edge cases: CRLF, export prefix, '=' in values, empty quoted string = unset.
+    let crlf_env = "export EQ_VAL=\"a=b=c\"\r\nEMPTY_Q=\"\"\r\n"
+    let edge_resolved = resolve_template_vars([], [], .Some(crlf_env), .None, [("EMPTY_Q", "keep")], true)?
+    assert edge_resolved == [("EMPTY_Q", "keep"), ("EQ_VAL", "a=b=c")]
+
+    // Invalid / empty keys fail.
+    assert_project_err(try resolve_template_vars([("", "x")], [], .None, .None, [], true), .InvalidFlag)
+    assert_project_err(try resolve_template_vars([("bad key", "x")], [], .None, .None, [], true), .InvalidFlag)
+    assert_project_err(try resolve_template_vars([], [], .None, .None, [("", "x")], true), .InvalidConfig)
+}
+
+test "render_project_template performs single-pass case-insensitive substitution, escaped dollar-brace, and verbatim unclosed placeholder" {
+    let vars: Vec<(str, str)> = [
+        ("foo", "bar"),
+        ("OUTER", r"${INNER}"),
+        ("INNER", "must-not-expand"),
+    ]
+    assert render_project_template(r"hello ${FOO} ${foo} ${Foo}", vars)? == "hello bar bar bar"
+    assert render_project_template(r"café ${FOO} 日本語 🚀", vars)? == "café bar 日本語 🚀"
+    // Single-pass: substituted values containing ${...} are NEVER re-expanded.
+    assert render_project_template(r"${OUTER}", vars)? == r"${INNER}"
+    // Escaped $${NAME} emits literal ${NAME} without requiring NAME to be defined.
+    assert render_project_template(r"$${UNDEFINED} and ${FOO}", vars)? == r"${UNDEFINED} and bar"
+    assert render_project_template(r"$$${FOO}", vars)? == r"$${FOO}"
+    // Unclosed ${, empty ${}, and trailing $ pass through verbatim (matching Kit variables.rs).
+    assert render_project_template(r"${FOO no close", vars)? == r"${FOO no close"
+    assert render_project_template(r"$${FOO no close", vars)? == r"$${FOO no close"
+    assert render_project_template(r"empty ${} ok", vars)? == r"empty ${} ok"
+    assert render_project_template(r"trailing $", vars)? == r"trailing $"
+    // Undefined variable fails with MissingVariable.
+    assert_project_err(try render_project_template(r"${MISSING}", vars), .MissingVariable)
+}
+
+// ============================================================================
+// 5. Separate SurqlizeConfig (M10)
+// ============================================================================
+
+test "resolve_surqlize_config enforces defaults < file < named env < SURREAL_* < flags, masks password, and wipes bytes" {
+    // 1. Pure defaults.
+    let def_cfg = resolve_surqlize_config(.None, .None, [])?
+    defer SurqlizeConfig.wipe(mut def_cfg)
+    assert def_cfg.schema == "schema"
+    assert def_cfg.url == "ws://localhost:8000"
+    assert def_cfg.r#namespace == "test"
+    assert def_cfg.database == "test"
+    assert def_cfg.username == "root"
+    assert def_cfg.password_bytes == std.bytes.of_str("root")
+    assert def_cfg.env_name == .None
+
+    // 2. JSON config + named environment + SURREAL_* + flags.
+    let json_cfg = """
+{
+  "schema": "./custom_schema",
+  "url": "ws://file-host:8000",
+  "namespace": "file_ns",
+  "database": "file_db",
+  "username": "file_user",
+  "password": "file-synthetic-password",
+  "environments": {
+    "staging": {
+      "url": "wss://staging.example.invalid",
+      "database": "staging_db",
+      "password": "staging-synthetic-password"
+    },
+    "prod": {
+      "url": "wss://prod.example.invalid"
+    }
+  }
+}
+"""
+    assert available_surqlize_environments(.Some(json_cfg.clone()))? == ["prod", "staging"]
+
+    let staged = resolve_surqlize_config(
+        .Some(json_cfg.clone()),
+        .Some("staging"),
+        [
+            ("SURREAL_DATABASE", "env_db"),
+            ("SURREAL_PASSWORD", "env-super-long-synthetic-secret"),
+            // SurrealKit env vars must NEVER bleed into SurqlizeConfig!
+            ("SURREALDB_HOST", "http://kit-must-not-leak:9999"),
+            ("SURREALDB_NAMESPACE", "kit_ns"),
+        ],
+        SurqlizeFlagOverrides {
+            username: .Some("flag_user"),
+        },
+    )?
+    assert staged.schema == "./custom_schema"
+    assert staged.url == "wss://staging.example.invalid"
+    assert staged.r#namespace == "file_ns"
+    assert staged.database == "env_db"
+    assert staged.username == "flag_user"
+    assert staged.password_bytes == std.bytes.of_str("env-super-long-synthetic-secret")
+    assert staged.env_name == .Some("staging")
+
+    // format_surqlize_config_masked ALWAYS masks password as "********" without leaking secret or length.
+    let masked = format_surqlize_config_masked(staged)
+    assert masked.contains("staging")
+    assert masked.contains("wss://staging.example.invalid")
+    assert masked.contains("password: ********")
+    assert !masked.contains("env-super-long-synthetic-secret")
+    assert !masked.contains("file-synthetic-password")
+
+    // Wiping clears password_bytes cleanly.
+    SurqlizeConfig.wipe(mut staged)
+    assert staged.password_bytes.is_empty()
+
+    // 3. TOML config support + flags overriding password.
+    let toml_cfg = """
+schema = "db/schema"
+namespace = "toml_ns"
+
+[environments.local]
+url = "ws://127.0.0.1:8001"
+database = "local_db"
+"""
+    let flag_overrides = SurqlizeFlagOverrides {
+        database: .Some("flag_db"),
+        has_password: true,
+        password_bytes: std.bytes.of_str("p"),
+    }
+    let from_toml = resolve_surqlize_config(.Some(toml_cfg), .Some("local"), [], flag_overrides)?
+    defer SurqlizeConfig.wipe(mut from_toml)
+    assert from_toml.schema == "db/schema"
+    assert from_toml.url == "ws://127.0.0.1:8001"
+    assert from_toml.r#namespace == "toml_ns"
+    assert from_toml.database == "flag_db"
+    assert from_toml.password_bytes == std.bytes.of_str("p")
+    // Wiping SurqlizeFlagOverrides clears its buffer in place and resets has_password.
+    SurqlizeFlagOverrides.wipe(mut flag_overrides)
+    assert flag_overrides.password_bytes.is_empty()
+    assert !flag_overrides.has_password
+    // Even 1-byte password masks to exact "********".
+    let masked_short = format_surqlize_config_masked(from_toml)
+    assert masked_short.contains("password: ********")
+
+    // 4. Unknown environment fails UnknownEnvironment (both with config and without config).
+    assert_project_err(try resolve_surqlize_config(.Some(json_cfg.clone()), .Some("ghost"), []), .UnknownEnvironment)
+    assert_project_err(try resolve_surqlize_config(.None, .Some("staging"), []), .UnknownEnvironment)
+
+    // 5. Unknown fields in JSON/TOML config fail InvalidConfig.
+    assert_project_err(try resolve_surqlize_config(.Some("{\"bogus\": \"x\"}"), .None, []), .InvalidConfig)
+    assert_project_err(try resolve_surqlize_config(.Some("bogus = \"x\"\n"), .None, []), .InvalidConfig)
+}

@@ -1,0 +1,4704 @@
+namespace claret
+
+// ============================================================================
+// Constants & Strictly Redacted Error Types (K37–K39)
+// ============================================================================
+
+priv const TESTER_MIN_JWT_KEY_BYTES: u64 = 32u64
+priv const TESTER_JWT_LIFETIME_SECS: i64 = 3600i64
+priv const TESTER_JWT_ISSUER: str = "claret-test"
+priv const TESTER_JWT_HEADER_JSON: str = "{\"alg\":\"HS512\",\"typ\":\"JWT\"}"
+priv const TESTER_MAX_TOML_BYTES: u64 = 16_777_216u64
+priv const TESTER_MAX_HOOK_BYTES: u64 = 4_194_304u64
+priv const TESTER_MAX_JSON_DEPTH: u64 = 64u64
+priv const TESTER_DEFAULT_TIMEOUT_MS: u64 = 15_000u64
+
+/// Redacted failure category for declarative test parsing, assertions, JWT minting,
+/// `--exec` planning, and live suite execution.
+@derive(Copy, Eq)
+pub enum TesterErrorKind {
+    InvalidConfig
+    InvalidSuite
+    InvalidPath
+    InvalidHook
+    InvalidActor
+    InvalidAssertion
+    InvalidJwtKey
+    InvalidClaims
+    InvalidRegex
+    InvalidExecEnv
+    EnvCollision
+    AuthFailed
+    SetupFailed
+    SchemaParityFailed
+    DatabaseFailed
+    ApiFailed
+    IoFailure
+}
+
+/// Strictly redacted declarative tester error carrying only `kind`.
+/// Deliberately carries no SQL, TOML text, secrets, tokens, paths, or raw server text.
+@derive(Copy, Eq)
+pub struct TesterError {
+    kind: TesterErrorKind,
+}
+
+// ============================================================================
+// Public Declarative TOML Test Config, Suite, Case, & Report Types (K37–K39)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum SchemaSource {
+    Sync
+    Rollouts
+    Both
+}
+
+/// Multi-actor test specification covering all SurrealDB auth levels plus guest.
+/// Deliberately omits `Show` and `std.Json` because it may carry test passwords/tokens.
+@derive(Eq)
+pub enum TestActorSpec {
+    Root {
+        username: Option<str> = .None,
+        username_env: Option<str> = .None,
+        password: Option<str> = .None,
+        password_env: Option<str> = .None,
+        r#namespace: Option<str> = .None,
+        namespace_env: Option<str> = .None,
+        database: Option<str> = .None,
+        database_env: Option<str> = .None,
+        headers: Vec<(str, str)> = [],
+    }
+    Namespace {
+        username: Option<str> = .None,
+        username_env: Option<str> = .None,
+        password: Option<str> = .None,
+        password_env: Option<str> = .None,
+        r#namespace: Option<str> = .None,
+        namespace_env: Option<str> = .None,
+        database: Option<str> = .None,
+        database_env: Option<str> = .None,
+        headers: Vec<(str, str)> = [],
+    }
+    Database {
+        username: Option<str> = .None,
+        username_env: Option<str> = .None,
+        password: Option<str> = .None,
+        password_env: Option<str> = .None,
+        r#namespace: Option<str> = .None,
+        namespace_env: Option<str> = .None,
+        database: Option<str> = .None,
+        database_env: Option<str> = .None,
+        headers: Vec<(str, str)> = [],
+    }
+    Record {
+        r#namespace: Option<str> = .None,
+        namespace_env: Option<str> = .None,
+        database: Option<str> = .None,
+        database_env: Option<str> = .None,
+        access: Option<str> = .None,
+        access_env: Option<str> = .None,
+        signup_params: Option<Value> = .None,
+        signin_params: Option<Value> = .None,
+        params: Option<Value> = .None,
+        headers: Vec<(str, str)> = [],
+    }
+    Token {
+        r#namespace: Option<str> = .None,
+        namespace_env: Option<str> = .None,
+        database: Option<str> = .None,
+        database_env: Option<str> = .None,
+        access: Option<str> = .None,
+        access_env: Option<str> = .None,
+        token: Option<str> = .None,
+        token_env: Option<str> = .None,
+        claims: Option<Value> = .None,
+        headers: Vec<(str, str)> = [],
+    }
+    Headers {
+        r#namespace: Option<str> = .None,
+        namespace_env: Option<str> = .None,
+        database: Option<str> = .None,
+        database_env: Option<str> = .None,
+        headers: Vec<(str, str)> = [],
+    }
+    Guest {
+        r#namespace: Option<str> = .None,
+        namespace_env: Option<str> = .None,
+        database: Option<str> = .None,
+        database_env: Option<str> = .None,
+        headers: Vec<(str, str)> = [],
+    }
+}
+
+@derive(Eq)
+pub struct TestHook {
+    name: Option<str> = .None,
+    actor: Option<str> = .None,
+    sql: Option<str> = .None,
+    file: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct JsonAssertionSpec {
+    path: str,
+    exists: Option<bool> = .None,
+    equals: Option<Value> = .None,
+    equals_auth: Option<str> = .None,
+    contains: Option<str> = .None,
+    regex: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct HeaderAssertionSpec {
+    name: str,
+    exists: Option<bool> = .None,
+    equals: Option<str> = .None,
+    contains: Option<str> = .None,
+    regex: Option<str> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum PermissionAction {
+    Create
+    Select
+    Update
+    Delete
+    Query
+}
+
+@derive(Eq)
+pub struct PermissionRuleSpec {
+    name: Option<str> = .None,
+    action: PermissionAction,
+    allow: bool = true,
+    sql: Option<str> = .None,
+    error_contains: Option<str> = .None,
+}
+
+@derive(Eq)
+pub struct SqlExpectCase {
+    actor: Option<str> = .None,
+    sql: str,
+    allow: bool = true,
+    error_contains: Option<str> = .None,
+    error_code: Option<str> = .None,
+    assertions: Vec<JsonAssertionSpec> = [],
+}
+
+@derive(Eq)
+pub struct PermissionsMatrixCase {
+    actor: Option<str> = .None,
+    table: str,
+    record_id: Option<str> = .None,
+    rules: Vec<PermissionRuleSpec> = [],
+}
+
+@derive(Eq)
+pub struct SchemaMetadataCase {
+    actor: Option<str> = .None,
+    table: Option<str> = .None,
+    sql: Option<str> = .None,
+    contains: Vec<str> = [],
+    assertions: Vec<JsonAssertionSpec> = [],
+}
+
+@derive(Eq)
+pub struct SchemaBehaviorCase {
+    actor: Option<str> = .None,
+    setup_sql: Vec<str> = [],
+    action_sql: str,
+    expect_success: bool = true,
+    expect_error_contains: Option<str> = .None,
+    verify_sql: Option<str> = .None,
+    assertions: Vec<JsonAssertionSpec> = [],
+}
+
+@derive(Eq)
+pub struct ApiRequestCase {
+    actor: Option<str> = .None,
+    method: HttpMethod = .Get,
+    path: str,
+    expected_status: u16,
+    headers: Vec<(str, str)> = [],
+    body: Option<Value> = .None,
+    timeout_ms: Option<u64> = .None,
+    body_assertions: Vec<JsonAssertionSpec> = [],
+    header_assertions: Vec<HeaderAssertionSpec> = [],
+}
+
+@derive(Eq)
+pub enum CaseKind {
+    SqlExpect(SqlExpectCase)
+    PermissionsMatrix(PermissionsMatrixCase)
+    SchemaMetadata(SchemaMetadataCase)
+    SchemaBehavior(SchemaBehaviorCase)
+    ApiRequest(ApiRequestCase)
+}
+
+@derive(Eq)
+pub struct TestCase {
+    name: str,
+    tags: Vec<str> = [],
+    kind: CaseKind,
+}
+
+@derive(Eq)
+pub struct TestConfig {
+    base_url: Option<str> = .None,
+    timeout_ms: Option<u64> = .None,
+    schema_from: Option<SchemaSource> = .None,
+    rollout_parity: bool = true,
+    actors: Vec<(str, TestActorSpec)> = [],
+    fixtures: Vec<TestHook> = [],
+    before_all: Vec<TestHook> = [],
+    before_each: Vec<TestHook> = [],
+    after_each: Vec<TestHook> = [],
+    after_all: Vec<TestHook> = [],
+}
+
+@derive(Eq)
+pub struct TestSuite {
+    path: str,
+    name: str,
+    schema_from: Option<SchemaSource> = .None,
+    tags: Vec<str> = [],
+    actors: Vec<(str, TestActorSpec)> = [],
+    fixtures: Vec<TestHook> = [],
+    before_all: Vec<TestHook> = [],
+    before_each: Vec<TestHook> = [],
+    after_each: Vec<TestHook> = [],
+    after_all: Vec<TestHook> = [],
+    cases: Vec<TestCase> = [],
+}
+
+@derive(Eq)
+pub struct TestFilterOptions {
+    suite_globs: Vec<str> = [],
+    case_globs: Vec<str> = [],
+    tags: Vec<str> = [],
+    schema_from: Option<SchemaSource> = .None,
+    fail_fast: bool = false,
+    keep_db: bool = false,
+    no_setup: bool = false,
+    no_sync: bool = false,
+    no_seed: bool = false,
+    exec_mode: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum CaseStatus {
+    Passed
+    Failed
+    Inconclusive
+    Skipped
+}
+
+@derive(Eq)
+pub struct AssertionResult {
+    name: str,
+    passed: bool,
+    status: CaseStatus = .Passed,
+    message: str,
+}
+
+@derive(Eq)
+pub struct CaseReport {
+    name: str,
+    kind: str,
+    status: CaseStatus,
+    passed: bool,
+    duration_ms: u64 = 0,
+    message: Option<str> = .None,
+    assertions: Vec<AssertionResult> = [],
+}
+
+@derive(Eq)
+pub struct SuiteReport {
+    suite_file: str,
+    suite_name: str,
+    r#namespace: str,
+    database: str,
+    duration_ms: u64 = 0,
+    cases_total: u64 = 0,
+    cases_passed: u64 = 0,
+    cases_failed: u64 = 0,
+    cases_inconclusive: u64 = 0,
+    cases_skipped: u64 = 0,
+    cases: Vec<CaseReport> = [],
+}
+
+@derive(Eq)
+pub struct RunReport {
+    started_at: str = "",
+    finished_at: str = "",
+    duration_ms: u64 = 0,
+    suites_total: u64 = 0,
+    suites_failed: u64 = 0,
+    cases_total: u64 = 0,
+    cases_passed: u64 = 0,
+    cases_failed: u64 = 0,
+    cases_inconclusive: u64 = 0,
+    cases_skipped: u64 = 0,
+    suites: Vec<SuiteReport> = [],
+}
+
+/// Input bundle for `classify_permissions_outcome` (`K38`).
+@derive(Copy, Eq)
+pub struct PermissionsCheckInput {
+    allow: bool,
+    raw_unique_collision: bool = false,
+}
+
+/// Request bundle for `run_test_suite_live` (`K37–K38`).
+/// Deliberately omits `Show` and `std.Json` because it carries `AuthSpec` and actors.
+pub struct LiveTestSuiteRequest {
+    endpoint: EndpointConfig,
+    root_auth: AuthSpec,
+    cfg: TestConfig,
+    suite: TestSuite,
+    project_root: str,
+    schema_sql: str,
+    seed_sqls: Vec<(str, str)> = [],
+    rollouts: Vec<DurableManifest> = [],
+    vars: Vec<(str, str)> = [],
+    opts: TestFilterOptions = TestFilterOptions {},
+}
+
+/// Input bundle for `build_exec_env_plan` (`K39`).
+/// Deliberately omits `Show` and `std.Json` because it carries tokens.
+pub struct ExecEnvPlanInput {
+    endpoint: EndpointConfig,
+    r#namespace: str,
+    database: str,
+    exec_token: str,
+    root_token: Option<str> = .None,
+    exec_root_token: bool = false,
+    actor_tokens: Vec<(str, str)> = [],
+    schema_digest: str = "",
+    suite_name: str = "",
+    schema_from: str = "sync",
+    api_url: Option<str> = .None,
+}
+
+/// Pure child-process environment plan for `--exec` (`K39`).
+/// Deliberately omits `Show` and `std.Json` because `env_set` carries tokens.
+@derive(Eq)
+pub struct ExecEnvPlan {
+    env_set: Vec<(str, str)>,
+    env_strip: Vec<str>,
+    schema_digest: str,
+}
+
+// ============================================================================
+// Internal Value / TOML / Validation Helpers
+// ============================================================================
+
+priv fn tester_check_no_control(s: str, kind: TesterErrorKind) fails { TesterError } {
+    if compat_has_control_byte(s) {
+        fail TesterError { kind }
+    }
+}
+
+priv fn tester_validate_rel_path(path: str) -> str fails { TesterError } {
+    let norm = project_normalize_rel_path(path) catch {
+        ProjectError { .. } => fail TesterError { kind: .InvalidPath },
+    }
+    norm
+}
+
+priv fn tester_toml_to_value(v: toml.Value, depth: u64) -> Value fails { TesterError } {
+    if depth > TESTER_MAX_JSON_DEPTH {
+        fail TesterError { kind: .InvalidConfig }
+    }
+    match v {
+        .Str { v: s } => .Str(s.clone()),
+        .Int { v: n } => .Int(n),
+        .Float { v: f } => {
+            if !std.f64.is_finite(f) {
+                fail TesterError { kind: .InvalidConfig }
+            }
+            .Float(f)
+        },
+        .Bool { v: b } => .Bool(b),
+        .DateTime { raw, kind } => {
+            // Preserve SurrealKit issue #35 behavior: only offset datetimes promote to
+            // SurrealDB Datetime; bare local date/time/datetime stay strings.
+            if kind == .OffsetDateTime {
+                match try Datetime.parse_rfc3339(raw) {
+                    .Ok(dt) => .Datetime { seconds: dt.seconds, nanos: dt.nanos },
+                    .Err(_) => .Str(raw.clone()),
+                }
+            } else {
+                .Str(raw.clone())
+            }
+        },
+        .Array { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(tester_toml_to_value(it, depth + 1)?)
+            }
+            .Array(move out)
+        },
+        .Table { entries } => {
+            let map: std.BTreeMap<str, Value> = std.BTreeMap.new()
+            for e in entries {
+                let cv = tester_toml_to_value(e.value, depth + 1)?
+                map.insert(e.key.clone(), move cv)
+            }
+            .Object(map.entries_cloned())
+        },
+    }
+}
+
+priv fn tester_parse_schema_source(raw: str, err_kind: TesterErrorKind) -> SchemaSource fails { TesterError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "sync" {
+        .Sync
+    } else if lower == "rollouts" {
+        .Rollouts
+    } else if lower == "both" {
+        .Both
+    } else {
+        fail TesterError { kind: err_kind }
+    }
+}
+
+priv fn tester_parse_http_method(raw: str) -> HttpMethod fails { TesterError } {
+    let upper = std.text.ascii_upper_str(raw.trim())
+    if upper == "GET" {
+        .Get
+    } else if upper == "POST" {
+        .Post
+    } else if upper == "PUT" {
+        .Put
+    } else if upper == "PATCH" {
+        .Patch
+    } else if upper == "DELETE" {
+        .Delete
+    } else if upper == "TRACE" {
+        .Trace
+    } else {
+        fail TesterError { kind: .InvalidSuite }
+    }
+}
+
+priv fn tester_parse_str_table(val: toml.Value, err_kind: TesterErrorKind) -> Vec<(str, str)> fails { TesterError } {
+    let toml.Value.Table { entries } = val else {
+        fail TesterError { kind: err_kind }
+    }
+    let map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for e in entries {
+        if e.key.trim().is_empty() || compat_has_control_byte(e.key) {
+            fail TesterError { kind: err_kind }
+        }
+        let toml.Value.Str { v } = e.value else {
+            fail TesterError { kind: err_kind }
+        }
+        if compat_has_control_byte(v) {
+            fail TesterError { kind: err_kind }
+        }
+        map.insert(e.key.clone(), v.clone())
+    }
+    map.entries_cloned()
+}
+
+priv fn tester_parse_str_list(val: toml.Value, err_kind: TesterErrorKind) -> Vec<str> fails { TesterError } {
+    let toml.Value.Array { items } = val else {
+        fail TesterError { kind: err_kind }
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for it in items {
+        let toml.Value.Str { v } = it else {
+            fail TesterError { kind: err_kind }
+        }
+        if compat_has_control_byte(v) {
+            fail TesterError { kind: err_kind }
+        }
+        out.push(v.clone())
+    }
+    out
+}
+
+priv fn tester_parse_opt_str_field(val: toml.Value, err_kind: TesterErrorKind) -> str fails { TesterError } {
+    let toml.Value.Str { v } = val else {
+        fail TesterError { kind: err_kind }
+    }
+    if compat_has_control_byte(v) {
+        fail TesterError { kind: err_kind }
+    }
+    v.clone()
+}
+
+priv fn tester_parse_opt_u64_field(val: toml.Value, err_kind: TesterErrorKind) -> u64 fails { TesterError } {
+    let toml.Value.Int { v } = val else {
+        fail TesterError { kind: err_kind }
+    }
+    if v < 0 {
+        fail TesterError { kind: err_kind }
+    }
+    v.to_u64()
+}
+
+priv fn tester_parse_hook(val: toml.Value) -> TestHook fails { TesterError } {
+    let toml.Value.Table { entries } = val else {
+        fail TesterError { kind: .InvalidHook }
+    }
+    let name: Option<str> = .None
+    let actor: Option<str> = .None
+    let sql: Option<str> = .None
+    let file: Option<str> = .None
+    for e in entries {
+        if e.key == "name" {
+            let s = tester_parse_opt_str_field(e.value, .InvalidHook)?
+            if s.trim().is_empty() {
+                fail TesterError { kind: .InvalidHook }
+            }
+            name = .Some(move s)
+        } else if e.key == "actor" {
+            let s = tester_parse_opt_str_field(e.value, .InvalidHook)?
+            if s.trim().is_empty() {
+                fail TesterError { kind: .InvalidHook }
+            }
+            actor = .Some(move s)
+        } else if e.key == "sql" {
+            let toml.Value.Str { v } = e.value else {
+                fail TesterError { kind: .InvalidHook }
+            }
+            if v.trim().is_empty() {
+                fail TesterError { kind: .InvalidHook }
+            }
+            sql = .Some(v.clone())
+        } else if e.key == "file" {
+            let toml.Value.Str { v } = e.value else {
+                fail TesterError { kind: .InvalidPath }
+            }
+            let norm = tester_validate_rel_path(v)?
+            file = .Some(move norm)
+        } else {
+            fail TesterError { kind: .InvalidHook }
+        }
+    }
+    // Strict XOR(sql, file)
+    if (sql.is_some() && file.is_some()) || (sql.is_none() && file.is_none()) {
+        fail TesterError { kind: .InvalidHook }
+    }
+    TestHook { name, actor, sql, file }
+}
+
+priv fn tester_parse_hooks_array(val: toml.Value) -> Vec<TestHook> fails { TesterError } {
+    let toml.Value.Array { items } = val else {
+        fail TesterError { kind: .InvalidHook }
+    }
+    let out: Vec<TestHook> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push(tester_parse_hook(item)?)
+    }
+    out
+}
+
+priv fn tester_parse_actor_entry(actor_name: str, val: toml.Value) -> TestActorSpec fails { TesterError } {
+    if actor_name.trim().is_empty() || compat_has_control_byte(actor_name) {
+        fail TesterError { kind: .InvalidActor }
+    }
+    let toml.Value.Table { entries } = val else {
+        fail TesterError { kind: .InvalidActor }
+    }
+    let kind_opt: Option<str> = .None
+    let username: Option<str> = .None
+    let username_env: Option<str> = .None
+    let password: Option<str> = .None
+    let password_env: Option<str> = .None
+    let r#namespace: Option<str> = .None
+    let namespace_env: Option<str> = .None
+    let database: Option<str> = .None
+    let database_env: Option<str> = .None
+    let access: Option<str> = .None
+    let access_env: Option<str> = .None
+    let signup_params: Option<Value> = .None
+    let signin_params: Option<Value> = .None
+    let params: Option<Value> = .None
+    let token: Option<str> = .None
+    let token_env: Option<str> = .None
+    let claims: Option<Value> = .None
+    let headers: Vec<(str, str)> = []
+
+    for e in entries {
+        if e.key == "kind" {
+            kind_opt = .Some(std.text.ascii_lower_str(tester_parse_opt_str_field(e.value, .InvalidActor)?.trim()))
+        } else if e.key == "username" {
+            username = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "username_env" {
+            username_env = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "password" {
+            password = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "password_env" {
+            password_env = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "namespace" {
+            r#namespace = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "namespace_env" {
+            namespace_env = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "database" {
+            database = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "database_env" {
+            database_env = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "access" {
+            access = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "access_env" {
+            access_env = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "signup_params" {
+            let v = tester_toml_to_value(e.value, 0)?
+            if !(v is .Object(_)) {
+                fail TesterError { kind: .InvalidActor }
+            }
+            signup_params = .Some(move v)
+        } else if e.key == "signin_params" {
+            let v = tester_toml_to_value(e.value, 0)?
+            if !(v is .Object(_)) {
+                fail TesterError { kind: .InvalidActor }
+            }
+            signin_params = .Some(move v)
+        } else if e.key == "params" {
+            let v = tester_toml_to_value(e.value, 0)?
+            if !(v is .Object(_)) {
+                fail TesterError { kind: .InvalidActor }
+            }
+            params = .Some(move v)
+        } else if e.key == "token" {
+            token = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "token_env" {
+            token_env = .Some(tester_parse_opt_str_field(e.value, .InvalidActor)?)
+        } else if e.key == "claims" {
+            let v = tester_toml_to_value(e.value, 0)?
+            if !(v is .Object(_)) {
+                fail TesterError { kind: .InvalidActor }
+            }
+            claims = .Some(move v)
+        } else if e.key == "headers" {
+            headers = tester_parse_str_table(e.value, .InvalidActor)?
+        } else {
+            fail TesterError { kind: .InvalidActor }
+        }
+    }
+
+    let .Some(kind_str) = kind_opt else {
+        fail TesterError { kind: .InvalidActor }
+    }
+    if claims.is_some() && kind_str != "token" {
+        fail TesterError { kind: .InvalidActor }
+    }
+    if kind_str == "token" {
+        if claims.is_some() {
+            if token.is_some() || token_env.is_some() {
+                fail TesterError { kind: .InvalidActor }
+            }
+            if access.is_none() && access_env.is_none() {
+                fail TesterError { kind: .InvalidActor }
+            }
+        }
+        return .Token {
+            r#namespace,
+            namespace_env,
+            database,
+            database_env,
+            access,
+            access_env,
+            token,
+            token_env,
+            claims,
+            headers,
+        }
+    }
+    if kind_str == "root" {
+        return .Root {
+            username,
+            username_env,
+            password,
+            password_env,
+            r#namespace,
+            namespace_env,
+            database,
+            database_env,
+            headers,
+        }
+    }
+    if kind_str == "namespace" {
+        return .Namespace {
+            username,
+            username_env,
+            password,
+            password_env,
+            r#namespace,
+            namespace_env,
+            database,
+            database_env,
+            headers,
+        }
+    }
+    if kind_str == "database" {
+        return .Database {
+            username,
+            username_env,
+            password,
+            password_env,
+            r#namespace,
+            namespace_env,
+            database,
+            database_env,
+            headers,
+        }
+    }
+    if kind_str == "record" {
+        return .Record {
+            r#namespace,
+            namespace_env,
+            database,
+            database_env,
+            access,
+            access_env,
+            signup_params,
+            signin_params,
+            params,
+            headers,
+        }
+    }
+    if kind_str == "headers" {
+        return .Headers {
+            r#namespace,
+            namespace_env,
+            database,
+            database_env,
+            headers,
+        }
+    }
+    if kind_str == "guest" {
+        return .Guest {
+            r#namespace,
+            namespace_env,
+            database,
+            database_env,
+            headers,
+        }
+    }
+    fail TesterError { kind: .InvalidActor }
+}
+
+priv fn tester_parse_actors_table(val: toml.Value) -> Vec<(str, TestActorSpec)> fails { TesterError } {
+    let toml.Value.Table { entries } = val else {
+        fail TesterError { kind: .InvalidActor }
+    }
+    let map: std.BTreeMap<str, TestActorSpec> = std.BTreeMap.new()
+    for e in entries {
+        let spec = tester_parse_actor_entry(e.key, e.value)?
+        map.insert(e.key.clone(), move spec)
+    }
+    map.entries_cloned()
+}
+
+priv fn tester_parse_json_assertion(val: toml.Value) -> JsonAssertionSpec fails { TesterError } {
+    let toml.Value.Table { entries } = val else {
+        fail TesterError { kind: .InvalidAssertion }
+    }
+    let path_opt: Option<str> = .None
+    let exists: Option<bool> = .None
+    let equals: Option<Value> = .None
+    let equals_auth: Option<str> = .None
+    let contains: Option<str> = .None
+    let regex_pat: Option<str> = .None
+    for e in entries {
+        if e.key == "path" {
+            path_opt = .Some(tester_parse_opt_str_field(e.value, .InvalidAssertion)?)
+        } else if e.key == "exists" {
+            let toml.Value.Bool { v } = e.value else {
+                fail TesterError { kind: .InvalidAssertion }
+            }
+            exists = .Some(v)
+        } else if e.key == "equals" {
+            equals = .Some(tester_toml_to_value(e.value, 0)?)
+        } else if e.key == "equals_auth" {
+            equals_auth = .Some(tester_parse_opt_str_field(e.value, .InvalidAssertion)?)
+        } else if e.key == "contains" {
+            contains = .Some(tester_parse_opt_str_field(e.value, .InvalidAssertion)?)
+        } else if e.key == "regex" {
+            let pat = tester_parse_opt_str_field(e.value, .InvalidAssertion)?
+            let _ = regex.Matcher.compile(pat, regex.CompileOptions {}) catch {
+                regex.Refused { .. } => fail TesterError { kind: .InvalidRegex },
+            }
+            regex_pat = .Some(move pat)
+        } else {
+            fail TesterError { kind: .InvalidAssertion }
+        }
+    }
+    let .Some(path) = path_opt else {
+        fail TesterError { kind: .InvalidAssertion }
+    }
+    JsonAssertionSpec {
+        path,
+        exists,
+        equals,
+        equals_auth,
+        contains,
+        regex: regex_pat,
+    }
+}
+
+priv fn tester_parse_json_assertions_array(val: toml.Value) -> Vec<JsonAssertionSpec> fails { TesterError } {
+    let toml.Value.Array { items } = val else {
+        fail TesterError { kind: .InvalidAssertion }
+    }
+    let out: Vec<JsonAssertionSpec> = Vec.with_capacity(items.len())
+    for it in items {
+        out.push(tester_parse_json_assertion(it)?)
+    }
+    out
+}
+
+priv fn tester_parse_header_assertion(val: toml.Value) -> HeaderAssertionSpec fails { TesterError } {
+    let toml.Value.Table { entries } = val else {
+        fail TesterError { kind: .InvalidAssertion }
+    }
+    let name_opt: Option<str> = .None
+    let exists: Option<bool> = .None
+    let equals: Option<str> = .None
+    let contains: Option<str> = .None
+    let regex_pat: Option<str> = .None
+    for e in entries {
+        if e.key == "name" {
+            let s = tester_parse_opt_str_field(e.value, .InvalidAssertion)?
+            if s.trim().is_empty() {
+                fail TesterError { kind: .InvalidAssertion }
+            }
+            name_opt = .Some(move s)
+        } else if e.key == "exists" {
+            let toml.Value.Bool { v } = e.value else {
+                fail TesterError { kind: .InvalidAssertion }
+            }
+            exists = .Some(v)
+        } else if e.key == "equals" {
+            equals = .Some(tester_parse_opt_str_field(e.value, .InvalidAssertion)?)
+        } else if e.key == "contains" {
+            contains = .Some(tester_parse_opt_str_field(e.value, .InvalidAssertion)?)
+        } else if e.key == "regex" {
+            let pat = tester_parse_opt_str_field(e.value, .InvalidAssertion)?
+            let _ = regex.Matcher.compile(pat, regex.CompileOptions {}) catch {
+                regex.Refused { .. } => fail TesterError { kind: .InvalidRegex },
+            }
+            regex_pat = .Some(move pat)
+        } else {
+            fail TesterError { kind: .InvalidAssertion }
+        }
+    }
+    let .Some(name) = name_opt else {
+        fail TesterError { kind: .InvalidAssertion }
+    }
+    HeaderAssertionSpec {
+        name,
+        exists,
+        equals,
+        contains,
+        regex: regex_pat,
+    }
+}
+
+priv fn tester_parse_header_assertions_array(val: toml.Value) -> Vec<HeaderAssertionSpec> fails { TesterError } {
+    let toml.Value.Array { items } = val else {
+        fail TesterError { kind: .InvalidAssertion }
+    }
+    let out: Vec<HeaderAssertionSpec> = Vec.with_capacity(items.len())
+    for it in items {
+        out.push(tester_parse_header_assertion(it)?)
+    }
+    out
+}
+
+priv fn tester_parse_permission_action(raw: str) -> PermissionAction fails { TesterError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "create" {
+        .Create
+    } else if lower == "select" {
+        .Select
+    } else if lower == "update" {
+        .Update
+    } else if lower == "delete" {
+        .Delete
+    } else if lower == "query" {
+        .Query
+    } else {
+        fail TesterError { kind: .InvalidSuite }
+    }
+}
+
+priv fn tester_parse_permission_rule(val: toml.Value) -> PermissionRuleSpec fails { TesterError } {
+    let toml.Value.Table { entries } = val else {
+        fail TesterError { kind: .InvalidSuite }
+    }
+    let name: Option<str> = .None
+    let action_opt: Option<PermissionAction> = .None
+    let allow = true
+    let sql: Option<str> = .None
+    let error_contains: Option<str> = .None
+    for e in entries {
+        if e.key == "name" {
+            name = .Some(tester_parse_opt_str_field(e.value, .InvalidSuite)?)
+        } else if e.key == "action" {
+            let a = tester_parse_opt_str_field(e.value, .InvalidSuite)?
+            action_opt = .Some(tester_parse_permission_action(a)?)
+        } else if e.key == "allow" {
+            let toml.Value.Bool { v } = e.value else {
+                fail TesterError { kind: .InvalidSuite }
+            }
+            allow = v
+        } else if e.key == "sql" {
+            let toml.Value.Str { v } = e.value else {
+                fail TesterError { kind: .InvalidSuite }
+            }
+            if v.trim().is_empty() {
+                fail TesterError { kind: .InvalidSuite }
+            }
+            sql = .Some(v.clone())
+        } else if e.key == "error_contains" {
+            error_contains = .Some(tester_parse_opt_str_field(e.value, .InvalidSuite)?)
+        } else {
+            fail TesterError { kind: .InvalidSuite }
+        }
+    }
+    let .Some(action) = action_opt else {
+        fail TesterError { kind: .InvalidSuite }
+    }
+    if action == .Query && sql.is_none() {
+        fail TesterError { kind: .InvalidSuite }
+    }
+    PermissionRuleSpec { name, action, allow, sql, error_contains }
+}
+
+priv fn tester_parse_case(val: toml.Value) -> TestCase fails { TesterError } {
+    let toml.Value.Table { entries } = val else {
+        fail TesterError { kind: .InvalidSuite }
+    }
+    let name_opt: Option<str> = .None
+    let kind_opt: Option<str> = .None
+    let tags: Vec<str> = []
+    for e in entries {
+        if e.key == "name" {
+            let s = tester_parse_opt_str_field(e.value, .InvalidSuite)?
+            if s.trim().is_empty() {
+                fail TesterError { kind: .InvalidSuite }
+            }
+            name_opt = .Some(move s)
+        } else if e.key == "kind" {
+            kind_opt = .Some(std.text.ascii_lower_str(tester_parse_opt_str_field(e.value, .InvalidSuite)?.trim()))
+        } else if e.key == "tags" {
+            tags = tester_parse_str_list(e.value, .InvalidSuite)?
+        }
+    }
+    let .Some(name) = name_opt else {
+        fail TesterError { kind: .InvalidSuite }
+    }
+    let .Some(kind_str) = kind_opt else {
+        fail TesterError { kind: .InvalidSuite }
+    }
+
+    if kind_str == "sql_expect" {
+        let actor: Option<str> = .None
+        let sql_opt: Option<str> = .None
+        let allow = true
+        let error_contains: Option<str> = .None
+        let error_code: Option<str> = .None
+        let assertions: Vec<JsonAssertionSpec> = []
+        for e in entries {
+            if e.key == "name" || e.key == "kind" || e.key == "tags" {
+                continue
+            } else if e.key == "actor" {
+                actor = .Some(tester_parse_opt_str_field(e.value, .InvalidSuite)?)
+            } else if e.key == "sql" {
+                let toml.Value.Str { v } = e.value else { fail TesterError { kind: .InvalidSuite } }
+                if v.trim().is_empty() { fail TesterError { kind: .InvalidSuite } }
+                sql_opt = .Some(v.clone())
+            } else if e.key == "allow" {
+                let toml.Value.Bool { v } = e.value else { fail TesterError { kind: .InvalidSuite } }
+                allow = v
+            } else if e.key == "error_contains" {
+                error_contains = .Some(tester_parse_opt_str_field(e.value, .InvalidSuite)?)
+            } else if e.key == "error_code" {
+                error_code = .Some(tester_parse_opt_str_field(e.value, .InvalidSuite)?)
+            } else if e.key == "assertions" {
+                assertions = tester_parse_json_assertions_array(e.value)?
+            } else {
+                fail TesterError { kind: .InvalidSuite }
+            }
+        }
+        let .Some(sql) = sql_opt else { fail TesterError { kind: .InvalidSuite } }
+        return TestCase {
+            name,
+            tags,
+            kind: .SqlExpect(SqlExpectCase { actor, sql, allow, error_contains, error_code, assertions }),
+        }
+    }
+
+    if kind_str == "permissions_matrix" {
+        let actor: Option<str> = .None
+        let table_opt: Option<str> = .None
+        let record_id: Option<str> = .None
+        let rules: Vec<PermissionRuleSpec> = []
+        for e in entries {
+            if e.key == "name" || e.key == "kind" || e.key == "tags" {
+                continue
+            } else if e.key == "actor" {
+                actor = .Some(tester_parse_opt_str_field(e.value, .InvalidSuite)?)
+            } else if e.key == "table" {
+                let t = tester_parse_opt_str_field(e.value, .InvalidSuite)?
+                if t.trim().is_empty() { fail TesterError { kind: .InvalidSuite } }
+                table_opt = .Some(move t)
+            } else if e.key == "record_id" {
+                let r = tester_parse_opt_str_field(e.value, .InvalidSuite)?
+                if r.trim().is_empty() { fail TesterError { kind: .InvalidSuite } }
+                record_id = .Some(move r)
+            } else if e.key == "rules" {
+                let toml.Value.Array { items } = e.value else { fail TesterError { kind: .InvalidSuite } }
+                for it in items {
+                    rules.push(tester_parse_permission_rule(it)?)
+                }
+            } else {
+                fail TesterError { kind: .InvalidSuite }
+            }
+        }
+        let .Some(table) = table_opt else { fail TesterError { kind: .InvalidSuite } }
+        if rules.is_empty() {
+            fail TesterError { kind: .InvalidSuite }
+        }
+        // Mandatory validation: record_id == "$auth" with create rule is impossible/invalid
+        if record_id == .Some("$$auth") {
+            for rule in rules {
+                if rule.action == .Create {
+                    fail TesterError { kind: .InvalidSuite }
+                }
+            }
+        }
+        return TestCase {
+            name,
+            tags,
+            kind: .PermissionsMatrix(PermissionsMatrixCase { actor, table, record_id, rules }),
+        }
+    }
+
+    if kind_str == "schema_metadata" {
+        let actor: Option<str> = .None
+        let table: Option<str> = .None
+        let sql: Option<str> = .None
+        let contains: Vec<str> = []
+        let assertions: Vec<JsonAssertionSpec> = []
+        for e in entries {
+            if e.key == "name" || e.key == "kind" || e.key == "tags" {
+                continue
+            } else if e.key == "actor" {
+                actor = .Some(tester_parse_opt_str_field(e.value, .InvalidSuite)?)
+            } else if e.key == "table" {
+                let t = tester_parse_opt_str_field(e.value, .InvalidSuite)?
+                if t.trim().is_empty() { fail TesterError { kind: .InvalidSuite } }
+                table = .Some(move t)
+            } else if e.key == "sql" {
+                let toml.Value.Str { v } = e.value else { fail TesterError { kind: .InvalidSuite } }
+                if v.trim().is_empty() { fail TesterError { kind: .InvalidSuite } }
+                sql = .Some(v.clone())
+            } else if e.key == "contains" {
+                contains = tester_parse_str_list(e.value, .InvalidSuite)?
+            } else if e.key == "assertions" {
+                assertions = tester_parse_json_assertions_array(e.value)?
+            } else {
+                fail TesterError { kind: .InvalidSuite }
+            }
+        }
+        if table.is_none() && sql.is_none() {
+            fail TesterError { kind: .InvalidSuite }
+        }
+        return TestCase {
+            name,
+            tags,
+            kind: .SchemaMetadata(SchemaMetadataCase { actor, table, sql, contains, assertions }),
+        }
+    }
+
+    if kind_str == "schema_behavior" {
+        let actor: Option<str> = .None
+        let setup_sql: Vec<str> = []
+        let action_sql_opt: Option<str> = .None
+        let expect_success = true
+        let expect_error_contains: Option<str> = .None
+        let verify_sql: Option<str> = .None
+        let assertions: Vec<JsonAssertionSpec> = []
+        for e in entries {
+            if e.key == "name" || e.key == "kind" || e.key == "tags" {
+                continue
+            } else if e.key == "actor" {
+                actor = .Some(tester_parse_opt_str_field(e.value, .InvalidSuite)?)
+            } else if e.key == "setup_sql" {
+                let toml.Value.Array { items } = e.value else { fail TesterError { kind: .InvalidSuite } }
+                for it in items {
+                    let toml.Value.Str { v } = it else { fail TesterError { kind: .InvalidSuite } }
+                    if v.trim().is_empty() { fail TesterError { kind: .InvalidSuite } }
+                    setup_sql.push(v.clone())
+                }
+            } else if e.key == "action_sql" {
+                let toml.Value.Str { v } = e.value else { fail TesterError { kind: .InvalidSuite } }
+                if v.trim().is_empty() { fail TesterError { kind: .InvalidSuite } }
+                action_sql_opt = .Some(v.clone())
+            } else if e.key == "expect_success" {
+                let toml.Value.Bool { v } = e.value else { fail TesterError { kind: .InvalidSuite } }
+                expect_success = v
+            } else if e.key == "expect_error_contains" {
+                expect_error_contains = .Some(tester_parse_opt_str_field(e.value, .InvalidSuite)?)
+            } else if e.key == "verify_sql" {
+                let toml.Value.Str { v } = e.value else { fail TesterError { kind: .InvalidSuite } }
+                if v.trim().is_empty() { fail TesterError { kind: .InvalidSuite } }
+                verify_sql = .Some(v.clone())
+            } else if e.key == "assertions" {
+                assertions = tester_parse_json_assertions_array(e.value)?
+            } else {
+                fail TesterError { kind: .InvalidSuite }
+            }
+        }
+        let .Some(action_sql) = action_sql_opt else { fail TesterError { kind: .InvalidSuite } }
+        return TestCase {
+            name,
+            tags,
+            kind: .SchemaBehavior(SchemaBehaviorCase {
+                actor,
+                setup_sql,
+                action_sql,
+                expect_success,
+                expect_error_contains,
+                verify_sql,
+                assertions,
+            }),
+        }
+    }
+
+    if kind_str == "api_request" {
+        let actor: Option<str> = .None
+        let method: HttpMethod = .Get
+        let path_opt: Option<str> = .None
+        let status_opt: Option<u16> = .None
+        let headers: Vec<(str, str)> = []
+        let body: Option<Value> = .None
+        let timeout_ms: Option<u64> = .None
+        let body_assertions: Vec<JsonAssertionSpec> = []
+        let header_assertions: Vec<HeaderAssertionSpec> = []
+        for e in entries {
+            if e.key == "name" || e.key == "kind" || e.key == "tags" {
+                continue
+            } else if e.key == "actor" {
+                actor = .Some(tester_parse_opt_str_field(e.value, .InvalidSuite)?)
+            } else if e.key == "method" {
+                method = tester_parse_http_method(tester_parse_opt_str_field(e.value, .InvalidSuite)?)?
+            } else if e.key == "path" {
+                let p = tester_parse_opt_str_field(e.value, .InvalidSuite)?
+                if p.trim().is_empty() { fail TesterError { kind: .InvalidSuite } }
+                path_opt = .Some(move p)
+            } else if e.key == "expected_status" {
+                let st = tester_parse_opt_u64_field(e.value, .InvalidSuite)?
+                if st < 100 || st > 599 {
+                    fail TesterError { kind: .InvalidSuite }
+                }
+                status_opt = .Some(st.to_u16())
+            } else if e.key == "headers" {
+                headers = tester_parse_str_table(e.value, .InvalidSuite)?
+            } else if e.key == "body" {
+                body = .Some(tester_toml_to_value(e.value, 0)?)
+            } else if e.key == "timeout_ms" {
+                let ms = tester_parse_opt_u64_field(e.value, .InvalidSuite)?
+                if ms == 0 { fail TesterError { kind: .InvalidSuite } }
+                timeout_ms = .Some(ms)
+            } else if e.key == "body_assertions" {
+                body_assertions = tester_parse_json_assertions_array(e.value)?
+            } else if e.key == "header_assertions" {
+                header_assertions = tester_parse_header_assertions_array(e.value)?
+            } else {
+                fail TesterError { kind: .InvalidSuite }
+            }
+        }
+        let .Some(path) = path_opt else { fail TesterError { kind: .InvalidSuite } }
+        let .Some(expected_status) = status_opt else { fail TesterError { kind: .InvalidSuite } }
+        return TestCase {
+            name,
+            tags,
+            kind: .ApiRequest(ApiRequestCase {
+                actor,
+                method,
+                path,
+                expected_status,
+                headers,
+                body,
+                timeout_ms,
+                body_assertions,
+                header_assertions,
+            }),
+        }
+    }
+
+    fail TesterError { kind: .InvalidSuite }
+}
+
+// ============================================================================
+// 1. TOML Test Config & Suite Parsers (`K37`)
+// ============================================================================
+
+/// Parses and strictly validates a declarative `tests/config.toml` document.
+/// Rejects unknown keys, invalid hook XOR(`sql`, `file`), path escapes, and
+/// malformed actor definitions.
+pub fn parse_test_config_toml(toml_text: str) -> TestConfig fails { TesterError } {
+    if toml_text.len() > TESTER_MAX_TOML_BYTES {
+        fail TesterError { kind: .InvalidConfig }
+    }
+    let root = toml.parse(toml_text) catch {
+        toml.Error { .. } => fail TesterError { kind: .InvalidConfig },
+    }
+    let toml.Value.Table { entries } = root else {
+        fail TesterError { kind: .InvalidConfig }
+    }
+
+    let base_url: Option<str> = .None
+    let timeout_ms: Option<u64> = .None
+    let schema_from: Option<SchemaSource> = .None
+    let rollout_parity = true
+    let actors: Vec<(str, TestActorSpec)> = []
+    let fixtures: Vec<TestHook> = []
+    let before_all: Vec<TestHook> = []
+    let before_each: Vec<TestHook> = []
+    let after_each: Vec<TestHook> = []
+    let after_all: Vec<TestHook> = []
+
+    for e in entries {
+        if e.key == "defaults" {
+            let toml.Value.Table { entries: def_entries } = e.value else {
+                fail TesterError { kind: .InvalidConfig }
+            }
+            for de in def_entries {
+                if de.key == "base_url" {
+                    let u = tester_parse_opt_str_field(de.value, .InvalidConfig)?
+                    if u.trim().is_empty() {
+                        fail TesterError { kind: .InvalidConfig }
+                    }
+                    base_url = .Some(move u)
+                } else if de.key == "timeout_ms" {
+                    let ms = tester_parse_opt_u64_field(de.value, .InvalidConfig)?
+                    if ms == 0 {
+                        fail TesterError { kind: .InvalidConfig }
+                    }
+                    timeout_ms = .Some(ms)
+                } else if de.key == "schema_from" {
+                    let s = tester_parse_opt_str_field(de.value, .InvalidConfig)?
+                    schema_from = .Some(tester_parse_schema_source(s, .InvalidConfig)?)
+                } else {
+                    fail TesterError { kind: .InvalidConfig }
+                }
+            }
+        } else if e.key == "rollouts" {
+            let toml.Value.Table { entries: r_entries } = e.value else {
+                fail TesterError { kind: .InvalidConfig }
+            }
+            for re in r_entries {
+                if re.key == "parity" {
+                    let toml.Value.Bool { v } = re.value else {
+                        fail TesterError { kind: .InvalidConfig }
+                    }
+                    rollout_parity = v
+                } else {
+                    fail TesterError { kind: .InvalidConfig }
+                }
+            }
+        } else if e.key == "actors" {
+            actors = tester_parse_actors_table(e.value)?
+        } else if e.key == "fixtures" {
+            fixtures = tester_parse_hooks_array(e.value)?
+        } else if e.key == "before_all" {
+            before_all = tester_parse_hooks_array(e.value)?
+        } else if e.key == "before_each" {
+            before_each = tester_parse_hooks_array(e.value)?
+        } else if e.key == "after_each" {
+            after_each = tester_parse_hooks_array(e.value)?
+        } else if e.key == "after_all" {
+            after_all = tester_parse_hooks_array(e.value)?
+        } else {
+            fail TesterError { kind: .InvalidConfig }
+        }
+    }
+
+    TestConfig {
+        base_url,
+        timeout_ms,
+        schema_from,
+        rollout_parity,
+        actors,
+        fixtures,
+        before_all,
+        before_each,
+        after_each,
+        after_all,
+    }
+}
+
+/// Parses and strictly validates a declarative TOML test suite file.
+/// Validates safe relative `path`, hook XOR(`sql`, `file`), fixture/hook path
+/// containment, `permissions_matrix` `record_id == "$auth"` + `create` refusal,
+/// and all 5 case schemas.
+pub fn parse_test_suite_toml(path: str, toml_text: str) -> TestSuite fails { TesterError } {
+    let norm_path = tester_validate_rel_path(path)?
+    if toml_text.len() > TESTER_MAX_TOML_BYTES {
+        fail TesterError { kind: .InvalidSuite }
+    }
+    let root = toml.parse(toml_text) catch {
+        toml.Error { .. } => fail TesterError { kind: .InvalidSuite },
+    }
+    let toml.Value.Table { entries } = root else {
+        fail TesterError { kind: .InvalidSuite }
+    }
+
+    let name_opt: Option<str> = .None
+    let schema_from: Option<SchemaSource> = .None
+    let tags: Vec<str> = []
+    let actors: Vec<(str, TestActorSpec)> = []
+    let fixtures: Vec<TestHook> = []
+    let before_all: Vec<TestHook> = []
+    let before_each: Vec<TestHook> = []
+    let after_each: Vec<TestHook> = []
+    let after_all: Vec<TestHook> = []
+    let cases: Vec<TestCase> = []
+
+    for e in entries {
+        if e.key == "name" {
+            let s = tester_parse_opt_str_field(e.value, .InvalidSuite)?
+            if s.trim().is_empty() {
+                fail TesterError { kind: .InvalidSuite }
+            }
+            name_opt = .Some(move s)
+        } else if e.key == "schema_from" {
+            let s = tester_parse_opt_str_field(e.value, .InvalidSuite)?
+            schema_from = .Some(tester_parse_schema_source(s, .InvalidSuite)?)
+        } else if e.key == "tags" {
+            tags = tester_parse_str_list(e.value, .InvalidSuite)?
+        } else if e.key == "actors" {
+            actors = tester_parse_actors_table(e.value)?
+        } else if e.key == "fixtures" {
+            fixtures = tester_parse_hooks_array(e.value)?
+        } else if e.key == "before_all" {
+            before_all = tester_parse_hooks_array(e.value)?
+        } else if e.key == "before_each" {
+            before_each = tester_parse_hooks_array(e.value)?
+        } else if e.key == "after_each" {
+            after_each = tester_parse_hooks_array(e.value)?
+        } else if e.key == "after_all" {
+            after_all = tester_parse_hooks_array(e.value)?
+        } else if e.key == "cases" {
+            let toml.Value.Array { items } = e.value else {
+                fail TesterError { kind: .InvalidSuite }
+            }
+            for item in items {
+                cases.push(tester_parse_case(item)?)
+            }
+        } else {
+            fail TesterError { kind: .InvalidSuite }
+        }
+    }
+
+    let final_name = match name_opt {
+        .Some(n) => n,
+        .None => norm_path.clone(),
+    }
+    TestSuite {
+        path: move norm_path,
+        name: move final_name,
+        schema_from,
+        tags,
+        actors,
+        fixtures,
+        before_all,
+        before_each,
+        after_each,
+        after_all,
+        cases,
+    }
+}
+
+// ============================================================================
+// 2. Glob Matching & Suite/Case/Tag Selection (`K37`)
+// ============================================================================
+
+/// Unicode-safe glob matcher supporting `*` (0+ scalars) and `?` (1 scalar) in O(P*T) time.
+pub fn matches_glob(pattern: str, text: str) -> bool {
+    let p: Vec<std.text.Char> = []
+    for c in pattern.chars() {
+        p.push(c)
+    }
+    let t: Vec<std.text.Char> = []
+    for c in text.chars() {
+        t.push(c)
+    }
+    let m = t.len()
+    let prev: Vec<bool> = Vec.filled(m + 1, false)
+    prev[0] = true
+
+    for pc in p {
+        let cur: Vec<bool> = Vec.filled(m + 1, false)
+        if pc == 42u32 {
+            // '*'
+            cur[0] = prev[0]
+            for j in 1..=m {
+                cur[j] = prev[j] || cur[j - 1]
+            }
+        } else {
+            for j in 1..=m {
+                if pc == 63u32 || pc == t[j - 1] {
+                    cur[j] = prev[j - 1]
+                }
+            }
+        }
+        prev = move cur
+    }
+    prev[m]
+}
+
+priv fn tester_matches_any_glob(globs: Vec<str>, text: str) -> bool {
+    if globs.is_empty() {
+        return true
+    }
+    for g in globs {
+        if matches_glob(g, text) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tester_case_has_all_tags(
+    suite_tags: Vec<str>,
+    case_tags: Vec<str>,
+    required: Vec<str>,
+) -> bool {
+    for req in required {
+        if !suite_tags.contains(req) && !case_tags.contains(req) {
+            return false
+        }
+    }
+    true
+}
+
+/// Filters `suites` by `--suite` globs, `--case` globs, and `--tag` (AND across all tags).
+/// Preserves suites that originally had zero cases only when `opts.exec_mode == true`.
+pub fn filter_test_suites(suites: Vec<TestSuite>, opts: TestFilterOptions) -> Vec<TestSuite> {
+    let out: Vec<TestSuite> = []
+    for suite in suites {
+        let suite_matched = opts.suite_globs.is_empty() ||
+            tester_matches_any_glob(opts.suite_globs, suite.name) ||
+            tester_matches_any_glob(opts.suite_globs, suite.path)
+        if !suite_matched {
+            continue
+        }
+        let exec_only = opts.exec_mode && suite.cases.is_empty()
+        let kept_cases: Vec<TestCase> = []
+        for c in suite.cases {
+            if !tester_matches_any_glob(opts.case_globs, c.name) {
+                continue
+            }
+            if !opts.tags.is_empty() && !tester_case_has_all_tags(suite.tags, c.tags, opts.tags) {
+                continue
+            }
+            kept_cases.push(c.clone())
+        }
+        if exec_only || !kept_cases.is_empty() {
+            let next = suite.clone()
+            next.cases = move kept_cases
+            out.push(move next)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 3. RFC 7519 HS512 JWT Minting & Suite-Scoped Access Rekeying (`K38`)
+// ============================================================================
+
+/// Mints an RFC 7519 HS512 JWT (`{"alg":"HS512","typ":"JWT"}`) over validated JSON object
+/// claims using `std.crypto.hmac_sha512` and unpadded Base64URL encoding.
+/// Rejects keys shorter than 32 bytes (`InvalidJwtKey`) and malformed/non-object claims (`InvalidClaims`).
+pub fn mint_hs512_jwt(claims_json: str, secret_key: [u8]) -> str fails { TesterError } {
+    if secret_key.len < TESTER_MIN_JWT_KEY_BYTES {
+        fail TesterError { kind: .InvalidJwtKey }
+    }
+    if claims_json.trim().is_empty() {
+        fail TesterError { kind: .InvalidClaims }
+    }
+    let claims_bytes = std.bytes.of_str(claims_json)
+    let decoded = std.json.decode_value_bytes(claims_bytes.view_of(), TESTER_MAX_JSON_DEPTH) catch {
+        std.json.Bad { .. } => fail TesterError { kind: .InvalidClaims },
+    }
+    if !(decoded is .Object { .. }) {
+        fail TesterError { kind: .InvalidClaims }
+    }
+    let clean_claims = std.json.encode(decoded)
+    let header_b64 = std.enc.base64_str(std.bytes.of_str(TESTER_JWT_HEADER_JSON).view_of(), .UrlNoPad)
+    let payload_b64 = std.enc.base64_str(std.bytes.of_str(clean_claims).view_of(), .UrlNoPad)
+    let signing_input = "${header_b64}.${payload_b64}"
+    let tag: [u8; 64] = std.crypto.hmac_sha512(secret_key, std.bytes.of_str(signing_input).view_of())
+    let tag_vec: Vec<u8> = Vec.with_capacity(64)
+    for i in 0..64 {
+        tag_vec.push(tag[i])
+    }
+    let sig_b64 = std.enc.base64_str(tag_vec.view_of(), .UrlNoPad)
+    "${signing_input}.${sig_b64}"
+}
+
+priv fn tester_tok_depths(tokens: Vec<SchemaToken>) -> Vec<u64> {
+    let depths: Vec<u64> = Vec.with_capacity(tokens.len())
+    let d: u64 = 0
+    for tok in tokens {
+        if tok.kind == .Symbol && (tok.text == ")" || tok.text == "}" || tok.text == "]") {
+            if d > 0 { d -= 1 }
+        }
+        depths.push(d)
+        if tok.kind == .Symbol && (tok.text == "(" || tok.text == "{" || tok.text == "[") {
+            d += 1
+        }
+    }
+    depths
+}
+
+priv fn tester_top_kw(tokens: Vec<SchemaToken>, depths: Vec<u64>, idx: u64, kw: str) -> bool {
+    idx < tokens.len() && depths[idx] == 0 && schema_kw(tokens, idx, kw)
+}
+
+priv fn tester_is_quoted_str(tokens: Vec<SchemaToken>, idx: u64) -> bool {
+    idx < tokens.len() && tokens[idx].kind == .Quoted &&
+        (tokens[idx].text.starts_with("'") || tokens[idx].text.starts_with("\""))
+}
+
+/// Rewrites a single `DEFINE ACCESS` statement from `INFO FOR DB` into a suite-scoped
+/// `DEFINE ACCESS OVERWRITE ... ALGORITHM HS512 KEY '<key_hex>'` while keeping
+/// `AUDIENCE`, `AUTHENTICATE`, `SIGNIN`, `SIGNUP`, and `DURATION` intact.
+/// Refuses `TYPE BEARER` or non-JWT accesses.
+priv fn tester_rekey_access_definition(define_sql: str, key_hex: str) -> str fails { TesterError } {
+    let parts = schema_split(define_sql) catch {
+        _ => fail TesterError { kind: .InvalidActor },
+    }
+    if parts.len() != 1 {
+        fail TesterError { kind: .InvalidActor }
+    }
+    let src = parts[0]
+    let tokens = schema_lex(src) catch {
+        _ => fail TesterError { kind: .InvalidActor },
+    }
+    let depths = tester_tok_depths(tokens)
+    if !tester_top_kw(tokens, depths, 0, "DEFINE") || !tester_top_kw(tokens, depths, 1, "ACCESS") {
+        fail TesterError { kind: .InvalidActor }
+    }
+
+    let start_opt: Option<u64> = .None
+    for i in 0..tokens.len() {
+        if tester_top_kw(tokens, depths, i, "TYPE") && tester_top_kw(tokens, depths, i + 1, "BEARER") {
+            fail TesterError { kind: .InvalidActor }
+        }
+        if (tester_top_kw(tokens, depths, i, "TYPE") || tester_top_kw(tokens, depths, i, "WITH")) &&
+            tester_top_kw(tokens, depths, i + 1, "JWT") {
+            start_opt = .Some(i + 2)
+            break
+        }
+    }
+    let .Some(start) = start_opt else {
+        fail TesterError { kind: .InvalidActor }
+    }
+
+    let verify_end: u64 = if tester_top_kw(tokens, depths, start, "ALGORITHM") &&
+        tester_top_kw(tokens, depths, start + 2, "KEY") &&
+        tester_is_quoted_str(tokens, start + 3) {
+        start + 3
+    } else if tester_top_kw(tokens, depths, start, "URL") && tester_is_quoted_str(tokens, start + 1) {
+        start + 1
+    } else {
+        fail TesterError { kind: .InvalidActor }
+    }
+
+    let next = verify_end + 1
+    if tester_top_kw(tokens, depths, next, "AUDIENCE") {
+        next += 1
+        while tester_is_quoted_str(tokens, next) {
+            next += 1
+            if next < tokens.len() && tokens[next].kind == .Symbol && tokens[next].text == "," {
+                next += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    let issuer_span: Option<(u64, u64)> = if tester_top_kw(tokens, depths, next, "WITH") &&
+        tester_top_kw(tokens, depths, next + 1, "ISSUER") &&
+        tester_top_kw(tokens, depths, next + 2, "KEY") &&
+        tester_is_quoted_str(tokens, next + 3) {
+        .Some((tokens[next].start, tokens[next + 3].end))
+    } else {
+        .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(src.len() + key_hex.len() + 32)
+    let after_access = tokens[1].end
+    let head: view str = src[tokens[0].start..after_access]
+    out.push_str(head)
+    if !tester_top_kw(tokens, depths, 2, "OVERWRITE") {
+        out.push_str(" OVERWRITE")
+        if tester_top_kw(tokens, depths, 2, "IF") &&
+            tester_top_kw(tokens, depths, 3, "NOT") &&
+            tester_top_kw(tokens, depths, 4, "EXISTS") {
+            let mid: view str = src[tokens[4].end..tokens[start].start]
+            out.push_str(mid)
+        } else {
+            let mid: view str = src[after_access..tokens[start].start]
+            out.push_str(mid)
+        }
+    } else {
+        let mid: view str = src[after_access..tokens[start].start]
+        out.push_str(mid)
+    }
+    out.push_str("ALGORITHM HS512 KEY '")
+    out.push_str(key_hex)
+    out.push_str("'")
+
+    match issuer_span {
+        .Some((iss_start, iss_end)) => {
+            let between: view str = src[tokens[verify_end].end..iss_start]
+            out.push_str(between.trim_end())
+            let tail: view str = src[iss_end..src.len()]
+            out.push_str(tail)
+        },
+        .None => {
+            let tail: view str = src[tokens[verify_end].end..src.len()]
+            out.push_str(tail)
+        },
+    }
+
+    out.to_str() catch {
+        std.Malformed { .. } => fail TesterError { kind: .InvalidActor },
+    }
+}
+
+// ============================================================================
+// 4. JSON & Header Assertion Evaluators with `pkg/regex` (`K38`)
+// ============================================================================
+
+priv fn tester_lookup_path(doc: Value, path: str) -> Option<Value> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return .Some(doc.clone())
+    }
+    let cursor = doc.clone()
+    for seg in trimmed.split(".") {
+        if seg.is_empty() {
+            continue
+        }
+        let next_opt: Option<Value> = match cursor {
+            .Array(items) | .Set(items) => {
+                let idx = std.num.parse_u64(seg) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return .None,
+                }
+                items.get_cloned(idx)
+            },
+            .Object(pairs) => {
+                let hit: Option<Value> = .None
+                for p in pairs {
+                    if p.0 == seg {
+                        hit = .Some(p.1.clone())
+                        break
+                    }
+                }
+                move hit
+            },
+            _ => .None,
+        }
+        let .Some(nv) = next_opt else {
+            return .None
+        }
+        cursor = move nv
+    }
+    .Some(move cursor)
+}
+
+priv fn tester_lookup_auth_ref(auth: Value, auth_ref: str) -> Option<Value> {
+    if auth_ref == "$$auth" {
+        return .Some(auth.clone())
+    }
+    if !auth_ref.starts_with("$$auth.") {
+        return .None
+    }
+    let sub: view str = auth_ref[6..auth_ref.len()]
+    let sub_str = sub.to_owned()
+    if sub_str == "id" {
+        if auth is .Str(_) || auth is .RecordId(_) {
+            return .Some(auth.clone())
+        }
+    }
+    tester_lookup_path(auth, sub_str)
+}
+
+priv fn tester_values_equal(a: Value, b: Value) -> bool {
+    if a == b {
+        return true
+    }
+    Value.to_json(a) == Value.to_json(b)
+}
+
+priv fn tester_value_to_text(v: Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .RecordId(_) => match Value.to_json(v) {
+            .Str { value } => value,
+            other => other.encode(),
+        },
+        _ => Value.to_json(v).encode(),
+    }
+}
+
+/// Evaluates a single `JsonAssertionSpec` against `doc` and optional `auth_ctx` (`$auth`),
+/// supporting dot-separated object/array paths, `exists`, `equals`, `equals_auth`,
+/// `contains`, and `regex` via pure `pkg/regex`.
+pub fn evaluate_json_assertion(
+    doc: Value,
+    auth_ctx: Option<Value>,
+    spec: JsonAssertionSpec,
+) -> AssertionResult {
+    let label = if spec.path.is_empty() { "root" } else { spec.path.clone() }
+    let found = tester_lookup_path(doc, spec.path)
+    let exists = found.is_some()
+
+    if spec.exists is .Some(expected_exists) {
+        if expected_exists != exists {
+            return AssertionResult {
+                name: label,
+                passed: false,
+                status: .Failed,
+                message: "path existence mismatch",
+            }
+        }
+    }
+
+    let .Some(actual) = found else {
+        if spec.exists == .Some(false) {
+            return AssertionResult {
+                name: label,
+                passed: true,
+                status: .Passed,
+                message: "path absent as expected",
+            }
+        }
+        return AssertionResult {
+            name: label,
+            passed: false,
+            status: .Failed,
+            message: "path not found",
+        }
+    }
+
+    if spec.equals is .Some(expected) {
+        if !tester_values_equal(actual, expected) {
+            return AssertionResult {
+                name: label,
+                passed: false,
+                status: .Failed,
+                message: "value mismatch at path",
+            }
+        }
+    }
+
+    if spec.equals_auth is .Some(auth_ref) {
+        let .Some(auth_val) = auth_ctx else {
+            return AssertionResult {
+                name: label,
+                passed: false,
+                status: .Failed,
+                message: "actor auth is unavailable for assertion",
+            }
+        }
+        let .Some(expected_auth) = tester_lookup_auth_ref(auth_val, auth_ref) else {
+            return AssertionResult {
+                name: label,
+                passed: false,
+                status: .Failed,
+                message: "auth reference could not be resolved",
+            }
+        }
+        if !tester_values_equal(actual, expected_auth) {
+            return AssertionResult {
+                name: label,
+                passed: false,
+                status: .Failed,
+                message: "value did not match auth reference",
+            }
+        }
+    }
+
+    if spec.contains is .Some(needle) {
+        let text = tester_value_to_text(actual)
+        if !text.contains(needle) {
+            return AssertionResult {
+                name: label,
+                passed: false,
+                status: .Failed,
+                message: "value missing expected substring",
+            }
+        }
+    }
+
+    if spec.regex is .Some(pattern) {
+        let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+            regex.Refused { .. } => {
+                return AssertionResult {
+                    name: label,
+                    passed: false,
+                    status: .Failed,
+                    message: "invalid regex pattern",
+                }
+            },
+        }
+        let text = tester_value_to_text(actual)
+        if !regex.is_match(matcher, text) {
+            return AssertionResult {
+                name: label,
+                passed: false,
+                status: .Failed,
+                message: "value did not match regex",
+            }
+        }
+    }
+
+    AssertionResult {
+        name: label,
+        passed: true,
+        status: .Passed,
+        message: "assertion passed",
+    }
+}
+
+/// Evaluates a single `HeaderAssertionSpec` against HTTP response headers (case-insensitive name).
+pub fn evaluate_header_assertion(
+    headers: Vec<(str, str)>,
+    spec: HeaderAssertionSpec,
+) -> AssertionResult {
+    let want = std.text.ascii_lower_str(spec.name)
+    let found: Option<str> = .None
+    for pair in headers {
+        if std.text.ascii_lower_str(pair.0) == want {
+            found = .Some(pair.1.clone())
+            break
+        }
+    }
+    let exists = found.is_some()
+
+    if spec.exists is .Some(expected_exists) {
+        if expected_exists != exists {
+            return AssertionResult {
+                name: spec.name.clone(),
+                passed: false,
+                status: .Failed,
+                message: "header existence mismatch",
+            }
+        }
+    }
+
+    let .Some(val) = found else {
+        if spec.exists == .Some(false) {
+            return AssertionResult {
+                name: spec.name.clone(),
+                passed: true,
+                status: .Passed,
+                message: "header absent as expected",
+            }
+        }
+        return AssertionResult {
+            name: spec.name.clone(),
+            passed: false,
+            status: .Failed,
+            message: "header not found",
+        }
+    }
+
+    if spec.equals is .Some(expected) {
+        if val != expected {
+            return AssertionResult {
+                name: spec.name.clone(),
+                passed: false,
+                status: .Failed,
+                message: "header value mismatch",
+            }
+        }
+    }
+
+    if spec.contains is .Some(part) {
+        if !val.contains(part) {
+            return AssertionResult {
+                name: spec.name.clone(),
+                passed: false,
+                status: .Failed,
+                message: "header missing expected substring",
+            }
+        }
+    }
+
+    if spec.regex is .Some(pattern) {
+        let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+            regex.Refused { .. } => {
+                return AssertionResult {
+                    name: spec.name.clone(),
+                    passed: false,
+                    status: .Failed,
+                    message: "invalid header regex pattern",
+                }
+            },
+        }
+        if !regex.is_match(matcher, val) {
+            return AssertionResult {
+                name: spec.name.clone(),
+                passed: false,
+                status: .Failed,
+                message: "header did not match regex",
+            }
+        }
+    }
+
+    AssertionResult {
+        name: spec.name.clone(),
+        passed: true,
+        status: .Passed,
+        message: "header assertion passed",
+    }
+}
+
+// ============================================================================
+// 5. Mandatory K38 Permissions Outcome Classification (Review Focus #3)
+// ============================================================================
+
+priv fn tester_result_has_effect(values: Vec<Value>) -> bool {
+    for v in values {
+        match v {
+            .None | .Null => (),
+            .Array(items) => {
+                if !items.is_empty() {
+                    return true
+                }
+            },
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Classifies the outcome of a `permissions_matrix` rule.
+/// Mandatory `K38` invariant: a unique-index collision (`input.raw_unique_collision == true`),
+/// `ErrorKind.Conflict`, `ErrorKind.AlreadyExists`, or any other non-denial error NEVER counts
+/// as an access denial — they yield `CaseStatus.Inconclusive` (which fails the case and run)
+/// even when `input.allow == false`. Only `ErrorKind.Denied` or an empty `Ok([])` result
+/// satisfies `allow == false`.
+pub fn classify_permissions_outcome(
+    input: PermissionsCheckInput,
+    result: Result<Vec<Value>, DbError>,
+) -> (CaseStatus, str) {
+    if input.raw_unique_collision {
+        return (.Inconclusive, "inconclusive: unique index collision cannot determine permission outcome")
+    }
+    match result {
+        .Err(err) => {
+            if err.kind == .Conflict || err.kind == .AlreadyExists {
+                return (.Inconclusive, "inconclusive: conflict or unique constraint violation is not a permission denial")
+            }
+            if err.kind == .Denied {
+                if input.allow {
+                    return (.Failed, "expected permission to allow action, got permission denial")
+                }
+                return (.Passed, "action denied as expected")
+            }
+            if err.kind == .Unavailable || err.kind == .Timeout || err.kind == .Cancelled || err.kind == .UnknownCommit {
+                return (.Inconclusive, "inconclusive: transport or timeout error during permission check")
+            }
+            (.Inconclusive, "inconclusive: non-denial error cannot verify permission outcome")
+        },
+        .Ok(values) => {
+            let had_effect = tester_result_has_effect(values)
+            if input.allow {
+                if had_effect {
+                    (.Passed, "action allowed as expected")
+                } else {
+                    (.Failed, "expected permission to allow action, but no record was returned or modified")
+                }
+            } else {
+                if !had_effect {
+                    (.Passed, "action denied as expected")
+                } else {
+                    (.Failed, "expected permission denial, but action succeeded")
+                }
+            }
+        },
+    }
+}
+
+/// Evaluates a `permissions_matrix` rule outcome including optional `error_contains` matching
+/// against the redacted `ErrorKind` label. Preserves `CaseStatus.Inconclusive` unconditionally.
+priv fn tester_evaluate_permission_rule_outcome(
+    input: PermissionsCheckInput,
+    error_contains: Option<str>,
+    result: Result<Vec<Value>, DbError>,
+) -> (CaseStatus, str) {
+    let (status, msg) = classify_permissions_outcome(input, result)
+    if status == .Inconclusive {
+        return (.Inconclusive, msg)
+    }
+    let .Some(needle) = error_contains else {
+        return (status, msg)
+    }
+    if status != .Passed {
+        return (status, msg)
+    }
+    match result {
+        .Err(err) => {
+            let label = std.text.ascii_lower_str(tester_db_error_label(err))
+            if label.contains(std.text.ascii_lower_str(needle)) {
+                (.Passed, msg)
+            } else {
+                (.Failed, "permission error did not match error_contains")
+            }
+        },
+        .Ok(_) => (.Failed, "expected error matching error_contains, but no error was returned"),
+    }
+}
+
+// ============================================================================
+// 6. RunReport Aggregation & JSON / Human Formatters (`K37`)
+// ============================================================================
+
+priv fn tester_status_label(status: CaseStatus) -> str {
+    match status {
+        .Passed => "passed",
+        .Failed => "failed",
+        .Inconclusive => "inconclusive",
+        .Skipped => "skipped",
+    }
+}
+
+/// Aggregates `SuiteReport`s into a `RunReport` summary.
+/// Note: `CaseStatus.Inconclusive` cases are failures and cause `suites_failed` to increment.
+pub fn build_run_report(
+    suites: Vec<SuiteReport>,
+    started_at: str = "",
+    finished_at: str = "",
+    duration_ms: u64 = 0,
+) -> RunReport {
+    let suites_total = suites.len()
+    let suites_failed: u64 = 0
+    let cases_total: u64 = 0
+    let cases_passed: u64 = 0
+    let cases_failed: u64 = 0
+    let cases_inconclusive: u64 = 0
+    let cases_skipped: u64 = 0
+    for s in suites {
+        if s.cases_failed > 0 || s.cases_inconclusive > 0 {
+            suites_failed += 1
+        }
+        cases_total += s.cases_total
+        cases_passed += s.cases_passed
+        cases_failed += s.cases_failed
+        cases_inconclusive += s.cases_inconclusive
+        cases_skipped += s.cases_skipped
+    }
+    RunReport {
+        started_at: started_at.clone(),
+        finished_at: finished_at.clone(),
+        duration_ms,
+        suites_total,
+        suites_failed,
+        cases_total,
+        cases_passed,
+        cases_failed,
+        cases_inconclusive,
+        cases_skipped,
+        suites: suites.clone(),
+    }
+}
+
+priv fn tester_assertion_to_json(a: AssertionResult) -> std.json.Value {
+    let b = std.json.object()
+    b.push("name", .Str { value: a.name.clone() })
+    b.push("passed", .Bool { value: a.passed })
+    b.push("status", .Str { value: tester_status_label(a.status) })
+    b.push("message", .Str { value: a.message.clone() })
+    b.finish()
+}
+
+priv fn tester_case_to_json(c: CaseReport) -> std.json.Value {
+    let b = std.json.object()
+    b.push("name", .Str { value: c.name.clone() })
+    b.push("kind", .Str { value: c.kind.clone() })
+    b.push("status", .Str { value: tester_status_label(c.status) })
+    b.push("passed", .Bool { value: c.passed })
+    b.push("duration_ms", std.json.Value.from_u64(c.duration_ms))
+    match c.message {
+        .Some(m) => b.push("message", .Str { value: m.clone() }),
+        .None => b.push("message", .Null),
+    }
+    let items = std.buf.new<std.json.Value>()
+    for a in c.assertions {
+        items.push(tester_assertion_to_json(a))
+    }
+    b.push("assertions", .List { items })
+    b.finish()
+}
+
+priv fn tester_suite_to_json(s: SuiteReport) -> std.json.Value {
+    let b = std.json.object()
+    b.push("suite_file", .Str { value: s.suite_file.clone() })
+    b.push("suite_name", .Str { value: s.suite_name.clone() })
+    b.push("namespace", .Str { value: s.r#namespace.clone() })
+    b.push("database", .Str { value: s.database.clone() })
+    b.push("duration_ms", std.json.Value.from_u64(s.duration_ms))
+    b.push("cases_total", std.json.Value.from_u64(s.cases_total))
+    b.push("cases_passed", std.json.Value.from_u64(s.cases_passed))
+    b.push("cases_failed", std.json.Value.from_u64(s.cases_failed))
+    b.push("cases_inconclusive", std.json.Value.from_u64(s.cases_inconclusive))
+    b.push("cases_skipped", std.json.Value.from_u64(s.cases_skipped))
+    let items = std.buf.new<std.json.Value>()
+    for c in s.cases {
+        items.push(tester_case_to_json(c))
+    }
+    b.push("cases", .List { items })
+    b.finish()
+}
+
+/// Serializes a `RunReport` into deterministic structured JSON.
+pub fn run_report_to_json(report: RunReport) -> str {
+    let b = std.json.object()
+    b.push("started_at", .Str { value: report.started_at.clone() })
+    b.push("finished_at", .Str { value: report.finished_at.clone() })
+    b.push("duration_ms", std.json.Value.from_u64(report.duration_ms))
+    b.push("suites_total", std.json.Value.from_u64(report.suites_total))
+    b.push("suites_failed", std.json.Value.from_u64(report.suites_failed))
+    b.push("cases_total", std.json.Value.from_u64(report.cases_total))
+    b.push("cases_passed", std.json.Value.from_u64(report.cases_passed))
+    b.push("cases_failed", std.json.Value.from_u64(report.cases_failed))
+    b.push("cases_inconclusive", std.json.Value.from_u64(report.cases_inconclusive))
+    b.push("cases_skipped", std.json.Value.from_u64(report.cases_skipped))
+    let items = std.buf.new<std.json.Value>()
+    for s in report.suites {
+        items.push(tester_suite_to_json(s))
+    }
+    b.push("suites", .List { items })
+    b.finish().encode()
+}
+
+/// Formats a `RunReport` as a concise human-readable test summary.
+pub fn run_report_to_human(report: RunReport) -> str {
+    let has_failure = report.suites_failed > 0 || report.cases_failed > 0 || report.cases_inconclusive > 0
+    let status_text = if has_failure { "FAIL" } else { "PASS" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Test run: ")
+    out.push_str(status_text)
+    out.push_str(" (")
+    out.push_u64(report.duration_ms)
+    out.push_str("ms)\n\nSummary\n- suites: ")
+    out.push_u64(report.suites_total)
+    out.push_str(" total, ")
+    out.push_u64(report.suites_failed)
+    out.push_str(" failed\n- cases : ")
+    out.push_u64(report.cases_total)
+    out.push_str(" total, ")
+    out.push_u64(report.cases_passed)
+    out.push_str(" passed, ")
+    out.push_u64(report.cases_failed)
+    out.push_str(" failed")
+    if report.cases_inconclusive > 0 {
+        out.push_str(", ")
+        out.push_u64(report.cases_inconclusive)
+        out.push_str(" inconclusive")
+    }
+    if report.cases_skipped > 0 {
+        out.push_str(", ")
+        out.push_u64(report.cases_skipped)
+        out.push_str(" skipped")
+    }
+    out.push_str("\n")
+
+    if has_failure {
+        for s in report.suites {
+            if s.cases_failed == 0 && s.cases_inconclusive == 0 {
+                continue
+            }
+            out.push_str("\nSuite: ")
+            out.push_str(s.suite_name)
+            out.push_str("\n- file     : ")
+            out.push_str(s.suite_file)
+            if !s.r#namespace.is_empty() {
+                out.push_str("\n- namespace: ")
+                out.push_str(s.r#namespace)
+                out.push_str("\n- database : ")
+                out.push_str(s.database)
+            }
+            out.push_str("\n- result   : ")
+            out.push_u64(s.cases_passed)
+            out.push_str(" passed, ")
+            out.push_u64(s.cases_failed)
+            out.push_str(" failed\n")
+
+            for i in 0..s.cases.len() {
+                let c = s.cases[i]
+                if c.passed {
+                    continue
+                }
+                out.push_str("\nCase ")
+                out.push_u64(i + 1)
+                out.push_str(": ")
+                out.push_str(c.name)
+                out.push_str(" [")
+                out.push_str(tester_status_label(c.status))
+                out.push_str("]\n")
+                if c.message is .Some(msg) {
+                    if !msg.trim().is_empty() {
+                        out.push_str("  ")
+                        out.push_str(msg.trim())
+                        out.push_str("\n")
+                    }
+                }
+                for a in c.assertions {
+                    if a.passed {
+                        continue
+                    }
+                    out.push_str("  - ")
+                    out.push_str(a.name)
+                    if !a.message.is_empty() {
+                        out.push_str(": ")
+                        out.push_str(a.message)
+                    }
+                    out.push_str("\n")
+                }
+            }
+        }
+    }
+
+    out.to_str() ?? "Test run report"
+}
+
+// ============================================================================
+// 7. Pure `K39` `--exec` Environment Planner (`build_exec_env_plan`)
+// ============================================================================
+
+priv fn tester_actor_env_slug(name: str) -> str fails { TesterError } {
+    if name.trim().is_empty() || compat_has_control_byte(name) {
+        fail TesterError { kind: .InvalidExecEnv }
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let has_alnum = false
+    for c in name.chars() {
+        if c >= 97u32 && c <= 122u32 {
+            out.push_byte((c - 32u32).to_u8())
+            has_alnum = true
+        } else if (c >= 65u32 && c <= 90u32) || (c >= 48u32 && c <= 57u32) {
+            out.push_byte(c.to_u8())
+            has_alnum = true
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    if !has_alnum {
+        fail TesterError { kind: .InvalidExecEnv }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail TesterError { kind: .InvalidExecEnv },
+    }
+}
+
+/// Builds a pure child-process environment plan for `claret test --exec`:
+/// - Strips ambient `SURREALDB_USER`, `SURREALDB_PASSWORD`, `SURREALDB_TOKEN`,
+///   `DATABASE_USER`, and `DATABASE_PASSWORD`.
+/// - Sets `SURREALDB_URL`, `SURREALDB_NS`, `SURREALDB_DB`, `SURREALDB_TOKEN`
+///   (ephemeral DB-scoped exec token), `SURREALKIT_SCHEMA_DIGEST`, `SURREALKIT_SUITE`,
+///   `SURREALKIT_SCHEMA_FROM`, optional `SURREALKIT_API_URL`, and `SURREALKIT_ACTOR_<UPPER>_TOKEN`.
+/// - Omits `SURREALKIT_ROOT_TOKEN` unless `input.exec_root_token == true` (and fails if
+///   `exec_root_token == true` without a non-empty `root_token`).
+/// - Rejects duplicate/colliding actor env var names or reserved `"root"` actor collisions.
+pub fn build_exec_env_plan(input: ExecEnvPlanInput) -> ExecEnvPlan fails { TesterError } {
+    if input.endpoint.port == 0 ||
+        (input.endpoint.host != "127.0.0.1" && input.endpoint.host != "localhost") {
+        fail TesterError { kind: .InvalidExecEnv }
+    }
+    if input.r#namespace.trim().is_empty() ||
+        input.database.trim().is_empty() ||
+        input.exec_token.trim().is_empty() {
+        fail TesterError { kind: .InvalidExecEnv }
+    }
+    tester_check_no_control(input.r#namespace, .InvalidExecEnv)?
+    tester_check_no_control(input.database, .InvalidExecEnv)?
+    tester_check_no_control(input.exec_token, .InvalidExecEnv)?
+    tester_check_no_control(input.schema_digest, .InvalidExecEnv)?
+    tester_check_no_control(input.suite_name, .InvalidExecEnv)?
+    tester_check_no_control(input.schema_from, .InvalidExecEnv)?
+    let sf_lower = std.text.ascii_lower_str(input.schema_from.trim())
+    if sf_lower != "sync" && sf_lower != "rollouts" && sf_lower != "both" {
+        fail TesterError { kind: .InvalidExecEnv }
+    }
+
+    let env_strip: Vec<str> = [
+        "SURREALDB_USER",
+        "SURREALDB_PASSWORD",
+        "SURREALDB_TOKEN",
+        "DATABASE_USER",
+        "DATABASE_PASSWORD",
+    ]
+
+    let env_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    env_map.insert("SURREALDB_URL", "http://${input.endpoint.host}:${input.endpoint.port}")
+    env_map.insert("SURREALDB_NS", input.r#namespace.clone())
+    env_map.insert("SURREALDB_DB", input.database.clone())
+    env_map.insert("SURREALDB_TOKEN", input.exec_token.clone())
+    env_map.insert("SURREALKIT_SCHEMA_DIGEST", input.schema_digest.clone())
+    env_map.insert("SURREALKIT_SUITE", input.suite_name.clone())
+    env_map.insert("SURREALKIT_SCHEMA_FROM", sf_lower)
+
+    if input.api_url is .Some(url) {
+        if url.trim().is_empty() {
+            fail TesterError { kind: .InvalidExecEnv }
+        }
+        tester_check_no_control(url, .InvalidExecEnv)?
+        env_map.insert("SURREALKIT_API_URL", url.clone())
+    }
+
+    if input.exec_root_token {
+        let .Some(rt) = input.root_token else {
+            fail TesterError { kind: .InvalidExecEnv }
+        }
+        if rt.trim().is_empty() {
+            fail TesterError { kind: .InvalidExecEnv }
+        }
+        tester_check_no_control(rt, .InvalidExecEnv)?
+        env_map.insert("SURREALKIT_ROOT_TOKEN", rt.clone())
+    }
+
+    let seen_actor_vars: std.BTreeSet<str> = std.BTreeSet.new()
+    for pair in input.actor_tokens {
+        let actor_name = pair.0
+        let actor_tok = pair.1
+        if actor_tok.trim().is_empty() {
+            fail TesterError { kind: .InvalidExecEnv }
+        }
+        tester_check_no_control(actor_tok, .InvalidExecEnv)?
+        let slug = tester_actor_env_slug(actor_name)?
+        // "root" is reserved for SURREALKIT_ROOT_TOKEN (gated by exec_root_token)
+        if slug == "ROOT" {
+            fail TesterError { kind: .EnvCollision }
+        }
+        let var_name = "SURREALKIT_ACTOR_${slug}_TOKEN"
+        if env_map.contains(var_name) || !seen_actor_vars.insert(var_name.clone()) {
+            fail TesterError { kind: .EnvCollision }
+        }
+        env_map.insert(move var_name, actor_tok.clone())
+    }
+
+    ExecEnvPlan {
+        env_set: env_map.entries_cloned(),
+        env_strip: move env_strip,
+        schema_digest: input.schema_digest.clone(),
+    }
+}
+
+// ============================================================================
+// 8. Live Multi-Actor Suite Runner (`run_test_suite_live`, `K37–K38`)
+// ============================================================================
+
+priv linear struct LiveActor {
+    name: str,
+    handle: LiveSessionHandle,
+    headers: Vec<(str, str)>,
+    auth: Option<Value>,
+    auth_record: Option<RecordId>,
+    token: Option<str>,
+}
+
+priv fn tester_close_actors(move actors: Vec<LiveActor>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let list = move actors
+    loop () {
+        match try Vec.pop_linear(mut list) {
+            .Ok(a) => {
+                let LiveActor { handle, .. } = move a
+                LiveSessionHandle.close(move handle)
+                continue()
+            },
+            .Err(NotFound { .. }) => break,
+        }
+    }
+    match Vec.into_empty(move list) {
+        .Ok(()) => (),
+        .Err(rem) => tester_close_actors(move rem),
+    }
+}
+
+priv fn tester_slugify(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_us = true
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        let lo = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if (lo >= 97 && lo <= 122) || (lo >= 48 && lo <= 57) {
+            if out.len() < 24 {
+                out.push_byte(lo)
+                prev_us = false
+            }
+        } else if !prev_us && out.len() < 24 {
+            out.push_byte(95)
+            prev_us = true
+        }
+    }
+    let s = out.to_str() ?? "suite"
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 95 {
+        end -= 1
+    }
+    if end == 0 {
+        "suite"
+    } else {
+        let v: view str = s[0..end]
+        v.to_owned()
+    }
+}
+
+priv fn tester_random_hex(n_bytes: u64) -> str needs { std.sys.Random, std.sys.Clock } {
+    match try std.sys.Random.bytes(n_bytes) {
+        .Ok(bs) => std.enc.hex_str(bs.view_of()),
+        .Err(_) => {
+            let t = std.sys.Clock.now()
+            let buf = std.bytes.Bytes.with_capacity(8)
+            buf.push_u64_be(t)
+            std.enc.hex_str(buf.view_of())
+        },
+    }
+}
+
+priv fn tester_elapsed_ms(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= start_ns {
+        (now - start_ns) / 1_000_000u64
+    } else {
+        0
+    }
+}
+
+priv fn tester_auth_session(
+    mut s: Session,
+    auth: AuthSpec,
+    req_opts: RequestOptions,
+) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    match auth {
+        .Token { .. } => {
+            let tok_opt = auth_token_string(auth, .Auth)?
+            let .Some(tok) = tok_opt else {
+                fail DbError { kind: .InvalidInput, phase: .Auth, write_state: .None }
+            }
+            let _ = s.authenticate(tok, req_opts)?
+            .Some(move tok)
+        },
+        _ => {
+            let res = s.signin(auth, req_opts)?
+            match res.tokens {
+                .Some(tp) => {
+                    let t = tp.access_token()
+                    if t.is_empty() { .None } else { .Some(move t) }
+                },
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn tester_cleanup_suite_db(
+    endpoint: EndpointConfig,
+    root_auth: AuthSpec,
+    suite_ns: str,
+    suite_db: str,
+    drop_ns: bool,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks } {
+    let req_opts = RequestOptions { timeout_ms: .Some(TESTER_DEFAULT_TIMEOUT_MS) }
+    let .Ok(s) = try Session.connect(endpoint, req_opts) else {
+        return
+    }
+    defer Session.close(move s)
+    if (try tester_auth_session(mut s, root_auth, req_opts)).is_err() {
+        return
+    }
+    if !suite_db.is_empty() {
+        if (try s.use_scope(.Set(suite_ns.clone()), .Clear, req_opts)).is_err() {
+            return
+        }
+        if (try schema_identifier(suite_db)).ok() is .Some(qdb) {
+            if (try s.execute(Statement { sql: "REMOVE DATABASE IF EXISTS ${qdb};", writes: true }, req_opts)).is_err() {
+                // Best-effort cleanup inside defer; proceed to namespace cleanup if requested.
+                ()
+            }
+        }
+    }
+    if drop_ns {
+        if (try schema_identifier(suite_ns)).ok() is .Some(qns) {
+            if (try s.execute(Statement { sql: "REMOVE NAMESPACE IF EXISTS ${qns};", writes: true }, req_opts)).is_err() {
+                ()
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct TesterNsCleanup {
+    drop_ns: bool,
+    ns_already_created: bool,
+}
+
+@derive(Copy, Eq)
+priv struct TesterCleanupContext {
+    keep_db: bool,
+    created_db: bool,
+    ns_already_created: bool,
+    drop_ns: bool,
+}
+
+@derive(Copy, Eq)
+priv struct TesterCleanupPlan {
+    run_cleanup: bool,
+    drop_db: bool,
+    drop_ns: bool,
+}
+
+priv fn tester_plan_exit_cleanup(ctx: TesterCleanupContext) -> TesterCleanupPlan {
+    if ctx.keep_db {
+        return TesterCleanupPlan { run_cleanup: false, drop_db: false, drop_ns: false }
+    }
+    let do_drop_ns = ctx.drop_ns && (ctx.created_db || ctx.ns_already_created)
+    TesterCleanupPlan {
+        run_cleanup: ctx.created_db || do_drop_ns,
+        drop_db: ctx.created_db,
+        drop_ns: do_drop_ns,
+    }
+}
+
+priv fn tester_fetch_auth_state(
+    handle: LiveSessionHandle,
+    req_opts: RequestOptions,
+) -> (Option<Value>, Option<RecordId>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    provide { QueryExecutor.LiveSession(handle.handle()) } {
+        let .Ok(vals) = try exec_values(Statement { sql: "RETURN $$auth;", writes: false }, req_opts) else {
+            return (.None, .None)
+        }
+        if vals.is_empty() {
+            return (.None, .None)
+        }
+        let v = vals[0].clone()
+        match v {
+            .None | .Null => (.None, .None),
+            .RecordId(rid) => (.Some(.RecordId(rid.clone())), .Some(move rid)),
+            other => (.Some(move other), .None),
+        }
+    }
+}
+
+priv fn tester_value_obj_to_map(v: Option<Value>) -> Map<str, Value> {
+    let out: Map<str, Value> = Map.new()
+    if v is .Some(.Object(pairs)) {
+        for p in pairs {
+            out.insert(p.0.clone(), p.1.clone())
+        }
+    }
+    out
+}
+
+priv fn tester_render_sql_with_vars(sql: str, vars: Vec<(str, str)>) -> str fails { TesterError } {
+    if vars.is_empty() && !sql.contains("$${") {
+        return sql.clone()
+    }
+    render_project_template(sql, vars) catch {
+        ProjectError { .. } => fail TesterError { kind: .SetupFailed },
+    }
+}
+
+priv fn tester_map_hook_io_err(err: std.sys.IoError) -> TesterError {
+    match err.kind {
+        .NotDir | .IsDir | .Invalid => TesterError { kind: .InvalidPath },
+        _ => TesterError { kind: .IoFailure },
+    }
+}
+
+priv fn tester_read_hook_sql(
+    hook: TestHook,
+    project_root: str,
+    vars: Vec<(str, str)>,
+) -> str
+    needs { std.sys.Fs }
+    fails { TesterError } {
+    if hook.sql is .Some(raw) {
+        return tester_render_sql_with_vars(raw, vars)?
+    }
+    let .Some(rel) = hook.file else {
+        fail TesterError { kind: .InvalidHook }
+    }
+    let norm = tester_validate_rel_path(rel)?
+    let (clean_root, canon_root) = project_validate_dir_root(project_root) catch {
+        ProjectError { .. } => fail TesterError { kind: .InvalidPath },
+    }
+    let full = std.path.join(clean_root, norm)
+    let st = std.sys.Fs.lstat(full) catch {
+        e => fail tester_map_hook_io_err(e),
+    }
+    if st.kind != .File {
+        fail TesterError { kind: .InvalidPath }
+    }
+    let resolved = std.sys.Fs.resolve(full) catch {
+        e => fail tester_map_hook_io_err(e),
+    }
+    if !compat_is_within_root(canon_root, resolved) {
+        fail TesterError { kind: .InvalidPath }
+    }
+    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(full, TESTER_MAX_HOOK_BYTES) catch {
+        e => fail tester_map_hook_io_err(e),
+    }
+    let raw = raw_bytes.to_str() catch {
+        std.Malformed { .. } => fail TesterError { kind: .IoFailure },
+    }
+    tester_render_sql_with_vars(raw, vars)?
+}
+
+priv fn tester_find_actor_idx(actors: Vec<LiveActor>, name: str) -> Option<u64> {
+    let view = Vec.view_linear(actors)
+    for i in 0..view.len {
+        if view[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn tester_exec_as_actor(
+    actors: Vec<LiveActor>,
+    actor_name: str,
+    stmt: Statement,
+    req_opts: RequestOptions,
+) -> Result<Vec<Value>, DbError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(idx) = tester_find_actor_idx(actors, actor_name) else {
+        return .Err(DbError { kind: .InvalidInput, phase: .Auth, write_state: .None })
+    }
+    let view = Vec.view_linear(actors)
+    let h = view[idx].handle.handle()
+    provide { QueryExecutor.LiveSession(move h) } {
+        try exec_values(stmt, req_opts)
+    }
+}
+
+priv fn tester_actor_auth_opt(actors: Vec<LiveActor>, actor_name: str) -> Option<Value> {
+    let .Some(idx) = tester_find_actor_idx(actors, actor_name) else {
+        return .None
+    }
+    Vec.view_linear(actors)[idx].auth.clone()
+}
+
+priv fn tester_actor_auth_record(actors: Vec<LiveActor>, actor_name: str) -> Option<RecordId> {
+    let .Some(idx) = tester_find_actor_idx(actors, actor_name) else {
+        return .None
+    }
+    Vec.view_linear(actors)[idx].auth_record.clone()
+}
+
+priv fn tester_actor_token_opt(actors: Vec<LiveActor>, actor_name: str) -> Option<str> {
+    let .Some(idx) = tester_find_actor_idx(actors, actor_name) else {
+        return .None
+    }
+    Vec.view_linear(actors)[idx].token.clone()
+}
+
+priv fn tester_actor_headers(actors: Vec<LiveActor>, actor_name: str) -> Vec<(str, str)> {
+    let .Some(idx) = tester_find_actor_idx(actors, actor_name) else {
+        return []
+    }
+    Vec.view_linear(actors)[idx].headers.clone()
+}
+
+priv fn tester_db_error_label(err: DbError) -> str {
+    match err.kind {
+        .Denied => "permission denied (not_allowed)",
+        .Conflict => "conflict (transaction_conflict)",
+        .AlreadyExists => "already_exists (unique conflict)",
+        .InvalidInput => "invalid_input",
+        .InvalidResponse => "invalid_response",
+        .NotFound => "not_found",
+        .Timeout => "timeout",
+        .Cancelled => "cancelled",
+        .Unavailable => "unavailable",
+        .UnknownCommit => "unknown_commit",
+        .StatementFailed => "statement_failed",
+        .Failed => "failed",
+    }
+}
+
+priv fn tester_probe_fails_in_cancelled_root_tx(
+    actors: Vec<LiveActor>,
+    stmt: Statement,
+    req_opts: RequestOptions,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(idx) = tester_find_actor_idx(actors, "root") else {
+        return false
+    }
+    let h = Vec.view_linear(actors)[idx].handle.handle()
+    provide { QueryExecutor.LiveSession(move h) } {
+        let .Ok(tx) = try exec_begin(req_opts) else {
+            return false
+        }
+        let probe_res = try exec_tx_values(tx, stmt, req_opts)
+        let _ = exec_finish_transaction_err(
+            move tx,
+            DbError { kind: .Cancelled, phase: .Cancel, write_state: .None },
+            req_opts,
+        )
+        probe_res.is_err()
+    }
+}
+
+priv fn tester_table_has_unique_index(
+    actors: Vec<LiveActor>,
+    table: str,
+    req_opts: RequestOptions,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(qt) = try schema_identifier(table) else {
+        return false
+    }
+    let .Ok(vals) = tester_exec_as_actor(
+        actors,
+        "root",
+        Statement { sql: "INFO FOR TABLE ${qt};", writes: false },
+        req_opts,
+    ) else {
+        return false
+    }
+    if vals.len() != 1 {
+        return false
+    }
+    let Value.Object(pairs) = vals[0] else {
+        return false
+    }
+    for p in pairs {
+        if p.0 == "indexes" {
+            if p.1 is .Object(idxs) {
+                for ix in idxs {
+                    if ix.1 is .Str(ddl) {
+                        if (try schema_definition(ddl)).ok() is .Some(idef) {
+                            if idef.kind == "INDEX" && idef.index_kind == "UNIQUE" {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn tester_get_record_obj(
+    actors: Vec<LiveActor>,
+    actor_name: str,
+    rec_id: RecordId,
+    req_opts: RequestOptions,
+) -> Result<Option<Vec<(str, Value)>>, DbError>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let st = Statement { sql: "SELECT * FROM ONLY $$record_id;", writes: false }
+        .bind_value("record_id", .RecordId(rec_id.clone()))
+    let vals = tester_exec_as_actor(actors, actor_name, st, req_opts)?
+    if vals.is_empty() {
+        return .Ok(.None)
+    }
+    match vals[0] {
+        .None | .Null => .Ok(.None),
+        .Object(pairs) => .Ok(.Some(pairs.clone())),
+        .Array(items) => {
+            if items.is_empty() {
+                .Ok(.None)
+            } else if items[0] is .Object(pairs) {
+                .Ok(.Some(pairs.clone()))
+            } else {
+                .Ok(.None)
+            }
+        },
+        _ => .Ok(.None),
+    }
+}
+
+priv fn tester_strip_id_field(pairs: Vec<(str, Value)>) -> Value {
+    let out: Vec<(str, Value)> = []
+    for p in pairs {
+        if p.0 != "id" {
+            out.push((p.0.clone(), p.1.clone()))
+        }
+    }
+    Value.Object(move out)
+}
+
+priv fn tester_apply_schema_to_handle(
+    handle: LiveSessionHandle,
+    source: SchemaSource,
+    schema_sql: str,
+    rollouts: Vec<DurableManifest>,
+    vars: Vec<(str, str)>,
+    no_setup: bool,
+    req_opts: RequestOptions,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { TesterError } {
+    provide { QueryExecutor.LiveSession(handle.handle()) } {
+        if !no_setup {
+            let _ = migrate_setup("default", req_opts) catch {
+                MigrationError { .. } => fail TesterError { kind: .SetupFailed },
+            }
+        }
+        match source {
+            .Sync | .Both => {
+                let rendered = tester_render_sql_with_vars(schema_sql, vars)?
+                if !rendered.trim().is_empty() {
+                    if no_setup {
+                        let stmts = schema_split(rendered) catch {
+                            _ => fail TesterError { kind: .SetupFailed },
+                        }
+                        for st in stmts {
+                            let _ = exec_values(Statement { sql: st.clone(), writes: true }, req_opts) catch {
+                                DbError { .. } => fail TesterError { kind: .SetupFailed },
+                            }
+                        }
+                    } else {
+                        let desired = schema_snapshot(rendered) catch {
+                            _ => fail TesterError { kind: .SetupFailed },
+                        }
+                        let _ = migrate_sync(
+                            "default",
+                            desired,
+                            SyncOptions { prune: false, allow_modified: true },
+                            true,
+                            req_opts,
+                        ) catch {
+                            MigrationError { .. } => fail TesterError { kind: .SetupFailed },
+                        }
+                    }
+                }
+            },
+            .Rollouts => {
+                if rollouts.is_empty() {
+                    fail TesterError { kind: .SetupFailed }
+                }
+                let _ = migrate_up(
+                    "default",
+                    rollouts,
+                    UpOptions { complete_latest: true, confirm_destructive: true },
+                    req_opts,
+                ) catch {
+                    MigrationError { .. } => fail TesterError { kind: .SetupFailed },
+                }
+            },
+        }
+    }
+}
+
+priv fn tester_run_parity_check(
+    endpoint: EndpointConfig,
+    root_auth: AuthSpec,
+    suite_ns: str,
+    hex_id: str,
+    schema_sql: str,
+    rollouts: Vec<DurableManifest>,
+    vars: Vec<(str, str)>,
+    keep_db: bool,
+    req_opts: RequestOptions,
+) -> CaseReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let sync_db = "dev_claret_smoke_t_${hex_id}_psync"
+    let roll_db = "dev_claret_smoke_t_${hex_id}_proll"
+    let created_sync = false
+    let created_roll = false
+    defer {
+        if !keep_db {
+            if created_sync {
+                tester_cleanup_suite_db(endpoint, root_auth, suite_ns, sync_db, false)
+            }
+            if created_roll {
+                tester_cleanup_suite_db(endpoint, root_auth, suite_ns, roll_db, false)
+            }
+        }
+    }
+
+    let sync_obs_res: Result<ObservedCatalog, TesterError> = try {
+        let s = Session.connect(endpoint, req_opts) catch {
+            DbError { .. } => fail TesterError { kind: .DatabaseFailed },
+        }
+        let s_res: Result<(), DbError> = try {
+            let _ = tester_auth_session(mut s, root_auth, req_opts)?
+            let _ = s.use_ns_db(suite_ns, sync_db, req_opts)?
+        }
+        if s_res.is_err() {
+            Session.close(move s)
+            fail TesterError { kind: .AuthFailed }
+        }
+        created_sync = true
+        let h = LiveSessionHandle.new(move s)
+        defer LiveSessionHandle.close(move h)
+        tester_apply_schema_to_handle(h, .Sync, schema_sql, rollouts, vars, false, req_opts)?
+        provide { QueryExecutor.LiveSession(h.handle()) } {
+            introspect_database(IntrospectOptions {}, req_opts) catch {
+                IntrospectError { .. } => fail TesterError { kind: .SchemaParityFailed },
+            }
+        }
+    }
+
+    let roll_obs_res: Result<ObservedCatalog, TesterError> = try {
+        let s = Session.connect(endpoint, req_opts) catch {
+            DbError { .. } => fail TesterError { kind: .DatabaseFailed },
+        }
+        let s_res: Result<(), DbError> = try {
+            let _ = tester_auth_session(mut s, root_auth, req_opts)?
+            let _ = s.use_ns_db(suite_ns, roll_db, req_opts)?
+        }
+        if s_res.is_err() {
+            Session.close(move s)
+            fail TesterError { kind: .AuthFailed }
+        }
+        created_roll = true
+        let h = LiveSessionHandle.new(move s)
+        defer LiveSessionHandle.close(move h)
+        tester_apply_schema_to_handle(h, .Rollouts, schema_sql, rollouts, vars, false, req_opts)?
+        provide { QueryExecutor.LiveSession(h.handle()) } {
+            introspect_database(IntrospectOptions {}, req_opts) catch {
+                IntrospectError { .. } => fail TesterError { kind: .SchemaParityFailed },
+            }
+        }
+    }
+
+    let dur = tester_elapsed_ms(t0)
+    match (move sync_obs_res, move roll_obs_res) {
+        (.Ok(sync_cat), .Ok(roll_cat)) => {
+            let eq = migrate_catalogs_equivalent(sync_cat.entities, roll_cat.entities) catch {
+                MigrationError { .. } => false,
+            }
+            if eq {
+                CaseReport {
+                    name: "rollout_parity",
+                    kind: "rollout_parity",
+                    status: .Passed,
+                    passed: true,
+                    duration_ms: dur,
+                    assertions: [
+                        AssertionResult {
+                            name: "schema_parity",
+                            passed: true,
+                            status: .Passed,
+                            message: "sync and rollouts produced equivalent schemas",
+                        },
+                    ],
+                }
+            } else {
+                CaseReport {
+                    name: "rollout_parity",
+                    kind: "rollout_parity",
+                    status: .Failed,
+                    passed: false,
+                    duration_ms: dur,
+                    message: .Some("sync schema and replayed rollouts schema diverge"),
+                    assertions: [
+                        AssertionResult {
+                            name: "schema_parity",
+                            passed: false,
+                            status: .Failed,
+                            message: "observed catalogs differed between sync and rollouts",
+                        },
+                    ],
+                }
+            }
+        },
+        _ => CaseReport {
+            name: "rollout_parity",
+            kind: "rollout_parity",
+            status: .Failed,
+            passed: false,
+            duration_ms: dur,
+            message: .Some("failed to prepare sync or rollouts parity database"),
+            assertions: [],
+        },
+    }
+}
+
+priv fn tester_run_hooks_live(
+    hooks: Vec<TestHook>,
+    actors: Vec<LiveActor>,
+    project_root: str,
+    vars: Vec<(str, str)>,
+    req_opts: RequestOptions,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+    fails { TesterError } {
+    for h in hooks {
+        let actor_name = h.actor ?? "root"
+        let sql = tester_read_hook_sql(h, project_root, vars)?
+        let res = tester_exec_as_actor(actors, actor_name, Statement { sql, writes: true }, req_opts)
+        if res.is_err() {
+            fail TesterError { kind: .SetupFailed }
+        }
+    }
+}
+
+priv fn tester_build_token_claims_json(
+    suite_ns: str,
+    suite_db: str,
+    access: str,
+    custom_claims: Value,
+) -> str
+    needs { std.sys.Clock }
+    fails { TesterError } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let merged: std.BTreeMap<str, Value> = std.BTreeMap.new()
+    merged.insert("iss", .Str(TESTER_JWT_ISSUER))
+    merged.insert("iat", .Int(now_secs))
+    merged.insert("nbf", .Int(now_secs))
+    merged.insert("exp", .Int(now_secs + TESTER_JWT_LIFETIME_SECS))
+    merged.insert("NS", .Str(suite_ns.clone()))
+    merged.insert("DB", .Str(suite_db.clone()))
+    merged.insert("AC", .Str(access.clone()))
+    let Value.Object(pairs) = custom_claims else {
+        fail TesterError { kind: .InvalidClaims }
+    }
+    for p in pairs {
+        merged.insert(p.0.clone(), p.1.clone())
+    }
+    Value.to_json(.Object(merged.entries_cloned())).encode()
+}
+
+priv fn tester_run_api_case_live(
+    endpoint: EndpointConfig,
+    suite_ns: str,
+    suite_db: str,
+    spec: ApiRequestCase,
+    actors: Vec<LiveActor>,
+    default_timeout_ms: u64,
+) -> CaseReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let t0 = std.sys.Clock.now()
+    let actor_name = spec.actor ?? "root"
+    let timeout_ms = spec.timeout_ms ?? default_timeout_ms
+    let auth_ctx = tester_actor_auth_opt(actors, actor_name)
+    let actor_tok = tester_actor_token_opt(actors, actor_name)
+    let api_auth: ApiAuth = match actor_tok {
+        .Some(t) => ApiAuth.bearer(t),
+        .None => ApiAuth.none(),
+    }
+    defer ApiAuth.wipe(mut api_auth)
+
+    let merged_headers: Vec<(str, str)> = []
+    let actor_hdrs = tester_actor_headers(actors, actor_name)
+    for pair in actor_hdrs {
+        let lo = std.text.ascii_lower_str(pair.0)
+        if lo != "authorization" && lo != "surreal-ns" && lo != "surreal-db" && lo != "host" {
+            merged_headers.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    for pair in spec.headers {
+        let lo = std.text.ascii_lower_str(pair.0)
+        if lo != "authorization" && lo != "surreal-ns" && lo != "surreal-db" && lo != "host" {
+            merged_headers.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+
+    let path = if spec.path.starts_with("/") { spec.path.clone() } else { "/${spec.path}" }
+    let needs_non_2xx_inspect = (spec.expected_status < 200 || spec.expected_status >= 300) &&
+        (!spec.header_assertions.is_empty() || !spec.body_assertions.is_empty())
+
+    if needs_non_2xx_inspect {
+        let pre_res: Result<(), ApiError> = try {
+            api_validate_endpoint(endpoint)?
+            api_validate_scope_segment(suite_ns)?
+            api_validate_scope_segment(suite_db)?
+            api_validate_call_path(path)?
+            api_validate_extra_headers(spec.method, merged_headers)?
+        }
+        if pre_res.is_err() {
+            return CaseReport {
+                name: "",
+                kind: "api_request",
+                status: .Failed,
+                passed: false,
+                duration_ms: tester_elapsed_ms(t0),
+                message: .Some("invalid api_request target, path, or headers"),
+            }
+        }
+        let headers = http.ClientHeaders.new()
+        let hdr_res: Result<(), ApiError> = try {
+            headers.set("Surreal-NS", suite_ns) catch { _ => fail ApiError { kind: .InvalidRequest } }
+            headers.set("Surreal-DB", suite_db) catch { _ => fail ApiError { kind: .InvalidRequest } }
+            headers.set("Accept", "application/json") catch { _ => fail ApiError { kind: .InvalidRequest } }
+            for pair in merged_headers {
+                headers.append(pair.0, pair.1) catch { _ => fail ApiError { kind: .InvalidRequest } }
+            }
+        }
+        if hdr_res.is_err() {
+            return CaseReport {
+                name: "",
+                kind: "api_request",
+                status: .Failed,
+                passed: false,
+                duration_ms: tester_elapsed_ms(t0),
+                message: .Some("failed to encode api_request headers"),
+            }
+        }
+        let client_body: http.ClientBody = match spec.body {
+            .None => .Empty,
+            .Some(v) => {
+                if !headers.contains("Content-Type") {
+                    if (try headers.set("Content-Type", "application/json")).is_err() {
+                        return CaseReport {
+                            name: "",
+                            kind: "api_request",
+                            status: .Failed,
+                            passed: false,
+                            duration_ms: tester_elapsed_ms(t0),
+                            message: .Some("failed to set Content-Type header"),
+                        }
+                    }
+                }
+                .Json { data: Value.to_json(v).encode() }
+            },
+        }
+        let req = http.ClientRequest {
+            method: api_method_to_http(spec.method),
+            url: "http://${endpoint.host}:${endpoint.port}/api/${suite_ns}/${suite_db}${path}",
+            headers: move headers,
+            body: move client_body,
+            timeout: http.ClientTimeout {
+                connect_ms: std.num.min(endpoint.connect_timeout_ms, timeout_ms),
+                headers_ms: timeout_ms,
+                total_ms: timeout_ms,
+                idle_ms: timeout_ms,
+            },
+            max_response_bytes: 4_194_304,
+        }
+        defer req.headers.remove("Authorization")
+        if !(spec.method is .Trace) {
+            if (try api_apply_auth_header(api_auth, mut req.headers)).is_err() {
+                return CaseReport {
+                    name: "",
+                    kind: "api_request",
+                    status: .Failed,
+                    passed: false,
+                    duration_ms: tester_elapsed_ms(t0),
+                    message: .Some("failed to apply api_request auth header"),
+                }
+            }
+        }
+        let raw_resp = provide { http.DnsLookup } {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                try http.Client.execute(req)
+            }
+        }
+        let assertions: Vec<AssertionResult> = []
+        match move raw_resp {
+            .Ok(resp) => {
+                let status_ok = resp.status == spec.expected_status
+                assertions.push(AssertionResult {
+                    name: "status",
+                    passed: status_ok,
+                    status: if status_ok { .Passed } else { .Failed },
+                    message: "status ${resp.status} (expected ${spec.expected_status})",
+                })
+                let resp_hdrs = api_convert_response_headers(resp.headers) catch {
+                    ApiError { .. } => [],
+                }
+                for ha in spec.header_assertions {
+                    assertions.push(evaluate_header_assertion(resp_hdrs, ha))
+                }
+                if !spec.body_assertions.is_empty() {
+                    let parsed_opt: Option<Value> = if resp.body.is_empty() {
+                        .Some(.None)
+                    } else {
+                        match try std.text.from_utf8_slice(resp.body.view_of()) {
+                            .Ok(txt) => (try Value.from_json_str(txt)).ok(),
+                            .Err(_) => .None,
+                        }
+                    }
+                    match parsed_opt {
+                        .Some(doc) => {
+                            for ba in spec.body_assertions {
+                                assertions.push(evaluate_json_assertion(doc, auth_ctx, ba))
+                            }
+                        },
+                        .None => {
+                            assertions.push(AssertionResult {
+                                name: "body",
+                                passed: false,
+                                status: .Failed,
+                                message: "response body is not valid JSON",
+                            })
+                        },
+                    }
+                }
+            },
+            .Err(_) => {
+                assertions.push(AssertionResult {
+                    name: "request",
+                    passed: false,
+                    status: .Failed,
+                    message: "api request failed",
+                })
+            },
+        }
+        let all_ok = for a in assertions {
+            if !a.passed { break false }
+        } else {
+            true
+        }
+        return CaseReport {
+            name: "",
+            kind: "api_request",
+            status: if all_ok { .Passed } else { .Failed },
+            passed: all_ok,
+            duration_ms: tester_elapsed_ms(t0),
+            message: if all_ok { .None } else { .Some("api_request assertions failed") },
+            assertions,
+        }
+    }
+
+    let ep_spec_res = try {
+        let base = ApiEndpointSpec.new(path)?
+        base.with_method(spec.method)?
+    }
+    let .Ok(ep_spec) = ep_spec_res else {
+        return CaseReport {
+            name: "",
+            kind: "api_request",
+            status: .Failed,
+            passed: false,
+            duration_ms: tester_elapsed_ms(t0),
+            message: .Some("invalid api_request path or method"),
+        }
+    }
+
+    let client_res = try ApiClient.new(
+        ApiClientConfig {
+            endpoint: endpoint.clone(),
+            ns: suite_ns.clone(),
+            db: suite_db.clone(),
+            auth: api_auth.clone(),
+            validate: false,
+            timeout_ms,
+        },
+        [ep_spec],
+    )
+    let .Ok(client) = client_res else {
+        return CaseReport {
+            name: "",
+            kind: "api_request",
+            status: .Failed,
+            passed: false,
+            duration_ms: tester_elapsed_ms(t0),
+            message: .Some("failed to construct loopback ApiClient"),
+        }
+    }
+    defer ApiClient.wipe(mut client)
+
+    let resp_res = try client.call_value_live(spec.method, path, spec.body, merged_headers)
+    let assertions: Vec<AssertionResult> = []
+    match move resp_res {
+        .Ok(resp) => {
+            let status_ok = resp.status == spec.expected_status
+            assertions.push(AssertionResult {
+                name: "status",
+                passed: status_ok,
+                status: if status_ok { .Passed } else { .Failed },
+                message: "status ${resp.status} (expected ${spec.expected_status})",
+            })
+            for ha in spec.header_assertions {
+                assertions.push(evaluate_header_assertion(resp.headers, ha))
+            }
+            for ba in spec.body_assertions {
+                assertions.push(evaluate_json_assertion(resp.body, auth_ctx, ba))
+            }
+        },
+        .Err(ApiError { kind: .HttpStatus { status } }) => {
+            let status_ok = status == spec.expected_status
+            assertions.push(AssertionResult {
+                name: "status",
+                passed: status_ok,
+                status: if status_ok { .Passed } else { .Failed },
+                message: "status ${status} (expected ${spec.expected_status})",
+            })
+            if !spec.header_assertions.is_empty() || !spec.body_assertions.is_empty() {
+                assertions.push(AssertionResult {
+                    name: "response_body",
+                    passed: false,
+                    status: .Failed,
+                    message: "non-2xx response body/headers not available on redacted ApiClient error",
+                })
+            }
+        },
+        .Err(_) => {
+            assertions.push(AssertionResult {
+                name: "request",
+                passed: false,
+                status: .Failed,
+                message: "api request failed",
+            })
+        },
+    }
+
+    let all_ok = for a in assertions {
+        if !a.passed {
+            break false
+        }
+    } else {
+        true
+    }
+    CaseReport {
+        name: "",
+        kind: "api_request",
+        status: if all_ok { .Passed } else { .Failed },
+        passed: all_ok,
+        duration_ms: tester_elapsed_ms(t0),
+        message: if all_ok { .None } else { .Some("api_request assertions failed") },
+        assertions,
+    }
+}
+
+priv fn tester_run_single_case_live(
+    tc: TestCase,
+    actors: Vec<LiveActor>,
+    endpoint: EndpointConfig,
+    suite_ns: str,
+    suite_db: str,
+    default_timeout_ms: u64,
+    req_opts: RequestOptions,
+) -> CaseReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    match tc.kind {
+        .SqlExpect(spec) => {
+            let actor_name = spec.actor ?? "root"
+            let auth_ctx = tester_actor_auth_opt(actors, actor_name)
+            let res = tester_exec_as_actor(actors, actor_name, Statement { sql: spec.sql.clone(), writes: true }, req_opts)
+            let assertions: Vec<AssertionResult> = []
+            match (spec.allow, res) {
+                (true, .Ok(vals)) => {
+                    assertions.push(AssertionResult {
+                        name: "outcome",
+                        passed: true,
+                        status: .Passed,
+                        message: "query succeeded as expected",
+                    })
+                    let doc: Value = if vals.is_empty() { .None } else { vals[0].clone() }
+                    for ja in spec.assertions {
+                        assertions.push(evaluate_json_assertion(doc, auth_ctx, ja))
+                    }
+                },
+                (true, .Err(err)) => {
+                    assertions.push(AssertionResult {
+                        name: "outcome",
+                        passed: false,
+                        status: .Failed,
+                        message: "expected success, got ${tester_db_error_label(err)}",
+                    })
+                },
+                (false, .Ok(_)) => {
+                    assertions.push(AssertionResult {
+                        name: "outcome",
+                        passed: false,
+                        status: .Failed,
+                        message: "expected failure, query succeeded",
+                    })
+                },
+                (false, .Err(err)) => {
+                    let label = tester_db_error_label(err)
+                    let label_lo = std.text.ascii_lower_str(label)
+                    let contains_ok = match spec.error_contains {
+                        .Some(n) => label_lo.contains(std.text.ascii_lower_str(n)),
+                        .None => true,
+                    }
+                    let code_ok = match spec.error_code {
+                        .Some(c) => label_lo.contains(std.text.ascii_lower_str(c)),
+                        .None => true,
+                    }
+                    let ok = contains_ok && code_ok
+                    assertions.push(AssertionResult {
+                        name: "outcome",
+                        passed: ok,
+                        status: if ok { .Passed } else { .Failed },
+                        message: if ok { "query failed as expected" } else { "error mismatch: ${label}" },
+                    })
+                },
+            }
+            let all_ok = for a in assertions {
+                if !a.passed { break false }
+            } else {
+                true
+            }
+            CaseReport {
+                name: tc.name.clone(),
+                kind: "sql_expect",
+                status: if all_ok { .Passed } else { .Failed },
+                passed: all_ok,
+                duration_ms: tester_elapsed_ms(t0),
+                message: if all_ok { .None } else { .Some("sql_expect assertions failed") },
+                assertions,
+            }
+        },
+        .PermissionsMatrix(spec) => {
+            let actor_name = spec.actor ?? "root"
+            let in_place = spec.record_id == .Some("$$auth")
+            let target_id_opt: Option<RecordId> = if in_place {
+                match tester_actor_auth_record(actors, actor_name) {
+                    .Some(rid) if rid.table() == spec.table => .Some(move rid),
+                    _ => .None,
+                }
+            } else {
+                let key_str = spec.record_id ?? "perm_record"
+                (try RecordId.new(spec.table, .Str(key_str.clone()))).ok()
+            }
+            let .Some(target_id) = target_id_opt else {
+                return CaseReport {
+                    name: tc.name.clone(),
+                    kind: "permissions_matrix",
+                    status: .Failed,
+                    passed: false,
+                    duration_ms: tester_elapsed_ms(t0),
+                    message: .Some("permissions_matrix target record id could not be resolved"),
+                }
+            }
+
+            let has_unique = tester_table_has_unique_index(actors, spec.table, req_opts)
+            let assertions: Vec<AssertionResult> = []
+            let has_inconclusive = false
+            let has_failed = false
+
+            for idx in 0..spec.rules.len() {
+                let rule = spec.rules[idx]
+                let rule_label = match rule.name {
+                    .Some(n) => n.clone(),
+                    .None => {
+                        let al = match rule.action {
+                            .Create => "create",
+                            .Select => "select",
+                            .Update => "update",
+                            .Delete => "delete",
+                            .Query => "query",
+                        }
+                        "action:${al} (#${idx + 1})"
+                    },
+                }
+
+                let (status, msg): (CaseStatus, str) = match rule.action {
+                    .Create => {
+                        let orig_res = tester_get_record_obj(actors, "root", target_id, req_opts)
+                        match orig_res {
+                            .Ok(.Some(orig_pairs)) => {
+                                let content = tester_strip_id_field(orig_pairs)
+                                let tmp_key = "claret_perm_${tester_random_hex(8)}"
+                                let .Ok(tmp_id) = try RecordId.new(spec.table, .Str(tmp_key)) else {
+                                    return CaseReport {
+                                        name: tc.name.clone(),
+                                        kind: "permissions_matrix",
+                                        status: .Failed,
+                                        passed: false,
+                                        duration_ms: tester_elapsed_ms(t0),
+                                        message: .Some("failed to construct temporary record id"),
+                                    }
+                                }
+                                let create_st = Statement {
+                                    sql: "CREATE $$tmp_id CONTENT $$content;",
+                                    writes: true,
+                                }
+                                    .bind_value("tmp_id", .RecordId(tmp_id.clone()))
+                                    .bind_value("content", content)
+                                let create_res = tester_exec_as_actor(actors, actor_name, create_st, req_opts)
+
+                                // Verify via root and always clean up created temp record
+                                let created_row = tester_get_record_obj(actors, "root", tmp_id, req_opts)
+                                let existed = match created_row {
+                                    .Ok(.Some(_)) => true,
+                                    _ => false,
+                                }
+                                if existed {
+                                    let del_st = Statement { sql: "DELETE $$tmp_id;", writes: true }
+                                        .bind_value("tmp_id", .RecordId(tmp_id.clone()))
+                                    let _ = tester_exec_as_actor(actors, "root", del_st, req_opts)
+                                }
+
+                                let unique_collision = false
+                                if create_res is .Err(err) {
+                                    if err.kind == .AlreadyExists || err.kind == .Conflict {
+                                        unique_collision = true
+                                    } else if err.kind == .Failed && has_unique {
+                                        // Probe duplicate creation as root: if root also fails,
+                                        // it is a unique-index collision rather than a permission denial.
+                                        let probe_key = "claret_probe_${tester_random_hex(8)}"
+                                        if (try RecordId.new(spec.table, .Str(probe_key))).ok() is .Some(probe_id) {
+                                            let probe_st = Statement {
+                                                sql: "CREATE $$probe_id CONTENT $$content;",
+                                                writes: true,
+                                            }
+                                                .bind_value("probe_id", .RecordId(probe_id.clone()))
+                                                .bind_value("content", content)
+                                            let probe_res = tester_exec_as_actor(actors, "root", probe_st, req_opts)
+                                            if probe_res.is_ok() {
+                                                let cleanup_st = Statement { sql: "DELETE $$probe_id;", writes: true }
+                                                    .bind_value("probe_id", .RecordId(probe_id))
+                                                let _ = tester_exec_as_actor(actors, "root", cleanup_st, req_opts)
+                                            } else {
+                                                unique_collision = true
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let effective_res: Result<Vec<Value>, DbError> = match create_res {
+                                    .Err(e) => .Err(e),
+                                    .Ok(_) => if existed { .Ok([.Bool(true)]) } else { .Ok([]) },
+                                }
+                                tester_evaluate_permission_rule_outcome(
+                                    PermissionsCheckInput { allow: rule.allow, raw_unique_collision: unique_collision },
+                                    rule.error_contains,
+                                    effective_res,
+                                )
+                            },
+                            _ => (.Failed, "permissions_matrix source record not found"),
+                        }
+                    },
+                    .Select => {
+                        let st = Statement { sql: "SELECT * FROM ONLY $$record_id;", writes: false }
+                            .bind_value("record_id", .RecordId(target_id.clone()))
+                        let res = tester_exec_as_actor(actors, actor_name, st, req_opts)
+                        tester_evaluate_permission_rule_outcome(
+                            PermissionsCheckInput { allow: rule.allow, raw_unique_collision: false },
+                            rule.error_contains,
+                            res,
+                        )
+                    },
+                    .Update => {
+                        if (try schema_identifier(spec.table)).ok() is .Some(qt) {
+                            let _ = tester_exec_as_actor(
+                                actors,
+                                "root",
+                                Statement {
+                                    sql: "DEFINE FIELD IF NOT EXISTS _marker ON ${qt} TYPE option<string> DEFAULT NONE;",
+                                    writes: true,
+                                },
+                                req_opts,
+                            )
+                        }
+                        let orig_res = tester_get_record_obj(actors, "root", target_id, req_opts)
+                        match orig_res {
+                            .Ok(.Some(orig_pairs)) => {
+                                let content = tester_strip_id_field(orig_pairs)
+                                let marker = "mk_${tester_random_hex(8)}"
+                                let use_in_place = in_place || has_unique
+                                let work_id = target_id.clone()
+                                if !use_in_place {
+                                    let tmp_key = "claret_upd_${tester_random_hex(8)}"
+                                    if (try RecordId.new(spec.table, .Str(tmp_key))).ok() is .Some(tid) {
+                                        let copy_st = Statement { sql: "CREATE $$tid CONTENT $$content;", writes: true }
+                                            .bind_value("tid", .RecordId(tid.clone()))
+                                            .bind_value("content", content)
+                                        if tester_exec_as_actor(actors, "root", copy_st, req_opts).is_ok() {
+                                            work_id = tid
+                                        } else {
+                                            use_in_place = true
+                                        }
+                                    } else {
+                                        use_in_place = true
+                                    }
+                                }
+
+                                let upd_st = Statement { sql: "UPDATE $$wid SET _marker = $$mk;", writes: true }
+                                    .bind_value("wid", .RecordId(work_id.clone()))
+                                    .bind_value("mk", .Str(marker.clone()))
+                                let upd_res = tester_exec_as_actor(actors, actor_name, upd_st, req_opts)
+
+                                let unique_collision = false
+                                if upd_res is .Err(err) {
+                                    if err.kind == .AlreadyExists || err.kind == .Conflict {
+                                        unique_collision = true
+                                    } else if err.kind == .Failed && has_unique {
+                                        if tester_probe_fails_in_cancelled_root_tx(actors, upd_st, req_opts) {
+                                            unique_collision = true
+                                        }
+                                    }
+                                }
+
+                                let updated_ok = false
+                                if tester_get_record_obj(actors, "root", work_id, req_opts) is .Ok(.Some(after_pairs)) {
+                                    for p in after_pairs {
+                                        if p.0 == "_marker" && p.1 == .Str(marker.clone()) {
+                                            updated_ok = true
+                                            break
+                                        }
+                                    }
+                                }
+                                if use_in_place {
+                                    let restore_st = Statement { sql: "UPDATE $$wid CONTENT $$orig;", writes: true }
+                                        .bind_value("wid", .RecordId(work_id))
+                                        .bind_value("orig", content)
+                                    let _ = tester_exec_as_actor(actors, "root", restore_st, req_opts)
+                                } else {
+                                    let del_st = Statement { sql: "DELETE $$wid;", writes: true }
+                                        .bind_value("wid", .RecordId(work_id))
+                                    let _ = tester_exec_as_actor(actors, "root", del_st, req_opts)
+                                }
+
+                                let effective_res: Result<Vec<Value>, DbError> = match upd_res {
+                                    .Err(e) => .Err(e),
+                                    .Ok(_) => if updated_ok { .Ok([.Bool(true)]) } else { .Ok([]) },
+                                }
+                                tester_evaluate_permission_rule_outcome(
+                                    PermissionsCheckInput { allow: rule.allow, raw_unique_collision: unique_collision },
+                                    rule.error_contains,
+                                    effective_res,
+                                )
+                            },
+                            _ => (.Failed, "permissions_matrix source record not found"),
+                        }
+                    },
+                    .Delete => {
+                        let orig_res = tester_get_record_obj(actors, "root", target_id, req_opts)
+                        match orig_res {
+                            .Ok(.Some(orig_pairs)) => {
+                                let content = tester_strip_id_field(orig_pairs)
+                                let use_in_place = in_place || has_unique
+                                let work_id = target_id.clone()
+                                if !use_in_place {
+                                    let tmp_key = "claret_del_${tester_random_hex(8)}"
+                                    if (try RecordId.new(spec.table, .Str(tmp_key))).ok() is .Some(tid) {
+                                        let copy_st = Statement { sql: "CREATE $$tid CONTENT $$content;", writes: true }
+                                            .bind_value("tid", .RecordId(tid.clone()))
+                                            .bind_value("content", content)
+                                        if tester_exec_as_actor(actors, "root", copy_st, req_opts).is_ok() {
+                                            work_id = tid
+                                        } else {
+                                            use_in_place = true
+                                        }
+                                    } else {
+                                        use_in_place = true
+                                    }
+                                }
+
+                                let del_st = Statement { sql: "DELETE $$wid;", writes: true }
+                                    .bind_value("wid", .RecordId(work_id.clone()))
+                                let del_res = tester_exec_as_actor(actors, actor_name, del_st, req_opts)
+
+                                let still_there = match tester_get_record_obj(actors, "root", work_id, req_opts) {
+                                    .Ok(.Some(_)) => true,
+                                    _ => false,
+                                }
+                                if use_in_place {
+                                    if !still_there {
+                                        let restore_st = Statement { sql: "CREATE $$wid CONTENT $$orig;", writes: true }
+                                            .bind_value("wid", .RecordId(work_id))
+                                            .bind_value("orig", content)
+                                        let _ = tester_exec_as_actor(actors, "root", restore_st, req_opts)
+                                    }
+                                } else if still_there {
+                                    let clean_st = Statement { sql: "DELETE $$wid;", writes: true }
+                                        .bind_value("wid", .RecordId(work_id))
+                                    let _ = tester_exec_as_actor(actors, "root", clean_st, req_opts)
+                                }
+
+                                let effective_res: Result<Vec<Value>, DbError> = match del_res {
+                                    .Err(e) => .Err(e),
+                                    .Ok(_) => if !still_there { .Ok([.Bool(true)]) } else { .Ok([]) },
+                                }
+                                tester_evaluate_permission_rule_outcome(
+                                    PermissionsCheckInput { allow: rule.allow, raw_unique_collision: false },
+                                    rule.error_contains,
+                                    effective_res,
+                                )
+                            },
+                            _ => (.Failed, "permissions_matrix source record not found"),
+                        }
+                    },
+                    .Query => {
+                        let qsql = rule.sql ?? ""
+                        let qst = Statement { sql: qsql.clone(), writes: true }
+                        let res = tester_exec_as_actor(actors, actor_name, qst, req_opts)
+                        let unique_collision = false
+                        if res is .Err(err) {
+                            if err.kind == .AlreadyExists || err.kind == .Conflict {
+                                unique_collision = true
+                            } else if err.kind == .Failed && has_unique {
+                                if tester_probe_fails_in_cancelled_root_tx(actors, qst, req_opts) {
+                                    unique_collision = true
+                                }
+                            }
+                        }
+                        tester_evaluate_permission_rule_outcome(
+                            PermissionsCheckInput { allow: rule.allow, raw_unique_collision: unique_collision },
+                            rule.error_contains,
+                            res,
+                        )
+                    },
+                }
+
+                let rule_passed = status == .Passed
+                if status == .Inconclusive {
+                    has_inconclusive = true
+                } else if !rule_passed {
+                    has_failed = true
+                }
+                assertions.push(AssertionResult {
+                    name: rule_label,
+                    passed: rule_passed,
+                    status,
+                    message: msg,
+                })
+            }
+
+            let case_status: CaseStatus = if has_inconclusive {
+                .Inconclusive
+            } else if has_failed {
+                .Failed
+            } else {
+                .Passed
+            }
+            CaseReport {
+                name: tc.name.clone(),
+                kind: "permissions_matrix",
+                status: case_status,
+                passed: case_status == .Passed,
+                duration_ms: tester_elapsed_ms(t0),
+                message: if case_status == .Passed {
+                    .None
+                } else if case_status == .Inconclusive {
+                    .Some("one or more permission rules were inconclusive")
+                } else {
+                    .Some("one or more permission rules failed")
+                },
+                assertions,
+            }
+        },
+        .SchemaMetadata(spec) => {
+            let actor_name = spec.actor ?? "root"
+            let auth_ctx = tester_actor_auth_opt(actors, actor_name)
+            let sql_opt: Option<str> = match spec.sql {
+                .Some(s) => .Some(s.clone()),
+                .None => match spec.table {
+                    .Some(t) => match try schema_identifier(t) {
+                        .Ok(qt) => .Some("INFO FOR TABLE ${qt};"),
+                        .Err(_) => .None,
+                    },
+                    .None => .None,
+                },
+            }
+            let .Some(sql) = sql_opt else {
+                return CaseReport {
+                    name: tc.name.clone(),
+                    kind: "schema_metadata",
+                    status: .Failed,
+                    passed: false,
+                    duration_ms: tester_elapsed_ms(t0),
+                    message: .Some("invalid schema_metadata target"),
+                }
+            }
+            let res = tester_exec_as_actor(actors, actor_name, Statement { sql, writes: false }, req_opts)
+            match res {
+                .Err(err) => CaseReport {
+                    name: tc.name.clone(),
+                    kind: "schema_metadata",
+                    status: .Failed,
+                    passed: false,
+                    duration_ms: tester_elapsed_ms(t0),
+                    message: .Some("metadata query failed: ${tester_db_error_label(err)}"),
+                },
+                .Ok(vals) => {
+                    let doc: Value = if vals.is_empty() { .None } else { vals[0].clone() }
+                    let encoded = Value.to_json(doc).encode()
+                    let assertions: Vec<AssertionResult> = []
+                    for i in 0..spec.contains.len() {
+                        let ok = encoded.contains(spec.contains[i])
+                        assertions.push(AssertionResult {
+                            name: "contains_${i + 1}",
+                            passed: ok,
+                            status: if ok { .Passed } else { .Failed },
+                            message: if ok { "metadata contained expected token" } else { "metadata missing expected token" },
+                        })
+                    }
+                    for ja in spec.assertions {
+                        assertions.push(evaluate_json_assertion(doc, auth_ctx, ja))
+                    }
+                    let all_ok = for a in assertions {
+                        if !a.passed { break false }
+                    } else {
+                        true
+                    }
+                    CaseReport {
+                        name: tc.name.clone(),
+                        kind: "schema_metadata",
+                        status: if all_ok { .Passed } else { .Failed },
+                        passed: all_ok,
+                        duration_ms: tester_elapsed_ms(t0),
+                        message: if all_ok { .None } else { .Some("schema_metadata assertions failed") },
+                        assertions,
+                    }
+                },
+            }
+        },
+        .SchemaBehavior(spec) => {
+            let actor_name = spec.actor ?? "root"
+            let auth_ctx = tester_actor_auth_opt(actors, actor_name)
+            for ssql in spec.setup_sql {
+                if tester_exec_as_actor(actors, actor_name, Statement { sql: ssql.clone(), writes: true }, req_opts).is_err() {
+                    return CaseReport {
+                        name: tc.name.clone(),
+                        kind: "schema_behavior",
+                        status: .Failed,
+                        passed: false,
+                        duration_ms: tester_elapsed_ms(t0),
+                        message: .Some("schema_behavior setup_sql failed"),
+                    }
+                }
+            }
+            let act_res = tester_exec_as_actor(actors, actor_name, Statement { sql: spec.action_sql.clone(), writes: true }, req_opts)
+            let assertions: Vec<AssertionResult> = []
+            let action_ok = match (spec.expect_success, act_res) {
+                (true, .Ok(_)) => {
+                    assertions.push(AssertionResult {
+                        name: "action",
+                        passed: true,
+                        status: .Passed,
+                        message: "action succeeded as expected",
+                    })
+                    true
+                },
+                (true, .Err(err)) => {
+                    assertions.push(AssertionResult {
+                        name: "action",
+                        passed: false,
+                        status: .Failed,
+                        message: "expected success, got ${tester_db_error_label(err)}",
+                    })
+                    false
+                },
+                (false, .Ok(_)) => {
+                    assertions.push(AssertionResult {
+                        name: "action",
+                        passed: false,
+                        status: .Failed,
+                        message: "expected failure, action succeeded",
+                    })
+                    false
+                },
+                (false, .Err(err)) => {
+                    let label = tester_db_error_label(err)
+                    let ok = match spec.expect_error_contains {
+                        .Some(n) => std.text.ascii_lower_str(label).contains(std.text.ascii_lower_str(n)),
+                        .None => true,
+                    }
+                    assertions.push(AssertionResult {
+                        name: "action",
+                        passed: ok,
+                        status: if ok { .Passed } else { .Failed },
+                        message: if ok { "action failed as expected" } else { "error mismatch: ${label}" },
+                    })
+                    ok
+                },
+            }
+            if action_ok && !spec.assertions.is_empty() {
+                let vres = match spec.verify_sql {
+                    .Some(vsql) => tester_exec_as_actor(actors, actor_name, Statement { sql: vsql.clone(), writes: false }, req_opts),
+                    .None => act_res,
+                }
+                match vres {
+                    .Ok(vals) => {
+                        let doc: Value = if vals.is_empty() { .None } else { vals[0].clone() }
+                        for ja in spec.assertions {
+                            assertions.push(evaluate_json_assertion(doc, auth_ctx, ja))
+                        }
+                    },
+                    .Err(err) => {
+                        assertions.push(AssertionResult {
+                            name: "verify",
+                            passed: false,
+                            status: .Failed,
+                            message: "verify_sql failed: ${tester_db_error_label(err)}",
+                        })
+                    },
+                }
+            }
+            let all_ok = for a in assertions {
+                if !a.passed { break false }
+            } else {
+                true
+            }
+            CaseReport {
+                name: tc.name.clone(),
+                kind: "schema_behavior",
+                status: if all_ok { .Passed } else { .Failed },
+                passed: all_ok,
+                duration_ms: tester_elapsed_ms(t0),
+                message: if all_ok { .None } else { .Some("schema_behavior assertions failed") },
+                assertions,
+            }
+        },
+        .ApiRequest(spec) => {
+            let rep = tester_run_api_case_live(endpoint, suite_ns, suite_db, spec, actors, default_timeout_ms)
+            rep.name = tc.name.clone()
+            rep
+        },
+    }
+}
+
+priv fn tester_check_resolved_opt(val: Option<str>, env_var: Option<str>) fails { TesterError } {
+    if env_var.is_some() && val.is_none() {
+        fail TesterError { kind: .InvalidActor }
+    }
+    if val is .Some(s) {
+        if s.trim().is_empty() {
+            fail TesterError { kind: .InvalidActor }
+        }
+    }
+}
+
+/// Validates that a `TestActorSpec` is fully resolved and fails closed on any unresolved
+/// `*_env` fields or partial `.Root` credential pairs before connecting any session.
+priv fn tester_validate_actor_ready(spec: TestActorSpec) fails { TesterError } {
+    match spec {
+        .Root { username, username_env, password, password_env, r#namespace, namespace_env, database, database_env, .. } => {
+            tester_check_resolved_opt(r#namespace, namespace_env)?
+            tester_check_resolved_opt(database, database_env)?
+            tester_check_resolved_opt(username, username_env)?
+            tester_check_resolved_opt(password, password_env)?
+            // Refuse partial credentials (only username or only password) rather than
+            // silently falling back to `root_auth`.
+            if username.is_some() != password.is_some() {
+                fail TesterError { kind: .InvalidActor }
+            }
+        },
+        .Namespace { username, username_env, password, password_env, r#namespace, namespace_env, database, database_env, .. } => {
+            tester_check_resolved_opt(r#namespace, namespace_env)?
+            tester_check_resolved_opt(database, database_env)?
+            tester_check_resolved_opt(username, username_env)?
+            tester_check_resolved_opt(password, password_env)?
+            if username.is_none() || password.is_none() {
+                fail TesterError { kind: .InvalidActor }
+            }
+        },
+        .Database { username, username_env, password, password_env, r#namespace, namespace_env, database, database_env, .. } => {
+            tester_check_resolved_opt(r#namespace, namespace_env)?
+            tester_check_resolved_opt(database, database_env)?
+            tester_check_resolved_opt(username, username_env)?
+            tester_check_resolved_opt(password, password_env)?
+            if username.is_none() || password.is_none() {
+                fail TesterError { kind: .InvalidActor }
+            }
+        },
+        .Record { r#namespace, namespace_env, database, database_env, access, access_env, .. } => {
+            tester_check_resolved_opt(r#namespace, namespace_env)?
+            tester_check_resolved_opt(database, database_env)?
+            tester_check_resolved_opt(access, access_env)?
+            if access.is_none() {
+                fail TesterError { kind: .InvalidActor }
+            }
+        },
+        .Token { r#namespace, namespace_env, database, database_env, access, access_env, token, token_env, claims, .. } => {
+            tester_check_resolved_opt(r#namespace, namespace_env)?
+            tester_check_resolved_opt(database, database_env)?
+            tester_check_resolved_opt(access, access_env)?
+            tester_check_resolved_opt(token, token_env)?
+            if claims.is_some() {
+                if token.is_some() || token_env.is_some() || access.is_none() {
+                    fail TesterError { kind: .InvalidActor }
+                }
+            } else if token.is_none() {
+                fail TesterError { kind: .InvalidActor }
+            }
+        },
+        .Headers { r#namespace, namespace_env, database, database_env, .. } => {
+            tester_check_resolved_opt(r#namespace, namespace_env)?
+            tester_check_resolved_opt(database, database_env)?
+        },
+        .Guest { r#namespace, namespace_env, database, database_env, .. } => {
+            tester_check_resolved_opt(r#namespace, namespace_env)?
+            tester_check_resolved_opt(database, database_env)?
+        },
+    }
+}
+
+priv fn tester_connect_actor_live(
+    endpoint: EndpointConfig,
+    root_auth: AuthSpec,
+    aname: str,
+    spec: TestActorSpec,
+    suite_ns: str,
+    suite_db: str,
+    jwt_key_bytes: [u8],
+    req_opts: RequestOptions,
+) -> LiveActor
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { TesterError } {
+    tester_validate_actor_ready(spec)?
+    let actor_sess = Session.connect(endpoint, req_opts) catch {
+        DbError { .. } => fail TesterError { kind: .DatabaseFailed },
+    }
+    let auth_out: Result<(Option<str>, Vec<(str, str)>), TesterError> = try {
+        match spec {
+            .Root { username, password, r#namespace, database, headers, .. } => {
+                let ans = r#namespace ?? suite_ns
+                let adb = database ?? suite_db
+                let custom_auth: Option<AuthSpec> = match username {
+                    .Some(u) => match password {
+                        .Some(p) => .Some(AuthSpec.root(u, p)),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                let tok = match custom_auth {
+                    .Some(a) => tester_auth_session(mut actor_sess, a, req_opts) catch {
+                        DbError { .. } => fail TesterError { kind: .AuthFailed },
+                    },
+                    .None => tester_auth_session(mut actor_sess, root_auth, req_opts) catch {
+                        DbError { .. } => fail TesterError { kind: .AuthFailed },
+                    },
+                }
+                let _ = actor_sess.use_ns_db(ans, adb, req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                (tok, headers.clone())
+            },
+            .Namespace { username, password, r#namespace, database, headers, .. } => {
+                let ans = r#namespace ?? suite_ns
+                let adb = database ?? suite_db
+                let .Some(u) = username else {
+                    fail TesterError { kind: .InvalidActor }
+                }
+                let .Some(p) = password else {
+                    fail TesterError { kind: .InvalidActor }
+                }
+                let tok = tester_auth_session(mut actor_sess, AuthSpec.namespace_user(ans, u, p), req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                let _ = actor_sess.use_ns_db(ans, adb, req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                (tok, headers.clone())
+            },
+            .Database { username, password, r#namespace, database, headers, .. } => {
+                let ans = r#namespace ?? suite_ns
+                let adb = database ?? suite_db
+                let .Some(u) = username else {
+                    fail TesterError { kind: .InvalidActor }
+                }
+                let .Some(p) = password else {
+                    fail TesterError { kind: .InvalidActor }
+                }
+                let tok = tester_auth_session(mut actor_sess, AuthSpec.database_user(ans, adb, u, p), req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                let _ = actor_sess.use_ns_db(ans, adb, req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                (tok, headers.clone())
+            },
+            .Record { r#namespace, database, access, signup_params, signin_params, params, headers, .. } => {
+                let ans = r#namespace ?? suite_ns
+                let adb = database ?? suite_db
+                let .Some(acc) = access else {
+                    fail TesterError { kind: .InvalidActor }
+                }
+                if signup_params.is_some() {
+                    let sp_map = tester_value_obj_to_map(signup_params)
+                    let _ = actor_sess.signup(ans, adb, acc, sp_map, req_opts) catch {
+                        DbError { .. } => fail TesterError { kind: .AuthFailed },
+                    }
+                }
+                let si_val: Option<Value> = match signin_params {
+                    .Some(v) => .Some(v.clone()),
+                    .None => params.clone(),
+                }
+                let si_map = tester_value_obj_to_map(si_val)
+                let tok = tester_auth_session(mut actor_sess, AuthSpec.record(ans, adb, acc, si_map), req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                let _ = actor_sess.use_ns_db(ans, adb, req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                (tok, headers.clone())
+            },
+            .Token { r#namespace, database, access, token, claims, headers, .. } => {
+                let ans = r#namespace ?? suite_ns
+                let adb = database ?? suite_db
+                let jwt_str = match claims {
+                    .Some(c_val) => {
+                        let .Some(acc) = access else {
+                            fail TesterError { kind: .InvalidActor }
+                        }
+                        let cjson = tester_build_token_claims_json(ans, adb, acc, c_val)?
+                        mint_hs512_jwt(cjson, jwt_key_bytes)?
+                    },
+                    .None => {
+                        let .Some(raw_tok) = token else {
+                            fail TesterError { kind: .InvalidActor }
+                        }
+                        raw_tok.clone()
+                    },
+                }
+                let _ = actor_sess.authenticate(jwt_str, req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                let _ = actor_sess.use_ns_db(ans, adb, req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                (.Some(move jwt_str), headers.clone())
+            },
+            .Headers { r#namespace, database, headers, .. } => {
+                let ans = r#namespace ?? suite_ns
+                let adb = database ?? suite_db
+                let tok = tester_auth_session(mut actor_sess, root_auth, req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                let _ = actor_sess.use_ns_db(ans, adb, req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                (tok, headers.clone())
+            },
+            .Guest { r#namespace, database, headers, .. } => {
+                let ans = r#namespace ?? suite_ns
+                let adb = database ?? suite_db
+                let _ = actor_sess.use_ns_db(ans, adb, req_opts) catch {
+                    DbError { .. } => fail TesterError { kind: .AuthFailed },
+                }
+                (.None, headers.clone())
+            },
+        }
+    }
+    match move auth_out {
+        .Ok((tok, hdrs)) => {
+            let ah = LiveSessionHandle.new(move actor_sess)
+            let (aval, arec) = tester_fetch_auth_state(ah, req_opts)
+            LiveActor {
+                name: aname.clone(),
+                handle: move ah,
+                headers: hdrs,
+                auth: aval,
+                auth_record: arec,
+                token: tok,
+            }
+        },
+        .Err(e) => {
+            Session.close(move actor_sess)
+            fail e
+        },
+    }
+}
+
+priv fn tester_run_single_source_live(
+    req: LiveTestSuiteRequest,
+    source: SchemaSource,
+    suite_ns: str,
+    suite_db: str,
+    ns_cleanup: TesterNsCleanup,
+    cases_to_run: Vec<TestCase>,
+    label_prefix: str,
+) -> (Vec<CaseReport>, bool, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.tasks.Tasks } {
+    let default_timeout_ms = req.cfg.timeout_ms ?? TESTER_DEFAULT_TIMEOUT_MS
+    let req_opts = RequestOptions { timeout_ms: .Some(default_timeout_ms) }
+    let created_db = false
+    defer {
+        let plan = tester_plan_exit_cleanup(TesterCleanupContext {
+            keep_db: req.opts.keep_db,
+            created_db,
+            ns_already_created: ns_cleanup.ns_already_created,
+            drop_ns: ns_cleanup.drop_ns,
+        })
+        if plan.run_cleanup {
+            tester_cleanup_suite_db(
+                req.endpoint,
+                req.root_auth,
+                suite_ns,
+                if plan.drop_db { suite_db } else { "" },
+                plan.drop_ns,
+            )
+        }
+    }
+
+    let actors: Vec<LiveActor> = Vec.new_linear<LiveActor>()
+    defer tester_close_actors(move actors)
+
+    // Flat secret buffers wiped on every exit path via defer (never wrapped in Option<Vec<u8>>)
+    let jwt_entropy: Vec<u8> = []
+    defer wipe_secret_bytes(mut jwt_entropy)
+    let jwt_key_bytes: Vec<u8> = []
+    defer wipe_secret_bytes(mut jwt_key_bytes)
+
+    let prep_res: Result<(), TesterError> = try {
+        // 1. Connect bootstrap root session & select isolated suite DB
+        let root_sess = Session.connect(req.endpoint, req_opts) catch {
+            DbError { .. } => fail TesterError { kind: .DatabaseFailed },
+        }
+        let root_tok_res = try {
+            let t = tester_auth_session(mut root_sess, req.root_auth, req_opts)?
+            let _ = root_sess.use_ns_db(suite_ns, suite_db, req_opts)?
+            t
+        }
+        let root_token = match move root_tok_res {
+            .Ok(t) => t,
+            .Err(_) => {
+                Session.close(move root_sess)
+                fail TesterError { kind: .AuthFailed }
+            },
+        }
+        created_db = true
+        let root_handle = LiveSessionHandle.new(move root_sess)
+        let (root_auth_val, root_auth_rec) = tester_fetch_auth_state(root_handle, req_opts)
+
+        // Register root actor immediately so defer tester_close_actors owns it across all `?` exits
+        Vec.push_linear(mut actors, LiveActor {
+            name: "root",
+            handle: move root_handle,
+            headers: [],
+            auth: root_auth_val,
+            auth_record: root_auth_rec,
+            token: root_token,
+        })
+
+        // 2. Setup, Schema (Sync or Rollouts), and Seeds
+        if !req.opts.no_sync {
+            tester_apply_schema_to_handle(
+                Vec.view_linear(actors)[0].handle,
+                source,
+                req.schema_sql,
+                req.rollouts,
+                req.vars,
+                req.opts.no_setup,
+                req_opts,
+            )?
+        } else if !req.opts.no_setup {
+            let rh = Vec.view_linear(actors)[0].handle.handle()
+            provide { QueryExecutor.LiveSession(move rh) } {
+                let _ = migrate_setup("default", req_opts) catch {
+                    MigrationError { .. } => fail TesterError { kind: .SetupFailed },
+                }
+            }
+        }
+        if !req.opts.no_seed {
+            let rh = Vec.view_linear(actors)[0].handle.handle()
+            provide { QueryExecutor.LiveSession(move rh) } {
+                for seed_pair in req.seed_sqls {
+                    let ssql = tester_render_sql_with_vars(seed_pair.1, req.vars)?
+                    if req.opts.no_setup {
+                        let _ = exec_values(Statement { sql: ssql, writes: true }, req_opts) catch {
+                            DbError { .. } => fail TesterError { kind: .SetupFailed },
+                        }
+                    } else {
+                        let _ = migrate_seed("default", seed_pair.0, ssql, true, req_opts) catch {
+                            MigrationError { .. } => fail TesterError { kind: .SetupFailed },
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Run root-targeted fixtures before non-root actors sign up/sign in
+        let root_fixtures: Vec<TestHook> = []
+        for f in req.cfg.fixtures {
+            if f.actor.is_none() || f.actor == .Some("root") {
+                root_fixtures.push(f.clone())
+            }
+        }
+        for f in req.suite.fixtures {
+            if f.actor.is_none() || f.actor == .Some("root") {
+                root_fixtures.push(f.clone())
+            }
+        }
+        tester_run_hooks_live(root_fixtures, actors, req.project_root, req.vars, req_opts)?
+
+        // 4. Merge actor specs (suite overrides config) and fail closed on unresolved *_env / partial creds
+        let merged_actors_map: std.BTreeMap<str, TestActorSpec> = std.BTreeMap.new()
+        for pair in req.cfg.actors {
+            merged_actors_map.insert(pair.0.clone(), pair.1.clone())
+        }
+        for pair in req.suite.actors {
+            merged_actors_map.insert(pair.0.clone(), pair.1.clone())
+        }
+        let merged_actors = merged_actors_map.entries_cloned()
+        for pair in merged_actors {
+            tester_validate_actor_ready(pair.1)?
+        }
+
+        // 5. Rekey any access methods named by Token actors with `claims` using a fresh wiped HS512 key
+        let claims_accesses: std.BTreeSet<str> = std.BTreeSet.new()
+        for pair in merged_actors {
+            if pair.1 is .Token { access, claims, .. } {
+                if claims.is_some() {
+                    let .Some(acc) = access else {
+                        fail TesterError { kind: .InvalidActor }
+                    }
+                    let _ = claims_accesses.insert(acc.clone())
+                }
+            }
+        }
+        if !claims_accesses.is_empty() {
+            let ent = std.sys.Random.bytes(32) catch {
+                std.os.Errno { .. } => fail TesterError { kind: .AuthFailed },
+            }
+            for b in ent {
+                jwt_entropy.push(b)
+            }
+            let key_hex = std.enc.hex_str(jwt_entropy.view_of())
+            for b in std.bytes.of_str(key_hex) {
+                jwt_key_bytes.push(b)
+            }
+            let info_res = tester_exec_as_actor(actors, "root", Statement { sql: "INFO FOR DB;", writes: false }, req_opts)
+            let .Ok(info_vals) = info_res else {
+                fail TesterError { kind: .AuthFailed }
+            }
+            if info_vals.len() != 1 {
+                fail TesterError { kind: .AuthFailed }
+            }
+            let Value.Object(db_pairs) = info_vals[0] else {
+                fail TesterError { kind: .AuthFailed }
+            }
+            let acc_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+            for dp in db_pairs {
+                if dp.0 == "accesses" {
+                    if dp.1 is .Object(apairs) {
+                        for ap in apairs {
+                            if ap.1 is .Str(def_sql) {
+                                acc_map.insert(ap.0.clone(), def_sql.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            let access_names: Vec<str> = []
+            claims_accesses.for_each { an => access_names.push(an.clone()) }
+            for an in access_names {
+                let .Some(def_sql) = acc_map.get_cloned(an) else {
+                    fail TesterError { kind: .InvalidActor }
+                }
+                let rekeyed = tester_rekey_access_definition(def_sql, key_hex)?
+                if tester_exec_as_actor(actors, "root", Statement { sql: rekeyed, writes: true }, req_opts).is_err() {
+                    fail TesterError { kind: .AuthFailed }
+                }
+            }
+        }
+
+        // 6. Connect and authenticate all configured actors
+        for pair in merged_actors {
+            if pair.0 == "root" {
+                continue
+            }
+            let live_actor = tester_connect_actor_live(
+                req.endpoint,
+                req.root_auth,
+                pair.0,
+                pair.1,
+                suite_ns,
+                suite_db,
+                jwt_key_bytes.view_of(),
+                req_opts,
+            )?
+            Vec.push_linear(mut actors, move live_actor)
+        }
+
+        // 7. Non-root fixtures & before_all hooks (config first, then suite)
+        let non_root_fixtures: Vec<TestHook> = []
+        for f in req.cfg.fixtures {
+            if f.actor.is_some() && f.actor != .Some("root") {
+                non_root_fixtures.push(f.clone())
+            }
+        }
+        for f in req.suite.fixtures {
+            if f.actor.is_some() && f.actor != .Some("root") {
+                non_root_fixtures.push(f.clone())
+            }
+        }
+        tester_run_hooks_live(non_root_fixtures, actors, req.project_root, req.vars, req_opts)?
+        tester_run_hooks_live(req.cfg.before_all, actors, req.project_root, req.vars, req_opts)?
+        tester_run_hooks_live(req.suite.before_all, actors, req.project_root, req.vars, req_opts)?
+    }
+
+    if prep_res.is_err() {
+        let name = if label_prefix.is_empty() { "suite_setup" } else { "${label_prefix} suite_setup" }
+        return ([CaseReport {
+            name,
+            kind: "setup",
+            status: .Failed,
+            passed: false,
+            message: .Some("suite preparation or actor setup failed"),
+        }], true, created_db)
+    }
+
+    // 8. Run cases with before_each / after_each hooks
+    let reports: Vec<CaseReport> = []
+    let any_failed = false
+    for tc in cases_to_run {
+        let case_t0 = std.sys.Clock.now()
+        let before_res: Result<(), TesterError> = try {
+            tester_run_hooks_live(req.cfg.before_each, actors, req.project_root, req.vars, req_opts)?
+            tester_run_hooks_live(req.suite.before_each, actors, req.project_root, req.vars, req_opts)?
+        }
+        let case_rep = match before_res {
+            .Err(_) => CaseReport {
+                name: tc.name.clone(),
+                kind: "hook",
+                status: .Failed,
+                passed: false,
+                message: .Some("before_each hook failed"),
+            },
+            .Ok(()) => tester_run_single_case_live(
+                tc,
+                actors,
+                req.endpoint,
+                suite_ns,
+                suite_db,
+                default_timeout_ms,
+                req_opts,
+            ),
+        }
+        // after_each runs unconditionally (suite inner, then config outer)
+        let after_res: Result<(), TesterError> = try {
+            tester_run_hooks_live(req.suite.after_each, actors, req.project_root, req.vars, req_opts)?
+            tester_run_hooks_live(req.cfg.after_each, actors, req.project_root, req.vars, req_opts)?
+        }
+        if after_res.is_err() {
+            case_rep.passed = false
+            if case_rep.status == .Passed {
+                case_rep.status = .Failed
+            }
+            case_rep.message = .Some("after_each hook failed")
+        }
+        case_rep.duration_ms = tester_elapsed_ms(case_t0)
+        if !label_prefix.is_empty() {
+            case_rep.name = "${label_prefix} ${case_rep.name}"
+        }
+        if !case_rep.passed {
+            any_failed = true
+        }
+        let stop_now = req.opts.fail_fast && !case_rep.passed
+        reports.push(move case_rep)
+        if stop_now {
+            break
+        }
+    }
+
+    // 9. after_all runs unconditionally (suite inner, then config outer)
+    let after_all_res: Result<(), TesterError> = try {
+        tester_run_hooks_live(req.suite.after_all, actors, req.project_root, req.vars, req_opts)?
+        tester_run_hooks_live(req.cfg.after_all, actors, req.project_root, req.vars, req_opts)?
+    }
+    if after_all_res.is_err() {
+        any_failed = true
+        reports.push(CaseReport {
+            name: if label_prefix.is_empty() { "after_all" } else { "${label_prefix} after_all" },
+            kind: "hook",
+            status: .Failed,
+            passed: false,
+            message: .Some("after_all hook failed"),
+        })
+    }
+
+    (move reports, any_failed, created_db)
+}
+
+/// Runs a declarative multi-actor TOML test suite live against a loopback SurrealDB 4.x
+/// server in an isolated `dev_claret_smoke_t_<hex>_<slug>` database with guaranteed `defer`
+/// teardown (unless `req.opts.keep_db == true`), supporting `sync`, `rollouts`, and `both`
+/// (with schema parity verification), all 7 actor kinds (including wiped ephemeral HS512 JWT
+/// rekeying), hooks, and all 5 case kinds.
+pub fn run_test_suite_live(req: LiveTestSuiteRequest) -> SuiteReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.tasks.Tasks } {
+    let t0 = std.sys.Clock.now()
+    let hex_id = tester_random_hex(8)
+    let slug = tester_slugify(req.suite.name)
+    let primary_db = "dev_claret_smoke_t_${hex_id}_${slug}"
+
+    let (suite_ns, drop_ns, auth_valid) = match req.root_auth {
+        .Namespace { ns, .. } => (ns.clone(), false, true),
+        .Database { .. } => ("", false, false),
+        _ => ("ns_claret_t_${hex_id}", true, true),
+    }
+
+    if !auth_valid {
+        return SuiteReport {
+            suite_file: req.suite.path.clone(),
+            suite_name: req.suite.name.clone(),
+            r#namespace: "",
+            database: move primary_db,
+            duration_ms: tester_elapsed_ms(t0),
+            cases_total: 1,
+            cases_passed: 0,
+            cases_failed: 1,
+            cases_inconclusive: 0,
+            cases_skipped: 0,
+            cases: [
+                CaseReport {
+                    name: "suite_auth",
+                    kind: "setup",
+                    status: .Failed,
+                    passed: false,
+                    message: .Some("database-scoped auth cannot create isolated suite databases"),
+                },
+            ],
+        }
+    }
+
+    // Filter suite cases according to req.opts
+    let filtered_cases: Vec<TestCase> = []
+    for tc in req.suite.cases {
+        if !tester_matches_any_glob(req.opts.case_globs, tc.name) {
+            continue
+        }
+        if !req.opts.tags.is_empty() && !tester_case_has_all_tags(req.suite.tags, tc.tags, req.opts.tags) {
+            continue
+        }
+        filtered_cases.push(tc.clone())
+    }
+
+    let effective_source: SchemaSource = req.opts.schema_from ?? req.suite.schema_from ?? req.cfg.schema_from ?? .Sync
+    let default_timeout_ms = req.cfg.timeout_ms ?? TESTER_DEFAULT_TIMEOUT_MS
+    let req_opts = RequestOptions { timeout_ms: .Some(default_timeout_ms) }
+
+    let all_cases: Vec<CaseReport> = []
+
+    // Run rollout parity check whenever rollouts are replayed and parity is enabled
+    let run_parity = (effective_source == .Rollouts || effective_source == .Both) &&
+        !req.opts.no_sync &&
+        req.cfg.rollout_parity &&
+        !req.schema_sql.trim().is_empty()
+
+    let parity_failed = false
+    let ns_created = false
+    if run_parity {
+        ns_created = true
+        let p_rep = tester_run_parity_check(
+            req.endpoint,
+            req.root_auth,
+            suite_ns,
+            hex_id,
+            req.schema_sql,
+            req.rollouts,
+            req.vars,
+            req.opts.keep_db,
+            req_opts,
+        )
+        parity_failed = !p_rep.passed
+        all_cases.push(move p_rep)
+    }
+
+    if !(req.opts.fail_fast && parity_failed) {
+        match effective_source {
+            .Sync => {
+                let (reps, _, _) = tester_run_single_source_live(
+                    req,
+                    .Sync,
+                    suite_ns,
+                    primary_db,
+                    TesterNsCleanup { drop_ns, ns_already_created: ns_created },
+                    filtered_cases,
+                    "",
+                )
+                all_cases.append_move(move reps)
+            },
+            .Rollouts => {
+                let (reps, _, _) = tester_run_single_source_live(
+                    req,
+                    .Rollouts,
+                    suite_ns,
+                    primary_db,
+                    TesterNsCleanup { drop_ns, ns_already_created: ns_created },
+                    filtered_cases,
+                    "",
+                )
+                all_cases.append_move(move reps)
+            },
+            .Both => {
+                let sync_db = "dev_claret_smoke_t_${hex_id}_s_${slug}"
+                let roll_db = "dev_claret_smoke_t_${hex_id}_r_${slug}"
+                // Keep namespace alive between sync and rollouts passes; drop on second pass
+                // even if pass 2 fails during connect/auth before creating roll_db.
+                let (sync_reps, sync_failed, pass1_created_db) = tester_run_single_source_live(
+                    req,
+                    .Sync,
+                    suite_ns,
+                    sync_db,
+                    TesterNsCleanup { drop_ns: false, ns_already_created: ns_created },
+                    filtered_cases,
+                    "[sync]",
+                )
+                let ns_after_pass1 = ns_created || pass1_created_db
+                all_cases.append_move(move sync_reps)
+                if !(req.opts.fail_fast && sync_failed) {
+                    let (roll_reps, _, _) = tester_run_single_source_live(
+                        req,
+                        .Rollouts,
+                        suite_ns,
+                        roll_db,
+                        TesterNsCleanup { drop_ns, ns_already_created: ns_after_pass1 },
+                        filtered_cases,
+                        "[rollouts]",
+                    )
+                    all_cases.append_move(move roll_reps)
+                } else {
+                    let plan = tester_plan_exit_cleanup(TesterCleanupContext {
+                        keep_db: req.opts.keep_db,
+                        created_db: false,
+                        ns_already_created: ns_after_pass1,
+                        drop_ns,
+                    })
+                    if plan.run_cleanup {
+                        tester_cleanup_suite_db(req.endpoint, req.root_auth, suite_ns, "", plan.drop_ns)
+                    }
+                }
+            },
+        }
+    } else {
+        let plan = tester_plan_exit_cleanup(TesterCleanupContext {
+            keep_db: req.opts.keep_db,
+            created_db: false,
+            ns_already_created: ns_created,
+            drop_ns,
+        })
+        if plan.run_cleanup {
+            tester_cleanup_suite_db(req.endpoint, req.root_auth, suite_ns, "", plan.drop_ns)
+        }
+    }
+
+    let cases_total = all_cases.len()
+    let cases_passed: u64 = 0
+    let cases_failed: u64 = 0
+    let cases_inconclusive: u64 = 0
+    let cases_skipped: u64 = 0
+    for c in all_cases {
+        match c.status {
+            .Passed => cases_passed += 1,
+            .Failed => cases_failed += 1,
+            .Inconclusive => {
+                cases_failed += 1
+                cases_inconclusive += 1
+            },
+            .Skipped => cases_skipped += 1,
+        }
+    }
+
+    SuiteReport {
+        suite_file: req.suite.path.clone(),
+        suite_name: req.suite.name.clone(),
+        r#namespace: move suite_ns,
+        database: move primary_db,
+        duration_ms: tester_elapsed_ms(t0),
+        cases_total,
+        cases_passed,
+        cases_failed,
+        cases_inconclusive,
+        cases_skipped,
+        cases: move all_cases,
+    }
+}

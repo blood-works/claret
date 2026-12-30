@@ -6041,5 +6041,1320 @@ test "live SurrealDB M3 persistent SurrealKV restart survival" {
     }
 }
 
+// ============================================================================
+// Milestone 4 Live SurrealDB 4.1.5 CLI, Codegen, Watch, & Test Runner Matrix
+// ============================================================================
+
+priv fn m4_open_isolated_ns_fixture(case_slug: str) -> Option<LiveFixture>
+    needs { std.r#test.Asserts, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { claret.DbError } {
+    if !live_fixture_is_enabled() {
+        std.r#test.skip("requires an explicit disposable SurrealDB fixture")
+        return .None
+    }
+    let cfg = live_env_parse(LiveEnvRaw {
+        port: env("SURREALDB_PORT")?,
+        ns: env("SURREALDB_NAMESPACE")?,
+        db: env("SURREALDB_NAME")?,
+        user: env("SURREALDB_USER")?,
+        password: env("SURREALDB_PASSWORD")?,
+    })?
+    let suffix = live_fixture_random_hex(4)?
+    let iso_ns = "ns_claret_m4_${case_slug}_${suffix}"
+    let iso_cfg = LiveEnv {
+        port: cfg.port,
+        ns: move iso_ns,
+        base_db: cfg.base_db,
+        user: cfg.user,
+        password: cfg.password,
+    }
+    .Some(live_fixture_open_with_env(iso_cfg, case_slug)?)
+}
+
+priv fn m4_close_isolated_ns_fixture(move f: LiveFixture)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let LiveFixture { ns, actor, observer, .. } = move f
+    let _ = try actor.execute(claret.Statement {
+        sql: "REMOVE NAMESPACE IF EXISTS `$ns`;",
+        writes: true,
+    })
+    claret.Session.close(move observer)
+    claret.Session.close(move actor)
+}
+
+priv fn m4_conn_args(f: LiveFixture) -> Vec<str> {
+    [
+        "--host", "127.0.0.1",
+        "--port", "${f.port}",
+        "--ns", f.ns.clone(),
+        "--db", f.db.clone(),
+        "--user", f.user.clone(),
+        "--pass", f.password.clone(),
+    ]
+}
+
+priv fn m4_root_has_namespace(mut s: claret.Session, ns_name: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError } {
+    let vals = s.execute(claret.Statement { sql: "INFO FOR ROOT;", writes: false })?
+    if vals.len() != 1 {
+        fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    }
+    if value_obj_field(vals[0], "namespaces") is .Some(.Object(pairs)) {
+        for pair in pairs {
+            if pair.0 == ns_name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn m4_find_compat_table(
+    tables: Vec<claret.CompatTableReport>,
+    name: str,
+) -> Option<claret.CompatTableReport> {
+    for t in tables {
+        if t.table == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+test "live SurrealDB K01 K02 K11 K12 K13 K14 auth levels, apply with template vars, status, and compat status/raise" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = m4_open_isolated_ns_fixture("m4_t1_auth_compat")? else { return }
+        defer m4_close_isolated_ns_fixture(move f)
+
+        let td = std.r#test.TempDir.with_prefix("claret_m4_t1_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // K12: Read-only `status` on a fresh DB succeeds and creates ZERO metadata tables.
+        let status_fresh = m4_conn_args(f)
+        status_fresh.push("status")
+        status_fresh.push("--json")
+        assert run_cli_args(status_fresh) == EXIT_OK
+        assert !vec_str_contains(m3_info_db_tables(mut f.observer)?, "_claret_rollout")
+
+        let st_fresh_s = live_fixture_fresh_observer(f)?
+        let st_fresh_h = claret.LiveSessionHandle.new(move st_fresh_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move st_fresh_h)) } {
+            let st0 = claret.migrate_status("default")?
+            assert !st0.exists
+            assert st0.revision == 0
+        }
+
+        // K02: Provision namespace user, database user, record user, and public table for all auth levels.
+        let ns_pass = "fictional_m4_ns_pass_01"
+        let db_pass = "fictional_m4_db_pass_02"
+        let rec_pass = "fictional_m4_rec_pass_03"
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                DEFINE USER OVERWRITE m4_ns_admin ON NAMESPACE PASSWORD '$ns_pass' ROLES OWNER;
+                DEFINE USER OVERWRITE m4_db_admin ON DATABASE PASSWORD '$db_pass' ROLES OWNER;
+                DEFINE TABLE pub_ping TYPE NORMAL SCHEMALESS PERMISSIONS FULL;
+                CREATE pub_ping:one SET ok = true;
+                DEFINE TABLE m4_rec_user TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select WHERE id = $$auth.id FOR create, update, delete NONE;
+                DEFINE FIELD email ON TABLE m4_rec_user TYPE string;
+                DEFINE FIELD pass ON TABLE m4_rec_user TYPE string;
+                DEFINE ACCESS m4_rec_acc ON DATABASE TYPE RECORD
+                    SIGNUP ( CREATE m4_rec_user SET email = $$email, pass = crypto::argon2::generate($$pass) )
+                    SIGNIN ( SELECT * FROM m4_rec_user WHERE email = $$email AND crypto::argon2::compare(pass, $$pass) )
+                    DURATION FOR TOKEN 1h, FOR SESSION 1h;
+            """,
+            writes: true,
+        })?
+
+        // Mint a live database-user JWT access token for `--token` mode.
+        let live_token = {
+            let tok_s = claret.Session.connect(live_fixture_endpoint(f))?
+            defer claret.Session.close(move tok_s)
+            let db_auth = claret.AuthSpec.database_user(f.ns, f.db, "m4_db_admin", db_pass)
+            defer claret.AuthSpec.wipe(mut db_auth)
+            let auth_res = tok_s.signin(db_auth)?
+            match move auth_res.tokens {
+                .Some(tp) => {
+                    let t = claret.TokenPair.access_token(tp)
+                    claret.TokenPair.wipe(mut tp)
+                    t
+                },
+                .None => {
+                    assert false
+                    ""
+                },
+            }
+        }
+        assert !live_token.is_empty()
+
+        // Root, namespace, database, token, and unauthenticated (`none`) auth levels via CLI.
+        assert run_cli_args([
+            "--host", "127.0.0.1", "--port", "${f.port}",
+            "--ns", f.ns.clone(), "--db", f.db.clone(),
+            "--user", f.user.clone(), "--pass", f.password.clone(),
+            "--auth-level", "root", "status",
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "--host", "127.0.0.1", "--port", "${f.port}",
+            "--ns", f.ns.clone(), "--db", f.db.clone(),
+            "--user", "m4_ns_admin", "--pass", ns_pass.clone(),
+            "--auth-level", "namespace", "status",
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "--host", "127.0.0.1", "--port", "${f.port}",
+            "--ns", f.ns.clone(), "--db", f.db.clone(),
+            "--user", "m4_db_admin", "--pass", db_pass.clone(),
+            "--auth-level", "database", "status",
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "--host", "127.0.0.1", "--port", "${f.port}",
+            "--ns", f.ns.clone(), "--db", f.db.clone(),
+            "--token", live_token.clone(), "status",
+        ]) == EXIT_OK
+        // Unauthenticated (`--auth-level none`): connects & selects scope without signin;
+        // on a root-authenticated 4.1.5 server without --allow-guests, queries are denied server-side at Phase.Query.
+        let unauth_s = claret.Session.connect(live_fixture_endpoint(f))?
+        defer claret.Session.close(move unauth_s)
+        let _ = unauth_s.use_ns_db(f.ns, f.db)?
+        let unauth_q = try unauth_s.execute(claret.Statement {
+            sql: "SELECT VALUE ok FROM ONLY pub_ping:one;",
+            writes: false,
+        })
+        assert unauth_q is .Err(ue)
+            && ue.kind == .Denied
+            && ue.phase == .Query
+            && ue.write_state == .None
+        assert run_cli_args([
+            "--host", "127.0.0.1", "--port", "${f.port}",
+            "--ns", f.ns.clone(), "--db", f.db.clone(),
+            "--auth-level", "none",
+            "query", "SELECT VALUE ok FROM ONLY pub_ping:one;",
+        ]) == EXIT_EXEC
+        assert run_cli_args([
+            "--host", "127.0.0.1", "--port", "${f.port}",
+            "--ns", f.ns.clone(), "--db", f.db.clone(),
+            "--auth-level", "none",
+            "compat", "status",
+        ]) == EXIT_EXEC
+        // K01/K02: Invalid auth-level exits 2 (usage); wrong password exits 1 (execution).
+        assert run_cli_args([
+            "--host", "127.0.0.1", "--port", "${f.port}",
+            "--ns", f.ns.clone(), "--db", f.db.clone(),
+            "--auth-level", "bogus_level", "status",
+        ]) == EXIT_USAGE
+        assert run_cli_args([
+            "--host", "127.0.0.1", "--port", "${f.port}",
+            "--ns", f.ns.clone(), "--db", f.db.clone(),
+            "--user", "m4_db_admin", "--pass", "wrong_pw_000",
+            "--auth-level", "database", "status",
+        ]) == EXIT_EXEC
+
+        // K11: `apply` with `${VAR}` template vars, escaped `$${KEEP}`, missing-var refusal, and mid-script failure.
+        let apply_ok_path = td.join("apply_ok.surql")?
+        std.sys.write_text(
+            apply_ok_path,
+            r#"DEFINE TABLE ${TBL} TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD label ON TABLE ${TBL} TYPE string;
+DEFINE FIELD note ON TABLE ${TBL} TYPE string;
+CREATE ${TBL}:one SET label = '${LBL}', note = 'literal $${KEEP}';
+"#,
+        )?
+        // Missing required variable fails pre-dispatch (zero side effects).
+        let apply_missing_args = m4_conn_args(f)
+        apply_missing_args.push("--var")
+        apply_missing_args.push("TBL=applied_never")
+        apply_missing_args.push("apply")
+        apply_missing_args.push(apply_ok_path.clone())
+        assert run_cli_args(apply_missing_args) == EXIT_EXEC
+        assert !vec_str_contains(m3_info_db_tables(mut f.observer)?, "applied_never")
+
+        // Valid template apply persists row with interpolated values and unescaped literal `${KEEP}`.
+        let apply_ok_args = m4_conn_args(f)
+        apply_ok_args.push("--var")
+        apply_ok_args.push("TBL=applied_notes")
+        apply_ok_args.push("--var")
+        apply_ok_args.push("LBL=hello_415")
+        apply_ok_args.push("apply")
+        apply_ok_args.push(apply_ok_path)
+        apply_ok_args.push("--json")
+        assert run_cli_args(apply_ok_args) == EXIT_OK
+
+        let row_ok = f.observer.execute(
+            claret.select_from(claret.record("applied_notes", "one")?).only().build()?,
+        )?
+        assert value_obj_field(row_ok[0], "label") == .Some(.Str("hello_415"))
+        assert value_obj_field(row_ok[0], "note") == .Some(.Str("literal $${KEEP}"))
+
+        // Mid-script failure returns EXIT_EXEC (1) and leaves earlier non-transactional statement effect observable.
+        let apply_partial_path = td.join("apply_partial.surql")?
+        std.sys.write_text(
+            apply_partial_path,
+            r#"DEFINE TABLE applied_partial TYPE NORMAL SCHEMALESS;
+CREATE applied_partial:first SET stage = '${STAGE}';
+THROW 'intentional_mid_script_failure';
+CREATE applied_partial:second SET stage = 'after';
+"#,
+        )?
+        let apply_fail_args = m4_conn_args(f)
+        apply_fail_args.push("--var")
+        apply_fail_args.push("STAGE=before_throw")
+        apply_fail_args.push("apply")
+        apply_fail_args.push(apply_partial_path)
+        assert run_cli_args(apply_fail_args) == EXIT_EXEC
+        let first_row = f.observer.execute(
+            claret.select_from(claret.record("applied_partial", "first")?).only().build()?,
+        )?
+        assert value_obj_field(first_row[0], "stage") == .Some(.Str("before_throw"))
+
+        // K12: `setup` followed by `status` reports exists=true, revision=0.
+        let setup_args = m4_conn_args(f)
+        setup_args.push("setup")
+        setup_args.push("--json")
+        assert run_cli_args(setup_args) == EXIT_OK
+        assert vec_str_contains(m3_info_db_tables(mut f.observer)?, "_claret_rollout")
+
+        let status_after = m4_conn_args(f)
+        status_after.push("status")
+        status_after.push("--json")
+        assert run_cli_args(status_after) == EXIT_OK
+
+        // K13: Populate a SCHEMAFULL table with a live MIGRATE EXISTING ROWS run, then verify compat_status.
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+                DEFINE TABLE compat_items TYPE NORMAL SCHEMAFULL;
+                DEFINE FIELD raw_score ON TABLE compat_items TYPE string;
+                CREATE compat_items:c1 SET raw_score = '42';
+                DEFINE FIELD OVERWRITE raw_score ON TABLE compat_items TYPE int
+                    MIGRATE EXISTING ROWS AS compat_to_int USING <int>$$value FALLBACK 0;
+            """,
+            writes: true,
+        })?
+
+        let compat_s = live_fixture_fresh_observer(f)?
+        let compat_h = claret.LiveSessionHandle.new(move compat_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move compat_h)) } {
+            let _ = claret.migrate_await_table("compat_items", "compat_to_int", 40, 25)?
+            let cst = claret.compat_status()?
+            assert cst.level == 4
+            assert cst.ready_for_v4
+            let .Some(ct_items) = m4_find_compat_table(cst.tables, "compat_items") else {
+                assert false
+                return
+            }
+            assert ct_items.schemafull
+            assert !ct_items.has_failures
+            assert ct_items.all_finished
+            let saw_mig = for m in ct_items.migrations {
+                if m.name == "compat_to_int" && m.finished {
+                    break true
+                }
+            } else {
+                false
+            }
+            assert saw_mig
+            let .Some(ct_partial) = m4_find_compat_table(cst.tables, "applied_partial") else {
+                assert false
+                return
+            }
+            assert !ct_partial.schemafull
+
+            // K14: Idempotent level-4 handling (both unconfirmed and confirmed+wait no-op with 0 writes).
+            let r_unconf = claret.compat_raise(claret.CompatRaiseOptions { confirm: false })?
+            assert r_unconf.previous_level == 4
+            assert r_unconf.current_level == 4
+            assert !r_unconf.raised
+            let r_wait = claret.compat_raise(claret.CompatRaiseOptions { confirm: true, wait: true })?
+            assert r_wait.previous_level == 4
+            assert r_wait.current_level == 4
+            assert !r_wait.raised
+        }
+
+        // CLI compat status / raise on live level-4 DB.
+        let cs_args = m4_conn_args(f)
+        cs_args.push("compat")
+        cs_args.push("status")
+        cs_args.push("--json")
+        assert run_cli_args(cs_args) == EXIT_OK
+
+        let cr_args = m4_conn_args(f)
+        cr_args.push("compat")
+        cr_args.push("raise")
+        cr_args.push("--yes")
+        cr_args.push("--wait")
+        cr_args.push("--json")
+        assert run_cli_args(cr_args) == EXIT_OK
+
+        // K13 fail-closed: restricted record user is denied INFO FOR DB -> MigrationError.Denied.
+        {
+            let rec_s = claret.Session.connect(live_fixture_endpoint(f))?
+            errdefer claret.Session.close(move rec_s)
+            let signup_params: Map<str, claret.Value> = Map.new()
+            signup_params.insert("email", .Str("restricted@example.test"))
+            signup_params.insert("pass", .Str(rec_pass))
+            let _ = rec_s.signup(f.ns, f.db, "m4_rec_acc", signup_params)?
+            let _ = rec_s.use_ns_db(f.ns, f.db)?
+            let rec_h = claret.LiveSessionHandle.new(move rec_s)
+            provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move rec_h)) } {
+                let denied_res = try claret.compat_status()
+                assert denied_res == .Err(claret.MigrationError { kind: .Denied, write_state: .None })
+            }
+        }
+
+        // K14 live level-3 -> level-4 verification on disposable SurrealDB 4.1.5 DB:
+        // SurrealDB 4.1.5 accepts `ALTER DATABASE COMPATIBILITY 3;` on a fresh disposable DB,
+        // enabling real live verification of unconfirmed refusal (0 writes) and confirmed `--yes --wait` raise 3 -> 4!
+        let _ = f.actor.execute(claret.Statement {
+            sql: "ALTER DATABASE COMPATIBILITY 3;",
+            writes: true,
+        })?
+        let l3_s = live_fixture_fresh_observer(f)?
+        let l3_h = claret.LiveSessionHandle.new(move l3_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move l3_h)) } {
+            assert claret.compat_status()?.level == 3
+            assert (try claret.compat_raise(claret.CompatRaiseOptions { confirm: false }))
+                == .Err(claret.MigrationError { kind: .UnconfirmedDestructive, write_state: .None })
+            assert claret.compat_status()?.level == 3
+        }
+        // CLI `compat raise` without `--yes` fails closed at level 3 without modifying DB level.
+        let cr_unconf_args = m4_conn_args(f)
+        cr_unconf_args.push("compat")
+        cr_unconf_args.push("raise")
+        assert run_cli_args(cr_unconf_args) == EXIT_EXEC
+
+        let l3_raise_s = live_fixture_fresh_observer(f)?
+        let l3_raise_h = claret.LiveSessionHandle.new(move l3_raise_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move l3_raise_h)) } {
+            assert claret.compat_status()?.level == 3
+            let raised = claret.compat_raise(claret.CompatRaiseOptions {
+                confirm: true,
+                wait: true,
+                timeout_secs: 30,
+                poll_interval_ms: 25,
+            })?
+            assert raised.previous_level == 3
+            assert raised.current_level == 4
+            assert raised.raised
+            assert claret.compat_status()?.level == 4
+        }
+    }
+}
+
+test "live SurrealDB K06 K09 K31 K32 K33 K34 K35 init scaffold, live compile v2 semanticDigest, typegen Blood/TS/JSON + emitter protocol 1, statements/pins, and watch debounce" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = m4_open_isolated_ns_fixture("m4_t2_codegen_watch")? else { return }
+        defer m4_close_isolated_ns_fixture(move f)
+
+        let td = std.r#test.TempDir.with_prefix("claret_m4_t2_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // K06: Run `claret init --minimal` and `claret init --feature organizations` in isolated temp dirs.
+        let org_proj = td.join("org_proj")?
+        std.sys.Fs.make_dir_all(org_proj)?
+        assert run_cli_args(["--root", org_proj.clone(), "init", "--feature", "organizations"]) == EXIT_OK
+        assert std.sys.Fs.exists(std.path.join(org_proj, "surrealkit.toml"))?
+        assert std.sys.Fs.exists(std.path.join(org_proj, "database/schema/user.surql"))?
+        assert std.sys.Fs.exists(std.path.join(org_proj, "database/schema/organization/organization.surql"))?
+
+        let proj = td.join("live_proj")?
+        std.sys.Fs.make_dir_all(proj)?
+        assert run_cli_args(["--root", proj.clone(), "init", "--minimal"]) == EXIT_OK
+        assert std.sys.Fs.exists(std.path.join(proj, "surrealkit.toml"))?
+        assert std.sys.Fs.exists(std.path.join(proj, "database/setup.surql"))?
+
+        let schema_dir = std.path.join(proj, "database/schema")
+        std.sys.Fs.make_dir_all(schema_dir)?
+        let app_surql_path = std.path.join(schema_dir, "app.surql")
+        let initial_schema = r#"DEFINE TABLE account TYPE NORMAL SCHEMAFULL
+	PERMISSIONS
+		FOR select WHERE id = $auth.id
+		FOR create, update, delete NONE;
+
+DEFINE FIELD email ON TABLE account TYPE string;
+DEFINE FIELD display_name ON TABLE account TYPE option<string>;
+DEFINE FIELD score ON TABLE account TYPE int DEFAULT 0;
+DEFINE INDEX account_email_uniq ON TABLE account FIELDS email UNIQUE;
+
+DEFINE FUNCTION fn::account_tag($email: string) -> string {
+	RETURN string::lowercase($email);
+};
+"#
+        std.sys.write_text(app_surql_path, initial_schema)?
+
+        // K09: Sync scaffolded schema live onto SurrealDB 4.1.5.
+        let sync_args = m4_conn_args(f)
+        sync_args.push("--root")
+        sync_args.push(proj.clone())
+        sync_args.push("sync")
+        sync_args.push("--json")
+        assert run_cli_args(sync_args) == EXIT_OK
+        assert vec_str_contains(m3_info_db_tables(mut f.observer)?, "account")
+
+        // K31: Compile static SchemaDocV2 and compare semanticDigest against live INFO introspection.
+        let compiled_json_path = td.join("schema.v2.json")?
+        assert run_cli_args([
+            "--root", proj.clone(),
+            "compile",
+            "--out", compiled_json_path.clone(),
+            "--json",
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "--root", proj.clone(),
+            "compile",
+            "--out", compiled_json_path.clone(),
+            "--check",
+        ]) == EXIT_OK
+
+        let static_json = std.sys.Fs.read_text(compiled_json_path)?
+        let static_doc = claret.schema_doc_v2_from_json(static_json)?
+        assert static_doc.version == claret.SCHEMA_DOC_V2_VERSION
+        assert !static_doc.semantic_digest.is_empty()
+
+        let intro_s = live_fixture_fresh_observer(f)?
+        let intro_h = claret.LiveSessionHandle.new(move intro_s)
+        let observed = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move intro_h)) } {
+            claret.introspect_database()?
+        }
+        let live_doc = claret.compile_schema_doc_v2_from_observed(observed, f.ns, f.db, "4.1.5")?
+        assert live_doc.tables.len() == static_doc.tables.len()
+        assert live_doc.functions.len() == static_doc.functions.len()
+        assert live_doc.semantic_digest == static_doc.semantic_digest
+
+        // K32: Deterministic offline `typegen --from` (Blood, TS, JSON) + `--check` + live `typegen`.
+        let out_blood = td.join("gen/models.blood")?
+        let out_ts = td.join("gen/models.ts")?
+        let out_json = td.join("gen/models.json")?
+        let out_live_ts = td.join("gen/live_models.ts")?
+
+        assert run_cli_args([
+            "typegen", "--from", compiled_json_path.clone(),
+            "--format", "blood", "--namespace", "live_m4_models",
+            "--out", out_blood.clone(),
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "typegen", "--from", compiled_json_path.clone(),
+            "--format", "blood", "--namespace", "live_m4_models",
+            "--out", out_blood.clone(), "--check",
+        ]) == EXIT_OK
+
+        assert run_cli_args([
+            "typegen", "--from", compiled_json_path.clone(),
+            "--format", "ts", "--out", out_ts.clone(),
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "typegen", "--from", compiled_json_path.clone(),
+            "--format", "ts", "--out", out_ts.clone(), "--check",
+        ]) == EXIT_OK
+
+        assert run_cli_args([
+            "typegen", "--from", compiled_json_path.clone(),
+            "--format", "json", "--out", out_json.clone(),
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "typegen", "--from", compiled_json_path.clone(),
+            "--format", "json", "--out", out_json.clone(), "--check",
+        ]) == EXIT_OK
+
+        let live_tg_args = m4_conn_args(f)
+        live_tg_args.push("typegen")
+        live_tg_args.push("--format")
+        live_tg_args.push("ts")
+        live_tg_args.push("--out")
+        live_tg_args.push(out_live_ts.clone())
+        assert run_cli_args(live_tg_args) == EXIT_OK
+
+        let blood_text = std.sys.Fs.read_text(out_blood)?
+        let ts_text = std.sys.Fs.read_text(out_ts)?
+        let live_ts_text = std.sys.Fs.read_text(out_live_ts)?
+        let json_text = std.sys.Fs.read_text(out_json)?
+        assert blood_text.contains("namespace live_m4_models")
+        assert blood_text.contains("pub struct Account {")
+        assert ts_text.contains("export interface Account")
+        assert live_ts_text == ts_text
+        let _ = std.json.Value.parse(json_text)?
+
+        // K33: Real external emitter Protocol 1 subprocess + broken-emitter safety preserving prior output.
+        let emit_out = td.join("emitter_out")?
+        let em_cfg = claret.EmitterConfig {
+            name: "live_m4_em",
+            command: [
+                "/bin/sh",
+                "-c",
+                r#"input=$(cat); case "$input" in *'"semanticDigest"'*) ;; *) exit 4 ;; esac; [ "$SURREALKIT_EMIT_PROTOCOL" = "1" ] || exit 5; [ "$SURREALKIT_EMIT_NAME" = "live_m4_em" ] || exit 6; printf '{"protocol":1,"files":[{"path":"models/account.txt","contents":"account_ok\\n"}]}\n'"#,
+            ],
+            out: emit_out.clone(),
+        }
+        let em_rep = run_external_emitter_protocol_1(em_cfg, static_json, [])?
+        assert em_rep.written == ["models/account.txt"]
+        let em_file = std.path.join(emit_out, "models/account.txt")
+        let em_manifest = std.path.join(emit_out, claret.EMITTER_MANIFEST_FILENAME)
+        let good_content = std.sys.Fs.read_text(em_file)?
+        let good_manifest = std.sys.Fs.read_text(em_manifest)?
+        assert good_content == "account_ok\n"
+
+        let em_check = run_external_emitter_protocol_1(
+            em_cfg,
+            static_json,
+            [],
+            claret.EmitterSyncOptions { check_only: true },
+        )?
+        assert em_check.up_to_date
+
+        // Broken emitter (non-zero exit) and escaping-path emitter MUST leave good files untouched.
+        let broken_cfg = claret.EmitterConfig {
+            name: "broken_em",
+            command: ["/bin/sh", "-c", "cat >/dev/null; exit 9"],
+            out: emit_out.clone(),
+        }
+        let broken_res = try run_external_emitter_protocol_1(broken_cfg, static_json, [])
+        assert broken_res == .Err(ExecAdapterError { kind: .NonZeroExit { code: 9u8 } })
+
+        let evil_cfg = claret.EmitterConfig {
+            name: "evil_em",
+            command: ["/bin/sh", "-c", r#"cat >/dev/null; printf '{"protocol":1,"files":[{"path":"../escaped.txt","contents":"bad"}]}\n'"#],
+            out: emit_out.clone(),
+        }
+        let evil_res = try run_external_emitter_protocol_1(evil_cfg, static_json, [])
+        assert evil_res == .Err(ExecAdapterError { kind: .SchemaDocFailed { kind: .UnsafePath } })
+        assert std.sys.Fs.read_text(em_file)? == good_content
+        assert std.sys.Fs.read_text(em_manifest)? == good_manifest
+        assert !std.sys.Fs.exists(td.join("escaped.txt")?)?
+
+        // K34 / K35: Authored statement check (`file:line:col` diagnostics) & pin verification.
+        let queries_dir = td.join("queries")?
+        let pins_dir = td.join("pins")?
+        std.sys.Fs.make_dir_all(queries_dir)?
+        let ok_q_path = std.path.join(queries_dir, "find_account.surql")
+        let bad_q_path = std.path.join(queries_dir, "bad_account.surql")
+        std.sys.write_text(ok_q_path, "SELECT email, display_name FROM account WHERE email = $$email;\n")?
+        std.sys.write_text(bad_q_path, "SELECT nonexistent_field FROM account;\n")?
+
+        assert run_cli_args([
+            "statements", "check",
+            "--schema", app_surql_path.clone(),
+            "--file", ok_q_path.clone(),
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "statements", "check",
+            "--schema", app_surql_path.clone(),
+            "--file", bad_q_path.clone(),
+        ]) == EXIT_EXEC
+
+        let bad_analysis = claret.analyze_authored_statement(
+            initial_schema,
+            claret.AuthoredStatementInput {
+                scope: "app",
+                name: "bad_account",
+                file: "queries/bad_account.surql",
+                sql: "SELECT nonexistent_field FROM account;\n",
+            },
+        )?
+        assert !bad_analysis.diagnostics.is_empty()
+        assert bad_analysis.diagnostics[0].file == "queries/bad_account.surql"
+        assert bad_analysis.diagnostics[0].line == 1
+        assert bad_analysis.diagnostics[0].col >= 1
+
+        assert run_cli_args([
+            "statements", "pin",
+            "--dir", queries_dir.clone(),
+            "--out", pins_dir.clone(),
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "statements", "pin",
+            "--dir", queries_dir.clone(),
+            "--out", pins_dir.clone(),
+            "--check",
+        ]) == EXIT_OK
+        // Tamper with a pinned file and verify `--check` fails.
+        std.sys.write_text(std.path.join(pins_dir, "find_account.surql"), "-- tampered\n")?
+        assert run_cli_args([
+            "statements", "pin",
+            "--dir", queries_dir,
+            "--out", pins_dir,
+            "--check",
+        ]) == EXIT_EXEC
+
+        // K09: Real filesystem edit -> debounced `run_sync_watch_loop` -> live sync -> clean shutdown.
+        let updated_schema = "$initial_schema\nDEFINE FIELD bio ON TABLE account TYPE option<string>;\n"
+        let edit_cmd = std.sys.command("/bin/sh")
+        edit_cmd.args = [
+            "-c",
+            r#"/bin/sleep 0.25 && printf '%s' "$2" > "$1""#,
+            "watch_editor",
+            app_surql_path,
+            updated_schema,
+        ]
+        let editor = std.sys.spawn_io(
+            edit_cmd,
+            std.sys.SpawnOptions {
+                stdin: .Null,
+                stdout: .Null,
+                stderr: .Null,
+                own_group: true,
+                reset_sigpipe: true,
+            },
+        )?
+        defer std.sys.IoChild.abort(move editor)
+
+        let watch_sync_rc: u8 = 99u8
+        let t0 = std.sys.Clock.now()
+        let summary = run_sync_watch_loop([schema_dir], 250, .Some(1)) {
+            let args = m4_conn_args(f)
+            args.push("--root")
+            args.push(proj.clone())
+            args.push("sync")
+            watch_sync_rc = run_cli_args(args)
+            true
+        }?
+        let watch_elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert summary.cycles_run == 1
+        assert summary.stopped_by_max_cycles
+        assert !summary.stopped_by_signal
+        assert watch_sync_rc == EXIT_OK
+        assert watch_elapsed_ms >= 250
+
+        // Independent observer confirms the watched edit landed live on SurrealDB 4.1.5.
+        let after_watch_s = live_fixture_fresh_observer(f)?
+        let after_watch_h = claret.LiveSessionHandle.new(move after_watch_s)
+        let after_watch = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move after_watch_h)) } {
+            claret.introspect_database()?
+        }
+        assert m3_find_entity(after_watch.entities, "FIELD:7:account:bio").is_some()
+    }
+}
+
+test "live SurrealDB K37 K38 K39 declarative TOML test runner with two record users, HS512 JWT token actor, unique collision vs denial, live API, and --exec host adapter" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m4_t3_tester_exec")? else { return }
+        defer live_fixture_close(move f)
+
+        let td = std.r#test.TempDir.with_prefix("claret_m4_t3_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let proj = td.join("suite_proj")?
+        let schema_dir = std.path.join(proj, "database/schema")
+        let rollouts_dir = std.path.join(proj, "database/rollouts")
+        let tests_dir = std.path.join(proj, "database/tests")
+        std.sys.Fs.make_dir_all(schema_dir)?
+        std.sys.Fs.make_dir_all(rollouts_dir)?
+        std.sys.Fs.make_dir_all(tests_dir)?
+
+        let suite_schema = r#"DEFINE TABLE user TYPE NORMAL SCHEMAFULL
+	PERMISSIONS
+		FOR select, update WHERE id = $auth.id
+		FOR create, delete NONE;
+DEFINE FIELD email ON TABLE user TYPE string;
+DEFINE FIELD name ON TABLE user TYPE string;
+DEFINE FIELD pass ON TABLE user TYPE string;
+DEFINE INDEX user_email_uniq ON TABLE user FIELDS email UNIQUE;
+
+DEFINE TABLE note TYPE NORMAL SCHEMAFULL
+	PERMISSIONS
+		FOR select, create, update, delete WHERE owner = $auth.id;
+DEFINE FIELD owner ON TABLE note TYPE record<user>;
+DEFINE FIELD title ON TABLE note TYPE string;
+
+DEFINE TABLE tagged_doc TYPE NORMAL SCHEMAFULL
+	PERMISSIONS
+		FOR select, create, update, delete WHERE owner = $auth.id;
+DEFINE FIELD owner ON TABLE tagged_doc TYPE record<user>;
+DEFINE FIELD code ON TABLE tagged_doc TYPE string;
+DEFINE INDEX tagged_doc_code_uniq ON TABLE tagged_doc FIELDS code UNIQUE;
+
+DEFINE ACCESS account ON DATABASE TYPE RECORD
+	SIGNUP ( CREATE user SET email = $email, name = $name, pass = crypto::argon2::generate($pass) )
+	SIGNIN ( SELECT * FROM user WHERE email = $email AND crypto::argon2::compare(pass, $pass) )
+	DURATION FOR TOKEN 1h, FOR SESSION 1h;
+
+DEFINE ACCESS svc_jwt ON DATABASE TYPE JWT
+	ALGORITHM HS512 KEY 'synthetic_m4_placeholder_key_for_rekeying_0001'
+	DURATION FOR TOKEN 1h, FOR SESSION 1h;
+
+DEFINE API '/health'
+	FOR get PERMISSIONS FULL THEN {
+		RETURN {
+			status: 200,
+			headers: {
+				'Content-Type': 'application/json',
+				'X-Claret-Test': 'alive'
+			},
+			body: encoding::json::encode({ ok: true, service: 'claret-415' })
+		};
+	};
+"#
+        std.sys.write_text(std.path.join(schema_dir, "schema.surql"), suite_schema)?
+
+        let snap = claret.schema_snapshot(suite_schema)?
+        let rollout_m1 = claret.build_durable_manifest(claret.RolloutPlan {
+            id: "001_init",
+            before: [],
+            after: snap,
+            allow_modified: false,
+        })?
+        std.sys.write_text(
+            std.path.join(rollouts_dir, "001_init.manifest.json"),
+            "${std.json.encode(rollout_m1)}\n",
+        )?
+
+        let test_cfg_toml = r#"[defaults]
+timeout_ms = 15000
+
+[rollouts]
+parity = true
+
+[actors.root]
+kind = "root"
+
+[actors.alice]
+kind = "record"
+access = "account"
+signup_params = { email = "alice@example.test", name = "Alice", pass = "alice_pw_001" }
+signin_params = { email = "alice@example.test", pass = "alice_pw_001" }
+
+[actors.bob]
+kind = "record"
+access = "account"
+signup_params = { email = "bob@example.test", name = "Bob", pass = "bob_pw_002" }
+signin_params = { email = "bob@example.test", pass = "bob_pw_002" }
+
+[actors.guest]
+kind = "guest"
+
+[actors.scoped_db]
+kind = "database"
+username = "suite_db_reader"
+password = "suite_db_pw_003"
+
+[actors.jwt_svc]
+kind = "token"
+access = "svc_jwt"
+claims = { sub = "svc:auditor", role = "auditor" }
+
+[[fixtures]]
+actor = "root"
+sql = "DEFINE USER OVERWRITE suite_db_reader ON DATABASE PASSWORD 'suite_db_pw_003' ROLES VIEWER;"
+
+[[fixtures]]
+actor = "alice"
+sql = "CREATE note:alice_note SET owner = $auth.id, title = 'Alice Private'; CREATE tagged_doc:alice_doc SET owner = $auth.id, code = 'UNIQ-001';"
+
+[[fixtures]]
+actor = "bob"
+sql = "CREATE note:bob_note SET owner = $auth.id, title = 'Bob Private';"
+"#
+        std.sys.write_text(std.path.join(tests_dir, "test.toml"), test_cfg_toml)?
+
+        let security_suite_toml = r#"name = "security_and_api"
+tags = ["security", "api"]
+
+[[cases]]
+name = "alice_reads_own_note"
+kind = "sql_expect"
+actor = "alice"
+sql = "SELECT * FROM ONLY note:alice_note;"
+allow = true
+assertions = [
+	{ path = "title", equals = "Alice Private" },
+	{ path = "owner", equals_auth = "$auth.id" },
+]
+
+[[cases]]
+name = "alice_edits_own_note"
+kind = "permissions_matrix"
+actor = "alice"
+table = "note"
+record_id = "alice_note"
+rules = [
+	{ name = "select_own", action = "select", allow = true },
+	{ name = "update_own", action = "update", allow = true },
+	{ name = "create_own", action = "create", allow = true },
+	{ name = "delete_own", action = "delete", allow = true },
+]
+
+[[cases]]
+name = "alice_denied_bob_note"
+kind = "permissions_matrix"
+actor = "alice"
+table = "note"
+record_id = "bob_note"
+rules = [
+	{ name = "select_bob", action = "select", allow = false },
+	{ name = "update_bob", action = "update", allow = false },
+	{ name = "delete_bob", action = "delete", allow = false },
+]
+
+[[cases]]
+name = "guest_denied_private_note"
+kind = "permissions_matrix"
+actor = "guest"
+table = "note"
+record_id = "alice_note"
+rules = [
+	{ name = "guest_select", action = "select", allow = false },
+	{ name = "guest_update", action = "update", allow = false },
+	{ name = "guest_delete", action = "delete", allow = false },
+]
+
+[[cases]]
+name = "scoped_db_viewer_reads_note"
+kind = "sql_expect"
+actor = "scoped_db"
+sql = "SELECT * FROM ONLY note:alice_note;"
+allow = true
+assertions = [
+	{ path = "title", equals = "Alice Private" },
+]
+
+[[cases]]
+name = "hs512_jwt_actor_authenticated"
+kind = "sql_expect"
+actor = "jwt_svc"
+sql = "RETURN { sub: $token.sub, role: $token.role };"
+allow = true
+assertions = [
+	{ path = "sub", equals = "svc:auditor" },
+	{ path = "role", equals = "auditor" },
+]
+
+[[cases]]
+name = "note_metadata_check"
+kind = "schema_metadata"
+actor = "root"
+table = "note"
+contains = ["owner", "title"]
+
+[[cases]]
+name = "live_api_health_endpoint"
+kind = "api_request"
+actor = "guest"
+method = "GET"
+path = "/health"
+expected_status = 200
+header_assertions = [
+	{ name = "X-Claret-Test", equals = "alive" },
+]
+body_assertions = [
+	{ path = "ok", equals = true },
+	{ path = "service", regex = "^claret-[0-9]+$" },
+]
+"#
+        let unique_suite_toml = r#"name = "unique_collision_check"
+tags = ["collision"]
+
+[[cases]]
+name = "unique_index_collision_must_be_inconclusive_even_when_allow_false"
+kind = "permissions_matrix"
+actor = "alice"
+table = "tagged_doc"
+record_id = "alice_doc"
+rules = [
+	{ name = "create_dup_unique", action = "create", allow = false },
+]
+"#
+        let exec_suite_toml = "name = \"exec_only\"\ntags = [\"exec\"]\n"
+        std.sys.write_text(std.path.join(tests_dir, "01_security_and_api.toml"), security_suite_toml)?
+        std.sys.write_text(std.path.join(tests_dir, "02_unique_collision.toml"), unique_suite_toml)?
+        std.sys.write_text(std.path.join(tests_dir, "03_exec_only.toml"), exec_suite_toml)?
+
+        let parsed_cfg = claret.parse_test_config_toml(test_cfg_toml)?
+        let parsed_sec_suite = claret.parse_test_suite_toml("database/tests/01_security_and_api.toml", security_suite_toml)?
+        let parsed_uniq_suite = claret.parse_test_suite_toml("database/tests/02_unique_collision.toml", unique_suite_toml)?
+
+        // 1. Live multi-actor suite with `--schema-from both` (rollout parity + sync + rollouts passes).
+        let sec_rep = claret.run_test_suite_live(claret.LiveTestSuiteRequest {
+            endpoint: live_fixture_endpoint(f),
+            root_auth: live_fixture_root_auth(f),
+            cfg: parsed_cfg.clone(),
+            suite: parsed_sec_suite,
+            project_root: proj.clone(),
+            schema_sql: suite_schema.clone(),
+            rollouts: [rollout_m1],
+            opts: claret.TestFilterOptions { schema_from: .Some(.Both) },
+        })
+        assert sec_rep.cases_failed == 0
+        assert sec_rep.cases_inconclusive == 0
+        // 1 rollout_parity + 8 cases in [sync] + 8 cases in [rollouts] = 17 passed cases.
+        assert sec_rep.cases_total == 17
+        assert sec_rep.cases_passed == 17
+        assert sec_rep.cases[0].name == "rollout_parity"
+        assert sec_rep.cases[0].passed
+        // Isolated suite namespace was dropped automatically on completion.
+        assert !m4_root_has_namespace(mut f.observer, sec_rep.r#namespace)?
+
+        // 2. K38 mandatory invariant: unique-index collision on `create` returns Inconclusive FAIL even when allow=false!
+        let uniq_rep = claret.run_test_suite_live(claret.LiveTestSuiteRequest {
+            endpoint: live_fixture_endpoint(f),
+            root_auth: live_fixture_root_auth(f),
+            cfg: parsed_cfg,
+            suite: parsed_uniq_suite,
+            project_root: proj.clone(),
+            schema_sql: suite_schema,
+            opts: claret.TestFilterOptions { schema_from: .Some(.Sync) },
+        })
+        assert uniq_rep.cases_total == 1
+        assert uniq_rep.cases_passed == 0
+        assert uniq_rep.cases_failed == 1
+        assert uniq_rep.cases_inconclusive == 1
+        assert uniq_rep.cases[0].status == .Inconclusive
+        assert !uniq_rep.cases[0].passed
+        assert !m4_root_has_namespace(mut f.observer, uniq_rep.r#namespace)?
+
+        let combined_report = claret.build_run_report([sec_rep, uniq_rep], "", "", 10)
+        assert combined_report.suites_total == 2
+        assert combined_report.suites_failed == 1
+        assert combined_report.cases_inconclusive == 1
+        let report_json = claret.run_report_to_json(combined_report)
+        let parsed_rep_json = std.json.Value.parse(report_json)?
+        assert parsed_rep_json.get_view("cases_inconclusive") == .Some(std.json.Value.from_u64(1))
+        assert parsed_rep_json.get_view("suites_failed") == .Some(std.json.Value.from_u64(1))
+
+        // 3. K39 `--exec` host adapter: passing child verifies scoped DB token, NO root token, actor tokens,
+        //    live DB query via scoped token, and guaranteed suite DB/NS drop after exit.
+        let exec_pass_record = td.join("exec_pass_ns.txt")?
+        let exec_pass_json_out = td.join("exec_pass_report.json")?
+        let pass_script = td.join("exec_pass.sh")?
+        std.sys.write_text(
+            pass_script,
+            """
+#!/bin/sh
+set -eu
+[ -n "$$SURREALDB_TOKEN" ]
+[ -z "$${SURREALKIT_ROOT_TOKEN:-}" ]
+[ -z "$${SURREALDB_USER:-}" ]
+[ -z "$${SURREALDB_PASSWORD:-}" ]
+[ -n "$$SURREALKIT_SCHEMA_DIGEST" ]
+[ -n "$$SURREALKIT_ACTOR_ALICE_TOKEN" ]
+[ -n "$$SURREALKIT_ACTOR_JWT_SVC_TOKEN" ]
+printf '%s' "$$SURREALDB_NS" > '$exec_pass_record'
+resp=$$(curl -fsS -H "Authorization: Bearer $$SURREALDB_TOKEN" -H "Surreal-NS: $$SURREALDB_NS" -H "Surreal-DB: $$SURREALDB_DB" -H "Accept: application/json" -d "SELECT title FROM note:alice_note;" "$$SURREALDB_URL/sql")
+case "$$resp" in
+  *'Alice Private'*) exit 0 ;;
+  *) exit 12 ;;
+esac
+""",
+        )?
+        let exec_pass_args = m4_conn_args(f)
+        exec_pass_args.push("--root")
+        exec_pass_args.push(proj.clone())
+        exec_pass_args.push("test")
+        exec_pass_args.push("--suite")
+        exec_pass_args.push("exec_only")
+        exec_pass_args.push("--json-out")
+        exec_pass_args.push(exec_pass_json_out.clone())
+        exec_pass_args.push("--exec")
+        exec_pass_args.push("/bin/sh $pass_script")
+        assert run_cli_args(exec_pass_args) == EXIT_OK
+
+        let pass_ns = std.sys.Fs.read_text(exec_pass_record)?.trim()
+        assert pass_ns.starts_with("ns_claret_exec_")
+        assert !m4_root_has_namespace(mut f.observer, pass_ns)?
+        let exec_pass_rep = std.json.Value.parse(std.sys.Fs.read_text(exec_pass_json_out)?)?
+        assert exec_pass_rep.get_view("suites_failed") == .Some(std.json.Value.from_u64(0))
+        assert exec_pass_rep.get_view("cases_passed") == .Some(std.json.Value.from_u64(1))
+
+        // 4. K39 `--exec` host adapter on child failure: captures exact child exit code (7 -> EXIT_EXEC)
+        //    in `--json-out` report AND still drops suite NS/DB cleanly!
+        let exec_fail_record = td.join("exec_fail_ns.txt")?
+        let exec_fail_json_out = td.join("exec_fail_report.json")?
+        let fail_script = td.join("exec_fail.sh")?
+        std.sys.write_text(
+            fail_script,
+            """
+#!/bin/sh
+set -eu
+[ -z "$${SURREALKIT_ROOT_TOKEN:-}" ]
+printf '%s' "$$SURREALDB_NS" > '$exec_fail_record'
+exit 7
+""",
+        )?
+        let exec_fail_args = m4_conn_args(f)
+        exec_fail_args.push("--root")
+        exec_fail_args.push(proj)
+        exec_fail_args.push("test")
+        exec_fail_args.push("--suite")
+        exec_fail_args.push("exec_only")
+        exec_fail_args.push("--json-out")
+        exec_fail_args.push(exec_fail_json_out.clone())
+        exec_fail_args.push("--exec")
+        exec_fail_args.push("/bin/sh $fail_script")
+        assert run_cli_args(exec_fail_args) == EXIT_EXEC
+
+        let exec_fail_rep = std.json.Value.parse(std.sys.Fs.read_text(exec_fail_json_out)?)?
+        assert exec_fail_rep.get_view("suites_failed") == .Some(std.json.Value.from_u64(1))
+        assert exec_fail_rep.get_view("cases_failed") == .Some(std.json.Value.from_u64(1))
+        assert exec_fail_rep.get_view("cases_passed") == .Some(std.json.Value.from_u64(0))
+        let .Some(std.json.Value.List { items: fail_suites }) = exec_fail_rep.get_view("suites") else {
+            assert false
+            return
+        }
+        assert fail_suites.len() == 1
+        let .Some(std.json.Value.List { items: fail_cases }) = fail_suites[0].get_view("cases") else {
+            assert false
+            return
+        }
+        assert fail_cases.len() == 1
+        assert fail_cases[0].get_view("kind") == .Some(std.json.Value.Str { value: "exec" })
+        assert fail_cases[0].get_view("status") == .Some(std.json.Value.Str { value: "failed" })
+        assert fail_cases[0].get_view("passed") == .Some(std.json.Value.Bool { value: false })
+        assert fail_cases[0].get_view("message") == .Some(std.json.Value.Str {
+            value: "exec command exited with status 7",
+        })
+
+        let fail_ns = std.sys.Fs.read_text(exec_fail_record)?.trim()
+        assert fail_ns.starts_with("ns_claret_exec_")
+        assert !m4_root_has_namespace(mut f.observer, fail_ns)?
+    }
+}
+
+test "live SurrealDB M05 M06 M07 M08 M09 M10 Surqlize CLI workflow, config precedence, masked output, and read-only status" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = m4_open_isolated_ns_fixture("m4_t4_surqlize")? else { return }
+        defer m4_close_isolated_ns_fixture(move f)
+
+        let td = std.r#test.TempDir.with_prefix("claret_m4_t4_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let proj = td.join("sq_proj")?
+        std.sys.Fs.make_dir_all(proj)?
+
+        // M10: Separate SurqlizeConfig precedence (defaults < file < env profile < SURREAL_* < flags) + `********` mask.
+        let cfg_path = std.path.join(proj, "surqlize.toml")
+        let cfg_toml = """
+schema = "sq_schema"
+url = "http://127.0.0.1:${f.port}"
+namespace = "${f.ns}"
+database = "dev_from_base"
+username = "${f.user}"
+password = "base_secret_value_111"
+
+[environments.live]
+database = "dev_from_profile"
+password = "profile_secret_value_222"
+"""
+        std.sys.write_text(cfg_path, cfg_toml)?
+
+        let flag_ov = claret.SurqlizeFlagOverrides {
+            database: .Some(f.db.clone()),
+            has_password: true,
+            password_bytes: std.bytes.of_str(f.password),
+        }
+        defer claret.SurqlizeFlagOverrides.wipe(mut flag_ov)
+
+        let resolved = claret.resolve_surqlize_config(
+            .Some(cfg_toml.clone()),
+            .Some("live"),
+            [("SURREAL_DATABASE", "dev_from_env_var"), ("SURREAL_PASSWORD", "env_secret_value_333")],
+            flag_ov,
+        )?
+        defer claret.SurqlizeConfig.wipe(mut resolved)
+        assert resolved.database == f.db
+        assert resolved.r#namespace == f.ns
+        assert resolved.env_name == .Some("live")
+
+        let masked_out = render_surqlize_config_output(
+            .Some(cfg_toml),
+            .Some("live"),
+            [],
+            claret.SurqlizeFlagOverrides {},
+        )?
+        assert masked_out.contains("********")
+        assert masked_out.contains("dev_from_profile")
+        assert masked_out.contains("live")
+        assert !masked_out.contains("base_secret_value_111")
+        assert !masked_out.contains("profile_secret_value_222")
+
+        assert run_cli_args([
+            "surqlize", "config",
+            "--config", cfg_path.clone(),
+            "--env", "live",
+            "-d", f.db.clone(),
+            "-p", f.password.clone(),
+            "--json",
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "surqlize", "config",
+            "--config", cfg_path.clone(),
+            "--env", "missing_env",
+        ]) == EXIT_EXEC
+
+        // M09: `surqlize init` + `surqlize validate` (valid & invalid).
+        assert run_cli_args([
+            "surqlize", "init",
+            "--root", proj.clone(),
+            "--schema", "sq_schema",
+            "--json",
+        ]) == EXIT_OK
+        let schema_dir = std.path.join(proj, "sq_schema")
+        let item_surql = std.path.join(schema_dir, "01_item.surql")
+        // Remove starter file if any and author deterministic v1 schema.
+        let v1_sql = """
+DEFINE TABLE sq_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE sq_item TYPE string;
+"""
+        std.sys.write_text(item_surql, v1_sql)?
+        assert run_cli_args([
+            "surqlize", "validate",
+            "--root", proj.clone(),
+            "--schema", "sq_schema",
+            "--json",
+        ]) == EXIT_OK
+
+        let bad_surql = td.join("bad.surql")?
+        std.sys.write_text(bad_surql, "DEFINE TABLE ;\n")?
+        assert run_cli_args(["surqlize", "validate", "--schema", bad_surql]) == EXIT_EXEC
+
+        // M05 & M07: Read-only `status`, `plan`, and `diff` on fresh live DB create ZERO tables.
+        assert run_cli_args([
+            "surqlize", "status",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(), "--json",
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "surqlize", "plan",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(), "--json",
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "surqlize", "diff",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(), "--json",
+        ]) == EXIT_OK
+        let fresh_tables = m3_info_db_tables(mut f.observer)?
+        assert !vec_str_contains(fresh_tables, "_claret_rollout")
+        assert !vec_str_contains(fresh_tables, "_migrations")
+        assert !vec_str_contains(fresh_tables, "sq_item")
+
+        // M06: `surqlize migrate` (v1) applies once; second run is an idempotent no-op.
+        assert run_cli_args([
+            "surqlize", "migrate",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(), "--json",
+        ]) == EXIT_OK
+        assert vec_str_contains(m3_info_db_tables(mut f.observer)?, "sq_item")
+        let _ = f.observer.execute(claret.Statement {
+            sql: "CREATE sq_item:keep SET title = 'v1_preserved';",
+            writes: true,
+        })?
+
+        let st_v1_s = live_fixture_fresh_observer(f)?
+        let st_v1_h = claret.LiveSessionHandle.new(move st_v1_s)
+        let rev_v1 = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move st_v1_h)) } {
+            let st = claret.migrate_status("surqlize")?
+            assert st.exists
+            assert st.revision >= 1
+            st.revision
+        }
+
+        // Second `surqlize migrate` with identical v1 schema is a no-op (revision unchanged, sq_1 still active).
+        assert run_cli_args([
+            "surqlize", "migrate",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(), "--json",
+        ]) == EXIT_OK
+        let st_noop_s = live_fixture_fresh_observer(f)?
+        let st_noop_h = claret.LiveSessionHandle.new(move st_noop_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move st_noop_h)) } {
+            let st_noop = claret.migrate_status("surqlize")?
+            assert st_noop.revision == rev_v1
+            assert st_noop.active_id == .Some("sq_1")
+        }
+
+        // Round 1 Fix #1 live check: a failing `surqlize migrate` (e.g. unconfirmed destructive removal
+        // or redacted/invalid candidate DDL) MUST NOT finalize `sq_1` — `sq_1` stays active and rollbackable!
+        std.sys.write_text(item_surql, "DEFINE TABLE sq_item TYPE NORMAL SCHEMAFULL;\n")?
+        assert run_cli_args([
+            "surqlize", "migrate",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(),
+            "--remove-missing", "--json",
+        ]) == EXIT_EXEC
+        let bad_mig_sql = """
+$v1_sql
+DEFINE ACCESS leaked_bad ON DATABASE TYPE JWT ALGORITHM HS512 KEY '[REDACTED]';
+"""
+        std.sys.write_text(item_surql, bad_mig_sql)?
+        assert run_cli_args([
+            "surqlize", "migrate",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(), "--json",
+        ]) == EXIT_EXEC
+        let st_after_bad_s = live_fixture_fresh_observer(f)?
+        let st_after_bad_h = claret.LiveSessionHandle.new(move st_after_bad_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move st_after_bad_h)) } {
+            let st_after_bad = claret.migrate_status("surqlize")?
+            assert st_after_bad.revision == rev_v1
+            assert st_after_bad.active_id == .Some("sq_1")
+        }
+
+        // M06 -> M08: Advance schema to v2 (adds `summary`), migrate, verify unconfirmed rollback refusal,
+        // then confirm `surqlize rollback --yes` reversing ONLY v2 while preserving v1 table & row!
+        let v2_sql = """
+DEFINE TABLE sq_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE sq_item TYPE string;
+DEFINE FIELD summary ON TABLE sq_item TYPE option<string>;
+"""
+        std.sys.write_text(item_surql, v2_sql)?
+        assert run_cli_args([
+            "surqlize", "diff",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(), "--json",
+        ]) == EXIT_OK
+        assert run_cli_args([
+            "surqlize", "migrate",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(), "--json",
+        ]) == EXIT_OK
+
+        let obs_v2_s = live_fixture_fresh_observer(f)?
+        let obs_v2_h = claret.LiveSessionHandle.new(move obs_v2_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move obs_v2_h)) } {
+            let cat_v2 = claret.introspect_database()?
+            assert m3_find_entity(cat_v2.entities, "FIELD:7:sq_item:summary").is_some()
+        }
+
+        // Unconfirmed rollback MUST fail without touching `summary`.
+        assert run_cli_args([
+            "surqlize", "rollback",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(),
+        ]) == EXIT_EXEC
+
+        // Confirmed rollback reverses v2 (`summary` removed) while preserving v1 (`sq_item`, `title`, and row).
+        assert run_cli_args([
+            "surqlize", "rollback",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(),
+            "--yes", "--json",
+        ]) == EXIT_OK
+
+        let obs_rb_s = live_fixture_fresh_observer(f)?
+        let obs_rb_h = claret.LiveSessionHandle.new(move obs_rb_s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move obs_rb_h)) } {
+            let cat_rb = claret.introspect_database()?
+            assert m3_find_entity(cat_rb.entities, "TABLE:0::sq_item").is_some()
+            assert m3_find_entity(cat_rb.entities, "FIELD:7:sq_item:title").is_some()
+            assert m3_find_entity(cat_rb.entities, "FIELD:7:sq_item:summary").is_none()
+        }
+        let kept_row = f.observer.execute(
+            claret.select_from(claret.record("sq_item", "keep")?).only().build()?,
+        )?
+        assert value_obj_field(kept_row[0], "title") == .Some(.Str("v1_preserved"))
+
+        // Second rollback fails cleanly (no active migration left; prior completed v1 remains terminal).
+        assert run_cli_args([
+            "surqlize", "rollback",
+            "--root", proj.clone(), "--config", cfg_path.clone(),
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(),
+            "--yes",
+        ]) == EXIT_EXEC
+
+        assert run_cli_args([
+            "surqlize", "status",
+            "--root", proj, "--config", cfg_path,
+            "--env", "live", "-d", f.db.clone(), "-p", f.password.clone(), "--json",
+        ]) == EXIT_OK
+    }
+}
+
+
 
 

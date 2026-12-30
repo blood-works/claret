@@ -1,0 +1,114 @@
+namespace claret_cli
+
+// ============================================================================
+// Filesystem Watch Loop for `sync --watch` over First-Party `pkg/watch` (K09)
+// ============================================================================
+
+pub const WATCH_MIN_DEBOUNCE_MS: u64 = 250u64
+priv const WATCH_POLL_SLICE_MS: u64 = 50u64
+
+/// Summary returned when `run_sync_watch_loop` exits cleanly.
+@derive(Copy, Eq)
+pub struct WatchLoopSummary {
+    cycles_run: u64 = 0u64,
+    overflows_handled: u64 = 0u64,
+    stopped_by_signal: bool = false,
+    stopped_by_callback: bool = false,
+    stopped_by_max_cycles: bool = false,
+}
+
+/// Enforces the minimum debounce window (`>= 250 ms`, `K09`).
+pub fn normalize_watch_debounce_ms(debounce_ms: u64) -> u64 {
+    if debounce_ms < WATCH_MIN_DEBOUNCE_MS {
+        WATCH_MIN_DEBOUNCE_MS
+    } else {
+        debounce_ms
+    }
+}
+
+/// Watches `roots` recursively using first-party `pkg/watch` (`K09`):
+/// - Enforces `debounce_ms >= 250`
+/// - Declares `needs { std.os.Libc, ... }` for `watch.Watch.next_batch`; root entrypoints
+///   (`main` / `test`) supply `provide { std.os.Libc }` (Blood `0.0.25` permits providing
+///   extern services only at root entries in packages declaring `ffi: Ffi {}`)
+/// - Owns linear `watch.Watch` and `std.sys.SignalWatcher` handles via `defer`
+/// - Rescans and triggers a sync cycle on kernel event `Overflow`
+/// - Exits cleanly on `SIGINT`/`SIGTERM`, callback returning `false`, or `max_cycles`.
+@inline
+pub fn run_sync_watch_loop(
+    roots: Vec<str>,
+    debounce_ms: u64,
+    max_cycles: Option<u64>,
+    on_change: () -> bool,
+) -> WatchLoopSummary
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError } {
+    if roots.is_empty() {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    let effective_debounce = normalize_watch_debounce_ms(debounce_ms)
+    let cfg = watch.Config {
+        ignore: [".git", "node_modules", ".surrealkit-emit.json"],
+        coalesce_ms: effective_debounce,
+        gitignore: false,
+    }
+    let watcher = watch.Watch.open(move cfg)?
+    defer watch.Watch.close(move watcher)
+
+    for root in roots {
+        if watch.Watch.attach(mut watcher, root).is_none() {
+            fail std.sys.IoError { kind: .NotFound, path: root.clone() }
+        }
+    }
+
+    let sigs = std.sys.Signals.open([.Int, .Term])?
+    defer {
+        let _ = try std.sys.Signals.close(move sigs)
+    }
+
+    let summary = WatchLoopSummary {}
+    let events: Vec<watch.Event> = Vec.with_capacity(16u64)
+    let overflows: Vec<watch.Overflow> = Vec.with_capacity(4u64)
+
+    loop () {
+        if max_cycles is .Some(limit) {
+            if summary.cycles_run >= limit {
+                summary.stopped_by_max_cycles = true
+                break
+            }
+        }
+
+        let sig_before = (try std.sys.Signals.try_recv(sigs)).ok() ?? .None
+        if sig_before.is_some() {
+            summary.stopped_by_signal = true
+            break
+        }
+
+        events.clear()
+        let batch_count = watch.Watch.next_batch(mut watcher, mut events, WATCH_POLL_SLICE_MS)?
+
+        overflows.clear()
+        let overflow_count = watch.Watch.take_overflow(mut watcher, mut overflows)
+        if overflow_count > 0u64 {
+            let _ = watch.Watch.rescan(mut watcher)
+            summary.overflows_handled += overflow_count
+        }
+
+        let sig_after = (try std.sys.Signals.try_recv(sigs)).ok() ?? .None
+        if sig_after.is_some() {
+            summary.stopped_by_signal = true
+            break
+        }
+
+        if batch_count > 0u64 || overflow_count > 0u64 {
+            let keep_running = on_change()
+            summary.cycles_run += 1u64
+            if !keep_running {
+                summary.stopped_by_callback = true
+                break
+            }
+        }
+    }
+
+    summary
+}

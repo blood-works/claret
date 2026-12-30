@@ -723,9 +723,20 @@ priv fn diff_schema_create_checked(entity: SchemaEntity) -> str fails { DiffErro
 }
 
 priv fn diff_equivalent_checked(left: str, right: str) -> bool fails { DiffError } {
-    equivalent_ddl(left, right) catch {
+    let eq = equivalent_ddl(left, right) catch {
         _ => fail DiffError { kind: .InvalidSchema },
     }
+    if eq {
+        return true
+    }
+    let left_norm = migrate_normalize_table_default_type(left)
+    let right_norm = migrate_normalize_table_default_type(right)
+    if left_norm != left || right_norm != right {
+        return equivalent_ddl(left_norm, right_norm) catch {
+            _ => fail DiffError { kind: .InvalidSchema },
+        }
+    }
+    false
 }
 
 priv fn diff_is_candidate_copyable_field(

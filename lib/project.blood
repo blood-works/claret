@@ -1,0 +1,1891 @@
+namespace claret
+
+// ============================================================================
+// Constants & Redacted Error Types (K03–K05, M10)
+// ============================================================================
+
+priv const PROJECT_CONFIG_FILENAME: str = "surrealkit.toml"
+priv const PROJECT_MAX_MODULE_NAME_LEN: u64 = 64u64
+priv const PROJECT_MAX_VAR_NAME_LEN: u64 = 128u64
+priv const PROJECT_MAX_CONFIG_BYTES: u64 = 16_777_216u64
+priv const PROJECT_MAX_DISCOVER_DEPTH: u64 = 256u64
+
+/// Redacted project configuration / scaffolding error category.
+@derive(Copy, Eq)
+pub enum ProjectErrorKind {
+    InvalidConfig
+    InlineSecretForbidden
+    UnknownModule
+    ModuleCycle
+    UnknownTarget
+    MultiplePrimaryTargets
+    MissingEnvVar
+    MissingVariable
+    InvalidPath
+    IoFailure
+    UnknownEnvironment
+    InvalidFlag
+}
+
+/// Strictly redacted project/scaffolding error.
+/// Deliberately carries no SQL, TOML text, secrets, credentials, paths, or env values.
+@derive(Copy, Eq)
+pub struct ProjectError {
+    kind: ProjectErrorKind,
+}
+
+// ============================================================================
+// Public SurrealKit Project & Module/Target Types (K03–K04)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum CliAuthLevel {
+    Root
+    Namespace
+    Database
+    None
+}
+
+@derive(Eq)
+pub struct TargetConfig {
+    name: str,
+    host: str = "",
+    ns: str = "",
+    db: str = "",
+    user: Option<str> = .None,
+    pass_env: Option<str> = .None,
+    token_env: Option<str> = .None,
+    auth_level: CliAuthLevel = .Root,
+    schemas: Vec<str> = [],
+    connect_timeout_secs: Option<u64> = .None,
+    query_timeout_secs: Option<u64> = .None,
+    primary: bool = false,
+}
+
+@derive(Eq)
+pub struct ModuleConfig {
+    name: str,
+    path: Option<str> = .None,
+    depends_on: Vec<str> = [],
+}
+
+@derive(Eq)
+pub struct EmitterConfig {
+    name: str,
+    command: Vec<str>,
+    out: str,
+}
+
+@derive(Eq)
+pub struct TypegenConfig {
+    engine: Option<str> = .None,
+    json_out: Option<str> = .None,
+    ts_out: Option<str> = .None,
+    blood_out: Option<str> = .None,
+    emitters: Vec<EmitterConfig> = [],
+    acknowledge: Vec<(str, str)> = [],
+}
+
+@derive(Eq)
+pub struct ProjectConfig {
+    root: str,
+    folder: str = "database",
+    variables: Vec<(str, str)> = [],
+    modules: Vec<ModuleConfig> = [],
+    targets: Vec<TargetConfig> = [],
+    typegen: TypegenConfig = TypegenConfig {},
+}
+
+@derive(Eq)
+pub struct ModuleLayout {
+    module_name: str,
+    schema_dir: str,
+    rollouts_dir: str,
+    snapshots_dir: str,
+    seed_dir: str,
+    partition_suffix: str,
+}
+
+/// Selection flags for `select_execution_pairs` (`K04`).
+@derive(Copy, Eq)
+pub struct ExecutionSelectOptions {
+    all: bool = false,
+    ambient_flags_set: bool = false,
+    no_deps: bool = false,
+}
+
+// ============================================================================
+// Public Separate Surqlize Configuration Types (M10)
+// ============================================================================
+
+/// Separate Surqlize CLI configuration (`M10`).
+/// Deliberately omits `Show` and `std.Json` because it carries `password_bytes`.
+pub struct SurqlizeConfig {
+    schema: str = "schema",
+    url: str = "ws://localhost:8000",
+    r#namespace: str = "test",
+    database: str = "test",
+    username: str = "root",
+    password_bytes: Vec<u8> = [],
+    env_name: Option<str> = .None,
+}
+
+/// Explicit CLI flag overrides for Surqlize configuration (`M10`).
+/// Deliberately omits `Show` and `std.Json` because it may carry `password_bytes`.
+pub struct SurqlizeFlagOverrides {
+    schema: Option<str> = .None,
+    url: Option<str> = .None,
+    r#namespace: Option<str> = .None,
+    database: Option<str> = .None,
+    username: Option<str> = .None,
+    has_password: bool = false,
+    password_bytes: Vec<u8> = [],
+}
+
+/// Securely wipes the password buffer inside `SurqlizeConfig` in place.
+pub fn SurqlizeConfig.wipe(mut c: SurqlizeConfig) {
+    wipe_secret_bytes(mut c.password_bytes)
+}
+
+/// Securely wipes any password buffer inside `SurqlizeFlagOverrides` in place.
+pub fn SurqlizeFlagOverrides.wipe(mut f: SurqlizeFlagOverrides) {
+    wipe_secret_bytes(mut f.password_bytes)
+    f.has_password = false
+}
+
+// ============================================================================
+// Shared Package Helpers (Path, Symlink, Identifier, & Error Mapping)
+// ============================================================================
+
+priv fn project_map_io_error(err: std.sys.IoError) -> ProjectError {
+    let kind: ProjectErrorKind = match err.kind {
+        .NotFound | .NotDir | .IsDir | .Invalid => .InvalidPath,
+        .Denied | .NotPermitted | .Exists | .NotEmpty | .TimedOut |
+        .BrokenPipe | .UnexpectedEof | .WouldBlock | .Other { .. } => .IoFailure,
+    }
+    ProjectError { kind }
+}
+
+priv fn project_fs_lstat_opt(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs }
+    fails { ProjectError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => .Some(st),
+        .Err(err) => {
+            if err.kind == .NotFound {
+                .None
+            } else {
+                fail project_map_io_error(err)
+            }
+        },
+    }
+}
+
+priv fn project_has_escape_chars(path: str) -> bool {
+    if path.contains("/") || path.contains("\\") || path.contains("..") {
+        return true
+    }
+    compat_has_control_byte(path)
+}
+
+/// Validates and normalizes a strictly relative path without `..`, absolute roots,
+/// Windows drive prefixes, backslashes, or control bytes. Leading `./` segments are
+/// stripped so `"./database"` normalizes to `"database"`.
+priv fn project_normalize_rel_path(path: str) -> str fails { ProjectError } {
+    if path.is_empty() || path.trim().is_empty() {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    if path.starts_with("/") || std.path.has_win_prefix(path) {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    if path.len() >= 2 && canon_is_ascii_alpha(path.byte(0)) && path.byte(1) == 58 {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == 92 {
+            fail ProjectError { kind: .InvalidPath }
+        }
+    }
+    let clean_segs: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.is_empty() {
+            continue
+        }
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            fail ProjectError { kind: .InvalidPath }
+        }
+        clean_segs.push(seg.clone())
+    }
+    if clean_segs.is_empty() {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    std.text.join(clean_segs, "/")
+}
+
+/// Strict relative file path validator (no `.`, `..`, empty segments, leading/trailing `/`,
+/// backslashes, drive prefixes, or control bytes).
+priv fn project_is_safe_rel_path(path: str) -> bool {
+    compat_is_safe_rel_path(path)
+}
+
+/// Validates a filesystem directory root (rejecting empty, control bytes, `\`, `.`, `..`,
+/// trailing `/.` or `/..`, symlinks, and non-directories) and returns `(clean_root, canon_root)`.
+priv fn project_validate_dir_root(root: str) -> (str, str)
+    needs { std.sys.Fs }
+    fails { ProjectError } {
+    if root.is_empty() || root.trim().is_empty() || compat_has_control_byte(root) || root.contains("\\") {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    let clean_root = compat_strip_trailing_slash(root)
+    if clean_root == "." || clean_root == ".." ||
+        clean_root.ends_with("/.") || clean_root.ends_with("/..") {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    for seg in clean_root.split("/") {
+        if seg == ".." {
+            fail ProjectError { kind: .InvalidPath }
+        }
+    }
+    let st = std.sys.Fs.lstat(clean_root) catch {
+        e => fail project_map_io_error(e),
+    }
+    if st.kind != .Dir {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    let canon_root = std.sys.Fs.resolve(clean_root) catch {
+        e => fail project_map_io_error(e),
+    }
+    (move clean_root, move canon_root)
+}
+
+priv fn project_is_ascii_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+priv fn project_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn project_is_ascii_alnum(b: u8) -> bool {
+    canon_is_ascii_alpha(b) || project_is_ascii_digit(b)
+}
+
+/// Module names match `[a-z0-9][a-z0-9_-]*`, len <= 64, and refuse reserved `"meta"`.
+priv fn project_is_valid_module_name(name: str) -> bool {
+    if name.is_empty() || name.len() > PROJECT_MAX_MODULE_NAME_LEN || name == "meta" {
+        return false
+    }
+    let b0 = name.byte(0)
+    if !project_is_ascii_lower(b0) && !project_is_ascii_digit(b0) {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !project_is_ascii_lower(b) && !project_is_ascii_digit(b) && b != 95 && b != 45 {
+            return false
+        }
+    }
+    true
+}
+
+/// Emitter names match `[A-Za-z0-9_-]+`.
+priv fn project_is_valid_emitter_name(name: str) -> bool {
+    if name.is_empty() || name.len() > PROJECT_MAX_VAR_NAME_LEN {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !project_is_ascii_alnum(b) && b != 95 && b != 45 {
+            return false
+        }
+    }
+    true
+}
+
+/// Template variable names match `[A-Za-z0-9_][A-Za-z0-9_-]*`, len <= 128.
+priv fn project_is_valid_var_name(name: str) -> bool {
+    if name.is_empty() || name.len() > PROJECT_MAX_VAR_NAME_LEN {
+        return false
+    }
+    let b0 = name.byte(0)
+    if !project_is_ascii_alnum(b0) && b0 != 95 {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !project_is_ascii_alnum(b) && b != 95 && b != 45 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn project_is_valid_env_key(name: str) -> bool {
+    if name.is_empty() || name.len() > PROJECT_MAX_VAR_NAME_LEN || name.contains("=") {
+        return false
+    }
+    project_is_valid_var_name(name)
+}
+
+priv fn project_path_is_prefix_of(dir_norm: str, target_norm: str) -> bool {
+    if target_norm == dir_norm {
+        return true
+    }
+    if !target_norm.starts_with(dir_norm) {
+        return false
+    }
+    target_norm.len() > dir_norm.len() && target_norm.byte(dir_norm.len()) == 47
+}
+
+priv fn project_split_ascii_ws(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        while i < raw.len() && (raw.byte(i) == 32 || raw.byte(i) == 9 || raw.byte(i) == 10 || raw.byte(i) == 13) {
+            i += 1
+        }
+        let start = i
+        while i < raw.len() && raw.byte(i) != 32 && raw.byte(i) != 9 && raw.byte(i) != 10 && raw.byte(i) != 13 {
+            i += 1
+        }
+        if i > start {
+            let tok: view str = raw[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+priv fn project_parse_auth_level(raw: str) -> CliAuthLevel fails { ProjectError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "root" {
+        .Root
+    } else if lower == "namespace" || lower == "ns" {
+        .Namespace
+    } else if lower == "database" || lower == "db" {
+        .Database
+    } else if lower == "none" || lower == "no-auth" || lower == "noauth" {
+        .None
+    } else {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+}
+
+priv fn project_parse_str_array(val: toml.Value) -> Vec<str> fails { ProjectError } {
+    let toml.Value.Array { items } = val else {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for it in items {
+        match it {
+            .Str { v } => {
+                if compat_has_control_byte(v) {
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                out.push(v.clone())
+            },
+            _ => fail ProjectError { kind: .InvalidConfig },
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 1. surrealkit.toml Parsing & Validation (K03)
+// ============================================================================
+
+priv fn project_parse_variables_table(entries: Vec<toml.Entry>) -> Vec<(str, str)> fails { ProjectError } {
+    let seen_upper: std.BTreeSet<str> = std.BTreeSet.new()
+    let sorted: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for e in entries {
+        if !project_is_valid_var_name(e.key) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        let upper = std.text.ascii_upper_str(e.key)
+        if !seen_upper.insert(move upper) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        match e.value {
+            .Str { v } => sorted.insert(e.key.clone(), v.clone()),
+            _ => fail ProjectError { kind: .InvalidConfig },
+        }
+    }
+    sorted.entries_cloned()
+}
+
+priv fn project_parse_emitter_entry(name: str, entries: Vec<toml.Entry>) -> EmitterConfig fails { ProjectError } {
+    if !project_is_valid_emitter_name(name) {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+    let cmd_opt: Option<Vec<str>> = .None
+    let out_opt: Option<str> = .None
+    for e in entries {
+        if e.key == "command" {
+            let argv: Vec<str> = match e.value {
+                .Str { v } => {
+                    if compat_has_control_byte(v) {
+                        fail ProjectError { kind: .InvalidConfig }
+                    }
+                    project_split_ascii_ws(v)
+                },
+                .Array { .. } => project_parse_str_array(e.value)?,
+                _ => fail ProjectError { kind: .InvalidConfig },
+            }
+            if argv.is_empty() || argv[0].trim().is_empty() {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            cmd_opt = .Some(move argv)
+        } else if e.key == "out" {
+            let toml.Value.Str { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            let norm_out = project_normalize_rel_path(v)?
+            out_opt = .Some(move norm_out)
+        } else {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+    }
+    let (.Some(command), .Some(out)) = (cmd_opt, out_opt) else {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+    EmitterConfig {
+        name: name.clone(),
+        command: move command,
+        out: move out,
+    }
+}
+
+priv fn project_is_ts_file(path: str) -> bool {
+    path.ends_with(".ts") || path.ends_with(".mts") || path.ends_with(".cts")
+}
+
+priv fn project_parse_typegen_table(entries: Vec<toml.Entry>) -> TypegenConfig fails { ProjectError } {
+    let engine: Option<str> = .None
+    let json_out: Option<str> = .None
+    let ts_out: Option<str> = .None
+    let blood_out: Option<str> = .None
+    let filename_opt: Option<str> = .None
+    let emitters_map: std.BTreeMap<str, EmitterConfig> = std.BTreeMap.new()
+    let ack_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+
+    for e in entries {
+        if e.key == "engine" {
+            let toml.Value.Str { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            if v.trim().is_empty() || compat_has_control_byte(v) {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            engine = .Some(v.clone())
+        } else if e.key == "json" || e.key == "json_out" {
+            if json_out.is_some() {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            let toml.Value.Str { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            let norm = project_normalize_rel_path(v)?
+            json_out = .Some(move norm)
+        } else if e.key == "typescript" || e.key == "ts_out" {
+            if ts_out.is_some() {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            let toml.Value.Str { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            let norm = project_normalize_rel_path(v)?
+            ts_out = .Some(move norm)
+        } else if e.key == "blood" || e.key == "blood_out" {
+            if blood_out.is_some() {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            let toml.Value.Str { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            let norm = project_normalize_rel_path(v)?
+            blood_out = .Some(move norm)
+        } else if e.key == "filename" {
+            let toml.Value.Str { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            if v.trim().is_empty() || v == "." || v == ".." || project_has_escape_chars(v) {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            filename_opt = .Some(v.clone())
+        } else if e.key == "format" {
+            let toml.Value.Str { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            if v.trim().is_empty() || compat_has_control_byte(v) {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        } else if e.key == "table_constants" || e.key == "strict" || e.key == "generated_at" {
+            if !(e.value is .Bool { .. }) {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        } else if e.key == "schema_version" {
+            let toml.Value.Int { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            if v != 1 && v != 2 {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        } else if e.key == "experimental" {
+            let exps = project_parse_str_array(e.value)?
+            for ex in exps {
+                if ex.trim().is_empty() {
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+            }
+        } else if e.key == "emit" {
+            let toml.Value.Table { entries: emit_entries } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            for em in emit_entries {
+                let toml.Value.Table { entries: em_fields } = em.value else {
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                let parsed_em = project_parse_emitter_entry(em.key, em_fields)?
+                emitters_map.insert(parsed_em.name.clone(), move parsed_em)
+            }
+        } else if e.key == "acknowledge" {
+            let toml.Value.Table { entries: ack_entries } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            for ack in ack_entries {
+                let toml.Value.Str { v: reason } = ack.value else {
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                if ack.key.trim().is_empty() || reason.trim().is_empty() ||
+                    compat_has_control_byte(ack.key) || compat_has_control_byte(reason) {
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                ack_map.insert(ack.key.clone(), reason.clone())
+            }
+        } else {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+    }
+
+    // Validate filename vs typescript interaction (matching Kit variables.rs).
+    if filename_opt is .Some(fname) {
+        let .Some(ts_dir) = ts_out else {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        if project_is_ts_file(ts_dir) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        ts_out = .Some(std.path.join(ts_dir, fname))
+    }
+
+    let emitters: Vec<EmitterConfig> = Vec.with_capacity(emitters_map.len())
+    while emitters_map.pop_first() is .Some(pair) {
+        emitters.push(move pair.1)
+    }
+
+    // Reject overlapping or nested emitter out directories.
+    for i in 0..emitters.len() {
+        for j in (i + 1)..emitters.len() {
+            if project_path_is_prefix_of(emitters[i].out, emitters[j].out) ||
+                project_path_is_prefix_of(emitters[j].out, emitters[i].out) {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        }
+    }
+
+    // Reject emitter out directories containing built-in json_out / ts_out / blood_out outputs.
+    let own_files: Vec<str> = []
+    if json_out is .Some(jp) {
+        if jp.ends_with(".json") {
+            own_files.push(jp.clone())
+        } else {
+            own_files.push(std.path.join(jp, "schema.json"))
+        }
+    }
+    if ts_out is .Some(tp) {
+        if project_is_ts_file(tp) {
+            own_files.push(tp.clone())
+        } else {
+            own_files.push(std.path.join(tp, "index.ts"))
+        }
+    }
+    if blood_out is .Some(bp) {
+        if bp.ends_with(".blood") {
+            own_files.push(bp.clone())
+        } else {
+            own_files.push(std.path.join(bp, "schema.blood"))
+        }
+    }
+    for em in emitters {
+        for own in own_files {
+            if project_path_is_prefix_of(em.out, own) {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        }
+    }
+
+    TypegenConfig {
+        engine,
+        json_out,
+        ts_out,
+        blood_out,
+        emitters: move emitters,
+        acknowledge: ack_map.entries_cloned(),
+    }
+}
+
+priv fn project_parse_schema_table(entries: Vec<toml.Entry>) -> Vec<ModuleConfig> fails { ProjectError } {
+    let mod_map: std.BTreeMap<str, ModuleConfig> = std.BTreeMap.new()
+    for e in entries {
+        if !project_is_valid_module_name(e.key) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        let toml.Value.Table { entries: fields } = e.value else {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        let path_opt: Option<str> = .None
+        let deps: Vec<str> = []
+        for f in fields {
+            if f.key == "path" {
+                let toml.Value.Str { v } = f.value else {
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                let norm = project_normalize_rel_path(v)?
+                path_opt = .Some(move norm)
+            } else if f.key == "depends_on" {
+                deps = project_parse_str_array(f.value)?
+            } else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        }
+        mod_map.insert(
+            e.key.clone(),
+            ModuleConfig {
+                name: e.key.clone(),
+                path: path_opt,
+                depends_on: move deps,
+            },
+        )
+    }
+
+    let modules: Vec<ModuleConfig> = Vec.with_capacity(mod_map.len())
+    while mod_map.pop_first() is .Some(pair) {
+        modules.push(move pair.1)
+    }
+    modules
+}
+
+priv fn project_check_target_inline_secrets(entries: Vec<toml.Entry>) fails { ProjectError } {
+    for te in entries {
+        if te.value is .Table { entries: fields } {
+            for f in fields {
+                let lower = std.text.ascii_lower_str(f.key)
+                if lower == "pass" || lower == "password" || lower == "token" {
+                    fail ProjectError { kind: .InlineSecretForbidden }
+                }
+            }
+        } else {
+            let lower = std.text.ascii_lower_str(te.key)
+            if lower == "pass" || lower == "password" || lower == "token" {
+                fail ProjectError { kind: .InlineSecretForbidden }
+            }
+        }
+    }
+}
+
+priv fn project_parse_target_table(
+    entries: Vec<toml.Entry>,
+    declared_modules: std.BTreeSet<str>,
+) -> Vec<TargetConfig> fails { ProjectError } {
+    // Reject inline secrets before any other field validation so callers always receive
+    // InlineSecretForbidden rather than InvalidConfig.
+    project_check_target_inline_secrets(entries)?
+
+    let target_map: std.BTreeMap<str, TargetConfig> = std.BTreeMap.new()
+    let primary_count: u64 = 0
+
+    for te in entries {
+        if te.key.trim().is_empty() || compat_has_control_byte(te.key) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        let toml.Value.Table { entries: fields } = te.value else {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        let host = ""
+        let ns = ""
+        let db = ""
+        let user: Option<str> = .None
+        let pass_env: Option<str> = .None
+        let token_env: Option<str> = .None
+        let auth_level: CliAuthLevel = .Root
+        let schemas: Vec<str> = []
+        let connect_timeout_secs: Option<u64> = .None
+        let query_timeout_secs: Option<u64> = .None
+        let primary = false
+
+        for f in fields {
+            if f.key == "host" {
+                let toml.Value.Str { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                if compat_has_control_byte(v) { fail ProjectError { kind: .InvalidConfig } }
+                host = v.clone()
+            } else if f.key == "ns" {
+                let toml.Value.Str { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                if compat_has_control_byte(v) { fail ProjectError { kind: .InvalidConfig } }
+                ns = v.clone()
+            } else if f.key == "db" {
+                let toml.Value.Str { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                if compat_has_control_byte(v) { fail ProjectError { kind: .InvalidConfig } }
+                db = v.clone()
+            } else if f.key == "user" {
+                let toml.Value.Str { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                if v.trim().is_empty() || compat_has_control_byte(v) { fail ProjectError { kind: .InvalidConfig } }
+                user = .Some(v.clone())
+            } else if f.key == "pass_env" {
+                let toml.Value.Str { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                if !project_is_valid_env_key(v) { fail ProjectError { kind: .InvalidConfig } }
+                pass_env = .Some(v.clone())
+            } else if f.key == "token_env" {
+                let toml.Value.Str { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                if !project_is_valid_env_key(v) { fail ProjectError { kind: .InvalidConfig } }
+                token_env = .Some(v.clone())
+            } else if f.key == "auth_level" {
+                let toml.Value.Str { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                auth_level = project_parse_auth_level(v)?
+            } else if f.key == "schemas" {
+                schemas = project_parse_str_array(f.value)?
+                if schemas.is_empty() {
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                for s in schemas {
+                    if !declared_modules.contains(s) {
+                        fail ProjectError { kind: .UnknownModule }
+                    }
+                }
+            } else if f.key == "connect_timeout_secs" {
+                let toml.Value.Int { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                if v < 0 { fail ProjectError { kind: .InvalidConfig } }
+                connect_timeout_secs = .Some(v.to_u64())
+            } else if f.key == "query_timeout_secs" {
+                let toml.Value.Int { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                if v < 0 { fail ProjectError { kind: .InvalidConfig } }
+                query_timeout_secs = .Some(v.to_u64())
+            } else if f.key == "primary" {
+                let toml.Value.Bool { v } = f.value else { fail ProjectError { kind: .InvalidConfig } }
+                primary = v
+            } else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        }
+        if primary {
+            primary_count += 1
+        }
+        target_map.insert(
+            te.key.clone(),
+            TargetConfig {
+                name: te.key.clone(),
+                host,
+                ns,
+                db,
+                user,
+                pass_env,
+                token_env,
+                auth_level,
+                schemas: move schemas,
+                connect_timeout_secs,
+                query_timeout_secs,
+                primary,
+            },
+        )
+    }
+
+    if primary_count > 1 {
+        fail ProjectError { kind: .MultiplePrimaryTargets }
+    }
+
+    let targets: Vec<TargetConfig> = Vec.with_capacity(target_map.len())
+    while target_map.pop_first() is .Some(pair) {
+        targets.push(move pair.1)
+    }
+    targets
+}
+
+priv fn project_validate_module_graph(modules: Vec<ModuleConfig>) -> std.BTreeMap<str, ModuleConfig> fails { ProjectError } {
+    let mod_map: std.BTreeMap<str, ModuleConfig> = std.BTreeMap.new()
+    for m in modules {
+        if !project_is_valid_module_name(m.name) || mod_map.contains(m.name) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        mod_map.insert(m.name.clone(), m.clone())
+    }
+    for m in modules {
+        for dep in m.depends_on {
+            if dep == m.name {
+                fail ProjectError { kind: .ModuleCycle }
+            }
+            if !mod_map.contains(dep) {
+                fail ProjectError { kind: .UnknownModule }
+            }
+        }
+    }
+    mod_map
+}
+
+priv fn project_kahn_sort(
+    mod_map: std.BTreeMap<str, ModuleConfig>,
+    wanted: std.BTreeSet<str>,
+) -> Vec<str> fails { ProjectError } {
+    let in_degree: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let dependents: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+
+    let wanted_list = wanted.to_vec_cloned()
+    for name in wanted_list {
+        in_degree.insert(name.clone(), 0)
+        dependents.insert(name.clone(), [])
+    }
+
+    for name in wanted_list {
+        if mod_map.get_view(name) is .Some(mc) {
+            let unique_deps: std.BTreeSet<str> = std.BTreeSet.new()
+            for dep in mc.depends_on {
+                if wanted.contains(dep) && unique_deps.insert(dep.clone()) {
+                    let cur = in_degree.get_cloned(name) ?? 0
+                    in_degree.insert(name.clone(), cur + 1)
+                    let dep_list = dependents.get_cloned(dep) ?? []
+                    dep_list.push(name.clone())
+                    dependents.insert(dep.clone(), move dep_list)
+                }
+            }
+        }
+    }
+
+    let ready: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in wanted_list {
+        if (in_degree.get_cloned(name) ?? 0) == 0 {
+            let _ = ready.insert(name.clone())
+        }
+    }
+
+    let ordered: Vec<str> = Vec.with_capacity(wanted_list.len())
+    while ready.pop_first() is .Some(cur) {
+        ordered.push(cur.clone())
+        if dependents.get_view(cur) is .Some(children) {
+            for child in children {
+                let deg = in_degree.get_cloned(child) ?? 0
+                if deg > 0 {
+                    let next_deg = deg - 1
+                    in_degree.insert(child.clone(), next_deg)
+                    if next_deg == 0 {
+                        let _ = ready.insert(child.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    if ordered.len() != wanted_list.len() {
+        fail ProjectError { kind: .ModuleCycle }
+    }
+    ordered
+}
+
+/// Parses and strictly validates `surrealkit.toml` (`K03`).
+/// Enforces `deny_unknown_fields`, refuses inline `pass`/`password`/`token` in `[target.*]`,
+/// validates module names/DAG/cycles, target schema references, primary uniqueness, and emitter collisions.
+pub fn parse_project_config_toml(root: str, toml_text: str) -> ProjectConfig fails { ProjectError } {
+    if compat_has_control_byte(root) {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    let doc = toml.parse_with(toml_text, .V1_1) catch {
+        _ => fail ProjectError { kind: .InvalidConfig },
+    }
+    let toml.Value.Table { entries: root_entries } = move doc else {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+
+    // Pre-scan [target.*] for inline credentials before failing on unknown keys elsewhere.
+    for e in root_entries {
+        if e.key == "target" {
+            if e.value is .Table { entries: target_entries } {
+                project_check_target_inline_secrets(target_entries)?
+            }
+        }
+    }
+
+    let folder = "database"
+    let variables: Vec<(str, str)> = []
+    let typegen = TypegenConfig {}
+    let schema_entries_opt: Option<Vec<toml.Entry>> = .None
+    let target_entries_opt: Option<Vec<toml.Entry>> = .None
+
+    for e in root_entries {
+        if e.key == "folder" {
+            let toml.Value.Str { v } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            folder = project_normalize_rel_path(v)?
+        } else if e.key == "variables" {
+            let toml.Value.Table { entries: var_entries } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            variables = project_parse_variables_table(var_entries)?
+        } else if e.key == "typegen" {
+            let toml.Value.Table { entries: tg_entries } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            typegen = project_parse_typegen_table(tg_entries)?
+        } else if e.key == "schema" {
+            let toml.Value.Table { entries: sc_entries } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            schema_entries_opt = .Some(sc_entries.clone())
+        } else if e.key == "target" {
+            let toml.Value.Table { entries: tg_entries } = e.value else {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            target_entries_opt = .Some(tg_entries.clone())
+        } else {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+    }
+
+    let modules: Vec<ModuleConfig> = match schema_entries_opt {
+        .Some(sc_entries) => project_parse_schema_table(sc_entries)?,
+        .None => [],
+    }
+    let mod_map = project_validate_module_graph(modules)?
+    let declared_modules: std.BTreeSet<str> = std.BTreeSet.new()
+    for m in modules {
+        let _ = declared_modules.insert(m.name.clone())
+    }
+    // Eagerly reject cycles across all declared modules before touching any database.
+    if !modules.is_empty() {
+        let _ = project_kahn_sort(mod_map, declared_modules)?
+    }
+
+    let targets: Vec<TargetConfig> = match target_entries_opt {
+        .Some(tg_entries) => project_parse_target_table(tg_entries, declared_modules)?,
+        .None => [],
+    }
+
+    ProjectConfig {
+        root: root.clone(),
+        folder,
+        variables: move variables,
+        modules: move modules,
+        targets: move targets,
+        typegen: move typegen,
+    }
+}
+
+/// Walks upward from `start_dir` looking for `surrealkit.toml` (`K03`).
+/// Refuses symlinked `start_dir`, unsafe path forms, and symlinked `surrealkit.toml` files.
+pub fn discover_project_config(start_dir: str) -> Option<ProjectConfig>
+    needs { std.sys.Fs }
+    fails { ProjectError } {
+    let (_, canon_start) = project_validate_dir_root(start_dir)?
+    let cur = canon_start
+    for _ in 0..PROJECT_MAX_DISCOVER_DEPTH {
+        let candidate = std.path.join(cur, PROJECT_CONFIG_FILENAME)
+        if project_fs_lstat_opt(candidate)? is .Some(st) {
+            if st.kind == .Symlink || st.kind == .Other {
+                fail ProjectError { kind: .InvalidPath }
+            }
+            if st.kind == .File {
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(candidate, PROJECT_MAX_CONFIG_BYTES) catch {
+                    e => fail project_map_io_error(e),
+                }
+                let raw_text = bytes.to_str() catch {
+                    std.Malformed { .. } => fail ProjectError { kind: .InvalidConfig },
+                }
+                let cfg = parse_project_config_toml(cur, raw_text)?
+                return .Some(move cfg)
+            }
+        }
+        let parent = std.path.parent(cur) catch {
+            std.NotFound { .. } => return .None,
+        }
+        if parent == cur {
+            return .None
+        }
+        cur = move parent
+    }
+    .None
+}
+
+// ============================================================================
+// 2. Module DAG Resolution, Paths, & Target/Module Matrix (K03–K04)
+// ============================================================================
+
+/// Resolves selected schema modules (plus transitive dependencies unless `no_deps`) using
+/// alphabetical Kahn topological sort (`K03`). Defaults to `["default"]` when no modules
+/// are declared and `selected` is empty.
+pub fn resolve_project_modules(
+    cfg: ProjectConfig,
+    selected: Vec<str>,
+    no_deps: bool = false,
+) -> Vec<str> fails { ProjectError } {
+    let mod_map = project_validate_module_graph(cfg.modules)?
+    let wanted: std.BTreeSet<str> = std.BTreeSet.new()
+
+    if !selected.is_empty() {
+        for name in selected {
+            if !project_is_valid_module_name(name) {
+                fail ProjectError { kind: .UnknownModule }
+            }
+            if !mod_map.contains(name) && name != "default" {
+                fail ProjectError { kind: .UnknownModule }
+            }
+            let _ = wanted.insert(name.clone())
+        }
+    } else if !cfg.modules.is_empty() {
+        for m in cfg.modules {
+            let _ = wanted.insert(m.name.clone())
+        }
+    } else {
+        return ["default"]
+    }
+
+    if no_deps {
+        return wanted.to_vec_cloned()
+    }
+
+    // Expand wanted set to transitive dependency closure.
+    let stack = wanted.to_vec_cloned()
+    let closure: std.BTreeSet<str> = std.BTreeSet.new()
+    while !stack.is_empty() {
+        let name = stack.pop() catch {
+            NotFound { .. } => break,
+        }
+        if !closure.insert(name.clone()) {
+            continue
+        }
+        if mod_map.get_view(name) is .Some(mc) {
+            for dep in mc.depends_on {
+                stack.push(dep.clone())
+            }
+        }
+    }
+
+    project_kahn_sort(mod_map, closure)?
+}
+
+/// Computes deterministic module directories and `__entity` partition suffix (`K03`).
+/// Rejects path escapes in `cfg.folder`, `module_name`, and `[schema.<name>] path`.
+pub fn project_module_paths(cfg: ProjectConfig, module_name: str) -> ModuleLayout fails { ProjectError } {
+    let norm_folder = project_normalize_rel_path(cfg.folder)?
+    if project_has_escape_chars(module_name) {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    if !project_is_valid_module_name(module_name) {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+
+    let custom_schema_dir: Option<str> = .None
+    for m in cfg.modules {
+        if m.name == module_name {
+            if m.path is .Some(p) {
+                let norm_override = project_normalize_rel_path(p)?
+                custom_schema_dir = .Some(std.path.join(norm_folder, norm_override))
+            }
+        }
+    }
+
+    if module_name == "default" {
+        let schema_dir = match custom_schema_dir {
+            .Some(d) => d,
+            .None => std.path.join(norm_folder, "schema"),
+        }
+        ModuleLayout {
+            module_name: "default",
+            schema_dir,
+            rollouts_dir: std.path.join(norm_folder, "rollouts"),
+            snapshots_dir: std.path.join(norm_folder, "snapshots"),
+            seed_dir: std.path.join(norm_folder, "seed"),
+            partition_suffix: "",
+        }
+    } else {
+        let mod_root = std.path.join(std.path.join(norm_folder, "modules"), module_name)
+        let schema_dir = match custom_schema_dir {
+            .Some(d) => d,
+            .None => std.path.join(mod_root, "schema"),
+        }
+        ModuleLayout {
+            module_name: module_name.clone(),
+            schema_dir,
+            rollouts_dir: std.path.join(mod_root, "rollouts"),
+            snapshots_dir: std.path.join(mod_root, "snapshots"),
+            seed_dir: std.path.join(mod_root, "seed"),
+            partition_suffix: "@${module_name}",
+        }
+    }
+}
+
+/// Computes the deterministic `(target, module)` execution matrix (`K04`).
+/// Target selection precedence: `target_flags` > `options.all` > ambient (`options.ambient_flags_set`)
+/// > `primary` target > sole declared target > `"default"` ambient.
+/// Filters each target by its declared `schemas` list and fails `InvalidConfig` on 0 pairs.
+pub fn select_execution_pairs(
+    cfg: ProjectConfig,
+    target_flags: Vec<str>,
+    schema_flags: Vec<str>,
+    options: ExecutionSelectOptions = ExecutionSelectOptions {},
+) -> Vec<(str, str)> fails { ProjectError } {
+    let declared_modules: std.BTreeSet<str> = std.BTreeSet.new()
+    for m in cfg.modules {
+        let _ = declared_modules.insert(m.name.clone())
+    }
+    let target_map: std.BTreeMap<str, TargetConfig> = std.BTreeMap.new()
+    let primary_name: Option<str> = .None
+    for t in cfg.targets {
+        if target_map.contains(t.name) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        for s in t.schemas {
+            if !declared_modules.contains(s) {
+                fail ProjectError { kind: .UnknownModule }
+            }
+        }
+        if t.primary {
+            if primary_name.is_some() {
+                fail ProjectError { kind: .MultiplePrimaryTargets }
+            }
+            primary_name = .Some(t.name.clone())
+        }
+        target_map.insert(t.name.clone(), t.clone())
+    }
+
+    let modules = resolve_project_modules(cfg, schema_flags, options.no_deps)?
+
+    let selected_targets: Vec<str> = []
+    let is_ambient = false
+
+    if !target_flags.is_empty() {
+        let seen_t: std.BTreeSet<str> = std.BTreeSet.new()
+        for tname in target_flags {
+            if !target_map.contains(tname) {
+                fail ProjectError { kind: .UnknownTarget }
+            }
+            if seen_t.insert(tname.clone()) {
+                selected_targets.push(tname.clone())
+            }
+        }
+    } else if options.all && !cfg.targets.is_empty() {
+        selected_targets = target_map.keys_cloned()
+    } else if options.ambient_flags_set {
+        selected_targets.push("default")
+        is_ambient = true
+    } else if primary_name is .Some(pname) {
+        selected_targets.push(pname.clone())
+    } else if cfg.targets.len() == 1 {
+        selected_targets.push(cfg.targets[0].name.clone())
+    } else {
+        selected_targets.push("default")
+        is_ambient = true
+    }
+
+    let pairs: Vec<(str, str)> = []
+    for tname in selected_targets {
+        let allowed_opt: Option<Vec<str>> = if is_ambient {
+            .None
+        } else {
+            match target_map.get_view(tname) {
+                .Some(tc) if !tc.schemas.is_empty() => .Some(tc.schemas.clone()),
+                _ => .None,
+            }
+        }
+        for mname in modules {
+            let ok = match allowed_opt {
+                .None => true,
+                .Some(allowed) => allowed.contains(mname),
+            }
+            if ok {
+                pairs.push((tname.clone(), mname.clone()))
+            }
+        }
+    }
+
+    if pairs.is_empty() {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+    pairs
+}
+
+priv fn project_find_env_value(env_vars: Vec<(str, str)>, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in env_vars {
+        if pair.0 == key {
+            found = .Some(pair.1.clone())
+        }
+    }
+    found
+}
+
+/// Resolves a `TargetConfig`'s authentication specification against environment variables
+/// without ever reading inline credentials (`K02`, `K04`). Fails `MissingEnvVar` if a
+/// configured `pass_env` or `token_env` is unset or empty.
+pub fn resolve_target_auth_spec(
+    target: TargetConfig,
+    env_vars: Vec<(str, str)>,
+    ambient_user: Option<str> = .None,
+    ambient_pass: Option<str> = .None,
+    ambient_token: Option<str> = .None,
+) -> Option<AuthSpec> fails { ProjectError } {
+    if target.auth_level == .None {
+        return .None
+    }
+    if target.token_env is .Some(tvar) {
+        let .Some(raw_tok) = project_find_env_value(env_vars, tvar) else {
+            fail ProjectError { kind: .MissingEnvVar }
+        }
+        let trimmed = raw_tok.trim()
+        if trimmed.is_empty() {
+            fail ProjectError { kind: .MissingEnvVar }
+        }
+        return .Some(AuthSpec.token(trimmed))
+    }
+    let has_own_user_or_pass = target.user.is_some() || target.pass_env.is_some()
+    let resolved_pass: Option<str> = match target.pass_env {
+        .Some(pvar) => {
+            let .Some(pw) = project_find_env_value(env_vars, pvar) else {
+                fail ProjectError { kind: .MissingEnvVar }
+            }
+            if pw.is_empty() {
+                fail ProjectError { kind: .MissingEnvVar }
+            }
+            .Some(move pw)
+        },
+        .None => .None,
+    }
+    if !has_own_user_or_pass {
+        if ambient_token is .Some(amb_tok) {
+            let trimmed = amb_tok.trim()
+            if !trimmed.is_empty() {
+                return .Some(AuthSpec.token(trimmed))
+            }
+        }
+    }
+    let username = match target.user {
+        .Some(u) => u.clone(),
+        .None => match ambient_user {
+            .Some(u) => u.clone(),
+            .None => "root",
+        },
+    }
+    let password = match resolved_pass {
+        .Some(p) => p,
+        .None => match ambient_pass {
+            .Some(p) => p.clone(),
+            .None => "root",
+        },
+    }
+    match target.auth_level {
+        .Root => .Some(AuthSpec.root(username, password)),
+        .Namespace => {
+            if target.ns.is_empty() {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            .Some(AuthSpec.namespace_user(target.ns, username, password))
+        },
+        .Database => {
+            if target.ns.is_empty() || target.db.is_empty() {
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            .Some(AuthSpec.database_user(target.ns, target.db, username, password))
+        },
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// 3. Template Variable Precedence & Single-Pass Substitution (K05)
+// ============================================================================
+
+priv fn project_strip_matching_quotes(raw: str) -> str {
+    if raw.len() >= 2 {
+        let first = raw.byte(0)
+        let last = raw.byte(raw.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            let inner: view str = raw[1..(raw.len() - 1)]
+            return inner.to_owned()
+        }
+    }
+    raw.clone()
+}
+
+priv fn project_parse_dotenv_into(text: str, mut merged: std.BTreeMap<str, str>) fails { ProjectError } {
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let eq = line.find("=") catch {
+            NotFound { .. } => fail ProjectError { kind: .InvalidConfig },
+        }
+        let lhs_view: view str = line[0..eq]
+        let key_raw = lhs_view.trim()
+        if key_raw.starts_with("export ") || key_raw.starts_with("export\t") {
+            let rest_view: view str = key_raw[6..key_raw.len()]
+            key_raw = rest_view.trim()
+        }
+        if !project_is_valid_var_name(key_raw) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        let rhs_view: view str = line[(eq + 1)..line.len()]
+        let val = project_strip_matching_quotes(rhs_view.trim())
+        // Empty dotenv value counts as unset (falls through to TOML).
+        if !val.is_empty() {
+            merged.insert(std.text.ascii_upper_str(key_raw), move val)
+        }
+    }
+}
+
+/// Resolves template variables with exact `K05` precedence:
+/// `flag_vars` > `SURREALKIT_VAR_*` (`env_vars`) > `.env.local` (replaces `.env` completely)
+/// > `toml_vars`. When `include_env_and_dotenv == false`, uses ONLY `flag_vars > toml_vars`.
+/// Returns sorted deterministic `(UPPER_KEY, value)` pairs.
+pub fn resolve_template_vars(
+    flag_vars: Vec<(str, str)>,
+    env_vars: Vec<(str, str)>,
+    dotenv_text: Option<str>,
+    dotenv_local_text: Option<str>,
+    toml_vars: Vec<(str, str)>,
+    include_env_and_dotenv: bool = true,
+) -> Vec<(str, str)> fails { ProjectError } {
+    let merged: std.BTreeMap<str, str> = std.BTreeMap.new()
+
+    // 1. Lowest priority: [variables] from surrealkit.toml
+    for pair in toml_vars {
+        if !project_is_valid_var_name(pair.0) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        merged.insert(std.text.ascii_upper_str(pair.0), pair.1.clone())
+    }
+
+    if include_env_and_dotenv {
+        // 2. .env.local completely replaces .env when present (never merged underneath).
+        let active_dotenv: Option<str> = match dotenv_local_text {
+            .Some(local_txt) => .Some(local_txt.clone()),
+            .None => dotenv_text.clone(),
+        }
+        if active_dotenv is .Some(txt) {
+            project_parse_dotenv_into(txt, mut merged)?
+        }
+
+        // 3. SURREALKIT_VAR_* process environment variables only.
+        for pair in env_vars {
+            if pair.0.starts_with("SURREALKIT_VAR_") {
+                let suffix_view: view str = pair.0[15..pair.0.len()]
+                if suffix_view.is_empty() {
+                    continue
+                }
+                let suffix = suffix_view.to_owned()
+                if !project_is_valid_var_name(suffix) {
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                merged.insert(std.text.ascii_upper_str(suffix), pair.1.clone())
+            }
+        }
+    }
+
+    // 4. Highest priority: --var KEY=VALUE CLI flags
+    for pair in flag_vars {
+        if !project_is_valid_var_name(pair.0) {
+            fail ProjectError { kind: .InvalidFlag }
+        }
+        merged.insert(std.text.ascii_upper_str(pair.0), pair.1.clone())
+    }
+
+    merged.entries_cloned()
+}
+
+/// Performs single-pass case-insensitive `${VAR}` substitution (`K05`):
+/// - Substituted values are never re-expanded.
+/// - `$${NAME}` emits literal `${NAME}` without checking `vars`.
+/// - Unclosed `${` and empty `${}` pass through verbatim (matching Kit `variables.rs`).
+/// - Undefined `${NAME}` fails `ProjectError { kind: .MissingVariable }`.
+pub fn render_project_template(sql: str, vars: Vec<(str, str)>) -> str fails { ProjectError } {
+    let var_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for pair in vars {
+        if !project_is_valid_var_name(pair.0) {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        var_map.insert(std.text.ascii_upper_str(pair.0), pair.1.clone())
+    }
+
+    let out = std.bytes.Bytes.with_capacity(sql.len())
+    let i: u64 = 0
+    while i < sql.len() {
+        // Case 1: escaped $${NAME} -> literal ${NAME}
+        if sql.byte(i) == 36 && i + 2 < sql.len() && sql.byte(i + 1) == 36 && sql.byte(i + 2) == 123 {
+            let j = i + 3
+            while j < sql.len() && sql.byte(j) != 125 {
+                j += 1
+            }
+            if j < sql.len() && j > i + 3 {
+                let esc_view: view str = sql[(i + 1)..(j + 1)]
+                out.push_str(esc_view)
+                i = j + 1
+                continue
+            }
+            out.push_byte(36)
+            i += 1
+            continue
+        }
+        // Case 2: placeholder ${NAME}
+        if sql.byte(i) == 36 && i + 1 < sql.len() && sql.byte(i + 1) == 123 {
+            let j = i + 2
+            while j < sql.len() && sql.byte(j) != 125 {
+                j += 1
+            }
+            if j == sql.len() {
+                // Unclosed `${` passes through verbatim.
+                let tail_view: view str = sql[i..sql.len()]
+                out.push_str(tail_view)
+                break
+            }
+            if j == i + 2 {
+                // Empty `${}` passes through verbatim.
+                out.push_str(r"${}")
+                i = j + 1
+                continue
+            }
+            let name_view: view str = sql[(i + 2)..j]
+            let key = std.text.ascii_upper_str(name_view.to_owned())
+            let .Some(val_view) = var_map.get_view(key) else {
+                fail ProjectError { kind: .MissingVariable }
+            }
+            out.push_str(val_view)
+            i = j + 1
+            continue
+        }
+        out.push_byte(sql.byte(i))
+        i += 1
+    }
+
+    out.to_str() catch {
+        std.Malformed { .. } => fail ProjectError { kind: .InvalidConfig },
+    }
+}
+
+// ============================================================================
+// 4. Separate Surqlize Configuration (M10)
+// ============================================================================
+
+priv struct SurqlizePartial {
+    schema: Option<str> = .None,
+    url: Option<str> = .None,
+    r#namespace: Option<str> = .None,
+    database: Option<str> = .None,
+    username: Option<str> = .None,
+    has_password: bool = false,
+    password_bytes: Vec<u8> = [],
+}
+
+priv struct SurqlizeFileDoc {
+    base: SurqlizePartial,
+    env_index: std.BTreeMap<str, u64>,
+    env_partials: Vec<SurqlizePartial>,
+}
+
+priv fn surqlize_wipe_partial(mut p: SurqlizePartial) {
+    wipe_secret_bytes(mut p.password_bytes)
+    p.has_password = false
+}
+
+priv fn surqlize_wipe_file_doc(mut doc: SurqlizeFileDoc) {
+    surqlize_wipe_partial(mut doc.base)
+    for p in mut doc.env_partials {
+        surqlize_wipe_partial(mut p)
+    }
+    doc.env_partials.clear()
+    doc.env_index.clear()
+}
+
+priv fn surqlize_apply_partial(mut cfg: SurqlizeConfig, p: SurqlizePartial) {
+    if p.schema is .Some(v) { cfg.schema = v.clone() }
+    if p.url is .Some(v) { cfg.url = v.clone() }
+    if p.r#namespace is .Some(v) { cfg.r#namespace = v.clone() }
+    if p.database is .Some(v) { cfg.database = v.clone() }
+    if p.username is .Some(v) { cfg.username = v.clone() }
+    if p.has_password {
+        wipe_secret_bytes(mut cfg.password_bytes)
+        cfg.password_bytes = p.password_bytes.clone()
+    }
+}
+
+priv fn surqlize_parse_partial_json(obj: std.json.Value) -> SurqlizePartial fails { ProjectError } {
+    let std.json.Value.Object { keys, values } = obj else {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+    let out = SurqlizePartial {}
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let n = std.buf.len(keys)
+    for i in 0..n {
+        let k = std.buf.get(keys, i)
+        if !seen.insert(k.clone()) {
+            surqlize_wipe_partial(mut out)
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        let v = std.buf.get(values, i)
+        let std.json.Value.Str { value: sv } = v else {
+            surqlize_wipe_partial(mut out)
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        if k == "schema" {
+            if compat_has_control_byte(sv) { surqlize_wipe_partial(mut out); fail ProjectError { kind: .InvalidConfig } }
+            out.schema = .Some(sv.clone())
+        } else if k == "url" {
+            if compat_has_control_byte(sv) { surqlize_wipe_partial(mut out); fail ProjectError { kind: .InvalidConfig } }
+            out.url = .Some(sv.clone())
+        } else if k == "namespace" {
+            if compat_has_control_byte(sv) { surqlize_wipe_partial(mut out); fail ProjectError { kind: .InvalidConfig } }
+            out.r#namespace = .Some(sv.clone())
+        } else if k == "database" {
+            if compat_has_control_byte(sv) { surqlize_wipe_partial(mut out); fail ProjectError { kind: .InvalidConfig } }
+            out.database = .Some(sv.clone())
+        } else if k == "username" {
+            if compat_has_control_byte(sv) { surqlize_wipe_partial(mut out); fail ProjectError { kind: .InvalidConfig } }
+            out.username = .Some(sv.clone())
+        } else if k == "password" {
+            wipe_secret_bytes(mut out.password_bytes)
+            out.password_bytes = std.bytes.of_str(sv)
+            out.has_password = true
+        } else {
+            surqlize_wipe_partial(mut out)
+            fail ProjectError { kind: .InvalidConfig }
+        }
+    }
+    out
+}
+
+priv fn surqlize_parse_partial_toml(entries: Vec<toml.Entry>) -> SurqlizePartial fails { ProjectError } {
+    let out = SurqlizePartial {}
+    for e in entries {
+        let toml.Value.Str { v: sv } = e.value else {
+            surqlize_wipe_partial(mut out)
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        if e.key == "schema" {
+            if compat_has_control_byte(sv) { surqlize_wipe_partial(mut out); fail ProjectError { kind: .InvalidConfig } }
+            out.schema = .Some(sv.clone())
+        } else if e.key == "url" {
+            if compat_has_control_byte(sv) { surqlize_wipe_partial(mut out); fail ProjectError { kind: .InvalidConfig } }
+            out.url = .Some(sv.clone())
+        } else if e.key == "namespace" {
+            if compat_has_control_byte(sv) { surqlize_wipe_partial(mut out); fail ProjectError { kind: .InvalidConfig } }
+            out.r#namespace = .Some(sv.clone())
+        } else if e.key == "database" {
+            if compat_has_control_byte(sv) { surqlize_wipe_partial(mut out); fail ProjectError { kind: .InvalidConfig } }
+            out.database = .Some(sv.clone())
+        } else if e.key == "username" {
+            if compat_has_control_byte(sv) { surqlize_wipe_partial(mut out); fail ProjectError { kind: .InvalidConfig } }
+            out.username = .Some(sv.clone())
+        } else if e.key == "password" {
+            wipe_secret_bytes(mut out.password_bytes)
+            out.password_bytes = std.bytes.of_str(sv)
+            out.has_password = true
+        } else {
+            surqlize_wipe_partial(mut out)
+            fail ProjectError { kind: .InvalidConfig }
+        }
+    }
+    out
+}
+
+priv fn surqlize_parse_file_doc(config_text: str) -> SurqlizeFileDoc fails { ProjectError } {
+    let trimmed = config_text.trim()
+    let doc = SurqlizeFileDoc {
+        base: SurqlizePartial {},
+        env_index: std.BTreeMap.new(),
+        env_partials: [],
+    }
+    if trimmed.is_empty() {
+        return doc
+    }
+    if trimmed.starts_with("{") {
+        let parsed = std.json.Value.parse(trimmed) catch {
+            std.json.Bad { .. } => fail ProjectError { kind: .InvalidConfig },
+        }
+        let std.json.Value.Object { keys, values } = move parsed else {
+            fail ProjectError { kind: .InvalidConfig }
+        }
+        let seen: std.BTreeSet<str> = std.BTreeSet.new()
+        let n = std.buf.len(keys)
+        for i in 0..n {
+            let k = std.buf.get(keys, i)
+            if !seen.insert(k.clone()) {
+                surqlize_wipe_file_doc(mut doc)
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            let v = std.buf.get(values, i)
+            if k == "environments" {
+                let std.json.Value.Object { keys: ek, values: ev } = v else {
+                    surqlize_wipe_file_doc(mut doc)
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                let seen_env: std.BTreeSet<str> = std.BTreeSet.new()
+                let en = std.buf.len(ek)
+                for j in 0..en {
+                    let ename = std.buf.get(ek, j)
+                    if ename.trim().is_empty() || compat_has_control_byte(ename) || !seen_env.insert(ename.clone()) {
+                        surqlize_wipe_file_doc(mut doc)
+                        fail ProjectError { kind: .InvalidConfig }
+                    }
+                    let env_partial = surqlize_parse_partial_json(std.buf.get(ev, j)) catch {
+                        e => {
+                            surqlize_wipe_file_doc(mut doc)
+                            fail e
+                        },
+                    }
+                    let slot = doc.env_partials.len()
+                    doc.env_partials.push(move env_partial)
+                    doc.env_index.insert(ename.clone(), slot)
+                }
+            } else {
+                let std.json.Value.Str { value: sv } = v else {
+                    surqlize_wipe_file_doc(mut doc)
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                if k == "schema" {
+                    if compat_has_control_byte(sv) { surqlize_wipe_file_doc(mut doc); fail ProjectError { kind: .InvalidConfig } }
+                    doc.base.schema = .Some(sv.clone())
+                } else if k == "url" {
+                    if compat_has_control_byte(sv) { surqlize_wipe_file_doc(mut doc); fail ProjectError { kind: .InvalidConfig } }
+                    doc.base.url = .Some(sv.clone())
+                } else if k == "namespace" {
+                    if compat_has_control_byte(sv) { surqlize_wipe_file_doc(mut doc); fail ProjectError { kind: .InvalidConfig } }
+                    doc.base.r#namespace = .Some(sv.clone())
+                } else if k == "database" {
+                    if compat_has_control_byte(sv) { surqlize_wipe_file_doc(mut doc); fail ProjectError { kind: .InvalidConfig } }
+                    doc.base.database = .Some(sv.clone())
+                } else if k == "username" {
+                    if compat_has_control_byte(sv) { surqlize_wipe_file_doc(mut doc); fail ProjectError { kind: .InvalidConfig } }
+                    doc.base.username = .Some(sv.clone())
+                } else if k == "password" {
+                    wipe_secret_bytes(mut doc.base.password_bytes)
+                    doc.base.password_bytes = std.bytes.of_str(sv)
+                    doc.base.has_password = true
+                } else {
+                    surqlize_wipe_file_doc(mut doc)
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+            }
+        }
+        return doc
+    }
+
+    let parsed_toml = toml.parse_with(config_text, .V1_1) catch {
+        _ => fail ProjectError { kind: .InvalidConfig },
+    }
+    let toml.Value.Table { entries } = move parsed_toml else {
+        fail ProjectError { kind: .InvalidConfig }
+    }
+    for e in entries {
+        if e.key == "environments" {
+            let toml.Value.Table { entries: env_entries } = e.value else {
+                surqlize_wipe_file_doc(mut doc)
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            for ee in env_entries {
+                if ee.key.trim().is_empty() || compat_has_control_byte(ee.key) {
+                    surqlize_wipe_file_doc(mut doc)
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                let toml.Value.Table { entries: fields } = ee.value else {
+                    surqlize_wipe_file_doc(mut doc)
+                    fail ProjectError { kind: .InvalidConfig }
+                }
+                let env_partial = surqlize_parse_partial_toml(fields) catch {
+                    err => {
+                        surqlize_wipe_file_doc(mut doc)
+                        fail err
+                    },
+                }
+                let slot = doc.env_partials.len()
+                doc.env_partials.push(move env_partial)
+                doc.env_index.insert(ee.key.clone(), slot)
+            }
+        } else {
+            let toml.Value.Str { v: sv } = e.value else {
+                surqlize_wipe_file_doc(mut doc)
+                fail ProjectError { kind: .InvalidConfig }
+            }
+            if e.key == "schema" {
+                if compat_has_control_byte(sv) { surqlize_wipe_file_doc(mut doc); fail ProjectError { kind: .InvalidConfig } }
+                doc.base.schema = .Some(sv.clone())
+            } else if e.key == "url" {
+                if compat_has_control_byte(sv) { surqlize_wipe_file_doc(mut doc); fail ProjectError { kind: .InvalidConfig } }
+                doc.base.url = .Some(sv.clone())
+            } else if e.key == "namespace" {
+                if compat_has_control_byte(sv) { surqlize_wipe_file_doc(mut doc); fail ProjectError { kind: .InvalidConfig } }
+                doc.base.r#namespace = .Some(sv.clone())
+            } else if e.key == "database" {
+                if compat_has_control_byte(sv) { surqlize_wipe_file_doc(mut doc); fail ProjectError { kind: .InvalidConfig } }
+                doc.base.database = .Some(sv.clone())
+            } else if e.key == "username" {
+                if compat_has_control_byte(sv) { surqlize_wipe_file_doc(mut doc); fail ProjectError { kind: .InvalidConfig } }
+                doc.base.username = .Some(sv.clone())
+            } else if e.key == "password" {
+                wipe_secret_bytes(mut doc.base.password_bytes)
+                doc.base.password_bytes = std.bytes.of_str(sv)
+                doc.base.has_password = true
+            } else {
+                surqlize_wipe_file_doc(mut doc)
+                fail ProjectError { kind: .InvalidConfig }
+            }
+        }
+    }
+    doc
+}
+
+/// Lists declared environment names in sorted order from a Surqlize JSON/TOML config (`M10`).
+pub fn available_surqlize_environments(config_text: Option<str>) -> Vec<str> fails { ProjectError } {
+    let .Some(txt) = config_text else {
+        return []
+    }
+    let doc = surqlize_parse_file_doc(txt)?
+    let names = doc.env_index.keys_cloned()
+    surqlize_wipe_file_doc(mut doc)
+    names
+}
+
+/// Resolves separate Surqlize CLI configuration (`M10`) with strict precedence:
+/// defaults < JSON/TOML config file < named `environments.<env>` < `SURREAL_*` env < CLI flags.
+/// Strictly separate from `surrealkit.toml` and `SURREALDB_*`.
+pub fn resolve_surqlize_config(
+    config_text: Option<str>,
+    env_name: Option<str>,
+    env_vars: Vec<(str, str)>,
+    flags: SurqlizeFlagOverrides = SurqlizeFlagOverrides {},
+) -> SurqlizeConfig fails { ProjectError } {
+    let cfg = SurqlizeConfig {
+        schema: "schema",
+        url: "ws://localhost:8000",
+        r#namespace: "test",
+        database: "test",
+        username: "root",
+        password_bytes: std.bytes.of_str("root"),
+        env_name: .None,
+    }
+
+    let doc: SurqlizeFileDoc = match config_text {
+        .Some(txt) => surqlize_parse_file_doc(txt) catch {
+            e => {
+                SurqlizeConfig.wipe(mut cfg)
+                fail e
+            },
+        },
+        .None => SurqlizeFileDoc {
+            base: SurqlizePartial {},
+            env_index: std.BTreeMap.new(),
+            env_partials: [],
+        },
+    }
+
+    surqlize_apply_partial(mut cfg, doc.base)
+
+    if env_name is .Some(req_env) {
+        if req_env.trim().is_empty() || compat_has_control_byte(req_env) {
+            surqlize_wipe_file_doc(mut doc)
+            SurqlizeConfig.wipe(mut cfg)
+            fail ProjectError { kind: .UnknownEnvironment }
+        }
+        let .Some(env_idx_view) = doc.env_index.get_view(req_env) else {
+            surqlize_wipe_file_doc(mut doc)
+            SurqlizeConfig.wipe(mut cfg)
+            fail ProjectError { kind: .UnknownEnvironment }
+        }
+        let env_idx: u64 = env_idx_view.to_owned()
+        surqlize_apply_partial(mut cfg, doc.env_partials[env_idx])
+        cfg.env_name = .Some(req_env.clone())
+    }
+    surqlize_wipe_file_doc(mut doc)
+
+    // Layer SURREAL_* environment variables (strictly ignoring SURREALDB_* Kit vars).
+    for pair in env_vars {
+        if pair.1.is_empty() {
+            continue
+        }
+        if pair.0 == "SURREAL_SCHEMA" {
+            if compat_has_control_byte(pair.1) { SurqlizeConfig.wipe(mut cfg); fail ProjectError { kind: .InvalidConfig } }
+            cfg.schema = pair.1.clone()
+        } else if pair.0 == "SURREAL_URL" {
+            if compat_has_control_byte(pair.1) { SurqlizeConfig.wipe(mut cfg); fail ProjectError { kind: .InvalidConfig } }
+            cfg.url = pair.1.clone()
+        } else if pair.0 == "SURREAL_NAMESPACE" {
+            if compat_has_control_byte(pair.1) { SurqlizeConfig.wipe(mut cfg); fail ProjectError { kind: .InvalidConfig } }
+            cfg.r#namespace = pair.1.clone()
+        } else if pair.0 == "SURREAL_DATABASE" {
+            if compat_has_control_byte(pair.1) { SurqlizeConfig.wipe(mut cfg); fail ProjectError { kind: .InvalidConfig } }
+            cfg.database = pair.1.clone()
+        } else if pair.0 == "SURREAL_USERNAME" {
+            if compat_has_control_byte(pair.1) { SurqlizeConfig.wipe(mut cfg); fail ProjectError { kind: .InvalidConfig } }
+            cfg.username = pair.1.clone()
+        } else if pair.0 == "SURREAL_PASSWORD" {
+            wipe_secret_bytes(mut cfg.password_bytes)
+            cfg.password_bytes = std.bytes.of_str(pair.1)
+        }
+    }
+
+    // Layer explicit CLI flags (highest priority).
+    if flags.schema is .Some(v) {
+        if compat_has_control_byte(v) { SurqlizeConfig.wipe(mut cfg); fail ProjectError { kind: .InvalidFlag } }
+        cfg.schema = v.clone()
+    }
+    if flags.url is .Some(v) {
+        if compat_has_control_byte(v) { SurqlizeConfig.wipe(mut cfg); fail ProjectError { kind: .InvalidFlag } }
+        cfg.url = v.clone()
+    }
+    if flags.r#namespace is .Some(v) {
+        if compat_has_control_byte(v) { SurqlizeConfig.wipe(mut cfg); fail ProjectError { kind: .InvalidFlag } }
+        cfg.r#namespace = v.clone()
+    }
+    if flags.database is .Some(v) {
+        if compat_has_control_byte(v) { SurqlizeConfig.wipe(mut cfg); fail ProjectError { kind: .InvalidFlag } }
+        cfg.database = v.clone()
+    }
+    if flags.username is .Some(v) {
+        if compat_has_control_byte(v) { SurqlizeConfig.wipe(mut cfg); fail ProjectError { kind: .InvalidFlag } }
+        cfg.username = v.clone()
+    }
+    if flags.has_password || !flags.password_bytes.is_empty() {
+        wipe_secret_bytes(mut cfg.password_bytes)
+        cfg.password_bytes = flags.password_bytes.clone()
+    }
+
+    cfg
+}
+
+/// Formats `SurqlizeConfig` for display, ALWAYS masking the password as `"********"`
+/// regardless of length or contents (`M10`).
+pub fn format_surqlize_config_masked(cfg: SurqlizeConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    if cfg.env_name is .Some(env) {
+        out.push_str("environment: ")
+        out.push_str(env)
+        out.push_byte(10)
+    }
+    out.push_str("schema: ")
+    out.push_str(cfg.schema)
+    out.push_byte(10)
+    out.push_str("url: ")
+    out.push_str(cfg.url)
+    out.push_byte(10)
+    out.push_str("namespace: ")
+    out.push_str(cfg.r#namespace)
+    out.push_byte(10)
+    out.push_str("database: ")
+    out.push_str(cfg.database)
+    out.push_byte(10)
+    out.push_str("username: ")
+    out.push_str(cfg.username)
+    out.push_byte(10)
+    out.push_str("password: ********\n")
+    out.to_str() catch {
+        std.Malformed { .. } => "password: ********\n",
+    }
+}
