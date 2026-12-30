@@ -113,7 +113,7 @@ priv fn value_to_i64_checked(v: Value) -> i64 fails { DecodeError } {
     }
 }
 
-priv fn value_to_u64_checked(v: Value) -> u64 fails { DecodeError } {
+priv fn value_to_u64_int_only(v: Value) -> u64 fails { DecodeError } {
     match v {
         .U8(n) => n.to_u64(),
         .U16(n) => n.to_u64(),
@@ -136,6 +136,22 @@ priv fn value_to_u64_checked(v: Value) -> u64 fails { DecodeError } {
             n.to_u64()
         },
         _ => fail DecodeError { kind: .TypeMismatch },
+    }
+}
+
+priv fn decimal_to_u64_exact(d: decimal.Decimal) -> u64 fails { DecodeError } {
+    if d.is_negative() || !d.is_integer() {
+        fail DecodeError { kind: .OutOfRange }
+    }
+    d.to_u64_trunc() catch {
+        std.Overflow { .. } => fail DecodeError { kind: .OutOfRange },
+    }
+}
+
+priv fn value_to_u64_checked(v: Value) -> u64 fails { DecodeError } {
+    match v {
+        .Decimal(d) => decimal_to_u64_exact(d)?,
+        other => value_to_u64_int_only(other)?,
     }
 }
 
@@ -239,7 +255,7 @@ impl ToValue for u8 {
 
 impl FromValue for u8 {
     fn from_value(v: Value) -> u8 fails { DecodeError } {
-        let u = value_to_u64_checked(v)?
+        let u = value_to_u64_int_only(v)?
         if u > 255 {
             fail DecodeError { kind: .OutOfRange }
         }
@@ -255,7 +271,7 @@ impl ToValue for u16 {
 
 impl FromValue for u16 {
     fn from_value(v: Value) -> u16 fails { DecodeError } {
-        let u = value_to_u64_checked(v)?
+        let u = value_to_u64_int_only(v)?
         if u > 65535 {
             fail DecodeError { kind: .OutOfRange }
         }
@@ -271,7 +287,7 @@ impl ToValue for u32 {
 
 impl FromValue for u32 {
     fn from_value(v: Value) -> u32 fails { DecodeError } {
-        let u = value_to_u64_checked(v)?
+        let u = value_to_u64_int_only(v)?
         if u > std.u32.MAX.to_u64() {
             fail DecodeError { kind: .OutOfRange }
         }
@@ -288,6 +304,40 @@ impl ToValue for u64 {
 impl FromValue for u64 {
     fn from_value(v: Value) -> u64 fails { DecodeError } {
         value_to_u64_checked(v)?
+    }
+}
+
+impl ToValue for Float16 {
+    fn to_value(x: Float16) -> Value {
+        .F16(x)
+    }
+}
+
+impl FromValue for Float16 {
+    fn from_value(v: Value) -> Float16 fails { DecodeError } {
+        match v {
+            .F16(h) => {
+                if !h.is_finite() { fail DecodeError { kind: .OutOfRange } }
+                h
+            },
+            .F32(x) => {
+                if !std.f32.is_finite(x) { fail DecodeError { kind: .OutOfRange } }
+                let h = x.to_f16()
+                if std.f32.to_bits(h.to_f32()) != std.f32.to_bits(x) {
+                    fail DecodeError { kind: .OutOfRange }
+                }
+                Float16.from_bits(std.f16.to_bits(h))
+            },
+            .Float(x) => {
+                if !std.f64.is_finite(x) { fail DecodeError { kind: .OutOfRange } }
+                let h = x.to_f16()
+                if std.f64.to_bits(h.to_f64()) != std.f64.to_bits(x) {
+                    fail DecodeError { kind: .OutOfRange }
+                }
+                Float16.from_bits(std.f16.to_bits(h))
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
     }
 }
 
@@ -627,9 +677,282 @@ impl<T: ToValue> ToValue for Option<T> {
 impl<T: FromValue> FromValue for Option<T> {
     fn from_value(v: Value) -> Option<T> fails { DecodeError } {
         match v {
-            .None | .Null => .None,
+            .None => .None,
+            .Null => fail DecodeError { kind: .UnexpectedNull },
             other => .Some(T.from_value(other)?),
         }
+    }
+}
+
+/// Explicit nullable wrapper for SurrealDB `T | null` / `option<T | null>` values outside `ObjectReader`.
+@derive(Copy, Eq)
+pub struct Nullable<T> {
+    value: Option<T>,
+}
+
+impl<T: ToValue> ToValue for Nullable<T> {
+    fn to_value(x: Nullable<T>) -> Value {
+        match x.value {
+            .None => .Null,
+            .Some(inner) => T.to_value(inner),
+        }
+    }
+}
+
+impl<T: FromValue> FromValue for Nullable<T> {
+    fn from_value(v: Value) -> Nullable<T> fails { DecodeError } {
+        match v {
+            .None | .Null => Nullable { value: .None },
+            other => Nullable { value: .Some(T.from_value(other)?) },
+        }
+    }
+}
+
+/// Lossless dynamic object wrapper with deterministic sorted keys and duplicate-key refusal on decode.
+@derive(Eq)
+pub struct ValueObject {
+    pairs: Vec<(str, Value)>,
+}
+
+priv fn canonicalize_object_pairs_last_wins(pairs: Vec<(str, Value)>) -> Vec<(str, Value)> {
+    let dedup: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..pairs.len() {
+        dedup.insert(pairs[i].0.clone(), i)
+    }
+    let out: Vec<(str, Value)> = Vec.with_capacity(dedup.len())
+    while dedup.pop_first() is .Some((k, idx)) {
+        out.push((move k, pairs[idx].1.clone()))
+    }
+    out
+}
+
+pub fn ValueObject.new() -> ValueObject {
+    ValueObject { pairs: [] }
+}
+
+pub fn ValueObject.with(o: ValueObject, key: str, value: Value) -> ValueObject {
+    let dedup: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..o.pairs.len() {
+        dedup.insert(o.pairs[i].0.clone(), i)
+    }
+    let sentinel = o.pairs.len()
+    dedup.insert(key.clone(), sentinel)
+    let out: Vec<(str, Value)> = Vec.with_capacity(dedup.len())
+    while dedup.pop_first() is .Some((k, idx)) {
+        if idx == sentinel {
+            out.push((move k, value.clone()))
+        } else {
+            out.push((move k, o.pairs[idx].1.clone()))
+        }
+    }
+    ValueObject { pairs: move out }
+}
+
+pub fn ValueObject.with_typed<T: ToValue>(o: ValueObject, key: str, value: T) -> ValueObject {
+    o.with(key, T.to_value(value))
+}
+
+pub fn ValueObject.get(o: ValueObject, key: str) -> Option<Value> {
+    let i = o.pairs.len()
+    while i > 0 {
+        i -= 1
+        if o.pairs[i].0 == key {
+            return .Some(o.pairs[i].1.clone())
+        }
+    }
+    .None
+}
+
+impl ToValue for ValueObject {
+    fn to_value(x: ValueObject) -> Value {
+        .Object(canonicalize_object_pairs_last_wins(x.pairs))
+    }
+}
+
+impl FromValue for ValueObject {
+    fn from_value(v: Value) -> ValueObject fails { DecodeError } {
+        match v {
+            .Object(pairs) => {
+                let sorted = sort_unique_object_pairs(pairs)?
+                for pair in sorted {
+                    check_value_no_unsupported(pair.1, 1) catch {
+                        err => fail err.at_field(pair.0),
+                    }
+                }
+                ValueObject { pairs: move sorted }
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+/// Explicit table-name wrapper so `ToValue`/`FromValue` never confuse `Value.Table` with `Value.Str`.
+@derive(Eq)
+pub struct TableName {
+    name: str,
+}
+
+impl ToValue for TableName {
+    fn to_value(x: TableName) -> Value {
+        .Table(x.name.clone())
+    }
+}
+
+impl FromValue for TableName {
+    fn from_value(v: Value) -> TableName fails { DecodeError } {
+        match v {
+            .Table(name) => TableName { name: name.clone() },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl<A: ToValue, B: ToValue> ToValue for (A, B) {
+    fn to_value(x: (A, B)) -> Value {
+        .Array([A.to_value(x.0), B.to_value(x.1)])
+    }
+}
+
+impl<A: FromValue, B: FromValue> FromValue for (A, B) {
+    fn from_value(v: Value) -> (A, B) fails { DecodeError } {
+        match v {
+            .Array(xs) => {
+                if xs.len() != 2 {
+                    fail DecodeError { kind: .WrongCardinality }
+                }
+                let a = A.from_value(xs[0]) catch {
+                    err => fail err.at_index(0),
+                }
+                let b = B.from_value(xs[1]) catch {
+                    err => fail err.at_index(1),
+                }
+                (move a, move b)
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl<A: ToValue, B: ToValue, C: ToValue> ToValue for (A, B, C) {
+    fn to_value(x: (A, B, C)) -> Value {
+        .Array([A.to_value(x.0), B.to_value(x.1), C.to_value(x.2)])
+    }
+}
+
+impl<A: FromValue, B: FromValue, C: FromValue> FromValue for (A, B, C) {
+    fn from_value(v: Value) -> (A, B, C) fails { DecodeError } {
+        match v {
+            .Array(xs) => {
+                if xs.len() != 3 {
+                    fail DecodeError { kind: .WrongCardinality }
+                }
+                let a = A.from_value(xs[0]) catch {
+                    err => fail err.at_index(0),
+                }
+                let b = B.from_value(xs[1]) catch {
+                    err => fail err.at_index(1),
+                }
+                let c = C.from_value(xs[2]) catch {
+                    err => fail err.at_index(2),
+                }
+                (move a, move b, move c)
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+impl<A: ToValue, B: ToValue, C: ToValue, D: ToValue> ToValue for (A, B, C, D) {
+    fn to_value(x: (A, B, C, D)) -> Value {
+        .Array([A.to_value(x.0), B.to_value(x.1), C.to_value(x.2), D.to_value(x.3)])
+    }
+}
+
+impl<A: FromValue, B: FromValue, C: FromValue, D: FromValue> FromValue for (A, B, C, D) {
+    fn from_value(v: Value) -> (A, B, C, D) fails { DecodeError } {
+        match v {
+            .Array(xs) => {
+                if xs.len() != 4 {
+                    fail DecodeError { kind: .WrongCardinality }
+                }
+                let a = A.from_value(xs[0]) catch {
+                    err => fail err.at_index(0),
+                }
+                let b = B.from_value(xs[1]) catch {
+                    err => fail err.at_index(1),
+                }
+                let c = C.from_value(xs[2]) catch {
+                    err => fail err.at_index(2),
+                }
+                let d = D.from_value(xs[3]) catch {
+                    err => fail err.at_index(3),
+                }
+                (move a, move b, move c, move d)
+            },
+            _ => fail DecodeError { kind: .TypeMismatch },
+        }
+    }
+}
+
+/// Marker trait associating a phantom table type with its SurrealDB table name.
+pub trait TableMarker {
+    fn table_name() -> str
+}
+
+/// Phantom-typed record link enforcing table match at compile time and on `FromValue` decode.
+@derive(Eq)
+pub struct Ref<Table> {
+    priv id: RecordId,
+}
+
+pub fn Ref.from_record_id<T: TableMarker>(id: RecordId) -> Ref<T> fails { DecodeError } {
+    if id.table() != T.table_name() {
+        fail DecodeError { kind: .TypeMismatch }
+    }
+    Ref { id: id.clone() }
+}
+
+pub fn Ref.text<T: TableMarker>(key: str) -> Ref<T> fails { QueryError } {
+    let tbl = Table.named(T.table_name())?
+    Ref { id: RecordId.text(tbl, key) }
+}
+
+pub fn Ref.integer<T: TableMarker>(key: i64) -> Ref<T> fails { QueryError } {
+    let tbl = Table.named(T.table_name())?
+    Ref { id: RecordId.integer(tbl, key) }
+}
+
+pub fn Ref.uuid<T: TableMarker>(key: Uuid) -> Ref<T> fails { QueryError } {
+    let tbl = Table.named(T.table_name())?
+    Ref { id: RecordId.uuid(tbl, key) }
+}
+
+pub fn Ref.record_id<T>(r: Ref<T>) -> RecordId {
+    r.id.clone()
+}
+
+pub fn Ref.key<T>(r: Ref<T>) -> RecordKey {
+    r.id.key()
+}
+
+pub fn Ref.target<T>(r: Ref<T>) -> Target {
+    r.id.target()
+}
+
+pub fn Ref.expr<T>(r: Ref<T>) -> Expr<Ref<T>> {
+    query_record_id_expr<Ref<T>>(r.id)
+}
+
+impl<T> ToValue for Ref<T> {
+    fn to_value(x: Ref<T>) -> Value {
+        .RecordId(x.id.clone())
+    }
+}
+
+impl<T: TableMarker> FromValue for Ref<T> {
+    fn from_value(v: Value) -> Ref<T> fails { DecodeError } {
+        let rid = Value.decode_value<RecordId>(v)?
+        Ref.from_record_id<T>(rid)?
     }
 }
 
@@ -779,6 +1102,18 @@ pub fn ObjectReader.reject_unknown(r: ObjectReader, allowed: [str]) fails { Deco
             fail (DecodeError { kind: .InvalidFormat }).at_field(pair.0)
         }
     }
+}
+
+pub fn ObjectReader.keys(r: ObjectReader) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(r.pairs.len())
+    for pair in r.pairs {
+        out.push(pair.0.clone())
+    }
+    out
+}
+
+pub fn ObjectReader.raw_pairs(r: ObjectReader) -> Vec<(str, Value)> {
+    r.pairs.clone()
 }
 
 priv fn decode_fetch_value_result<T: FromValue>(rows: Vec<Value>, ws: WriteState) -> T fails { DbError } {

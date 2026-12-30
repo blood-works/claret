@@ -96,3 +96,214 @@ test "encode_query_values projects heterogeneous claret.Value results and reject
     let pt = claret.Point.new(1.0, 2.0)?
     assert encode_query_values([.Geometry(.Point(pt))], false)? == "[{\"type\":\"Point\",\"coordinates\":[1.0,2.0]}]"
 }
+
+test "parse_typegen_args and run_typegen_command support --namespace and reject malformed flags" {
+    let default_args = parse_typegen_args(["typegen", "schema.surql", "blood"])?
+    assert default_args.schema_path == "schema.surql"
+    assert default_args.format == .Blood
+    assert default_args.options.namespace_name == "surreal_models"
+
+    let custom_args = parse_typegen_args(["typegen", "schema.surql", "blood", "--namespace", "custom_ns"])?
+    assert custom_args.format == .Blood
+    assert custom_args.options.namespace_name == "custom_ns"
+
+    let eq_args = parse_typegen_args(["typegen", "schema.surql", "blood", "--namespace=my_app.models"])?
+    assert eq_args.options.namespace_name == "my_app.models"
+
+    let json_args = parse_typegen_args(["typegen", "schema.surql", "json"])?
+    assert json_args.format == .Json
+
+    let ts_args = parse_typegen_args(["typegen", "schema.surql", "ts"])?
+    assert ts_args.format == .TypeScript
+
+    assert (try parse_typegen_args(["typegen", "schema.surql"])) is .Err
+    assert (try parse_typegen_args(["typegen", "schema.surql", "rust"])) is .Err
+    assert (try parse_typegen_args(["typegen", "schema.surql", "blood", "--namespace"])) is .Err
+    assert (try parse_typegen_args(["typegen", "schema.surql", "blood", "--namespace", ""])) is .Err
+    assert (try parse_typegen_args(["typegen", "schema.surql", "blood", "--namespace="])) is .Err
+    assert (try parse_typegen_args(["typegen", "schema.surql", "blood", "--namespace", "a", "--namespace", "b"])) is .Err
+    assert (try parse_typegen_args(["typegen", "schema.surql", "blood", "--unknown", "a"])) is .Err
+
+    provide { std.sys.MemFs } {
+        std.sys.write_text("test.surql", "DEFINE TABLE person SCHEMAFULL; DEFINE FIELD name ON person TYPE string;")?
+        let out = run_typegen_command(["typegen", "test.surql", "blood", "--namespace", "custom_ns"])?
+        assert out.contains("namespace custom_ns")
+        assert out.contains("pub struct PersonTable {}")
+        assert out.contains("pub struct Person {")
+    }
+}
+
+priv fn generated_models_fixture_sql() -> str {
+    r#"DEFINE TABLE person SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD first_name ON TABLE person TYPE string;
+DEFINE FIELD last_name ON TABLE person TYPE string;
+DEFINE FIELD score ON TABLE person TYPE int;
+DEFINE FIELD balance ON TABLE person TYPE decimal;
+DEFINE FIELD bio ON TABLE person TYPE option<string>;
+DEFINE FIELD nickname ON TABLE person TYPE string | null;
+DEFINE FIELD role ON TABLE person TYPE string DEFAULT 'member';
+DEFINE FIELD created_by ON TABLE person TYPE string DEFAULT 'system' READONLY;
+DEFINE FIELD full_name ON TABLE person TYPE string COMPUTED string::concat($this.first_name, ' ', $this.last_name);
+DEFINE FIELD parent ON TABLE person TYPE option<record<person>>;
+DEFINE INDEX person_name_uniq ON TABLE person FIELDS first_name, last_name UNIQUE;
+
+DEFINE TABLE article SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD title ON TABLE article TYPE string;
+DEFINE FIELD author ON TABLE article TYPE record<person>;
+DEFINE FIELD stage ON TABLE article TYPE 'draft' | 'live';
+DEFINE FIELD price ON TABLE article TYPE decimal;
+DEFINE FIELD details ON TABLE article TYPE object;
+DEFINE FIELD details.code ON TABLE article TYPE string;
+DEFINE INDEX article_title_uniq ON TABLE article FIELDS title UNIQUE;
+
+DEFINE TABLE authored TYPE RELATION IN person OUT article ENFORCED SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD weight ON TABLE authored TYPE int DEFAULT 1;
+
+DEFINE FUNCTION fn::greet($who: string) -> string { RETURN string::concat('Hello, ', $who); };"#
+}
+
+test "cli/generated_models_tests.blood matches schema_typegen_with byte-for-byte" {
+    let fixture_schema = claret.schema_parse(generated_models_fixture_sql())?
+    let expected = claret.schema_typegen_with(
+        fixture_schema,
+        .Blood,
+        claret.TypegenOptions { namespace_name: "claret_cli_models" },
+    )?
+    provide { std.sys.Host } {
+        let actual = std.sys.Fs.read_text("cli/generated_models_tests.blood")?
+        assert actual == expected
+    }
+}
+
+test "compiled claret_cli_models round-trip lossless Values, Option 1A inputs, phantom queries, and Orm DDL" {
+    let orm = claret_cli_models.orm()?
+    let ddl = orm.generate_ddl()?
+    assert ddl.contains("DEFINE TABLE `person`")
+    assert ddl.contains("DEFINE TABLE `article`")
+    assert ddl.contains("DEFINE TABLE `authored` TYPE RELATION IN `person` OUT `article` ENFORCED")
+    assert ddl.contains("DEFINE FUNCTION fn::greet")
+
+    let ada_ref = claret.Ref.text<claret_cli_models.PersonTable>("ada")?
+    let art_ref = claret.Ref.text<claret_cli_models.ArticleTable>("a1")?
+    let edge_ref = claret.Ref.text<claret_cli_models.AuthoredTable>("e1")?
+    let bal = decimal.Decimal.parse("125.50")?
+    let price = decimal.Decimal.parse("19.99")?
+
+    // Create input (Option 1A): absent role (server DEFAULT), explicit Null nickname, Present created_by, None bio.
+    let p_create = claret_cli_models.PersonCreate {
+        id: .Some(ada_ref.clone()),
+        first_name: "Ada",
+        last_name: "Lovelace",
+        score: 42,
+        balance: bal,
+        nickname: .Null,
+        created_by: .Present("seed"),
+    }
+    let create_st = orm.build_create("person", p_create)?
+    assert create_st.writes
+    assert create_st.sql == "CREATE `person` CONTENT $$q0"
+
+    // Patch input (Option 1A): omits id/readonly/computed; clear bio with .None, update score with .Some(99).
+    let p_patch = claret_cli_models.PersonPatch {
+        score: .Some(99),
+        bio: .None,
+        nickname: .Present("Countess"),
+    }
+    let patch_st = orm.build_update(ada_ref.record_id(), p_patch)?
+    assert patch_st.writes
+    assert patch_st.sql == "UPDATE type::record($$q0, $$q1) MERGE $$q2"
+
+    // Row decode & round-trip on Person, Article (nested details + stage enum), and Authored.
+    let person_val = claret.Value.Object([
+        ("id", claret.ToValue.to_value(ada_ref.clone())),
+        ("first_name", .Str("Ada")),
+        ("last_name", .Str("Lovelace")),
+        ("score", .Int(42)),
+        ("balance", .Decimal(bal)),
+        ("nickname", .Null),
+        ("role", .Str("member")),
+        ("created_by", .Str("seed")),
+        ("full_name", .Str("Ada Lovelace")),
+    ])
+    let decoded_person = claret.Value.decode_value<claret_cli_models.Person>(person_val)?
+    assert decoded_person.first_name == "Ada"
+    assert decoded_person.bio.is_none()
+    assert decoded_person.nickname.is_none()
+    assert decoded_person.balance == bal
+    assert claret.Value.decode_value<claret_cli_models.Person>(claret.ToValue.to_value(decoded_person))? == decoded_person
+
+    // Strict unknown field rejection & strict option<string> vs Null rejection.
+    let extra_field_val = claret.Value.Object([
+        ("id", claret.ToValue.to_value(ada_ref.clone())),
+        ("first_name", .Str("Ada")),
+        ("last_name", .Str("Lovelace")),
+        ("score", .Int(42)),
+        ("balance", .Decimal(bal)),
+        ("nickname", .Null),
+        ("role", .Str("member")),
+        ("created_by", .Str("seed")),
+        ("full_name", .Str("Ada Lovelace")),
+        ("rogue", .Int(1)),
+    ])
+    assert (try claret.Value.decode_value<claret_cli_models.Person>(extra_field_val)) is .Err
+
+    let null_bio_val = claret.Value.Object([
+        ("id", claret.ToValue.to_value(ada_ref.clone())),
+        ("first_name", .Str("Ada")),
+        ("last_name", .Str("Lovelace")),
+        ("score", .Int(42)),
+        ("balance", .Decimal(bal)),
+        ("bio", .Null),
+        ("nickname", .Null),
+        ("role", .Str("member")),
+        ("created_by", .Str("seed")),
+        ("full_name", .Str("Ada Lovelace")),
+    ])
+    assert (try claret.Value.decode_value<claret_cli_models.Person>(null_bio_val)) is .Err
+
+    let article = claret_cli_models.Article {
+        id: art_ref.clone(),
+        title: "Notes on the Analytical Engine",
+        author: ada_ref.clone(),
+        stage: .Live,
+        price,
+        details: claret_cli_models.Article_details { code: "ENG-01" },
+    }
+    let decoded_art = claret.Value.decode_value<claret_cli_models.Article>(claret.ToValue.to_value(article))?
+    assert decoded_art == article
+
+    // Wrong-table record in author link fails decode.
+    let bad_author_val = claret.Value.Object([
+        ("id", claret.ToValue.to_value(art_ref.clone())),
+        ("title", .Str("Bad")),
+        ("author", claret.ToValue.to_value(art_ref.clone())),
+        ("stage", .Str("draft")),
+        ("price", .Decimal(price)),
+        ("details", .Object([("code", .Str("X"))])),
+    ])
+    assert (try claret.Value.decode_value<claret_cli_models.Article>(bad_author_val)) is .Err
+
+    let edge = claret_cli_models.Authored {
+        id: edge_ref,
+        r#in: ada_ref.clone(),
+        out: art_ref,
+        weight: 3,
+    }
+    assert claret.Value.decode_value<claret_cli_models.Authored>(claret.ToValue.to_value(edge))? == edge
+
+    // Phantom-typed query builders & LinkField traversal + typed fn_greet wrapper.
+    let author_first = claret_cli_models.ArticleTable.author().field(claret_cli_models.PersonTable.first_name())
+    let q_st = claret.TypedSelect.from_table<claret_cli_models.ArticleTable, claret_cli_models.Article>()
+        .where(
+            claret_cli_models.ArticleTable.stage().eq(.Live)
+                .and(claret_cli_models.ArticleTable.details_code().eq("ENG-01"))
+                .and(author_first.eq("Ada")),
+        )
+        .build()?
+    assert q_st.sql == "SELECT * FROM `article` WHERE (((`stage` = $$q0) AND (`details`.`code` = $$q1)) AND (`author`.`first_name` = $$q2))"
+
+    let greet_st = claret.evaluate(claret_cli_models.fn_greet("Ada")?)
+    assert greet_st.writes
+    assert greet_st.sql == "RETURN fn::greet($$q0)"
+    assert greet_st.vars.lookup("q0") == .Some(.Str("Ada"))
+}

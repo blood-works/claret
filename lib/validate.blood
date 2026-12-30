@@ -1,0 +1,2468 @@
+namespace claret
+
+/// Strictly redacted validation failure category.
+@derive(Copy, Eq)
+pub enum ValidationIssueKind {
+    TypeMismatch
+    MissingRequired
+    UnknownField
+    ReadOnlyField
+    ComputedField
+    WrongRecordTable
+    MaxLengthExceeded
+    TupleLengthMismatch
+    DuplicateSetElement
+    LiteralMismatch
+    OutOfRange
+    UnsupportedValue
+    InvalidPatchOp
+    InvalidArity
+}
+
+/// Strictly redacted: carries structural path, typed kind, and schema expected label ONLY.
+/// Never carries received runtime values, SQL, credentials, or raw server text.
+@derive(Eq)
+pub struct ValidationIssue {
+    path: str,
+    kind: ValidationIssueKind,
+    expected: str,
+}
+
+/// Strictly redacted validation error carrying only schema subject and redacted issues.
+@derive(Eq)
+pub struct ValidationError {
+    subject: str,
+    issues: Vec<ValidationIssue>,
+}
+
+/// Mode controlling field presence, defaults, and protected-field rules for table validation.
+@derive(Copy, Eq)
+pub enum ValidationMode {
+    Create { fills_defaults: bool = true }
+    Update
+    Replace
+    Row
+}
+
+// ---------------------------------------------------------------------------
+// Path Formatting & Internal Helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_path_field(parent: str, field: str) -> str {
+    if parent.is_empty() || parent == "(root)" {
+        field.clone()
+    } else {
+        "$parent.$field"
+    }
+}
+
+priv fn validate_path_index(parent: str, index: u64) -> str {
+    if parent.is_empty() || parent == "(root)" {
+        "[$index]"
+    } else {
+        "$parent[$index]"
+    }
+}
+
+priv fn validate_object_find(pairs: Vec<(str, Value)>, key: str) -> Option<Value> {
+    let i = pairs.len()
+    while i > 0 {
+        i -= 1
+        if pairs[i].0 == key {
+            return .Some(pairs[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn validate_object_has_key(pairs: Vec<(str, Value)>, key: str) -> bool {
+    for pair in pairs {
+        if pair.0 == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_effective_spec(f: FieldSpec) -> TypeSpec {
+    if !f.flexible {
+        return f.type_spec.clone()
+    }
+    validate_mark_object_flexible(f.type_spec, 0)
+}
+
+priv fn validate_mark_object_flexible(ts: TypeSpec, depth: u64) -> TypeSpec {
+    if depth > MAX_TYPE_DEPTH {
+        return ts.clone()
+    }
+    match ts {
+        .Object { fields, .. } => .Object { fields: fields.clone(), flexible: true },
+        .Option(inner) => .Option(Box.new(validate_mark_object_flexible(inner.view(), depth + 1))),
+        _ => ts.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive `Any` / Unsupported / Non-Finite Float Checks
+// ---------------------------------------------------------------------------
+
+priv fn validate_record_key_any(key: RecordKey, path: str, depth: u64, mut issues: Vec<ValidationIssue>) {
+    if depth > MAX_VALUE_DEPTH {
+        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "nesting depth <= 64" })
+        return
+    }
+    match key {
+        .Float(x) => {
+            if !std.f64.is_finite(x) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "finite float" })
+            }
+        },
+        .Uuid(u) => {
+            if u.as_bytes().len() != 16 {
+                issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "uuid" })
+            }
+        },
+        .Array(xs) => {
+            for i in 0..xs.len() {
+                validate_any_value(xs[i], validate_path_index(path, i), depth + 1, mut issues)
+            }
+        },
+        .Object(pairs) => {
+            for pair in pairs {
+                validate_any_value(pair.1, validate_path_field(path, pair.0), depth + 1, mut issues)
+            }
+        },
+        .Range(r) => {
+            match r.view().start {
+                .Inclusive(rk) | .Exclusive(rk) => validate_record_key_any(rk.view(), path, depth + 1, mut issues),
+                .Unbounded => (),
+            }
+            match r.view().end {
+                .Inclusive(rk) | .Exclusive(rk) => validate_record_key_any(rk.view(), path, depth + 1, mut issues),
+                .Unbounded => (),
+            }
+        },
+        .Int(_) | .Str(_) | .Decimal(_) => (),
+    }
+}
+
+priv fn validate_any_value(value: Value, path: str, depth: u64, mut issues: Vec<ValidationIssue>) {
+    if depth > MAX_VALUE_DEPTH {
+        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "nesting depth <= 64" })
+        return
+    }
+    match value {
+        .Unsupported { .. } => {
+            issues.push(ValidationIssue { path: path.clone(), kind: .UnsupportedValue, expected: "any" })
+        },
+        .F16(h) => {
+            if !h.is_finite() {
+                issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "finite float" })
+            }
+        },
+        .F32(x) => {
+            if !std.f32.is_finite(x) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "finite float" })
+            }
+        },
+        .Float(x) => {
+            if !std.f64.is_finite(x) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "finite float" })
+            }
+        },
+        .Geometry(g) => {
+            if (try check_geometry_depth(g, 0)) is .Err(_) || geometry_has_non_finite(g) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "finite geometry" })
+            }
+        },
+        .RecordId(rid) => {
+            if rid.table().is_empty() {
+                issues.push(ValidationIssue { path: path.clone(), kind: .WrongRecordTable, expected: "record" })
+            }
+            validate_record_key_any(rid.key(), path, depth + 1, mut issues)
+        },
+        .Range(r) => {
+            match r.start.view() {
+                .Inclusive(iv) | .Exclusive(iv) => validate_any_value(iv, path, depth + 1, mut issues),
+                .Unbounded => (),
+            }
+            match r.end.view() {
+                .Inclusive(ev) | .Exclusive(ev) => validate_any_value(ev, path, depth + 1, mut issues),
+                .Unbounded => (),
+            }
+        },
+        .Array(xs) | .Set(xs) => {
+            for i in 0..xs.len() {
+                validate_any_value(xs[i], validate_path_index(path, i), depth + 1, mut issues)
+            }
+        },
+        .Object(pairs) => {
+            for pair in pairs {
+                validate_any_value(pair.1, validate_path_field(path, pair.0), depth + 1, mut issues)
+            }
+        },
+        _ => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core TypeSpec Value Validation (Spec 5.4B #1)
+// ---------------------------------------------------------------------------
+
+priv fn validate_geometry_matches(g: Geometry, expected: GeometryKind) -> bool {
+    match (g, expected) {
+        (.Point(_), .Point) => true,
+        (.Line(_), .Line) => true,
+        (.Polygon(_), .Polygon) => true,
+        (.MultiPoint(_), .MultiPoint) => true,
+        (.MultiLine(_), .MultiLine) => true,
+        (.MultiPolygon(_), .MultiPolygon) => true,
+        (.Collection(_), .Collection) => true,
+        _ => false,
+    }
+}
+
+priv fn validate_signed_range(value: Value, lo: i64, hi: i64, spec: TypeSpec, path: str, mut issues: Vec<ValidationIssue>) {
+    match try value_to_i64_checked(value) {
+        .Ok(n) => {
+            if n < lo || n > hi {
+                issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: TypeSpec.describe(spec) })
+            }
+        },
+        .Err(DecodeError { kind: .OutOfRange, .. }) => {
+            issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: TypeSpec.describe(spec) })
+        },
+        .Err(_) => {
+            issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+        },
+    }
+}
+
+priv fn validate_unsigned_range(value: Value, hi: u64, spec: TypeSpec, path: str, mut issues: Vec<ValidationIssue>) {
+    match try value_to_u64_int_only(value) {
+        .Ok(u) => {
+            if u > hi {
+                issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: TypeSpec.describe(spec) })
+            }
+        },
+        .Err(DecodeError { kind: .OutOfRange, .. }) => {
+            issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: TypeSpec.describe(spec) })
+        },
+        .Err(_) => {
+            issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+        },
+    }
+}
+
+priv fn validate_value_inner(
+    spec: TypeSpec,
+    value: Value,
+    path: str,
+    depth: u64,
+    partial_objects: bool,
+    mut issues: Vec<ValidationIssue>,
+) {
+    if depth > MAX_VALUE_DEPTH {
+        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: TypeSpec.describe(spec) })
+        return
+    }
+    if spec is .Never {
+        issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "never" })
+        return
+    }
+    if spec is .Any {
+        validate_any_value(value, path, depth, mut issues)
+        return
+    }
+    if value is .Unsupported { .. } {
+        issues.push(ValidationIssue { path: path.clone(), kind: .UnsupportedValue, expected: TypeSpec.describe(spec) })
+        return
+    }
+
+    match spec {
+        .Any | .Never => (),
+        .None => {
+            if !(value is .None) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "none" })
+            }
+        },
+        .Null => {
+            if !(value is .Null) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "null" })
+            }
+        },
+        .Bool => {
+            if !(value is .Bool(_)) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "bool" })
+            }
+        },
+        .String => {
+            if !(value is .Str(_)) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "string" })
+            }
+        },
+        .Int | .I64 => validate_signed_range(value, std.i64.MIN, std.i64.MAX, spec, path, mut issues),
+        .I8 => validate_signed_range(value, -128, 127, spec, path, mut issues),
+        .I16 => validate_signed_range(value, -32768, 32767, spec, path, mut issues),
+        .I32 => validate_signed_range(value, -2_147_483_648, 2_147_483_647, spec, path, mut issues),
+        .U8 => validate_unsigned_range(value, 255, spec, path, mut issues),
+        .U16 => validate_unsigned_range(value, 65535, spec, path, mut issues),
+        .U32 => validate_unsigned_range(value, std.u32.MAX.to_u64(), spec, path, mut issues),
+        .U64 => {
+            match try value_to_u64_checked(value) {
+                .Ok(_) => (),
+                .Err(DecodeError { kind: .OutOfRange, .. }) => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "u64" })
+                },
+                .Err(_) => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "u64" })
+                },
+            }
+        },
+        .F16 => {
+            match try Value.decode_value<Float16>(value) {
+                .Ok(_) => (),
+                .Err(DecodeError { kind: .OutOfRange, .. }) => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "f16" })
+                },
+                .Err(_) => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "f16" })
+                },
+            }
+        },
+        .F32 => {
+            match try Value.decode_value<f32>(value) {
+                .Ok(_) => (),
+                .Err(DecodeError { kind: .OutOfRange, .. }) => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "f32" })
+                },
+                .Err(_) => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "f32" })
+                },
+            }
+        },
+        .Float | .F64 => {
+            match try Value.decode_value<f64>(value) {
+                .Ok(_) => (),
+                .Err(DecodeError { kind: .OutOfRange, .. }) => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: TypeSpec.describe(spec) })
+                },
+                .Err(_) => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                },
+            }
+        },
+        .Number => {
+            match value {
+                .I8(_) | .I16(_) | .I32(_) | .Int(_)
+                | .U8(_) | .U16(_) | .U32(_) | .Uint(_)
+                | .Decimal(_) | .BigDecimal(_) => (),
+                .F16(h) => {
+                    if !h.is_finite() {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "number" })
+                    }
+                },
+                .F32(x) => {
+                    if !std.f32.is_finite(x) {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "number" })
+                    }
+                },
+                .Float(x) => {
+                    if !std.f64.is_finite(x) {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "number" })
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "number" })
+                },
+            }
+        },
+        .Decimal => {
+            match value {
+                .Decimal(_) => (),
+                .BigDecimal(b) => {
+                    match try b.to_decimal() {
+                        .Ok(_) => (),
+                        .Err(DecodeError { kind: .OutOfRange, .. }) => {
+                            issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "decimal" })
+                        },
+                        .Err(_) => {
+                            issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "decimal" })
+                        },
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "decimal" })
+                },
+            }
+        },
+        .BigDecimal => {
+            match value {
+                .BigDecimal(_) | .Decimal(_) => (),
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "bigdecimal" })
+                },
+            }
+        },
+        .Duration => {
+            match value {
+                .Duration { nanos, .. } => {
+                    if nanos >= 1_000_000_000 {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "duration" })
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "duration" })
+                },
+            }
+        },
+        .Datetime => {
+            match value {
+                .Datetime { nanos, .. } => {
+                    if nanos >= 1_000_000_000 {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "datetime" })
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "datetime" })
+                },
+            }
+        },
+        .PlainDate => {
+            match value {
+                .PlainDate { days } => {
+                    if days < MIN_PLAIN_DATE_DAYS || days > MAX_PLAIN_DATE_DAYS {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "date" })
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "date" })
+                },
+            }
+        },
+        .PlainTime => {
+            match value {
+                .PlainTime { nanos } => {
+                    if nanos > MAX_PLAIN_TIME_NANOS {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "time" })
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "time" })
+                },
+            }
+        },
+        .NaiveTimestamp => {
+            match value {
+                .NaiveTimestamp { nanos, .. } => {
+                    if nanos >= 1_000_000_000 {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "timestamp" })
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "timestamp" })
+                },
+            }
+        },
+        .Interval => {
+            if !(value is .Interval { .. }) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "interval" })
+            }
+        },
+        .Bytes => {
+            if !(value is .Bytes(_)) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "bytes" })
+            }
+        },
+        .Uuid => {
+            match value {
+                .Uuid(bs) => {
+                    if bs.len() != 16 {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: "uuid" })
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "uuid" })
+                },
+            }
+        },
+        .Range => {
+            match value {
+                .Range(r) => {
+                    match r.start.view() {
+                        .Inclusive(iv) | .Exclusive(iv) => validate_any_value(iv, path, depth + 1, mut issues),
+                        .Unbounded => (),
+                    }
+                    match r.end.view() {
+                        .Inclusive(ev) | .Exclusive(ev) => validate_any_value(ev, path, depth + 1, mut issues),
+                        .Unbounded => (),
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "range" })
+                },
+            }
+        },
+        .Geometry(kind_opt) => {
+            match value {
+                .Geometry(g) => {
+                    if (try check_geometry_depth(g, 0)) is .Err(_) || geometry_has_non_finite(g) {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .OutOfRange, expected: TypeSpec.describe(spec) })
+                        return
+                    }
+                    if kind_opt is .Some(expected_kind) {
+                        if !validate_geometry_matches(g, expected_kind) {
+                            issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                        }
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                },
+            }
+        },
+        .File => {
+            if !(value is .File(_)) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "file" })
+            }
+        },
+        .Regex => {
+            if !(value is .Regex(_)) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: "regex" })
+            }
+        },
+        .Record(tables) => {
+            match value {
+                .RecordId(rid) => {
+                    let tbl = rid.table()
+                    if tbl.is_empty() {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .WrongRecordTable, expected: TypeSpec.describe(spec) })
+                        return
+                    }
+                    validate_record_key_any(rid.key(), path, depth + 1, mut issues)
+                    if !tables.is_empty() && !tables.contains(tbl) {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .WrongRecordTable, expected: TypeSpec.describe(spec) })
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                },
+            }
+        },
+        .Option(inner) => {
+            if value is .None {
+                return
+            }
+            if value is .Null && !TypeSpec.allows_null(inner.view()) {
+                issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                return
+            }
+            validate_value_inner(inner.view(), value, path, depth + 1, partial_objects, mut issues)
+        },
+        .Array { item, max } => {
+            match value {
+                .Array(xs) => {
+                    if max is .Some(m) {
+                        if xs.len() > m {
+                            issues.push(ValidationIssue { path: path.clone(), kind: .MaxLengthExceeded, expected: TypeSpec.describe(spec) })
+                        }
+                    }
+                    for i in 0..xs.len() {
+                        validate_value_inner(item.view(), xs[i], validate_path_index(path, i), depth + 1, false, mut issues)
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                },
+            }
+        },
+        .Tuple(items) => {
+            match value {
+                .Array(xs) => {
+                    if xs.len() != items.len() {
+                        issues.push(ValidationIssue { path: path.clone(), kind: .TupleLengthMismatch, expected: TypeSpec.describe(spec) })
+                    }
+                    let count = std.num.min(xs.len(), items.len())
+                    for i in 0..count {
+                        validate_value_inner(items[i], xs[i], validate_path_index(path, i), depth + 1, false, mut issues)
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                },
+            }
+        },
+        .Set { item, max } => {
+            match value {
+                .Set(xs) => {
+                    if max is .Some(m) {
+                        if xs.len() > m {
+                            issues.push(ValidationIssue { path: path.clone(), kind: .MaxLengthExceeded, expected: TypeSpec.describe(spec) })
+                        }
+                    }
+                    for i in 0..xs.len() {
+                        validate_value_inner(item.view(), xs[i], validate_path_index(path, i), depth + 1, false, mut issues)
+                        let dup = for j in 0..i {
+                            if xs[j] == xs[i] {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if dup {
+                            issues.push(ValidationIssue {
+                                path: validate_path_index(path, i),
+                                kind: .DuplicateSetElement,
+                                expected: TypeSpec.describe(spec),
+                            })
+                        }
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                },
+            }
+        },
+        .Object { fields, flexible } => {
+            match value {
+                .Object(pairs) => {
+                    let declared: std.BTreeSet<str> = std.BTreeSet.new()
+                    for field_pair in fields {
+                        let fname = field_pair.0
+                        let fspec = field_pair.1
+                        let _ = declared.insert(fname.clone())
+                        let child_path = validate_path_field(path, fname)
+                        if validate_object_find(pairs, fname) is .Some(v) {
+                            validate_value_inner(fspec, v, child_path, depth + 1, partial_objects, mut issues)
+                        } else if !partial_objects && !TypeSpec.is_optional(fspec) {
+                            issues.push(ValidationIssue {
+                                path: move child_path,
+                                kind: .MissingRequired,
+                                expected: TypeSpec.describe(fspec),
+                            })
+                        }
+                    }
+                    for pair in pairs {
+                        if !declared.contains(pair.0) {
+                            let child_path = validate_path_field(path, pair.0)
+                            if flexible {
+                                validate_any_value(pair.1, child_path, depth + 1, mut issues)
+                            } else {
+                                issues.push(ValidationIssue {
+                                    path: move child_path,
+                                    kind: .UnknownField,
+                                    expected: "declared field",
+                                })
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                },
+            }
+        },
+        .Union(arms) => {
+            for arm in arms {
+                let arm_issues: Vec<ValidationIssue> = []
+                validate_value_inner(arm, value, path, depth + 1, partial_objects, mut arm_issues)
+                if arm_issues.is_empty() {
+                    return
+                }
+            }
+            issues.push(ValidationIssue { path: path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+        },
+        .Literal(lit) => {
+            let matched = match lit {
+                .Str(expected_s) => match value {
+                    .Str(actual_s) => actual_s == expected_s,
+                    _ => false,
+                },
+                .Int(expected_n) => match try value_to_i64_checked(value) {
+                    .Ok(actual_n) => actual_n == expected_n,
+                    .Err(_) => false,
+                },
+                .Float(expected_x) => match try Value.decode_value<f64>(value) {
+                    .Ok(actual_x) => actual_x == expected_x,
+                    .Err(_) => false,
+                },
+                .Bool(expected_b) => match value {
+                    .Bool(actual_b) => actual_b == expected_b,
+                    _ => false,
+                },
+            }
+            if !matched {
+                issues.push(ValidationIssue { path: path.clone(), kind: .LiteralMismatch, expected: TypeSpec.describe(spec) })
+            }
+        },
+    }
+}
+
+/// Strictly validate `value` against `spec`, collecting all redacted issues deterministically.
+pub fn validate_value(spec: TypeSpec, value: Value, path: str = "(root)") -> Vec<ValidationIssue> {
+    let issues: Vec<ValidationIssue> = []
+    validate_value_inner(spec, value, path, 0, false, mut issues)
+    issues
+}
+
+/// Strictly validate `value` against `spec`, returning `.Ok(value)` or a redacted `ValidationError`.
+pub fn safe_parse_value(spec: TypeSpec, value: Value) -> Result<Value, ValidationError> {
+    let issues = validate_value(spec, value, "(root)")
+    if issues.is_empty() {
+        .Ok(value.clone())
+    } else {
+        .Err(ValidationError {
+            subject: TypeSpec.describe(spec),
+            issues: move issues,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client-Side Lazy Defaults
+// ---------------------------------------------------------------------------
+
+priv fn validate_apply_dotted_default(pairs: Vec<(str, Value)>, segments: Vec<str>, idx: u64, gen: fn() -> Value) -> Vec<(str, Value)> {
+    let key = segments[idx]
+    if idx + 1 >= segments.len() {
+        if validate_object_has_key(pairs, key) {
+            return pairs.clone()
+        }
+        let out = pairs.clone()
+        out.push((key.clone(), gen()))
+        return out
+    }
+    let out: Vec<(str, Value)> = Vec.with_capacity(pairs.len())
+    for pair in pairs {
+        if pair.0 == key {
+            if pair.1 is .Object(sub_pairs) {
+                let updated = validate_apply_dotted_default(sub_pairs, segments, idx + 1, gen)
+                out.push((pair.0.clone(), .Object(move updated)))
+                continue
+            }
+        }
+        out.push((pair.0.clone(), pair.1.clone()))
+    }
+    out
+}
+
+/// Populate absent client-side `lazy_default` fields on a `Value.Object` before validation/binding.
+pub fn apply_client_defaults(fields: Vec<FieldSpec>, value: Value) -> Value {
+    let .Object(pairs) = value else {
+        return value.clone()
+    }
+    let out = pairs.clone()
+    for f in fields {
+        if FieldSpec.is_computed(f) {
+            continue
+        }
+        if f.lazy_default is .Some(gen) {
+            if !f.name.contains(".") {
+                if !validate_object_has_key(out, f.name) {
+                    out.push((f.name.clone(), gen()))
+                }
+            } else if !f.name.contains("[*]") {
+                let segs = f.name.split(".")
+                if !segs.is_empty() {
+                    out = validate_apply_dotted_default(out, segs, 0, gen)
+                }
+            }
+        }
+    }
+    .Object(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Table-Level Field Validation (Spec 5.4B #2)
+// ---------------------------------------------------------------------------
+
+priv fn validate_find_field_spec(fields: Vec<FieldSpec>, name: str) -> Option<FieldSpec> {
+    for f in fields {
+        if f.name == name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+priv fn validate_field_has_dotted_children(fields: Vec<FieldSpec>, prefix: str) -> bool {
+    let dot_prefix = "$prefix."
+    for f in fields {
+        if f.name.starts_with(dot_prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_extract_child_fields(fields: Vec<FieldSpec>, prefix: str) -> Vec<FieldSpec> {
+    let dot_prefix = "$prefix."
+    let out: Vec<FieldSpec> = []
+    for f in fields {
+        if f.name.starts_with(dot_prefix) {
+            let sub_name: view str = f.name[dot_prefix.len()..f.name.len()]
+            out.push(FieldSpec {
+                name: sub_name.to_owned(),
+                type_spec: f.type_spec.clone(),
+                flexible: f.flexible,
+                read_only: f.read_only,
+                default_spec: f.default_spec.clone(),
+                lazy_default: f.lazy_default,
+                value_expr: f.value_expr.clone(),
+                computed_expr: f.computed_expr.clone(),
+                assertions: f.assertions.clone(),
+                reference: f.reference.clone(),
+                permissions: f.permissions.clone(),
+                comment: f.comment.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn validate_field_required_in_mode(f: FieldSpec, mode: ValidationMode) -> bool {
+    if FieldSpec.is_computed(f) {
+        return mode is .Row && !TypeSpec.is_optional(f.type_spec)
+    }
+    match mode {
+        .Create { fills_defaults } => {
+            if TypeSpec.is_optional(f.type_spec) { return false }
+            if FieldSpec.has_default_always(f) { return false }
+            if fills_defaults && FieldSpec.has_default(f) { return false }
+            true
+        },
+        .Update => false,
+        .Replace => {
+            if f.read_only { return false }
+            if TypeSpec.is_optional(f.type_spec) { return false }
+            if FieldSpec.has_default_always(f) { return false }
+            true
+        },
+        .Row => !TypeSpec.is_optional(f.type_spec),
+    }
+}
+
+priv fn validate_nested_dotted_object(
+    child_fields: Vec<FieldSpec>,
+    flexible: bool,
+    value: Value,
+    parent_path: str,
+    mode: ValidationMode,
+    depth: u64,
+    mut issues: Vec<ValidationIssue>,
+) {
+    if depth > MAX_VALUE_DEPTH {
+        issues.push(ValidationIssue { path: parent_path.clone(), kind: .OutOfRange, expected: "object" })
+        return
+    }
+    let .Object(pairs) = value else {
+        issues.push(ValidationIssue { path: parent_path.clone(), kind: .TypeMismatch, expected: "object" })
+        return
+    }
+    let top_declared: std.BTreeSet<str> = std.BTreeSet.new()
+    for f in child_fields {
+        if f.name.contains(".") { continue }
+        let _ = top_declared.insert(f.name.clone())
+        let cpath = validate_path_field(parent_path, f.name)
+        let present = validate_object_find(pairs, f.name)
+        if FieldSpec.is_computed(f) {
+            if present is .Some(v) {
+                if mode is .Row {
+                    validate_value_inner(validate_effective_spec(f), v, cpath, depth + 1, false, mut issues)
+                } else {
+                    issues.push(ValidationIssue { path: move cpath, kind: .ComputedField, expected: "non-computed field" })
+                }
+            } else if validate_field_required_in_mode(f, mode) {
+                issues.push(ValidationIssue { path: move cpath, kind: .MissingRequired, expected: TypeSpec.describe(f.type_spec) })
+            }
+            continue
+        }
+        if f.read_only && (mode is .Update | .Replace) {
+            if present.is_some() {
+                issues.push(ValidationIssue { path: move cpath, kind: .ReadOnlyField, expected: "writable field" })
+            }
+            continue
+        }
+        if present is .Some(v) {
+            let sub_children = validate_extract_child_fields(child_fields, f.name)
+            if !sub_children.is_empty() {
+                if v is .None && TypeSpec.is_optional(f.type_spec) {
+                    continue
+                }
+                if v is .Null && TypeSpec.allows_null(f.type_spec) {
+                    continue
+                }
+                if v is .Object(_) {
+                    let sub_flex = f.flexible || typespec_extract_flexible(f.type_spec, 0)
+                    validate_nested_dotted_object(sub_children, sub_flex, v, cpath, mode, depth + 1, mut issues)
+                    continue
+                }
+            }
+            let sub_wc = validate_extract_child_fields(child_fields, "${f.name}[*]")
+            if !sub_wc.is_empty() {
+                if validate_wildcard_collection_children(sub_wc, f.type_spec, f.flexible, v, cpath, mode, mut issues) {
+                    continue
+                }
+            }
+            validate_value_inner(validate_effective_spec(f), v, cpath, depth + 1, mode is .Update, mut issues)
+        } else if validate_field_required_in_mode(f, mode) {
+            issues.push(ValidationIssue { path: move cpath, kind: .MissingRequired, expected: TypeSpec.describe(f.type_spec) })
+        }
+    }
+    // Handle implicit nested object roots (e.g. `sub.tag` without explicit `sub`).
+    let implicit_roots: std.BTreeSet<str> = std.BTreeSet.new()
+    for f in child_fields {
+        if (try f.name.find(".")) is .Ok(dot) {
+            let root: view str = f.name[0..dot]
+            let root_owned = root.to_owned()
+            if !top_declared.contains(root_owned) && !root_owned.contains("[*]") {
+                let _ = implicit_roots.insert(root_owned)
+            }
+        }
+    }
+    while implicit_roots.pop_first() is .Some(root_name) {
+        let _ = top_declared.insert(root_name.clone())
+        let sub_children = validate_extract_child_fields(child_fields, root_name)
+        let cpath = validate_path_field(parent_path, root_name)
+        if validate_object_find(pairs, root_name) is .Some(v) {
+            validate_nested_dotted_object(sub_children, flexible, v, cpath, mode, depth + 1, mut issues)
+        } else {
+            let any_req = for sf in sub_children {
+                if !sf.name.contains(".") && validate_field_required_in_mode(sf, mode) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if any_req {
+                issues.push(ValidationIssue { path: move cpath, kind: .MissingRequired, expected: "object" })
+            }
+        }
+    }
+    for pair in pairs {
+        if !top_declared.contains(pair.0) {
+            let cpath = validate_path_field(parent_path, pair.0)
+            if flexible {
+                validate_any_value(pair.1, cpath, depth + 1, mut issues)
+            } else {
+                issues.push(ValidationIssue { path: move cpath, kind: .UnknownField, expected: "declared field" })
+            }
+        }
+    }
+}
+
+priv fn validate_special_endpoint(
+    key: str,
+    spec: TypeSpec,
+    pairs: Vec<(str, Value)>,
+    mode: ValidationMode,
+    implicit_on_create: bool,
+    prefix: str,
+    mut issues: Vec<ValidationIssue>,
+) {
+    let field_path = validate_path_field(prefix, key)
+    let present = validate_object_find(pairs, key)
+    match mode {
+        .Create { .. } => {
+            if present is .Some(v) {
+                validate_value_inner(spec, v, field_path, 1, false, mut issues)
+            } else if !implicit_on_create && !TypeSpec.is_optional(spec) {
+                issues.push(ValidationIssue {
+                    path: move field_path,
+                    kind: .MissingRequired,
+                    expected: TypeSpec.describe(spec),
+                })
+            }
+        },
+        .Update | .Replace => {
+            if present.is_some() {
+                issues.push(ValidationIssue {
+                    path: move field_path,
+                    kind: .ReadOnlyField,
+                    expected: "writable field",
+                })
+            }
+        },
+        .Row => {
+            if present is .Some(v) {
+                validate_value_inner(spec, v, field_path, 1, false, mut issues)
+            } else if !TypeSpec.is_optional(spec) {
+                issues.push(ValidationIssue {
+                    path: move field_path,
+                    kind: .MissingRequired,
+                    expected: TypeSpec.describe(spec),
+                })
+            }
+        },
+    }
+}
+
+priv fn validate_wildcard_collection_children(
+    wildcard_children: Vec<FieldSpec>,
+    type_spec: TypeSpec,
+    flexible: bool,
+    value: Value,
+    fpath: str,
+    mode: ValidationMode,
+    mut issues: Vec<ValidationIssue>,
+) -> bool {
+    let elem_mode = if mode is .Update { ValidationMode.Replace } else { mode }
+    let unwrapped = TypeSpec.unwrap_option(type_spec)
+    match unwrapped {
+        .Array { item, max } => {
+            if value is .None && TypeSpec.is_optional(type_spec) {
+                return true
+            }
+            if value is .Null && TypeSpec.allows_null(type_spec) {
+                return true
+            }
+            let .Array(xs) = value else {
+                issues.push(ValidationIssue { path: fpath.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(type_spec) })
+                return true
+            }
+            if max is .Some(m) {
+                if xs.len() > m {
+                    issues.push(ValidationIssue { path: fpath.clone(), kind: .MaxLengthExceeded, expected: TypeSpec.describe(type_spec) })
+                }
+            }
+            let elem_flex = flexible || typespec_extract_flexible(item.view(), 0)
+            for i in 0..xs.len() {
+                validate_nested_dotted_object(
+                    wildcard_children,
+                    elem_flex,
+                    xs[i],
+                    validate_path_index(fpath, i),
+                    elem_mode,
+                    2,
+                    mut issues,
+                )
+            }
+            true
+        },
+        .Set { item, max } => {
+            if value is .None && TypeSpec.is_optional(type_spec) {
+                return true
+            }
+            if value is .Null && TypeSpec.allows_null(type_spec) {
+                return true
+            }
+            let .Set(xs) = value else {
+                issues.push(ValidationIssue { path: fpath.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(type_spec) })
+                return true
+            }
+            if max is .Some(m) {
+                if xs.len() > m {
+                    issues.push(ValidationIssue { path: fpath.clone(), kind: .MaxLengthExceeded, expected: TypeSpec.describe(type_spec) })
+                }
+            }
+            let elem_flex = flexible || typespec_extract_flexible(item.view(), 0)
+            for i in 0..xs.len() {
+                let elem_path = validate_path_index(fpath, i)
+                validate_nested_dotted_object(
+                    wildcard_children,
+                    elem_flex,
+                    xs[i],
+                    elem_path,
+                    elem_mode,
+                    2,
+                    mut issues,
+                )
+                let dup = for j in 0..i {
+                    if xs[j] == xs[i] {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if dup {
+                    issues.push(ValidationIssue {
+                        path: move elem_path,
+                        kind: .DuplicateSetElement,
+                        expected: TypeSpec.describe(type_spec),
+                    })
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn validate_field_value_with_children(
+    fields: Vec<FieldSpec>,
+    canonical_prefix: str,
+    type_spec: TypeSpec,
+    flexible: bool,
+    value: Value,
+    fpath: str,
+    mode: ValidationMode,
+    mut issues: Vec<ValidationIssue>,
+) {
+    if !canonical_prefix.is_empty() {
+        let dotted_children = validate_extract_child_fields(fields, canonical_prefix)
+        if !dotted_children.is_empty() {
+            if value is .None && TypeSpec.is_optional(type_spec) {
+                return
+            }
+            if value is .Null && TypeSpec.allows_null(type_spec) {
+                return
+            }
+            if value is .Object(_) {
+                let obj_flex = flexible || typespec_extract_flexible(type_spec, 0)
+                validate_nested_dotted_object(dotted_children, obj_flex, value, fpath, mode, 1, mut issues)
+                return
+            }
+        }
+        let wildcard_children = validate_extract_child_fields(fields, "${canonical_prefix}[*]")
+        if !wildcard_children.is_empty() {
+            if validate_wildcard_collection_children(wildcard_children, type_spec, flexible, value, fpath, mode, mut issues) {
+                return
+            }
+        }
+    }
+    validate_value_inner(type_spec, value, fpath, 1, mode is .Update, mut issues)
+}
+
+priv fn validate_table_object_inner(
+    table_name: str,
+    schemafull: bool,
+    relation: bool,
+    in_tables: Vec<str>,
+    out_tables: Vec<str>,
+    fields: Vec<FieldSpec>,
+    value: Value,
+    mode: ValidationMode,
+    implicit_relation_endpoints: bool,
+    prefix: str,
+    mut issues: Vec<ValidationIssue>,
+) -> Value {
+    let root_path = if prefix.is_empty() { "(root)" } else { prefix.clone() }
+    if !(value is .Object(_)) {
+        issues.push(ValidationIssue { path: root_path, kind: .TypeMismatch, expected: "object" })
+        return value.clone()
+    }
+    let prepared = if mode is .Create { fills_defaults: true } {
+        apply_client_defaults(fields, value)
+    } else {
+        value.clone()
+    }
+    let .Object(pairs) = prepared else {
+        return prepared
+    }
+
+    // Special system field: `id`
+    let id_spec = if validate_find_field_spec(fields, "id") is .Some(id_f) {
+        validate_effective_spec(id_f)
+    } else {
+        TypeSpec.Record([table_name.clone()])
+    }
+    validate_special_endpoint("id", id_spec, pairs, mode, true, prefix, mut issues)
+
+    // Special relation fields: `in` and `out`
+    if relation {
+        let in_spec = if validate_find_field_spec(fields, "in") is .Some(in_f) {
+            validate_effective_spec(in_f)
+        } else {
+            TypeSpec.Record(in_tables.clone())
+        }
+        let out_spec = if validate_find_field_spec(fields, "out") is .Some(out_f) {
+            validate_effective_spec(out_f)
+        } else {
+            TypeSpec.Record(out_tables.clone())
+        }
+        validate_special_endpoint("in", in_spec, pairs, mode, implicit_relation_endpoints, prefix, mut issues)
+        validate_special_endpoint("out", out_spec, pairs, mode, implicit_relation_endpoints, prefix, mut issues)
+    }
+
+    // Track top-level declared fields and implicit dotted-prefix roots.
+    let declared_top: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = declared_top.insert("id")
+    if relation {
+        let _ = declared_top.insert("in")
+        let _ = declared_top.insert("out")
+    }
+
+    for f in fields {
+        if f.name.contains(".") {
+            continue
+        }
+        if f.name == "id" || (relation && (f.name == "in" || f.name == "out")) {
+            continue
+        }
+        let _ = declared_top.insert(f.name.clone())
+        let fpath = validate_path_field(prefix, f.name)
+        let present = validate_object_find(pairs, f.name)
+
+        if FieldSpec.is_computed(f) {
+            if present is .Some(v) {
+                if mode is .Row {
+                    validate_value_inner(validate_effective_spec(f), v, fpath, 1, false, mut issues)
+                } else {
+                    issues.push(ValidationIssue {
+                        path: move fpath,
+                        kind: .ComputedField,
+                        expected: "non-computed field",
+                    })
+                }
+            } else if validate_field_required_in_mode(f, mode) {
+                issues.push(ValidationIssue {
+                    path: move fpath,
+                    kind: .MissingRequired,
+                    expected: TypeSpec.describe(f.type_spec),
+                })
+            }
+            continue
+        }
+
+        if f.read_only && (mode is .Update | .Replace) {
+            if present.is_some() {
+                issues.push(ValidationIssue {
+                    path: move fpath,
+                    kind: .ReadOnlyField,
+                    expected: "writable field",
+                })
+            }
+            continue
+        }
+
+        if present is .Some(v) {
+            validate_field_value_with_children(
+                fields,
+                f.name,
+                validate_effective_spec(f),
+                f.flexible,
+                v,
+                fpath,
+                mode,
+                mut issues,
+            )
+        } else if validate_field_required_in_mode(f, mode) {
+            issues.push(ValidationIssue {
+                path: move fpath,
+                kind: .MissingRequired,
+                expected: TypeSpec.describe(f.type_spec),
+            })
+        }
+    }
+
+    // Handle implicit object roots that only have dotted FieldSpec declarations (e.g. `meta.tag`).
+    let implicit_roots: std.BTreeSet<str> = std.BTreeSet.new()
+    for f in fields {
+        if (try f.name.find(".")) is .Ok(dot) {
+            let root: view str = f.name[0..dot]
+            let root_owned = root.to_owned()
+            if !declared_top.contains(root_owned) && !root_owned.contains("[*]") {
+                let _ = implicit_roots.insert(root_owned)
+            }
+        }
+    }
+    while implicit_roots.pop_first() is .Some(root_name) {
+        let _ = declared_top.insert(root_name.clone())
+        let sub_children = validate_extract_child_fields(fields, root_name)
+        let fpath = validate_path_field(prefix, root_name)
+        if validate_object_find(pairs, root_name) is .Some(v) {
+            validate_nested_dotted_object(sub_children, !schemafull, v, fpath, mode, 1, mut issues)
+        } else {
+            let any_req = for sf in sub_children {
+                if !sf.name.contains(".") && validate_field_required_in_mode(sf, mode) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if any_req {
+                issues.push(ValidationIssue {
+                    path: move fpath,
+                    kind: .MissingRequired,
+                    expected: "object",
+                })
+            }
+        }
+    }
+
+    // Unknown top-level keys
+    for pair in pairs {
+        if !declared_top.contains(pair.0) {
+            let fpath = validate_path_field(prefix, pair.0)
+            if schemafull {
+                issues.push(ValidationIssue {
+                    path: move fpath,
+                    kind: .UnknownField,
+                    expected: "declared field",
+                })
+            } else {
+                validate_any_value(pair.1, fpath, 1, mut issues)
+            }
+        }
+    }
+
+    prepared
+}
+
+/// Validate a row/document `Value` against table field metadata under the given `ValidationMode`.
+/// Populates absent client `lazy_default` fields on `Create { fills_defaults: true }`.
+pub fn safe_parse_fields(
+    table_name: str,
+    schemafull: bool,
+    relation: bool,
+    in_tables: Vec<str>,
+    out_tables: Vec<str>,
+    fields: Vec<FieldSpec>,
+    value: Value,
+    mode: ValidationMode,
+) -> Result<Value, ValidationError> {
+    let issues: Vec<ValidationIssue> = []
+    let prepared = validate_table_object_inner(
+        table_name,
+        schemafull,
+        relation,
+        in_tables,
+        out_tables,
+        fields,
+        value,
+        mode,
+        false,
+        "",
+        mut issues,
+    )
+    if issues.is_empty() {
+        .Ok(move prepared)
+    } else {
+        .Err(ValidationError {
+            subject: table_name.clone(),
+            issues: move issues,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path Resolution for SET / UNSET / PATCH
+// ---------------------------------------------------------------------------
+
+priv enum ValidateResolvedField {
+    Found {
+        spec: TypeSpec,
+        prefix: str,
+        flexible: bool,
+        read_only: bool,
+        computed: bool,
+        is_element: bool,
+    }
+    Unknown
+    InvalidIndex
+}
+
+priv fn validate_parse_nonneg_index(seg: str) -> Option<u64> {
+    if seg.is_empty() { return .None }
+    if seg.len() > 1 && seg.byte(0) == '0' { return .None }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(seg)
+    parsed
+}
+
+priv fn validate_resolve_segments(
+    fields: Vec<FieldSpec>,
+    segments: Vec<str>,
+    allow_array_index: bool,
+    schemafull: bool,
+) -> ValidateResolvedField {
+    if segments.is_empty() {
+        return .Unknown
+    }
+    let full_dotted = std.text.join(segments, ".")
+
+    // Check ancestor computed / read_only modifiers along any dotted FieldSpec prefixes.
+    let anc_ro = false
+    let anc_comp = false
+    let prefix = ""
+    for i in 0..segments.len() {
+        if i > 0 { prefix.push(".") }
+        prefix.push(segments[i])
+        if validate_find_field_spec(fields, prefix) is .Some(anc_f) {
+            if anc_f.read_only { anc_ro = true }
+            if FieldSpec.is_computed(anc_f) { anc_comp = true }
+            if anc_comp {
+                return .Found {
+                    spec: validate_effective_spec(anc_f),
+                    prefix: move prefix,
+                    flexible: anc_f.flexible || typespec_extract_flexible(anc_f.type_spec, 0),
+                    read_only: true,
+                    computed: true,
+                    is_element: false,
+                }
+            }
+        }
+    }
+
+    // Exact dotted FieldSpec match
+    if validate_find_field_spec(fields, full_dotted) is .Some(exact_f) {
+        return .Found {
+            spec: validate_effective_spec(exact_f),
+            prefix: move full_dotted,
+            flexible: exact_f.flexible || typespec_extract_flexible(exact_f.type_spec, 0),
+            read_only: anc_ro || exact_f.read_only,
+            computed: anc_comp || FieldSpec.is_computed(exact_f),
+            is_element: false,
+        }
+    }
+
+    let ro = anc_ro
+    let comp = anc_comp
+    let cur_spec: TypeSpec = .Object { fields: [], flexible: false }
+    let cur_flex = false
+    let implicit_dotted = false
+    if validate_find_field_spec(fields, segments[0]) is .Some(root_f) {
+        if root_f.read_only { ro = true }
+        if FieldSpec.is_computed(root_f) { comp = true }
+        cur_spec = validate_effective_spec(root_f)
+        cur_flex = root_f.flexible || typespec_extract_flexible(root_f.type_spec, 0)
+    } else if validate_field_has_dotted_children(fields, segments[0]) {
+        implicit_dotted = true
+    } else {
+        return .Unknown
+    }
+    let is_element = false
+    let cur_prefix = segments[0].clone()
+
+    for i in 1..segments.len() {
+        let seg = segments[i]
+        let next_prefix = "$cur_prefix.$seg"
+        if validate_find_field_spec(fields, next_prefix) is .Some(sub_f) {
+            if sub_f.read_only { ro = true }
+            if FieldSpec.is_computed(sub_f) { comp = true }
+            cur_spec = validate_effective_spec(sub_f)
+            cur_flex = sub_f.flexible || typespec_extract_flexible(sub_f.type_spec, 0)
+            implicit_dotted = false
+            cur_prefix = move next_prefix
+            is_element = false
+            continue
+        }
+
+        let unwrapped = TypeSpec.unwrap_option(cur_spec)
+        match unwrapped {
+            .Object { fields: obj_fields, flexible } => {
+                let matched: Option<TypeSpec> = .None
+                for pair in obj_fields {
+                    if pair.0 == seg {
+                        matched = .Some(pair.1.clone())
+                        break
+                    }
+                }
+                if matched is .Some(next_spec) {
+                    cur_flex = typespec_extract_flexible(next_spec, 0)
+                    implicit_dotted = false
+                    cur_spec = move next_spec
+                    cur_prefix = move next_prefix
+                    is_element = false
+                } else if flexible || cur_flex {
+                    cur_spec = .Any
+                    cur_flex = true
+                    implicit_dotted = false
+                    cur_prefix = move next_prefix
+                    is_element = false
+                } else if validate_field_has_dotted_children(fields, next_prefix) {
+                    cur_spec = .Object { fields: [], flexible: false }
+                    cur_flex = false
+                    implicit_dotted = true
+                    cur_prefix = move next_prefix
+                    is_element = false
+                } else {
+                    return .Unknown
+                }
+            },
+            .Array { item, .. } | .Set { item, .. } => {
+                if !allow_array_index {
+                    return .Unknown
+                }
+                if seg == "-" && i + 1 < segments.len() {
+                    return .InvalidIndex
+                }
+                if seg == "-" || validate_parse_nonneg_index(seg).is_some() {
+                    // Preserve wildcard prefix (`items[*]`) so subsequent dotted FieldSpecs like `items[*].sku` resolve.
+                    cur_prefix.push("[*]")
+                    cur_spec = item.get()
+                    cur_flex = cur_flex || typespec_extract_flexible(cur_spec, 0)
+                    implicit_dotted = false
+                    is_element = true
+                } else {
+                    return .InvalidIndex
+                }
+            },
+            .Tuple(items) => {
+                if !allow_array_index {
+                    return .Unknown
+                }
+                let .Some(idx) = validate_parse_nonneg_index(seg) else {
+                    return .InvalidIndex
+                }
+                if idx >= items.len() {
+                    return .InvalidIndex
+                }
+                cur_spec = items[idx].clone()
+                cur_flex = typespec_extract_flexible(cur_spec, 0)
+                implicit_dotted = false
+                cur_prefix = move next_prefix
+                is_element = true
+            },
+            .Any => {
+                cur_spec = .Any
+                cur_flex = true
+                implicit_dotted = false
+                cur_prefix = move next_prefix
+                is_element = false
+            },
+            _ => {
+                return if allow_array_index { .InvalidIndex } else { .Unknown }
+            },
+        }
+    }
+
+    let resolved_flex = cur_flex || (implicit_dotted && !schemafull)
+    .Found { spec: move cur_spec, prefix: move cur_prefix, flexible: resolved_flex, read_only: ro, computed: comp, is_element }
+}
+
+// ---------------------------------------------------------------------------
+// AssignmentOp-Aware SET Validation & UNSET Validation
+// ---------------------------------------------------------------------------
+
+priv fn validate_assignment_value(
+    fields: Vec<FieldSpec>,
+    canonical_prefix: str,
+    target_spec: TypeSpec,
+    flexible: bool,
+    op: AssignmentOp,
+    val: Value,
+    path: str,
+    allow_readonly_and_id: bool,
+    mut issues: Vec<ValidationIssue>,
+) {
+    let replace_mode: ValidationMode = if allow_readonly_and_id {
+        .Create { fills_defaults: true }
+    } else {
+        .Replace
+    }
+    if op is .Set {
+        validate_field_value_with_children(
+            fields,
+            canonical_prefix,
+            target_spec,
+            flexible,
+            val,
+            path,
+            replace_mode,
+            mut issues,
+        )
+        return
+    }
+    let unwrapped = TypeSpec.unwrap_option(target_spec)
+    let elem_prefix = if canonical_prefix.is_empty() { "" } else { "${canonical_prefix}[*]" }
+    match op {
+        .Set => (),
+        .Add => {
+            match unwrapped {
+                .Array { item, .. } => {
+                    let item_spec = item.view()
+                    let item_flex = flexible || typespec_extract_flexible(item_spec, 0)
+                    let item_issues: Vec<ValidationIssue> = []
+                    validate_field_value_with_children(
+                        fields,
+                        elem_prefix,
+                        item_spec,
+                        item_flex,
+                        val,
+                        path,
+                        replace_mode,
+                        mut item_issues,
+                    )
+                    if item_issues.is_empty() {
+                        return
+                    }
+                    if val is .Array(_) {
+                        validate_field_value_with_children(
+                            fields,
+                            canonical_prefix,
+                            unwrapped,
+                            flexible,
+                            val,
+                            path,
+                            replace_mode,
+                            mut issues,
+                        )
+                    } else {
+                        for iss in move item_issues { issues.push(move iss) }
+                    }
+                },
+                .Set { item, .. } => {
+                    let item_spec = item.view()
+                    let item_flex = flexible || typespec_extract_flexible(item_spec, 0)
+                    let item_issues: Vec<ValidationIssue> = []
+                    validate_field_value_with_children(
+                        fields,
+                        elem_prefix,
+                        item_spec,
+                        item_flex,
+                        val,
+                        path,
+                        replace_mode,
+                        mut item_issues,
+                    )
+                    if item_issues.is_empty() {
+                        return
+                    }
+                    match val {
+                        .Set(_) => validate_field_value_with_children(
+                            fields,
+                            canonical_prefix,
+                            unwrapped,
+                            flexible,
+                            val,
+                            path,
+                            replace_mode,
+                            mut issues,
+                        ),
+                        .Array(xs) => {
+                            for i in 0..xs.len() {
+                                validate_field_value_with_children(
+                                    fields,
+                                    elem_prefix,
+                                    item_spec,
+                                    item_flex,
+                                    xs[i],
+                                    validate_path_index(path, i),
+                                    replace_mode,
+                                    mut issues,
+                                )
+                            }
+                        },
+                        _ => {
+                            for iss in move item_issues { issues.push(move iss) }
+                        },
+                    }
+                },
+                .Datetime => {
+                    validate_value_inner(.Duration, val, path, 0, false, mut issues)
+                },
+                .Object { .. } => {
+                    let merge_mode: ValidationMode = if allow_readonly_and_id {
+                        .Create { fills_defaults: true }
+                    } else {
+                        .Update
+                    }
+                    validate_field_value_with_children(
+                        fields,
+                        canonical_prefix,
+                        unwrapped,
+                        flexible,
+                        val,
+                        path,
+                        merge_mode,
+                        mut issues,
+                    )
+                },
+                _ => {
+                    validate_value_inner(unwrapped, val, path, 0, false, mut issues)
+                },
+            }
+        },
+        .Subtract | .Extend => {
+            match unwrapped {
+                .Array { item, .. } | .Set { item, .. } => {
+                    let item_spec = item.view()
+                    let item_flex = flexible || typespec_extract_flexible(item_spec, 0)
+                    let item_issues: Vec<ValidationIssue> = []
+                    validate_field_value_with_children(
+                        fields,
+                        elem_prefix,
+                        item_spec,
+                        item_flex,
+                        val,
+                        path,
+                        replace_mode,
+                        mut item_issues,
+                    )
+                    if item_issues.is_empty() {
+                        return
+                    }
+                    match val {
+                        .Array(xs) | .Set(xs) => {
+                            for i in 0..xs.len() {
+                                validate_field_value_with_children(
+                                    fields,
+                                    elem_prefix,
+                                    item_spec,
+                                    item_flex,
+                                    xs[i],
+                                    validate_path_index(path, i),
+                                    replace_mode,
+                                    mut issues,
+                                )
+                            }
+                        },
+                        _ => {
+                            for iss in move item_issues { issues.push(move iss) }
+                        },
+                    }
+                },
+                .Datetime if op is .Subtract => {
+                    validate_value_inner(.Duration, val, path, 0, false, mut issues)
+                },
+                _ => {
+                    validate_value_inner(unwrapped, val, path, 0, false, mut issues)
+                },
+            }
+        },
+    }
+}
+
+priv fn validate_set_assignments(
+    table_name: str,
+    schemafull: bool,
+    relation: bool,
+    in_tables: Vec<str>,
+    out_tables: Vec<str>,
+    fields: Vec<FieldSpec>,
+    sets: Vec<Assignment>,
+    allow_readonly_and_id: bool,
+    mut supplied_paths: std.BTreeSet<str>,
+    mut supplied_roots: std.BTreeSet<str>,
+    mut issues: Vec<ValidationIssue>,
+) {
+    let id_spec = if validate_find_field_spec(fields, "id") is .Some(id_f) {
+        validate_effective_spec(id_f)
+    } else {
+        TypeSpec.Record([table_name.clone()])
+    }
+    let in_spec = if validate_find_field_spec(fields, "in") is .Some(in_f) {
+        validate_effective_spec(in_f)
+    } else {
+        TypeSpec.Record(in_tables.clone())
+    }
+    let out_spec = if validate_find_field_spec(fields, "out") is .Some(out_f) {
+        validate_effective_spec(out_f)
+    } else {
+        TypeSpec.Record(out_tables.clone())
+    }
+
+    for a in sets {
+        let path = query_assignment_path(a)
+        let op = query_assignment_op(a)
+        let rhs = query_assignment_rhs(a)
+        let _ = supplied_paths.insert(path.clone())
+        let segs = path.split(".")
+        if !segs.is_empty() {
+            let _ = supplied_roots.insert(segs[0].clone())
+        }
+
+        let root = if !segs.is_empty() { segs[0] } else { path }
+        if root == "id" {
+            if !allow_readonly_and_id {
+                issues.push(ValidationIssue { path: move path, kind: .ReadOnlyField, expected: "writable field" })
+            } else if path == "id" {
+                if query_expr_single_binding(rhs) is .Some(val) {
+                    validate_assignment_value(fields, "", id_spec, false, op, val, path, allow_readonly_and_id, mut issues)
+                }
+            } else if schemafull {
+                issues.push(ValidationIssue { path: move path, kind: .UnknownField, expected: "declared field" })
+            }
+            continue
+        }
+        if relation && (root == "in" || root == "out") {
+            if !allow_readonly_and_id {
+                issues.push(ValidationIssue { path: move path, kind: .ReadOnlyField, expected: "writable field" })
+            } else if path == "in" {
+                if query_expr_single_binding(rhs) is .Some(val) {
+                    validate_assignment_value(fields, "", in_spec, false, op, val, path, allow_readonly_and_id, mut issues)
+                }
+            } else if path == "out" {
+                if query_expr_single_binding(rhs) is .Some(val) {
+                    validate_assignment_value(fields, "", out_spec, false, op, val, path, allow_readonly_and_id, mut issues)
+                }
+            } else if schemafull {
+                issues.push(ValidationIssue { path: move path, kind: .UnknownField, expected: "declared field" })
+            }
+            continue
+        }
+
+        match validate_resolve_segments(fields, segs, false, schemafull) {
+            .Found { spec, prefix: resolved_prefix, flexible: resolved_flex, read_only, computed, .. } => {
+                if computed {
+                    issues.push(ValidationIssue { path: move path, kind: .ComputedField, expected: "non-computed field" })
+                } else if read_only && !allow_readonly_and_id {
+                    issues.push(ValidationIssue { path: move path, kind: .ReadOnlyField, expected: "writable field" })
+                } else if query_expr_single_binding(rhs) is .Some(val) {
+                    validate_assignment_value(
+                        fields,
+                        resolved_prefix,
+                        spec,
+                        resolved_flex,
+                        op,
+                        val,
+                        path,
+                        allow_readonly_and_id,
+                        mut issues,
+                    )
+                }
+            },
+            .Unknown | .InvalidIndex => {
+                if schemafull {
+                    issues.push(ValidationIssue { path: move path, kind: .UnknownField, expected: "declared field" })
+                } else if query_expr_single_binding(rhs) is .Some(val) {
+                    validate_any_value(val, path, 0, mut issues)
+                }
+            },
+        }
+    }
+}
+
+priv fn validate_unset_fields(
+    schemafull: bool,
+    relation: bool,
+    fields: Vec<FieldSpec>,
+    unsets: Vec<UnsetField>,
+    mut issues: Vec<ValidationIssue>,
+) {
+    for u in unsets {
+        let path = query_unset_path(u)
+        let segs = path.split(".")
+        let root = if !segs.is_empty() { segs[0] } else { path }
+        if root == "id" || (relation && (root == "in" || root == "out")) {
+            issues.push(ValidationIssue { path: move path, kind: .ReadOnlyField, expected: "writable field" })
+            continue
+        }
+        match validate_resolve_segments(fields, segs, false, schemafull) {
+            .Found { spec, read_only, computed, .. } => {
+                if computed {
+                    issues.push(ValidationIssue { path: move path, kind: .ComputedField, expected: "non-computed field" })
+                } else if read_only {
+                    issues.push(ValidationIssue { path: move path, kind: .ReadOnlyField, expected: "writable field" })
+                } else if !TypeSpec.is_optional(spec) {
+                    issues.push(ValidationIssue { path: move path, kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                }
+            },
+            .Unknown | .InvalidIndex => {
+                if schemafull {
+                    issues.push(ValidationIssue { path: move path, kind: .UnknownField, expected: "declared field" })
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON Patch Validation (Spec 5.4B #3)
+// ---------------------------------------------------------------------------
+
+priv fn validate_parse_json_pointer(ptr: str) -> Option<Vec<str>> {
+    if ptr.len() <= 1 || ptr.byte(0) != '/' {
+        return .None
+    }
+    let out: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < ptr.len() {
+        let b = ptr.byte(i)
+        if b == '/' {
+            if buf.is_empty() {
+                return .None
+            }
+            match try buf.to_str() {
+                .Ok(seg) => out.push(move seg),
+                .Err(_) => return .None,
+            }
+            buf.clear()
+            i += 1
+            continue
+        }
+        if b == '~' {
+            if i + 1 >= ptr.len() {
+                return .None
+            }
+            let next = ptr.byte(i + 1)
+            if next == '0' {
+                buf.push_byte('~')
+                i += 2
+            } else if next == '1' {
+                buf.push_byte('/')
+                i += 2
+            } else {
+                return .None
+            }
+        } else {
+            buf.push_byte(b)
+            i += 1
+        }
+    }
+    if buf.is_empty() {
+        return .None
+    }
+    match try buf.to_str() {
+        .Ok(seg) => out.push(move seg),
+        .Err(_) => return .None,
+    }
+    .Some(move out)
+}
+
+priv fn validate_format_patch_field_path(segments: Vec<str>) -> str {
+    let out = ""
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        if i == 0 {
+            out.push(seg)
+        } else if seg == "-" || validate_parse_nonneg_index(seg).is_some() {
+            out.push("[$seg]")
+        } else {
+            out.push(".$seg")
+        }
+    }
+    out
+}
+
+priv fn validate_spec_allows_string(spec: TypeSpec, depth: u64) -> bool {
+    if depth > MAX_TYPE_DEPTH { return false }
+    match spec {
+        .String | .Any => true,
+        .Option(inner) => validate_spec_allows_string(inner.view(), depth + 1),
+        .Union(arms) => {
+            for arm in arms {
+                if validate_spec_allows_string(arm, depth + 1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn validate_patch_endpoint(
+    op_name: str,
+    ep_spec: TypeSpec,
+    patch_val: Option<Value>,
+    field_path: str,
+    mut issues: Vec<ValidationIssue>,
+) {
+    if op_name == "remove" {
+        issues.push(ValidationIssue { path: field_path.clone(), kind: .TypeMismatch, expected: TypeSpec.describe(ep_spec) })
+    } else if op_name == "change" {
+        issues.push(ValidationIssue { path: field_path.clone(), kind: .InvalidPatchOp, expected: "string field for change patch" })
+    } else if patch_val is .Some(v) {
+        validate_value_inner(ep_spec, v, field_path, 0, false, mut issues)
+    }
+}
+
+priv fn validate_patch_ops(
+    table_name: str,
+    schemafull: bool,
+    relation: bool,
+    in_tables: Vec<str>,
+    out_tables: Vec<str>,
+    fields: Vec<FieldSpec>,
+    value: Value,
+    allow_readonly_and_id: bool,
+    mut issues: Vec<ValidationIssue>,
+) {
+    let .Array(ops) = value else {
+        issues.push(ValidationIssue { path: "(root)", kind: .InvalidPatchOp, expected: "array of patch operations" })
+        return
+    }
+    let id_spec = if validate_find_field_spec(fields, "id") is .Some(id_f) {
+        validate_effective_spec(id_f)
+    } else {
+        TypeSpec.Record([table_name.clone()])
+    }
+    let in_spec = if validate_find_field_spec(fields, "in") is .Some(in_f) {
+        validate_effective_spec(in_f)
+    } else {
+        TypeSpec.Record(in_tables.clone())
+    }
+    let out_spec = if validate_find_field_spec(fields, "out") is .Some(out_f) {
+        validate_effective_spec(out_f)
+    } else {
+        TypeSpec.Record(out_tables.clone())
+    }
+
+    for i in 0..ops.len() {
+        let op_root = "[$i]"
+        let .Object(pairs) = ops[i] else {
+            issues.push(ValidationIssue { path: move op_root, kind: .InvalidPatchOp, expected: "patch operation object" })
+            continue
+        }
+        let op_name = match validate_object_find(pairs, "op") {
+            .Some(.Str(s)) => s,
+            _ => {
+                issues.push(ValidationIssue {
+                    path: "$op_root.op",
+                    kind: .InvalidPatchOp,
+                    expected: "add | replace | remove | change",
+                })
+                continue
+            },
+        }
+        if op_name != "add" && op_name != "replace" && op_name != "remove" && op_name != "change" {
+            issues.push(ValidationIssue {
+                path: "$op_root.op",
+                kind: .InvalidPatchOp,
+                expected: "add | replace | remove | change",
+            })
+            continue
+        }
+
+        let ptr = match validate_object_find(pairs, "path") {
+            .Some(.Str(p)) => p,
+            _ => {
+                issues.push(ValidationIssue {
+                    path: "$op_root.path",
+                    kind: .InvalidPatchOp,
+                    expected: "valid json-patch /path",
+                })
+                continue
+            },
+        }
+        let .Some(segments) = validate_parse_json_pointer(ptr) else {
+            issues.push(ValidationIssue {
+                path: "$op_root.path",
+                kind: .InvalidPatchOp,
+                expected: "valid json-patch /path",
+            })
+            continue
+        }
+
+        let patch_val = validate_object_find(pairs, "value")
+        if op_name != "remove" && patch_val.is_none() {
+            issues.push(ValidationIssue {
+                path: "$op_root.value",
+                kind: .InvalidPatchOp,
+                expected: "patch value",
+            })
+            continue
+        }
+
+        let field_path = validate_format_patch_field_path(segments)
+        let root = segments[0]
+
+        if root == "id" {
+            if !allow_readonly_and_id {
+                issues.push(ValidationIssue { path: move field_path, kind: .ReadOnlyField, expected: "writable field" })
+            } else if segments.len() == 1 {
+                validate_patch_endpoint(op_name, id_spec, patch_val, field_path, mut issues)
+            } else {
+                issues.push(ValidationIssue { path: "$op_root.path", kind: .InvalidPatchOp, expected: "valid json-patch /path" })
+            }
+            continue
+        }
+
+        if relation && (root == "in" || root == "out") {
+            if !allow_readonly_and_id {
+                issues.push(ValidationIssue { path: move field_path, kind: .ReadOnlyField, expected: "writable field" })
+            } else if segments.len() == 1 {
+                if root == "in" {
+                    validate_patch_endpoint(op_name, in_spec, patch_val, field_path, mut issues)
+                } else {
+                    validate_patch_endpoint(op_name, out_spec, patch_val, field_path, mut issues)
+                }
+            } else {
+                issues.push(ValidationIssue { path: "$op_root.path", kind: .InvalidPatchOp, expected: "valid json-patch /path" })
+            }
+            continue
+        }
+
+        let last_seg = segments[segments.len() - 1]
+        let patch_mode: ValidationMode = if allow_readonly_and_id {
+            .Create { fills_defaults: true }
+        } else {
+            .Replace
+        }
+        match validate_resolve_segments(fields, segments, true, schemafull) {
+            .Found { spec, prefix: resolved_prefix, flexible: resolved_flex, read_only, computed, is_element } => {
+                if computed {
+                    issues.push(ValidationIssue { path: move field_path, kind: .ComputedField, expected: "non-computed field" })
+                } else if read_only && !allow_readonly_and_id {
+                    issues.push(ValidationIssue { path: move field_path, kind: .ReadOnlyField, expected: "writable field" })
+                } else if is_element && last_seg == "-" && op_name != "add" {
+                    issues.push(ValidationIssue { path: "$op_root.path", kind: .InvalidPatchOp, expected: "valid json-patch /path" })
+                } else if op_name == "remove" {
+                    if !is_element && !TypeSpec.is_optional(spec) {
+                        issues.push(ValidationIssue { path: move field_path, kind: .TypeMismatch, expected: TypeSpec.describe(spec) })
+                    }
+                } else if op_name == "change" {
+                    if !validate_spec_allows_string(spec, 0) {
+                        issues.push(ValidationIssue { path: move field_path, kind: .InvalidPatchOp, expected: "string field for change patch" })
+                    } else if patch_val is .Some(v) {
+                        validate_value_inner(.String, v, field_path, 0, false, mut issues)
+                    }
+                } else if patch_val is .Some(v) {
+                    validate_field_value_with_children(
+                        fields,
+                        resolved_prefix,
+                        spec,
+                        resolved_flex,
+                        v,
+                        field_path,
+                        patch_mode,
+                        mut issues,
+                    )
+                }
+            },
+            .InvalidIndex => {
+                issues.push(ValidationIssue { path: "$op_root.path", kind: .InvalidPatchOp, expected: "valid json-patch /path" })
+            },
+            .Unknown => {
+                if schemafull {
+                    issues.push(ValidationIssue { path: move field_path, kind: .UnknownField, expected: "declared field" })
+                } else if patch_val is .Some(v) {
+                    if op_name == "change" {
+                        validate_value_inner(.String, v, field_path, 0, false, mut issues)
+                    } else {
+                        validate_any_value(v, field_path, 0, mut issues)
+                    }
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-Verb Write Validation Matrix (Spec 5.4B #3)
+// ---------------------------------------------------------------------------
+
+priv fn validate_prepare_create_set_fields(
+    table_name: str,
+    relation: bool,
+    in_tables: Vec<str>,
+    out_tables: Vec<str>,
+    fields: Vec<FieldSpec>,
+    sets: Vec<Assignment>,
+    implicit_relation_endpoints: bool,
+    supplied_paths: std.BTreeSet<str>,
+    supplied_roots: std.BTreeSet<str>,
+    mut issues: Vec<ValidationIssue>,
+) -> Vec<Assignment> {
+    let out_sets = sets.clone()
+    for f in fields {
+        if f.name.contains(".") { continue }
+        if FieldSpec.is_computed(f) { continue }
+        if f.name == "id" || (relation && (f.name == "in" || f.name == "out")) { continue }
+        if supplied_paths.contains(f.name) || supplied_roots.contains(f.name) {
+            continue
+        }
+        if f.lazy_default is .Some(gen) {
+            let def_val = gen()
+            validate_value_inner(validate_effective_spec(f), def_val, f.name, 0, false, mut issues)
+            if (try assign(f.name, .Set, param_value<Value>(def_val))) is .Ok(a) {
+                out_sets.push(move a)
+            }
+        } else if !TypeSpec.is_optional(f.type_spec) && !FieldSpec.has_default(f) {
+            issues.push(ValidationIssue {
+                path: f.name.clone(),
+                kind: .MissingRequired,
+                expected: TypeSpec.describe(f.type_spec),
+            })
+        }
+    }
+    if relation && !implicit_relation_endpoints {
+        let in_spec = if validate_find_field_spec(fields, "in") is .Some(in_f) {
+            validate_effective_spec(in_f)
+        } else {
+            TypeSpec.Record(in_tables.clone())
+        }
+        let out_spec = if validate_find_field_spec(fields, "out") is .Some(out_f) {
+            validate_effective_spec(out_f)
+        } else {
+            TypeSpec.Record(out_tables.clone())
+        }
+        if !supplied_roots.contains("in") && !TypeSpec.is_optional(in_spec) {
+            issues.push(ValidationIssue { path: "in", kind: .MissingRequired, expected: TypeSpec.describe(in_spec) })
+        }
+        if !supplied_roots.contains("out") && !TypeSpec.is_optional(out_spec) {
+            issues.push(ValidationIssue { path: "out", kind: .MissingRequired, expected: TypeSpec.describe(out_spec) })
+        }
+    }
+    out_sets
+}
+
+/// Validate a `Write` builder (`CREATE`/`UPDATE`/`UPSERT`/`RELATE`/`DELETE`) against table metadata,
+/// applying client-side `lazy_default`s before dispatch and rejecting invalid writes with redacted errors.
+pub fn validate_and_prepare_write_fields(
+    table_name: str,
+    schemafull: bool,
+    relation: bool,
+    in_tables: Vec<str>,
+    out_tables: Vec<str>,
+    fields: Vec<FieldSpec>,
+    write: Write,
+) -> Result<Write, ValidationError> {
+    let kind = query_write_kind(write)
+    if kind is .Delete {
+        return .Ok(write.clone())
+    }
+    let data_opt = query_write_data(write)
+    let .Some(data) = data_opt else {
+        if kind is .Create | .Relate {
+            let issues: Vec<ValidationIssue> = []
+            let empty_paths: std.BTreeSet<str> = std.BTreeSet.new()
+            let empty_roots: std.BTreeSet<str> = std.BTreeSet.new()
+            let injected = validate_prepare_create_set_fields(
+                table_name,
+                relation,
+                in_tables,
+                out_tables,
+                fields,
+                [],
+                kind is .Relate,
+                empty_paths,
+                empty_roots,
+                mut issues,
+            )
+            if !issues.is_empty() {
+                return .Err(ValidationError { subject: table_name.clone(), issues: move issues })
+            }
+            if !injected.is_empty() {
+                return .Ok(query_write_replace_data(write, move WriteData.SetUnset { sets: move injected, unsets: [] }))
+            }
+        }
+        return .Ok(write.clone())
+    }
+
+    match data {
+        .Content { value: expr } => {
+            let .Some(val) = query_expr_single_binding(expr) else {
+                return .Ok(write.clone())
+            }
+            let mode: ValidationMode = match kind {
+                .Create | .Relate | .Upsert => .Create { fills_defaults: true },
+                .Update => .Replace,
+                .Delete => .Update,
+            }
+            let issues: Vec<ValidationIssue> = []
+            let prepared = validate_table_object_inner(
+                table_name,
+                schemafull,
+                relation,
+                in_tables,
+                out_tables,
+                fields,
+                val,
+                mode,
+                kind is .Relate,
+                "",
+                mut issues,
+            )
+            if !issues.is_empty() {
+                return .Err(ValidationError { subject: table_name.clone(), issues: move issues })
+            }
+            .Ok(query_write_replace_data(write, move WriteData.Content { value: query_expr_binding(prepared) }))
+        },
+        .Merge { value: expr } => {
+            let .Some(val) = query_expr_single_binding(expr) else {
+                return .Ok(write.clone())
+            }
+            let mode: ValidationMode = match kind {
+                .Create | .Relate => .Create { fills_defaults: true },
+                .Update | .Upsert | .Delete => .Update,
+            }
+            let issues: Vec<ValidationIssue> = []
+            let prepared = validate_table_object_inner(
+                table_name,
+                schemafull,
+                relation,
+                in_tables,
+                out_tables,
+                fields,
+                val,
+                mode,
+                kind is .Relate,
+                "",
+                mut issues,
+            )
+            if !issues.is_empty() {
+                return .Err(ValidationError { subject: table_name.clone(), issues: move issues })
+            }
+            .Ok(query_write_replace_data(write, move WriteData.Merge { value: query_expr_binding(prepared) }))
+        },
+        .Replace { value: expr } => {
+            let .Some(val) = query_expr_single_binding(expr) else {
+                return .Ok(write.clone())
+            }
+            let issues: Vec<ValidationIssue> = []
+            let prepared = validate_table_object_inner(
+                table_name,
+                schemafull,
+                relation,
+                in_tables,
+                out_tables,
+                fields,
+                val,
+                .Replace,
+                kind is .Relate,
+                "",
+                mut issues,
+            )
+            if !issues.is_empty() {
+                return .Err(ValidationError { subject: table_name.clone(), issues: move issues })
+            }
+            .Ok(query_write_replace_data(write, move WriteData.Replace { value: query_expr_binding(prepared) }))
+        },
+        .Patch { value: expr } => {
+            let .Some(val) = query_expr_single_binding(expr) else {
+                return .Ok(write.clone())
+            }
+            let issues: Vec<ValidationIssue> = []
+            validate_patch_ops(
+                table_name,
+                schemafull,
+                relation,
+                in_tables,
+                out_tables,
+                fields,
+                val,
+                kind is .Create | .Relate,
+                mut issues,
+            )
+            if !issues.is_empty() {
+                return .Err(ValidationError { subject: table_name.clone(), issues: move issues })
+            }
+            .Ok(write.clone())
+        },
+        .SetUnset { sets, unsets } => {
+            let issues: Vec<ValidationIssue> = []
+            let supplied_paths: std.BTreeSet<str> = std.BTreeSet.new()
+            let supplied_roots: std.BTreeSet<str> = std.BTreeSet.new()
+            let is_create_like = kind is .Create | .Relate
+            validate_set_assignments(
+                table_name,
+                schemafull,
+                relation,
+                in_tables,
+                out_tables,
+                fields,
+                sets,
+                is_create_like,
+                mut supplied_paths,
+                mut supplied_roots,
+                mut issues,
+            )
+            validate_unset_fields(schemafull, relation, fields, unsets, mut issues)
+            let final_sets = if is_create_like {
+                validate_prepare_create_set_fields(
+                    table_name,
+                    relation,
+                    in_tables,
+                    out_tables,
+                    fields,
+                    sets,
+                    kind is .Relate,
+                    supplied_paths,
+                    supplied_roots,
+                    mut issues,
+                )
+            } else {
+                sets.clone()
+            }
+            if !issues.is_empty() {
+                return .Err(ValidationError { subject: table_name.clone(), issues: move issues })
+            }
+            .Ok(query_write_replace_data(write, move WriteData.SetUnset { sets: move final_sets, unsets: unsets.clone() }))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Insert Single / Batch Validation (Spec 5.4B #4)
+// ---------------------------------------------------------------------------
+
+/// Validate a single-row or multi-row `Insert` builder against table metadata, applying client
+/// `lazy_default`s per row and failing with indexed paths (`[i].field`) before dispatch on any error.
+pub fn validate_and_prepare_insert_fields(
+    table_name: str,
+    schemafull: bool,
+    relation: bool,
+    in_tables: Vec<str>,
+    out_tables: Vec<str>,
+    fields: Vec<FieldSpec>,
+    insert_q: Insert,
+) -> Result<Insert, ValidationError> {
+    let issues: Vec<ValidationIssue> = []
+    let val_expr = query_insert_value(insert_q)
+    let prepared_opt: Option<Value> = .None
+
+    if query_expr_single_binding(val_expr) is .Some(val) {
+        match val {
+            .Object(_) => {
+                let prepared_row = validate_table_object_inner(
+                    table_name,
+                    schemafull,
+                    relation,
+                    in_tables,
+                    out_tables,
+                    fields,
+                    val,
+                    .Create { fills_defaults: true },
+                    false,
+                    "",
+                    mut issues,
+                )
+                prepared_opt = .Some(move prepared_row)
+            },
+            .Array(rows) => {
+                let prepared_rows: Vec<Value> = Vec.with_capacity(rows.len())
+                for i in 0..rows.len() {
+                    let row_prefix = "[$i]"
+                    let prepared_row = validate_table_object_inner(
+                        table_name,
+                        schemafull,
+                        relation,
+                        in_tables,
+                        out_tables,
+                        fields,
+                        rows[i],
+                        .Create { fills_defaults: true },
+                        false,
+                        row_prefix,
+                        mut issues,
+                    )
+                    prepared_rows.push(move prepared_row)
+                }
+                prepared_opt = .Some(.Array(move prepared_rows))
+            },
+            _ => {
+                issues.push(ValidationIssue {
+                    path: "(root)",
+                    kind: .TypeMismatch,
+                    expected: "object | array<object>",
+                })
+            },
+        }
+    }
+
+    let dup_sets = query_insert_duplicate(insert_q)
+    if !dup_sets.is_empty() {
+        let supplied_paths: std.BTreeSet<str> = std.BTreeSet.new()
+        let supplied_roots: std.BTreeSet<str> = std.BTreeSet.new()
+        validate_set_assignments(
+            table_name,
+            schemafull,
+            relation,
+            in_tables,
+            out_tables,
+            fields,
+            dup_sets,
+            false,
+            mut supplied_paths,
+            mut supplied_roots,
+            mut issues,
+        )
+    }
+
+    if !issues.is_empty() {
+        return .Err(ValidationError {
+            subject: table_name.clone(),
+            issues: move issues,
+        })
+    }
+    if prepared_opt is .Some(prepared) {
+        .Ok(query_insert_replace_value(insert_q, move query_expr_binding(prepared)))
+    } else {
+        .Ok(insert_q.clone())
+    }
+}

@@ -1,7 +1,14 @@
 namespace claret
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum SchemaFormat { Blood, Json, TypeScript }
+
+@derive(Eq)
+pub struct TypegenOptions {
+    namespace_name: str = "surreal_models",
+    strict_unknown_fields: bool = true,
+    emit_orm: bool = true,
+}
 
 @derive(std.Json)
 pub struct SchemaFieldType {
@@ -9,6 +16,11 @@ pub struct SchemaFieldType {
     type_name: str,
     optional: bool,
     read_only: bool,
+    computed: bool = false,
+    has_default: bool = false,
+    default_always: bool = false,
+    flexible: bool = false,
+    nullable: bool = false,
 }
 
 @derive(std.Json)
@@ -16,6 +28,10 @@ pub struct SchemaTableType {
     name: str,
     relation: bool,
     schemafull: bool,
+    table_kind: str = "NORMAL",
+    enforced: bool = false,
+    in_tables: Vec<str> = [],
+    out_tables: Vec<str> = [],
     fields: Vec<SchemaFieldType>,
 }
 
@@ -26,201 +42,2127 @@ pub struct SchemaTypes {
     params: Vec<str>,
 }
 
-priv fn schema_type_parts(s: str, separator: str) -> Vec<str> fails { SchemaError } {
-    let parts: Vec<str> = []
-    let tokens = schema_lex(s)?
-    let stack: Vec<str> = []
-    let angles: u64 = 0
-    let start: u64 = 0
-    for token in tokens {
-        schema_balanced(mut stack, token)?
-        if token.kind != .Symbol { continue }
-        if token.text == "<" { angles += 1 }
-        if token.text == ">" && angles != 0 { angles -= 1 }
-        if token.text == separator && stack.is_empty() && angles == 0 {
-            parts.push(s[start..token.start].trim())
-            start = token.end
+// ============================================================================
+// Identifier Sanitization, Keyword Escaping, & Blood String Literals
+// ============================================================================
+
+priv fn typegen_is_blood_keyword(s: str) -> bool {
+    match s {
+        "fn" | "let" | "mut" | "move" | "pub" | "priv" | "struct" | "enum" | "trait" | "impl" |
+            "service" | "layer" | "bundle" | "provide" | "needs" | "fails" | "requires" |
+            "ensures" | "from" | "view" | "type" | "in" | "is" | "as" | "if" | "else" | "match" |
+            "for" | "while" | "loop" | "break" | "continue" | "return" | "defer" | "errdefer" |
+            "try" | "catch" | "fail" | "assert" | "const" | "namespace" | "test" | "where" |
+            "true" | "false" | "self" | "Self" | "scope" | "fork" | "region" | "recur" | "dyn" |
+            "extern" | "linear" | "shareable" | "default" | "ref" | "use" | "mod" | "super" |
+            "crate" | "static" | "unsafe" | "async" | "await" | "yield" | "do" | "macro" => true,
+        _ => false,
+    }
+}
+
+priv fn typegen_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn typegen_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn typegen_is_ascii_alnum(b: u8) -> bool {
+    typegen_is_ascii_alpha(b) || typegen_is_ascii_digit(b)
+}
+
+priv fn typegen_validate_namespace(ns: str) fails { SchemaError } {
+    if ns.is_empty() {
+        fail .Syntax { offset: 0, message: "namespace_name cannot be empty" }
+    }
+    let parts = ns.split(".")
+    for seg in parts {
+        if seg.is_empty() {
+            fail .Syntax { offset: 0, message: "empty segment in namespace_name" }
+        }
+        let b0 = seg.byte(0)
+        if !(typegen_is_ascii_alpha(b0) || b0 == 95) {
+            fail .Syntax { offset: 0, message: "invalid namespace_name identifier" }
+        }
+        for i in 1..seg.len() {
+            let b = seg.byte(i)
+            if !(typegen_is_ascii_alnum(b) || b == 95) {
+                fail .Syntax { offset: i, message: "invalid character in namespace_name" }
+            }
+        }
+        if typegen_is_blood_keyword(seg) {
+            fail .Syntax { offset: 0, message: "namespace_name segment cannot be a Blood keyword" }
         }
     }
-    parts.push(s[start..s.len()].trim())
-    parts
 }
 
-priv fn schema_type_generic(s: str, name: str) -> Option<str> {
-    let upper = schema_upper(s)
-    if upper.starts_with("$name<") && upper.ends_with(">") {
-        .Some(s[name.len() + 1..s.len() - 1].clone())
+priv fn typegen_blood_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            92 => out.push_str("\\\\"),
+            34 => out.push_str("\\\""),
+            36 => {
+                out.push_byte(36)
+                out.push_byte(36)
+            },
+            10 => out.push_str("\\n"),
+            13 => out.push_str("\\r"),
+            9 => out.push_str("\\t"),
+            0 => out.push_str("\\0"),
+            _ => out.push_byte(b),
+        }
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+priv fn typegen_upper_camel(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    let cap_next = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if typegen_is_ascii_alnum(b) {
+            if cap_next && b >= 97 && b <= 122 {
+                out.push_byte(b - 32)
+            } else {
+                out.push_byte(b)
+            }
+            cap_next = false
+        } else {
+            cap_next = true
+        }
+    }
+    let built = out.to_str() ?? ""
+    if built.is_empty() {
+        return "Item"
+    }
+    if typegen_is_ascii_digit(built.byte(0)) {
+        return "T$built"
+    }
+    if built == "Self" {
+        return "SelfType"
+    }
+    built
+}
+
+priv fn typegen_snake_base(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    let prev_sep = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if typegen_is_ascii_alnum(b) {
+            if !prev_sep && i > 0 && !typegen_is_ascii_alnum(raw.byte(i - 1)) && out.len() > 0 {
+                out.push_byte(95)
+            }
+            if b >= 65 && b <= 90 {
+                out.push_byte(b + 32)
+            } else {
+                out.push_byte(b)
+            }
+            prev_sep = false
+        } else {
+            if !prev_sep && out.len() > 0 {
+                out.push_byte(95)
+            }
+            prev_sep = true
+        }
+    }
+    let built = out.to_str() ?? ""
+    let end = built.len()
+    while end > 0 && built.byte(end - 1) == 95 {
+        end -= 1
+    }
+    let trimmed = built[0..end].clone()
+    if trimmed.is_empty() || trimmed == "_" {
+        return "field"
+    }
+    if typegen_is_ascii_digit(trimmed.byte(0)) {
+        return "f_$trimmed"
+    }
+    trimmed
+}
+
+priv fn typegen_alloc_ident(mut used: std.BTreeSet<str>, base: str, is_type: bool) -> str {
+    if used.insert(base.clone()) {
+        return base.clone()
+    }
+    let n: u64 = 2
+    while true {
+        let cand = if is_type { "$base$n" } else { "${base}_$n" }
+        if used.insert(cand.clone()) {
+            return cand
+        }
+        n += 1
+    }
+    base.clone()
+}
+
+priv fn typegen_format_ident(raw: str) -> str {
+    if typegen_is_blood_keyword(raw) {
+        "r#$raw"
     } else {
-        .None
+        raw.clone()
     }
 }
 
-priv fn schema_type_optional(kind: str) -> bool fails { SchemaError } {
-    if schema_type_generic(kind, "OPTION").is_some() { return true }
-    for arm in schema_type_parts(kind, "|")? {
-        if schema_upper(arm) == "NONE" { return true }
+priv fn typegen_seed_prelude_types(mut used: std.BTreeSet<str>) {
+    let reserved: Vec<str> = [
+        "Option", "Result", "Vec", "Box", "Map", "Set", "Ordering", "NotFound",
+        "Eq", "Ord", "Hash", "Show", "Default", "Copy", "Clone", "Discard",
+        "Storable", "Portable", "Shareable", "Shared", "Mutex", "Atomic",
+    ]
+    for name in reserved {
+        let _ = used.insert(name.clone())
     }
-    false
 }
 
-pub fn schema_types(schema: Schema) -> SchemaTypes fails { SchemaError } {
+priv fn typegen_unique_targets(targets: Vec<str>) -> Vec<str> {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<str> = []
+    for t in targets {
+        if seen.insert(t.clone()) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Metadata Extraction (schema_types) & TypeScript Rendering
+// ============================================================================
+
+priv fn typegen_table_kind_label(kind: TableKind) -> str {
+    match kind {
+        .Normal => "NORMAL",
+        .Relation => "RELATION",
+        .Any => "ANY",
+    }
+}
+
+priv fn typegen_schema_types_from_orm(orm: Orm) -> SchemaTypes fails { SchemaError } {
     let tables: Vec<SchemaTableType> = []
     let functions: Vec<str> = []
     let params: Vec<str> = []
-    // Preserve declaration order so the same schema produces the same file.
-    for table in schema.definitions {
-        if table.kind == "FUNCTION" { functions.push(table.name.clone()) }
-        if table.kind == "PARAM" { params.push(table.name.clone()) }
-        if table.kind != "TABLE" { continue }
+    for f in orm.functions() {
+        functions.push("fn::${f.name}")
+    }
+    for ent in orm.entities {
+        if ent.kind == "PARAM" {
+            params.push(ent.name.clone())
+        }
+    }
+    for table in orm.tables() {
         let fields: Vec<SchemaFieldType> = [
-            SchemaFieldType { name: "id", type_name: "record<${table.name_sql}>", optional: false, read_only: true },
+            SchemaFieldType {
+                name: "id",
+                type_name: "record<${table.name}>",
+                optional: false,
+                read_only: true,
+            },
         ]
-        if table.relation {
-            fields.push(SchemaFieldType { name: "in", type_name: "record", optional: false, read_only: true })
-            fields.push(SchemaFieldType { name: "out", type_name: "record", optional: false, read_only: true })
+        if table.kind is .Relation {
+            let in_ts = TypeSpec.Record(table.in_tables.clone())
+            let out_ts = TypeSpec.Record(table.out_tables.clone())
+            fields.push(SchemaFieldType {
+                name: "in",
+                type_name: TypeSpec.to_canonical(in_ts, false)?,
+                optional: false,
+                read_only: true,
+            })
+            fields.push(SchemaFieldType {
+                name: "out",
+                type_name: TypeSpec.to_canonical(out_ts, false)?,
+                optional: false,
+                read_only: true,
+            })
         }
-        for field in schema.definitions {
-            if field.kind != "FIELD" || field.scope != table.name || field.name == "id" { continue }
-            if table.relation && (field.name == "in" || field.name == "out") { continue }
-            let kind = if field.type_name.is_empty() { "any" } else { field.type_name.clone() }
-            fields.push(SchemaFieldType { name: field.name.clone(), type_name: kind.clone(), optional: schema_type_optional(kind)?, read_only: field.read_only })
+        let flat = flatten_fields(table.fields)?
+        for ff in flat {
+            let f = ff.field
+            if f.name == "id" { continue }
+            if (table.kind is .Relation) && (f.name == "in" || f.name == "out") { continue }
+            let type_name = TypeSpec.to_canonical(f.type_spec, false)?
+            fields.push(SchemaFieldType {
+                name: f.name.clone(),
+                type_name,
+                optional: TypeSpec.is_optional(f.type_spec),
+                read_only: f.read_only || FieldSpec.is_computed(f),
+                computed: FieldSpec.is_computed(f),
+                has_default: FieldSpec.has_default(f),
+                default_always: FieldSpec.has_default_always(f),
+                flexible: f.flexible,
+                nullable: TypeSpec.allows_null(f.type_spec),
+            })
         }
-        tables.push(SchemaTableType { name: table.name.clone(), schemafull: table.schemafull, relation: table.relation, fields })
+        tables.push(SchemaTableType {
+            name: table.name.clone(),
+            relation: table.kind is .Relation,
+            schemafull: table.options.mode is .Full,
+            table_kind: typegen_table_kind_label(table.kind),
+            enforced: table.enforced,
+            in_tables: table.in_tables.clone(),
+            out_tables: table.out_tables.clone(),
+            fields: move fields,
+        })
     }
     SchemaTypes { tables, functions, params }
 }
 
-priv fn schema_render_type(kind: str, blood: bool, depth: u64) -> str fails { SchemaError } {
-    let fallback = if blood { "std.json.Value" } else { "unknown" }
-    if depth >= 32 { return fallback }
-    let parts = schema_type_parts(kind, "|")?
-    if parts.len() > 1 {
-        let types: Vec<str> = []
-        let has_none = false
-        for part in parts {
-            if schema_upper(part) == "NONE" {
-                has_none = true
+pub fn schema_types(schema: Schema) -> SchemaTypes fails { SchemaError } {
+    let orm = Orm.from_schema(schema, OrmOptions { validate: true, strict_links: false })?
+    typegen_schema_types_from_orm(orm)?
+}
+
+priv fn typegen_render_ts_type(ts: TypeSpec, depth: u64) -> str fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        return "unknown"
+    }
+    match ts {
+        .Any => "unknown",
+        .Never => "never",
+        .None => "undefined",
+        .Null => "null",
+        .Bool => "boolean",
+        .String | .Datetime | .Duration | .PlainDate | .PlainTime | .NaiveTimestamp |
+            .Interval | .Uuid | .Decimal | .BigDecimal | .File | .Regex => "string",
+        .Int | .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 |
+            .Float | .F16 | .F32 | .F64 | .Number => "number",
+        .Bytes => "Uint8Array",
+        .Range | .Geometry(_) => "unknown",
+        .Record(targets) => {
+            let uniq = typegen_unique_targets(targets)
+            if uniq.is_empty() {
+                "RecordId"
             } else {
-                let rendered = schema_render_type(part, blood, depth + 1)?
-                if !types.contains(rendered) { types.push(move rendered) }
+                let parts: Vec<str> = Vec.with_capacity(uniq.len())
+                for tbl in uniq {
+                    parts.push(std.json.encode(tbl))
+                }
+                "RecordId<${std.text.join(parts, " | ")}>"
             }
-        }
-        if blood {
-            if types.len() != 1 { return fallback }
-            return if has_none { "Option<${types[0]}>" } else { types[0].clone() }
-        }
-        if has_none { types.push("undefined") }
-        return std.text.join(types, " | ")
-    }
-    if schema_type_generic(kind, "OPTION") is .Some(inner) {
-        let value = schema_render_type(inner, blood, depth + 1)?
-        return if blood { "Option<$value>" } else { "$value | undefined" }
-    }
-    let array = schema_type_generic(kind, "ARRAY")
-    let set = schema_type_generic(kind, "SET")
-    let collection = if array.is_some() { array.clone() } else { set.clone() }
-    if collection is .Some(inner) {
-        let args = schema_type_parts(inner, ",")?
-        let item = schema_render_type(args[0], blood, depth + 1)?
-        return if blood { "Vec<$item>" } else { "Array<$item>" }
-    }
-    if schema_type_generic(kind, "RECORD") is .Some(inner) {
-        if blood { return "str" }
-        let values: Vec<str> = []
-        for table in schema_type_parts(inner, "|")? {
-            values.push(std.json.encode(schema_unquote_name(table)))
-        }
-        return "RecordId<${std.text.join(values, " | ")}>"
-    }
-    if kind.starts_with("'") || kind.starts_with("\"") {
-        if blood { return "str" }
-        if kind.contains("\\") { return "string" }
-        return std.json.encode(schema_unquote_name(kind))
-    }
-    let upper = schema_upper(kind)
-    if schema_type_generic(kind, "ENUM").is_some() { return if blood { "str" } else { "string" } }
-    if blood {
-        return match upper {
-            "STRING" | "RECORD" | "DATETIME" | "DATE" | "DURATION" | "TIME" | "TIMESTAMP" | "INTERVAL" | "UUID" => "str",
-            "BOOL" | "TRUE" | "FALSE" => "bool",
-            "INT" | "I64" | "I8" | "I16" | "I32" => "i64",
-            "U64" | "U8" | "U16" | "U32" => "u64",
-            "FLOAT" | "F16" | "F32" | "F64" => "f64",
-            "ARRAY" | "SET" => "Vec<std.json.Value>",
-            _ => fallback,
-        }
-    }
-    match upper {
-        "STRING" | "DATETIME" | "DATE" | "DURATION" | "TIME" | "TIMESTAMP" | "INTERVAL" | "UUID" => "string",
-        "BOOL" => "boolean",
-        "TRUE" => "true",
-        "FALSE" => "false",
-        "INT" | "NUMBER" | "I64" | "I8" | "I16" | "I32" | "U64" | "U8" | "U16" | "U32" | "FLOAT" | "F16" | "F32" | "F64" => "number",
-        "RECORD" => "RecordId",
-        "NONE" => "undefined",
-        "NULL" => "null",
-        "OBJECT" => "Record<string, unknown>",
-        "ARRAY" | "SET" => "unknown[]",
-        _ => fallback,
+        },
+        .Option(inner) => "${typegen_render_ts_type(inner.view(), depth + 1)?} | undefined",
+        .Array { item, .. } | .Set { item, .. } => "Array<${typegen_render_ts_type(item.view(), depth + 1)?}>",
+        .Tuple(items) => {
+            let parts: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                parts.push(typegen_render_ts_type(item, depth + 1)?)
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { fields, .. } => {
+            if fields.is_empty() {
+                "Record<string, unknown>"
+            } else {
+                let parts: Vec<str> = Vec.with_capacity(fields.len())
+                for pair in fields {
+                    let k = std.json.encode(pair.0)
+                    let opt = if TypeSpec.is_optional(pair.1) { "?" } else { "" }
+                    let v = typegen_render_ts_type(pair.1, depth + 1)?
+                    parts.push("$k$opt: $v")
+                }
+                "{ ${std.text.join(parts, "; ")} }"
+            }
+        },
+        .Union(arms) => {
+            let parts: Vec<str> = []
+            for arm in arms {
+                let r = typegen_render_ts_type(arm, depth + 1)?
+                if !parts.contains(r) {
+                    parts.push(move r)
+                }
+            }
+            std.text.join(parts, " | ")
+        },
+        .Literal(lit) => match lit {
+            .Str(s) => std.json.encode(s),
+            .Int(n) => "$n",
+            .Float(x) => typespec_format_float_literal(x)?,
+            .Bool(b) => if b { "true" } else { "false" },
+        },
     }
 }
 
-priv fn schema_host_ident(name: str, field: bool) -> str {
-    let bytes = std.bytes.Bytes.new()
-    if !field { bytes.push_str("Row_") }
-    if name.is_empty() { bytes.push_str("_empty_") }
-    for i in 0..name.len() {
-        let b = name.byte(i)
-        let alpha = b >= 65 && b <= 90 || b >= 97 && b <= 122
-        let digit = b >= 48 && b <= 57
-        if alpha || digit && (!field || i != 0) {
-            bytes.push_byte(b)
-        } else {
-            bytes.push_str("_")
-            bytes.push_u64(b.to_u64())
-            bytes.push_str("_")
+priv fn typegen_render_typescript(orm: Orm) -> str fails { SchemaError } {
+    let out = "// Generated by Claret\n\nimport type { RecordId } from \"surrealdb\";\n\n"
+    let used_ifaces: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = used_ifaces.insert("Tables")
+    let _ = used_ifaces.insert("Record")
+    let _ = used_ifaces.insert("RecordId")
+    let _ = used_ifaces.insert("Array")
+    let table_ifaces: Vec<(str, str)> = []
+    for table in orm.tables() {
+        let iface = typegen_alloc_ident(mut used_ifaces, typegen_upper_camel(table.name), true)
+        table_ifaces.push((table.name.clone(), iface.clone()))
+        out.push("export interface $iface {\n")
+        out.push("    readonly \"id\": RecordId<${std.json.encode(table.name)}>;\n")
+        if table.kind is .Relation {
+            let in_t = typegen_render_ts_type(.Record(table.in_tables.clone()), 0)?
+            let out_t = typegen_render_ts_type(.Record(table.out_tables.clone()), 0)?
+            out.push("    readonly \"in\": $in_t;\n")
+            out.push("    readonly \"out\": $out_t;\n")
         }
-    }
-    bytes.to_str() ?? "invalid"
-}
-
-pub fn schema_typegen(schema: Schema, format: SchemaFormat) -> str fails { SchemaError } {
-    let types = schema_types(schema)?
-    if format is .Json { return std.json.encode(types) }
-    let blood = format is .Blood
-    let out = if blood {
-        "// Generated by Claret\n\nnamespace surreal_models\n\n"
-    } else {
-        "// Generated by Claret\n\nimport type { RecordId } from \"surrealdb\";\n\n"
-    }
-    for table in types.tables {
-        let record = schema_host_ident(table.name, false)
-        if blood {
-            out.push("@derive(std.Json)\npub struct $record {\n")
-        } else {
-            out.push("export interface $record {\n")
-        }
-        for field in table.fields {
-            // Nested paths are retained in JSON metadata. Row types describe top-level keys.
-            if field.name.contains(".") || field.name.contains("*") { continue }
-            let target = schema_render_type(field.type_name, blood, 0)?
-            let key = std.json.encode(field.name)
-            if blood {
-                let identifier = schema_host_ident(field.name, true)
-                if identifier != field.name { out.push("    @std.Json(rename: $key)\n") }
-                out.push("    r#$identifier: $target,\n")
-            } else {
-                let readonly = if field.read_only { "readonly " } else { "" }
-                let optional = if field.optional { "?" } else { "" }
-                out.push("    $readonly$key$optional: $target;\n")
-            }
+        let (folded_fields, _) = typegen_fold_dotted_fields_for_codegen(table.fields, table.options.mode is .Full)
+        for f in folded_fields {
+            if f.name == "id" || f.name.contains(".") || f.name.contains("*") || f.name.contains("[") { continue }
+            if (table.kind is .Relation) && (f.name == "in" || f.name == "out") { continue }
+            let target = typegen_render_ts_type(f.type_spec, 0)?
+            let key = std.json.encode(f.name)
+            let ro = if f.read_only || FieldSpec.is_computed(f) { "readonly " } else { "" }
+            let opt = if TypeSpec.is_optional(f.type_spec) { "?" } else { "" }
+            out.push("    $ro$key$opt: $target;\n")
         }
         out.push("}\n\n")
     }
-    if !blood {
-        out.push("export interface Tables {\n")
-        for table in types.tables { out.push("    ${std.json.encode(table.name)}: ${schema_host_ident(table.name, false)};\n") }
+    out.push("export interface Tables {\n")
+    for pair in table_ifaces {
+        out.push("    ${std.json.encode(pair.0)}: ${pair.1};\n")
+    }
+    out.push("}\n")
+    out
+}
+
+// ============================================================================
+// Lossless Phantom-Typed Blood Codegen (Spec §5.6)
+// ============================================================================
+
+priv struct TableNaming {
+    raw_name: str,
+    marker_type: str,
+    row_type: str,
+    create_type: str,
+    patch_type: str,
+}
+
+priv struct TypeInfo {
+    blood_type: str,
+    is_copy: bool,
+    single_literal: Option<LiteralValue> = .None,
+}
+
+priv struct TypegenCtx {
+    options: TypegenOptions,
+    used_types: std.BTreeSet<str>,
+    table_namings: Vec<TableNaming>,
+    marker_map: std.BTreeMap<str, str>,
+    external_stubs: Vec<(str, str)>,
+    multi_ref_map: std.BTreeMap<str, str>,
+    multi_ref_defs: Vec<str>,
+    aux_defs: Vec<str>,
+    struct_fields: std.BTreeMap<str, Vec<ResolvedStructField>>,
+}
+
+priv fn typegen_discover_external_in_ts(
+    ts: TypeSpec,
+    declared: std.BTreeSet<str>,
+    mut seen_ext: std.BTreeSet<str>,
+    mut ext_order: Vec<str>,
+    depth: u64,
+) {
+    if depth > MAX_TYPE_DEPTH { return }
+    match ts {
+        .Record(targets) => {
+            for target in targets {
+                if !declared.contains(target) && seen_ext.insert(target.clone()) {
+                    ext_order.push(target.clone())
+                }
+            }
+        },
+        .Option(inner) => typegen_discover_external_in_ts(inner.view(), declared, mut seen_ext, mut ext_order, depth + 1),
+        .Array { item, .. } | .Set { item, .. } => {
+            typegen_discover_external_in_ts(item.view(), declared, mut seen_ext, mut ext_order, depth + 1)
+        },
+        .Tuple(items) => {
+            for item in items {
+                typegen_discover_external_in_ts(item, declared, mut seen_ext, mut ext_order, depth + 1)
+            }
+        },
+        .Object { fields, .. } => {
+            for pair in fields {
+                typegen_discover_external_in_ts(pair.1, declared, mut seen_ext, mut ext_order, depth + 1)
+            }
+        },
+        .Union(arms) => {
+            for arm in arms {
+                typegen_discover_external_in_ts(arm, declared, mut seen_ext, mut ext_order, depth + 1)
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn typegen_is_any_like(ts: TypeSpec) -> bool {
+    ts is .Any | .None | .Null | .Never
+}
+
+priv struct DecomposedUnion {
+    core_arms: Vec<TypeSpec>,
+    has_none: bool,
+    has_null: bool,
+}
+
+priv fn typegen_decompose_union(ts: TypeSpec, depth: u64) -> DecomposedUnion {
+    let arms: Vec<TypeSpec> = []
+    let has_none = false
+    let has_null = false
+    typegen_collect_union_arms(ts, mut arms, mut has_none, mut has_null, depth)
+    DecomposedUnion { core_arms: move arms, has_none, has_null }
+}
+
+priv fn typegen_collect_union_arms(
+    ts: TypeSpec,
+    mut out: Vec<TypeSpec>,
+    mut has_none: bool,
+    mut has_null: bool,
+    depth: u64,
+) {
+    if depth > MAX_TYPE_DEPTH {
+        if !out.contains(ts) { out.push(ts.clone()) }
+        return
+    }
+    match ts {
+        .None => has_none = true,
+        .Null => has_null = true,
+        .Option(inner) => {
+            has_none = true
+            typegen_collect_union_arms(inner.view(), mut out, mut has_none, mut has_null, depth + 1)
+        },
+        .Union(sub_arms) => {
+            for arm in sub_arms {
+                typegen_collect_union_arms(arm, mut out, mut has_none, mut has_null, depth + 1)
+            }
+        },
+        other => {
+            if !out.contains(other) {
+                out.push(other.clone())
+            }
+        },
+    }
+}
+
+priv fn typegen_arms_contain_any(arms: Vec<TypeSpec>) -> bool {
+    for arm in arms {
+        if arm is .Any { return true }
+    }
+    false
+}
+
+priv fn typegen_is_any_mode(mode: str) -> bool {
+    mode == "any" || mode == "none" || mode == "only_null" || mode == "never"
+}
+
+priv fn typegen_all_string_literals(arms: Vec<TypeSpec>) -> bool {
+    if arms.is_empty() { return false }
+    for arm in arms {
+        if !(arm is .Literal(.Str(_))) { return false }
+    }
+    true
+}
+
+priv fn typegen_literal_blood_expr(lit: LiteralValue) -> str fails { SchemaError } {
+    match lit {
+        .Str(s) => typegen_blood_str(s),
+        .Int(n) => if n == std.i64.MIN { "std.i64.MIN" } else { "$n" },
+        .Float(x) => typespec_format_float_literal(x)?,
+        .Bool(b) => if b { "true" } else { "false" },
+    }
+}
+
+priv fn typegen_literal_value_expr(lit: LiteralValue) -> str fails { SchemaError } {
+    match lit {
+        .Str(s) => "claret.Value.Str(${typegen_blood_str(s)})",
+        .Int(n) => if n == std.i64.MIN { "claret.Value.Int(std.i64.MIN)" } else { "claret.Value.Int($n)" },
+        .Float(x) => "claret.Value.Float(${typespec_format_float_literal(x)?})",
+        .Bool(b) => if b { "claret.Value.Bool(true)" } else { "claret.Value.Bool(false)" },
+    }
+}
+
+priv fn typegen_union_arm_variant_base(arm: TypeSpec) -> str {
+    match arm {
+        .Literal(.Str(s)) => typegen_upper_camel(s),
+        .Literal(.Int(n)) => if n == std.i64.MIN {
+            "Neg9223372036854775808"
+        } else if n < 0 {
+            "Neg${0 - n}"
+        } else {
+            "Int$n"
+        },
+        .Literal(.Float(_)) => "FloatLit",
+        .Literal(.Bool(b)) => if b { "True" } else { "False" },
+        .String => "Str",
+        .Bool => "Bool",
+        .Int | .I64 => "Int",
+        .I8 => "I8",
+        .I16 => "I16",
+        .I32 => "I32",
+        .U8 => "U8",
+        .U16 => "U16",
+        .U32 => "U32",
+        .U64 => "U64",
+        .Float | .F64 => "Float",
+        .F16 => "F16",
+        .F32 => "F32",
+        .Number => "Number",
+        .Decimal => "Decimal",
+        .BigDecimal => "BigDecimal",
+        .Duration => "Duration",
+        .Datetime => "Datetime",
+        .PlainDate => "PlainDate",
+        .PlainTime => "PlainTime",
+        .NaiveTimestamp => "NaiveTimestamp",
+        .Interval => "Interval",
+        .Bytes => "Bytes",
+        .Uuid => "Uuid",
+        .Range => "Range",
+        .Geometry(.Some(.Point)) => "Point",
+        .Geometry(_) => "Geometry",
+        .File => "File",
+        .Regex => "Regex",
+        .Record(_) => "Record",
+        .Array { .. } => "Array",
+        .Set { .. } => "Set",
+        .Tuple(_) => "Tuple",
+        .Object { .. } => "Object",
+        .Any | .Never | .None | .Null | .Option(_) | .Union(_) => "Value",
+    }
+}
+
+priv fn typegen_emit_multi_ref_enum(mut ctx: TypegenCtx, targets: Vec<str>) -> str {
+    let key = std.text.join(targets, "\x00")
+    if ctx.multi_ref_map.get_view(key) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let snake_parts: Vec<str> = Vec.with_capacity(targets.len())
+    for t in targets {
+        snake_parts.push(typegen_snake_base(t))
+    }
+    let desired = "Ref_${std.text.join(snake_parts, "_")}"
+    let enum_name = typegen_alloc_ident(mut ctx.used_types, desired, true)
+    ctx.multi_ref_map.insert(move key, enum_name.clone())
+
+    let used_vars: std.BTreeSet<str> = std.BTreeSet.new()
+    let variants: Vec<(str, str, str)> = [] // (raw_table, variant_name, marker_type)
+    for t in targets {
+        let vname = typegen_alloc_ident(mut used_vars, typegen_upper_camel(t), true)
+        let marker = if ctx.marker_map.get_view(t) is .Some(m) {
+            m.to_owned()
+        } else {
+            "${typegen_upper_camel(t)}Table"
+        }
+        variants.push((t.clone(), move vname, move marker))
+    }
+
+    let code = "@derive(Eq)\npub enum $enum_name {\n"
+    for v in variants {
+        code.push("    ${v.1}(claret.Ref<${v.2}>)\n")
+    }
+    code.push("}\n\n")
+
+    code.push("impl claret.ToValue for $enum_name {\n")
+    code.push("    fn to_value(x: $enum_name) -> claret.Value {\n")
+    code.push("        match x {\n")
+    for v in variants {
+        code.push("            .${v.1}(val) => claret.ToValue.to_value(val),\n")
+    }
+    code.push("        }\n")
+    code.push("    }\n")
+    code.push("}\n\n")
+
+    code.push("impl claret.FromValue for $enum_name {\n")
+    code.push("    fn from_value(v: claret.Value) -> $enum_name fails { claret.DecodeError } {\n")
+    code.push("        let rid = claret.Value.decode_value<claret.RecordId>(v)?\n")
+    code.push("        match rid.table() {\n")
+    for v in variants {
+        code.push("            ${typegen_blood_str(v.0)} => .${v.1}(claret.Ref.from_record_id<${v.2}>(rid)?),\n")
+    }
+    code.push("            _ => fail claret.DecodeError { kind: .TypeMismatch },\n")
+    code.push("        }\n")
+    code.push("    }\n")
+    code.push("}\n\n")
+
+    ctx.multi_ref_defs.push(move code)
+    enum_name
+}
+
+priv struct ResolvedStructField {
+    raw_name: str,
+    raw_ts: TypeSpec,
+    ident: str,
+    mode: str, // "req" | "opt" | "null" | "opt_null" | "any" | "none" | "only_null" | "never"
+    core: TypeInfo,
+    row_type: str,
+    row_is_copy: bool,
+}
+
+priv fn typegen_analyze_struct_field(
+    mut ctx: TypegenCtx,
+    raw_name: str,
+    ident: str,
+    ts: TypeSpec,
+    hint: str,
+    depth: u64,
+) -> ResolvedStructField fails { SchemaError } {
+    if typegen_is_any_like(ts) {
+        let mode = match ts {
+            .Any => "any",
+            .None => "none",
+            .Null => "only_null",
+            _ => "never",
+        }
+        return ResolvedStructField {
+            raw_name: raw_name.clone(),
+            raw_ts: ts.clone(),
+            ident: ident.clone(),
+            mode,
+            core: TypeInfo { blood_type: "claret.Value", is_copy: false },
+            row_type: "claret.Value",
+            row_is_copy: false,
+        }
+    }
+    let dec = typegen_decompose_union(ts, 0)
+    if typegen_arms_contain_any(dec.core_arms) {
+        return ResolvedStructField {
+            raw_name: raw_name.clone(),
+            raw_ts: ts.clone(),
+            ident: ident.clone(),
+            mode: "any",
+            core: TypeInfo { blood_type: "claret.Value", is_copy: false },
+            row_type: "claret.Value",
+            row_is_copy: false,
+        }
+    }
+    if dec.core_arms.is_empty() {
+        let mode = if dec.has_null && dec.has_none {
+            "any"
+        } else if dec.has_null {
+            "only_null"
+        } else {
+            "none"
+        }
+        return ResolvedStructField {
+            raw_name: raw_name.clone(),
+            raw_ts: ts.clone(),
+            ident: ident.clone(),
+            mode,
+            core: TypeInfo { blood_type: "claret.Value", is_copy: false },
+            row_type: "claret.Value",
+            row_is_copy: false,
+        }
+    }
+    let core_ts = if dec.core_arms.len() == 1 {
+        dec.core_arms[0].clone()
+    } else {
+        TypeSpec.Union(dec.core_arms.clone())
+    }
+    let core = typegen_resolve_value_type(mut ctx, core_ts, hint, depth + 1)?
+    let mode = if dec.has_none && dec.has_null {
+        "opt_null"
+    } else if dec.has_null {
+        "null"
+    } else if dec.has_none {
+        "opt"
+    } else {
+        "req"
+    }
+    let row_type = if mode == "req" {
+        core.blood_type.clone()
+    } else {
+        "Option<${core.blood_type}>"
+    }
+    ResolvedStructField {
+        raw_name: raw_name.clone(),
+        raw_ts: ts.clone(),
+        ident: ident.clone(),
+        mode,
+        row_is_copy: core.is_copy,
+        core,
+        row_type,
+    }
+}
+
+priv fn typegen_emit_checked_tuple_struct(
+    mut ctx: TypegenCtx,
+    elem_types: Vec<str>,
+    hint: str,
+) -> TypeInfo {
+    let struct_name = typegen_alloc_ident(mut ctx.used_types, hint, true)
+    let code = "@derive(Eq)\npub struct $struct_name {\n"
+    code.push("    items: Vec<claret.Value>,\n")
+    code.push("}\n\n")
+
+    code.push("impl claret.ToValue for $struct_name {\n")
+    code.push("    fn to_value(x: $struct_name) -> claret.Value {\n")
+    code.push("        claret.ToValue.to_value(x.items)\n")
+    code.push("    }\n")
+    code.push("}\n\n")
+
+    code.push("impl claret.FromValue for $struct_name {\n")
+    code.push("    fn from_value(v: claret.Value) -> $struct_name fails { claret.DecodeError } {\n")
+    code.push("        let items = claret.Value.decode_value<Vec<claret.Value>>(v)?\n")
+    code.push("        if items.len() != ${elem_types.len()} {\n")
+    code.push("            fail claret.DecodeError { kind: .WrongCardinality }\n")
+    code.push("        }\n")
+    for idx in 0..elem_types.len() {
+        code.push("        let _ = claret.Value.decode_value<${elem_types[idx]}>(items[$idx]) catch {\n")
+        code.push("            err => fail err.at_index($idx),\n")
+        code.push("        }\n")
+    }
+    code.push("        $struct_name { items: move items }\n")
+    code.push("    }\n")
+    code.push("}\n\n")
+
+    ctx.aux_defs.push(move code)
+    TypeInfo { blood_type: struct_name, is_copy: false }
+}
+
+priv fn typegen_emit_field_decode(
+    mut code: str,
+    local_name: str,
+    f: ResolvedStructField,
+) fails { SchemaError } {
+    let key_lit = typegen_blood_str(f.raw_name)
+    match f.mode {
+        "any" => {
+            code.push("        let $local_name = match r.presence<claret.Value>($key_lit)? {\n")
+            code.push("            .Absent | .None => claret.Value.None,\n")
+            code.push("            .Null => claret.Value.Null,\n")
+            code.push("            .Present(val) => val,\n")
+            code.push("        }\n")
+        },
+        "none" => {
+            code.push("        let $local_name = match r.presence<claret.Value>($key_lit)? {\n")
+            code.push("            .Absent | .None => claret.Value.None,\n")
+            code.push("            .Null => fail (claret.DecodeError { kind: .UnexpectedNull }).at_field($key_lit),\n")
+            code.push("            .Present(_) => fail (claret.DecodeError { kind: .TypeMismatch }).at_field($key_lit),\n")
+            code.push("        }\n")
+        },
+        "only_null" => {
+            code.push("        let $local_name = match r.presence<claret.Value>($key_lit)? {\n")
+            code.push("            .Null => claret.Value.Null,\n")
+            code.push("            .Absent => fail (claret.DecodeError { kind: .MissingField }).at_field($key_lit),\n")
+            code.push("            .None => fail (claret.DecodeError { kind: .UnexpectedNone }).at_field($key_lit),\n")
+            code.push("            .Present(_) => fail (claret.DecodeError { kind: .TypeMismatch }).at_field($key_lit),\n")
+            code.push("        }\n")
+        },
+        "never" => {
+            code.push("        let $local_name = match r.presence<claret.Value>($key_lit)? {\n")
+            code.push("            _ => fail (claret.DecodeError { kind: .TypeMismatch }).at_field($key_lit),\n")
+            code.push("        }\n")
+        },
+        "req" => {
+            code.push("        let $local_name = r.require<${f.core.blood_type}>($key_lit)?\n")
+            if f.core.single_literal is .Some(lit) {
+                code.push("        if $local_name != ${typegen_literal_blood_expr(lit)?} {\n")
+                code.push("            fail (claret.DecodeError { kind: .InvalidFormat }).at_field($key_lit)\n")
+                code.push("        }\n")
+            }
+        },
+        "opt" => {
+            code.push("        let $local_name = r.optional<${f.core.blood_type}>($key_lit)?\n")
+            if f.core.single_literal is .Some(lit) {
+                code.push("        if $local_name is .Some(val) {\n")
+                code.push("            if val != ${typegen_literal_blood_expr(lit)?} {\n")
+                code.push("                fail (claret.DecodeError { kind: .InvalidFormat }).at_field($key_lit)\n")
+                code.push("            }\n")
+                code.push("        }\n")
+            }
+        },
+        _ => {
+            // "null" or "opt_null"
+            code.push("        let $local_name = r.nullable<${f.core.blood_type}>($key_lit)?\n")
+            if f.core.single_literal is .Some(lit) {
+                code.push("        if $local_name is .Some(val) {\n")
+                code.push("            if val != ${typegen_literal_blood_expr(lit)?} {\n")
+                code.push("                fail (claret.DecodeError { kind: .InvalidFormat }).at_field($key_lit)\n")
+                code.push("            }\n")
+                code.push("        }\n")
+            }
+        },
+    }
+}
+
+priv fn typegen_emit_field_encode(mut code: str, f: ResolvedStructField) {
+    let key_lit = typegen_blood_str(f.raw_name)
+    let access = "x.${f.ident}"
+    match f.mode {
+        "req" | "any" | "none" | "only_null" | "never" => {
+            code.push("        pairs.push(($key_lit, claret.ToValue.to_value($access)))\n")
+        },
+        "null" => {
+            code.push("        match $access {\n")
+            code.push("            .Some(val) => pairs.push(($key_lit, claret.ToValue.to_value(val))),\n")
+            code.push("            .None => pairs.push(($key_lit, claret.Value.Null)),\n")
+            code.push("        }\n")
+        },
+        _ => {
+            // "opt" or "opt_null"
+            code.push("        if $access is .Some(val) {\n")
+            code.push("            pairs.push(($key_lit, claret.ToValue.to_value(val)))\n")
+            code.push("        }\n")
+        },
+    }
+}
+
+priv fn typegen_emit_nested_object_struct(
+    mut ctx: TypegenCtx,
+    fields: Vec<(str, TypeSpec)>,
+    flexible: bool,
+    hint: str,
+    depth: u64,
+) -> TypeInfo fails { SchemaError } {
+    let struct_name = typegen_alloc_ident(mut ctx.used_types, hint, true)
+    let used_fields: std.BTreeSet<str> = std.BTreeSet.new()
+    let resolved: Vec<ResolvedStructField> = Vec.with_capacity(fields.len())
+    let all_copy = true
+    for pair in fields {
+        let base = typegen_snake_base(pair.0)
+        let alloc = typegen_alloc_ident(mut used_fields, base, false)
+        let ident = typegen_format_ident(alloc)
+        let child_hint = "${struct_name}_${alloc}"
+        let rf = typegen_analyze_struct_field(mut ctx, pair.0, ident, pair.1, child_hint, depth + 1)?
+        if !rf.row_is_copy { all_copy = false }
+        resolved.push(move rf)
+    }
+
+    let derive = if all_copy { "@derive(Copy, Eq)" } else { "@derive(Eq)" }
+    let code = "$derive\npub struct $struct_name {\n"
+    for rf in resolved {
+        code.push("    ${rf.ident}: ${rf.row_type},\n")
+    }
+    code.push("}\n\n")
+
+    // ToValue
+    code.push("impl claret.ToValue for $struct_name {\n")
+    code.push("    fn to_value(x: $struct_name) -> claret.Value {\n")
+    code.push("        let pairs: Vec<(str, claret.Value)> = []\n")
+    for rf in resolved {
+        typegen_emit_field_encode(mut code, rf)
+    }
+    code.push("        claret.Value.Object(move pairs)\n")
+    code.push("    }\n")
+    code.push("}\n\n")
+
+    // FromValue
+    code.push("impl claret.FromValue for $struct_name {\n")
+    code.push("    fn from_value(v: claret.Value) -> $struct_name fails { claret.DecodeError } {\n")
+    code.push("        let r = claret.ObjectReader.from_value(v)?\n")
+    if !flexible && ctx.options.strict_unknown_fields {
+        let allowed: Vec<str> = Vec.with_capacity(resolved.len())
+        for rf in resolved {
+            allowed.push(typegen_blood_str(rf.raw_name))
+        }
+        code.push("        r.reject_unknown([${std.text.join(allowed, ", ")}])?\n")
+    }
+    for i in 0..resolved.len() {
+        typegen_emit_field_decode(mut code, "f_$i", resolved[i])?
+    }
+    code.push("        $struct_name {\n")
+    for i in 0..resolved.len() {
+        let rf = resolved[i]
+        if rf.row_is_copy {
+            code.push("            ${rf.ident}: f_$i,\n")
+        } else {
+            code.push("            ${rf.ident}: move f_$i,\n")
+        }
+    }
+    code.push("        }\n")
+    code.push("    }\n")
+    code.push("}\n\n")
+
+    ctx.struct_fields.insert(struct_name.clone(), move resolved)
+    ctx.aux_defs.push(move code)
+    TypeInfo { blood_type: struct_name, is_copy: all_copy }
+}
+
+priv fn typegen_emit_string_literal_enum(
+    mut ctx: TypegenCtx,
+    arms: Vec<TypeSpec>,
+    hint: str,
+) -> TypeInfo {
+    let enum_name = typegen_alloc_ident(mut ctx.used_types, hint, true)
+    let used_vars: std.BTreeSet<str> = std.BTreeSet.new()
+    let variants: Vec<(str, str)> = [] // (raw_str, variant_name)
+    for arm in arms {
+        if arm is .Literal(.Str(s)) {
+            let vname = typegen_alloc_ident(mut used_vars, typegen_upper_camel(s), true)
+            variants.push((s.clone(), move vname))
+        }
+    }
+
+    let code = "@derive(Copy, Eq)\npub enum $enum_name {\n"
+    for v in variants {
+        code.push("    ${v.1}\n")
+    }
+    code.push("}\n\n")
+
+    code.push("impl claret.ToValue for $enum_name {\n")
+    code.push("    fn to_value(x: $enum_name) -> claret.Value {\n")
+    code.push("        match x {\n")
+    for v in variants {
+        code.push("            .${v.1} => claret.Value.Str(${typegen_blood_str(v.0)}),\n")
+    }
+    code.push("        }\n")
+    code.push("    }\n")
+    code.push("}\n\n")
+
+    code.push("impl claret.FromValue for $enum_name {\n")
+    code.push("    fn from_value(v: claret.Value) -> $enum_name fails { claret.DecodeError } {\n")
+    code.push("        match v {\n")
+    code.push("            .Str(s) => match s {\n")
+    for v in variants {
+        code.push("                ${typegen_blood_str(v.0)} => .${v.1},\n")
+    }
+    code.push("                _ => fail claret.DecodeError { kind: .InvalidFormat },\n")
+    code.push("            },\n")
+    code.push("            _ => fail claret.DecodeError { kind: .TypeMismatch },\n")
+    code.push("        }\n")
+    code.push("    }\n")
+    code.push("}\n\n")
+
+    ctx.aux_defs.push(move code)
+    TypeInfo { blood_type: enum_name, is_copy: true }
+}
+
+priv struct UnionVariantSpec {
+    name: str,
+    literal: Option<LiteralValue>,
+    payload: Option<TypeInfo>,
+}
+
+priv fn typegen_emit_heterogeneous_union_enum(
+    mut ctx: TypegenCtx,
+    arms: Vec<TypeSpec>,
+    hint: str,
+    depth: u64,
+) -> TypeInfo fails { SchemaError } {
+    let enum_name = typegen_alloc_ident(mut ctx.used_types, hint, true)
+    let used_vars: std.BTreeSet<str> = std.BTreeSet.new()
+    let variants: Vec<UnionVariantSpec> = []
+    let all_copy = true
+    for i in 0..arms.len() {
+        let arm = arms[i]
+        let vname = typegen_alloc_ident(mut used_vars, typegen_union_arm_variant_base(arm), true)
+        match arm {
+            .Literal(lit) => {
+                variants.push(UnionVariantSpec {
+                    name: move vname,
+                    literal: .Some(lit.clone()),
+                    payload: .None,
+                })
+            },
+            other => {
+                let info = typegen_resolve_value_type(mut ctx, other, "${enum_name}_${typegen_snake_base(vname)}", depth + 1)?
+                if !info.is_copy { all_copy = false }
+                variants.push(UnionVariantSpec {
+                    name: move vname,
+                    literal: .None,
+                    payload: .Some(move info),
+                })
+            },
+        }
+    }
+
+    let derive = if all_copy { "@derive(Copy, Eq)" } else { "@derive(Eq)" }
+    let code = "$derive\npub enum $enum_name {\n"
+    for v in variants {
+        match v.payload {
+            .None => code.push("    ${v.name}\n"),
+            .Some(info) => code.push("    ${v.name}(${info.blood_type})\n"),
+        }
+    }
+    code.push("}\n\n")
+
+    code.push("impl claret.ToValue for $enum_name {\n")
+    code.push("    fn to_value(x: $enum_name) -> claret.Value {\n")
+    code.push("        match x {\n")
+    for v in variants {
+        match v.literal {
+            .Some(lit) => code.push("            .${v.name} => ${typegen_literal_value_expr(lit)?},\n"),
+            .None => code.push("            .${v.name}(val) => claret.ToValue.to_value(val),\n"),
+        }
+    }
+    code.push("        }\n")
+    code.push("    }\n")
+    code.push("}\n\n")
+
+    code.push("impl claret.FromValue for $enum_name {\n")
+    code.push("    fn from_value(v: claret.Value) -> $enum_name fails { claret.DecodeError } {\n")
+    // Match exact literal arms first so e.g. `'auto' | string` prioritizes `.Auto`.
+    for v in variants {
+        if v.literal is .Some(lit) {
+            code.push("        if v == ${typegen_literal_value_expr(lit)?} {\n")
+            code.push("            return .${v.name}\n")
+            code.push("        }\n")
+        }
+    }
+    for v in variants {
+        if v.payload is .Some(info) {
+            code.push("        if (try claret.Value.decode_value<${info.blood_type}>(v)).ok() is .Some(val) {\n")
+            if info.is_copy {
+                code.push("            return .${v.name}(val)\n")
+            } else {
+                code.push("            return .${v.name}(move val)\n")
+            }
+            code.push("        }\n")
+        }
+    }
+    code.push("        fail claret.DecodeError { kind: .TypeMismatch }\n")
+    code.push("    }\n")
+    code.push("}\n\n")
+
+    ctx.aux_defs.push(move code)
+    TypeInfo { blood_type: enum_name, is_copy: all_copy }
+}
+
+priv fn typegen_resolve_value_type(
+    mut ctx: TypegenCtx,
+    ts: TypeSpec,
+    hint: str,
+    depth: u64,
+) -> TypeInfo fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        return TypeInfo { blood_type: "claret.Value", is_copy: false }
+    }
+    match ts {
+        .String => TypeInfo { blood_type: "str", is_copy: false },
+        .Bool => TypeInfo { blood_type: "bool", is_copy: true },
+        .I8 => TypeInfo { blood_type: "i8", is_copy: true },
+        .I16 => TypeInfo { blood_type: "i16", is_copy: true },
+        .I32 => TypeInfo { blood_type: "i32", is_copy: true },
+        .I64 | .Int => TypeInfo { blood_type: "i64", is_copy: true },
+        .U8 => TypeInfo { blood_type: "u8", is_copy: true },
+        .U16 => TypeInfo { blood_type: "u16", is_copy: true },
+        .U32 => TypeInfo { blood_type: "u32", is_copy: true },
+        .U64 => TypeInfo { blood_type: "u64", is_copy: true },
+        .F16 => TypeInfo { blood_type: "claret.Float16", is_copy: true },
+        .F32 => TypeInfo { blood_type: "f32", is_copy: true },
+        .F64 | .Float => TypeInfo { blood_type: "f64", is_copy: true },
+        .Number | .Any | .None | .Null | .Never => TypeInfo { blood_type: "claret.Value", is_copy: false },
+        .Decimal => TypeInfo { blood_type: "decimal.Decimal", is_copy: true },
+        .BigDecimal => TypeInfo { blood_type: "claret.BigDecimal", is_copy: false },
+        .Datetime => TypeInfo { blood_type: "claret.Datetime", is_copy: true },
+        .Duration => TypeInfo { blood_type: "claret.Duration", is_copy: true },
+        .PlainDate => TypeInfo { blood_type: "claret.PlainDate", is_copy: true },
+        .PlainTime => TypeInfo { blood_type: "claret.PlainTime", is_copy: true },
+        .NaiveTimestamp => TypeInfo { blood_type: "claret.NaiveTimestamp", is_copy: true },
+        .Interval => TypeInfo { blood_type: "claret.Interval", is_copy: true },
+        .Bytes => TypeInfo { blood_type: "claret.ByteBuf", is_copy: false },
+        .Uuid => TypeInfo { blood_type: "claret.Uuid", is_copy: false },
+        .Geometry(.Some(.Point)) => TypeInfo { blood_type: "claret.Point", is_copy: true },
+        .Geometry(_) => TypeInfo { blood_type: "claret.Geometry", is_copy: false },
+        .Range => TypeInfo { blood_type: "claret.ValueRange", is_copy: false },
+        .File => TypeInfo { blood_type: "claret.FileRef", is_copy: false },
+        .Regex => TypeInfo { blood_type: "claret.RegexPattern", is_copy: false },
+        .Record(targets) => {
+            let uniq = typegen_unique_targets(targets)
+            if uniq.is_empty() {
+                TypeInfo { blood_type: "claret.RecordId", is_copy: false }
+            } else if uniq.len() == 1 {
+                let marker = if ctx.marker_map.get_view(uniq[0]) is .Some(m) {
+                    m.to_owned()
+                } else {
+                    "${typegen_upper_camel(uniq[0])}Table"
+                }
+                TypeInfo { blood_type: "claret.Ref<$marker>", is_copy: false }
+            } else {
+                let enum_name = typegen_emit_multi_ref_enum(mut ctx, uniq)
+                TypeInfo { blood_type: enum_name, is_copy: false }
+            }
+        },
+        .Option(inner) => {
+            let inner_v = inner.view()
+            if typegen_is_any_like(inner_v) {
+                return TypeInfo { blood_type: "claret.Value", is_copy: false }
+            }
+            let dec = typegen_decompose_union(inner_v, 0)
+            if dec.core_arms.is_empty() || typegen_arms_contain_any(dec.core_arms) {
+                return TypeInfo { blood_type: "claret.Value", is_copy: false }
+            }
+            let core_ts = if dec.core_arms.len() == 1 {
+                dec.core_arms[0].clone()
+            } else {
+                TypeSpec.Union(dec.core_arms.clone())
+            }
+            let resolved = typegen_resolve_value_type(mut ctx, core_ts, hint, depth + 1)?
+            if dec.has_null {
+                TypeInfo { blood_type: "claret.Nullable<${resolved.blood_type}>", is_copy: resolved.is_copy }
+            } else {
+                TypeInfo { blood_type: "Option<${resolved.blood_type}>", is_copy: resolved.is_copy }
+            }
+        },
+        .Array { item, .. } => {
+            let elem = typegen_resolve_value_type(mut ctx, item.view(), "${hint}_item", depth + 1)?
+            TypeInfo { blood_type: "Vec<${elem.blood_type}>", is_copy: false }
+        },
+        .Set { item, .. } => {
+            let elem = typegen_resolve_value_type(mut ctx, item.view(), "${hint}_item", depth + 1)?
+            TypeInfo { blood_type: "claret.ValueSet<${elem.blood_type}>", is_copy: false }
+        },
+        .Tuple(items) => {
+            let types: Vec<str> = Vec.with_capacity(items.len())
+            let all_copy = true
+            for i in 0..items.len() {
+                let info = typegen_resolve_value_type(mut ctx, items[i], "${hint}_$i", depth + 1)?
+                if !info.is_copy { all_copy = false }
+                types.push(info.blood_type.clone())
+            }
+            if items.len() >= 2 && items.len() <= 4 {
+                TypeInfo { blood_type: "(${std.text.join(types, ", ")})", is_copy: all_copy }
+            } else {
+                typegen_emit_checked_tuple_struct(mut ctx, types, hint)
+            }
+        },
+        .Object { fields, flexible } => {
+            if fields.is_empty() {
+                TypeInfo { blood_type: "claret.ValueObject", is_copy: false }
+            } else {
+                typegen_emit_nested_object_struct(mut ctx, fields, flexible, hint, depth + 1)?
+            }
+        },
+        .Union(arms) => {
+            let dec = typegen_decompose_union(.Union(arms.clone()), 0)
+            if dec.core_arms.is_empty() || typegen_arms_contain_any(dec.core_arms) {
+                return TypeInfo { blood_type: "claret.Value", is_copy: false }
+            }
+            let base = if dec.core_arms.len() == 1 {
+                typegen_resolve_value_type(mut ctx, dec.core_arms[0], hint, depth + 1)?
+            } else if typegen_all_string_literals(dec.core_arms) {
+                typegen_emit_string_literal_enum(mut ctx, dec.core_arms, hint)
+            } else {
+                typegen_emit_heterogeneous_union_enum(mut ctx, dec.core_arms, hint, depth + 1)?
+            }
+            if dec.has_null {
+                TypeInfo { blood_type: "claret.Nullable<${base.blood_type}>", is_copy: base.is_copy }
+            } else if dec.has_none {
+                TypeInfo { blood_type: "Option<${base.blood_type}>", is_copy: base.is_copy }
+            } else {
+                base
+            }
+        },
+        .Literal(lit) => match lit {
+            .Str(_) => TypeInfo { blood_type: "str", is_copy: false, single_literal: .Some(lit.clone()) },
+            .Int(_) => TypeInfo { blood_type: "i64", is_copy: true, single_literal: .Some(lit.clone()) },
+            .Float(_) => TypeInfo { blood_type: "f64", is_copy: true, single_literal: .Some(lit.clone()) },
+            .Bool(_) => TypeInfo { blood_type: "bool", is_copy: true, single_literal: .Some(lit.clone()) },
+        },
+    }
+}
+
+// ============================================================================
+// Embedded TableSchema / Orm / FnSchema Blood Emitters
+// ============================================================================
+
+priv fn typegen_permissions_expr(perms: SchemaPermissions) -> str {
+    match perms {
+        .None => "claret.SchemaPermissions.None",
+        .Full => "claret.SchemaPermissions.Full",
+        .Rules(r) => "claret.SchemaPermissions.Rules(${typegen_blood_str(r)})",
+    }
+}
+
+priv fn typegen_table_options_expr(opts: SchemaTableOptions) -> str {
+    let mode = match opts.mode {
+        .Full => "claret.SchemaTableMode.Full",
+        .Flexible => "claret.SchemaTableMode.Flexible",
+    }
+    let parts: Vec<str> = [
+        "mode: $mode",
+        "permissions: ${typegen_permissions_expr(opts.permissions)}",
+    ]
+    if opts.comment is .Some(c) {
+        parts.push("comment: .Some(${typegen_blood_str(c)})")
+    }
+    if opts.changefeed is .Some(cf) {
+        parts.push("changefeed: .Some(${typegen_blood_str(cf)})")
+    }
+    if opts.view_query is .Some(vq) {
+        parts.push("view_query: .Some(${typegen_blood_str(vq)})")
+    }
+    "claret.SchemaTableOptions { ${std.text.join(parts, ", ")} }"
+}
+
+priv fn typegen_field_spec_expr(f: FieldSpec) -> str fails { SchemaError } {
+    let canonical = TypeSpec.to_canonical(f.type_spec, true)?
+    let parts: Vec<str> = [
+        "name: ${typegen_blood_str(f.name)}",
+        "type_spec: claret.TypeSpec.parse(${typegen_blood_str(canonical)})?",
+    ]
+    if f.flexible {
+        parts.push("flexible: true")
+    }
+    if f.read_only {
+        parts.push("read_only: true")
+    }
+    match f.default_spec {
+        .Some(.Server { expr, always }) => {
+            parts.push("default_spec: .Some(.Server { expr: ${typegen_blood_str(expr)}, always: ${if always { "true" } else { "false" }} })")
+        },
+        .Some(.ServerValue { value, always }) => {
+            let expr = schema_value_surql(value, 0)?
+            parts.push("default_spec: .Some(.Server { expr: ${typegen_blood_str(expr)}, always: ${if always { "true" } else { "false" }} })")
+        },
+        .None => (),
+    }
+    if f.value_expr is .Some(v) {
+        parts.push("value_expr: .Some(${typegen_blood_str(v)})")
+    }
+    if f.computed_expr is .Some(c) {
+        parts.push("computed_expr: .Some(${typegen_blood_str(c)})")
+    }
+    if !f.assertions.is_empty() {
+        let alits: Vec<str> = Vec.with_capacity(f.assertions.len())
+        for a in f.assertions {
+            alits.push(typegen_blood_str(a))
+        }
+        parts.push("assertions: [${std.text.join(alits, ", ")}]")
+    }
+    if f.reference is .Some(ref_spec) {
+        let rparts: Vec<str> = []
+        if ref_spec.table is .Some(t) {
+            rparts.push("table: .Some(${typegen_blood_str(t)})")
+        }
+        if ref_spec.on_delete is .Some(act) {
+            let aexpr = match act {
+                .Cascade => ".Cascade",
+                .Ignore => ".Ignore",
+                .Reject => ".Reject",
+                .Unset => ".Unset",
+                .Then(expr) => ".Then(${typegen_blood_str(expr)})",
+            }
+            rparts.push("on_delete: .Some($aexpr)")
+        }
+        if rparts.is_empty() {
+            parts.push("reference: .Some(claret.ReferenceSpec {})")
+        } else {
+            parts.push("reference: .Some(claret.ReferenceSpec { ${std.text.join(rparts, ", ")} })")
+        }
+    }
+    if f.permissions is .Some(perms) {
+        parts.push("permissions: .Some(${typegen_permissions_expr(perms)})")
+    }
+    if f.comment is .Some(c) {
+        parts.push("comment: .Some(${typegen_blood_str(c)})")
+    }
+    "claret.FieldSpec { ${std.text.join(parts, ", ")} }"
+}
+
+priv fn typegen_index_spec_expr(idx: IndexSpec) -> str {
+    let fields: Vec<str> = Vec.with_capacity(idx.fields.len())
+    for f in idx.fields {
+        fields.push(typegen_blood_str(f))
+    }
+    let kind_expr = match idx.kind {
+        .Standard => "claret.SchemaIndexKind.Standard",
+        .Unique => "claret.SchemaIndexKind.Unique",
+        .Count => "claret.SchemaIndexKind.Count",
+        .FullText { analyzer, tuning } => "claret.SchemaIndexKind.FullText { analyzer: ${typegen_blood_str(analyzer)}, tuning: ${typegen_blood_str(tuning)} }",
+        .Vector { method, dimensions, tuning } => "claret.SchemaIndexKind.Vector { method: ${typegen_blood_str(method)}, dimensions: $dimensions, tuning: ${typegen_blood_str(tuning)} }",
+        .Spatial => "claret.SchemaIndexKind.Spatial",
+    }
+    "claret.IndexSpec { name: ${typegen_blood_str(idx.name)}, fields: [${std.text.join(fields, ", ")}], kind: $kind_expr }"
+}
+
+priv fn typegen_emit_table_schema_fn(table: TableSchema, marker_type: str) -> str fails { SchemaError } {
+    let out = "pub fn $marker_type.schema() -> claret.TableSchema fails { claret.SchemaError } {\n"
+    let has_tail = !table.indexes.is_empty() || !table.events.is_empty()
+    let opts_expr = typegen_table_options_expr(table.options)
+    let fields_block = if table.fields.is_empty() {
+        "[]"
+    } else {
+        let lines: Vec<str> = Vec.with_capacity(table.fields.len())
+        for f in table.fields {
+            lines.push("            ${typegen_field_spec_expr(f)?},")
+        }
+        "[\n${std.text.join(lines, "\n")}\n        ]"
+    }
+    let ctor_expr = match table.kind {
+        .Normal => "claret.table_schema(\n        ${typegen_blood_str(table.name)},\n        $fields_block,\n        $opts_expr,\n    )?",
+        .Relation => {
+            let ins: Vec<str> = Vec.with_capacity(table.in_tables.len())
+            for t in table.in_tables { ins.push(typegen_blood_str(t)) }
+            let outs: Vec<str> = Vec.with_capacity(table.out_tables.len())
+            for t in table.out_tables { outs.push(typegen_blood_str(t)) }
+            let enf = if table.enforced { "true" } else { "false" }
+            "claret.edge_schema(\n        ${typegen_blood_str(table.name)},\n        [${std.text.join(ins, ", ")}],\n        [${std.text.join(outs, ", ")}],\n        $enf,\n        $fields_block,\n        $opts_expr,\n    )?"
+        },
+        .Any => {
+            "claret.TableSchema {\n        name: ${typegen_blood_str(table.name)},\n        kind: .Any,\n        options: $opts_expr,\n        fields: $fields_block,\n    }"
+        },
+    }
+    if !has_tail {
+        out.push("    $ctor_expr\n")
+        out.push("}\n\n")
+        return out
+    }
+    out.push("    let tbl = $ctor_expr\n")
+    for idx in table.indexes {
+        out.push("    tbl = tbl.with_index(${typegen_index_spec_expr(idx)})?\n")
+    }
+    for ev in table.events {
+        out.push("    tbl = tbl.with_event(claret.EventSpec { name: ${typegen_blood_str(ev.name)}, when: ${typegen_blood_str(ev.when)}, body: ${typegen_blood_str(ev.body)} })?\n")
+    }
+    out.push("    tbl\n")
+    out.push("}\n\n")
+    out
+}
+
+// ============================================================================
+// Per-Table Model, Input Struct, & Accessor Generation
+// ============================================================================
+
+priv struct TableFieldMeta {
+    spec: FieldSpec,
+    resolved: ResolvedStructField,
+    base_alloc: str,
+    is_computed: bool,
+    is_readonly: bool,
+    has_default: bool,
+    is_optional: bool,
+    allows_null: bool,
+}
+
+priv fn typegen_single_record_target(ts: TypeSpec) -> Option<str> {
+    let unwrapped = TypeSpec.unwrap_option(ts)
+    if unwrapped is .Record(targets) {
+        let uniq = typegen_unique_targets(targets)
+        if uniq.len() == 1 {
+            return .Some(uniq[0].clone())
+        }
+    }
+    .None
+}
+
+priv fn typegen_accessor_value_type(resolved_core: TypeInfo, mode: str) -> str {
+    match mode {
+        "req" | "any" | "none" | "only_null" | "never" => resolved_core.blood_type.clone(),
+        "opt" => "Option<${resolved_core.blood_type}>",
+        _ => "claret.Nullable<${resolved_core.blood_type}>",
+    }
+}
+
+priv struct NestedAccessorTarget {
+    marker_type: str,
+    parent_path: str,
+    parent_method_base: str,
+    parent_struct_type: str,
+    parent_readonly: bool,
+}
+
+priv fn typegen_emit_nested_accessors(
+    ctx: TypegenCtx,
+    mut code: str,
+    mut used_methods: std.BTreeSet<str>,
+    target: NestedAccessorTarget,
+    readonly_paths: std.BTreeSet<str>,
+    depth: u64,
+) {
+    if depth > MAX_TYPE_DEPTH { return }
+    let .Some(children_view) = ctx.struct_fields.get_view(target.parent_struct_type) else { return }
+    let children = children_view.to_owned()
+    for child in children {
+        let child_path = "${target.parent_path}.${child.raw_name}"
+        let child_readonly = target.parent_readonly || readonly_paths.contains(child_path)
+        let child_base = "${target.parent_method_base}_${typegen_snake_base(child.raw_name)}"
+        let alloc = typegen_alloc_ident(mut used_methods, child_base, false)
+        let method_ident = typegen_format_ident(alloc)
+        let mode_type = if child_readonly { "claret.ReadOnly" } else { "claret.Writable" }
+        let ctor = if child_readonly { "read_only" } else { "writable" }
+        if typegen_single_record_target(child.raw_ts) is .Some(target_tbl) {
+            let target_marker = if ctx.marker_map.get_view(target_tbl) is .Some(m) {
+                m.to_owned()
+            } else {
+                "${typegen_upper_camel(target_tbl)}Table"
+            }
+            code.push("pub fn ${target.marker_type}.$method_ident() -> claret.LinkField<${target.marker_type}, $target_marker, $mode_type> {\n")
+            code.push("    claret.LinkField.$ctor(${typegen_blood_str(child_path)})\n")
+            code.push("}\n\n")
+        } else {
+            let field_ty = typegen_accessor_value_type(child.core, child.mode)
+            code.push("pub fn ${target.marker_type}.$method_ident() -> claret.Field<${target.marker_type}, $field_ty, $mode_type> {\n")
+            code.push("    claret.Field.$ctor(${typegen_blood_str(child_path)})\n")
+            code.push("}\n\n")
+        }
+        typegen_emit_nested_accessors(
+            ctx,
+            mut code,
+            mut used_methods,
+            NestedAccessorTarget {
+                marker_type: target.marker_type.clone(),
+                parent_path: move child_path,
+                parent_method_base: move alloc,
+                parent_struct_type: child.core.blood_type.clone(),
+                parent_readonly: child_readonly,
+            },
+            readonly_paths,
+            depth + 1,
+        )
+    }
+}
+
+priv fn typegen_is_raw_wildcard_path(path: str) -> bool {
+    path.contains(".*") || path.ends_with("[*]")
+}
+
+priv fn typegen_fold_dotted_fields_for_codegen(raw_fields: Vec<FieldSpec>, schemafull: bool) -> (Vec<FieldSpec>, std.BTreeSet<str>) {
+    let readonly_paths: std.BTreeSet<str> = std.BTreeSet.new()
+    let has_unfolded = false
+    for f in raw_fields {
+        if f.read_only || FieldSpec.is_computed(f) {
+            let _ = readonly_paths.insert(f.name.clone())
+        }
+        if f.name.contains(".") && !typegen_is_raw_wildcard_path(f.name) {
+            has_unfolded = true
+        }
+    }
+    if !has_unfolded {
+        return (raw_fields.clone(), move readonly_paths)
+    }
+    let nodes: Vec<FieldSpec> = []
+    for f in raw_fields {
+        if typegen_is_raw_wildcard_path(f.name) { continue }
+        nodes.push(f.clone())
+    }
+    let added = true
+    while added {
+        added = false
+        let snap_len = nodes.len()
+        for i in 0..snap_len {
+            if !nodes[i].name.contains(".") { continue }
+            let .Some((parent_path, wildcards, _)) = orm_split_path_parent(nodes[i].name) else { continue }
+            if wildcards == 0 && orm_find_node_index(nodes, parent_path).is_none() {
+                nodes.push(FieldSpec {
+                    name: move parent_path,
+                    type_spec: .Object { fields: [], flexible: !schemafull },
+                    flexible: !schemafull,
+                })
+                added = true
+            }
+        }
+    }
+    let max_depth: u64 = 1
+    for node in nodes {
+        let d = node.name.split(".").len()
+        if d > max_depth { max_depth = d }
+    }
+    let depth = max_depth
+    while depth >= 2 && depth <= MAX_TYPE_DEPTH {
+        for i in 0..nodes.len() {
+            if nodes[i].name.split(".").len() != depth { continue }
+            let child = nodes[i].clone()
+            let .Some((parent_path, wildcards, child_key)) = orm_split_path_parent(child.name) else { continue }
+            let .Some(pidx) = orm_find_node_index(nodes, parent_path) else { continue }
+            let child_ts = if child.flexible {
+                orm_mark_object_or_collection_flexible(child.type_spec, 0)
+            } else {
+                child.type_spec
+            }
+            if orm_insert_object_child(nodes[pidx].type_spec, wildcards, child_key, child_ts, 0) is .Some(updated) {
+                nodes[pidx].type_spec = move updated
+            }
+        }
+        depth -= 1
+    }
+    let top: Vec<FieldSpec> = []
+    for node in nodes {
+        if !node.name.contains(".") && !node.name.contains("*") && !node.name.contains("[") {
+            top.push(node.clone())
+        }
+    }
+    (move top, move readonly_paths)
+}
+
+priv fn typegen_emit_table_section(
+    mut ctx: TypegenCtx,
+    table: TableSchema,
+    naming: TableNaming,
+) -> str fails { SchemaError } {
+    let out = ""
+
+    // 1. Table marker struct + TableMarker impl.
+    out.push("@derive(Copy, Eq)\npub struct ${naming.marker_type} {}\n\n")
+    out.push("impl claret.TableMarker for ${naming.marker_type} {\n")
+    out.push("    fn table_name() -> str {\n")
+    out.push("        ${typegen_blood_str(table.name)}\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+
+    // Resolve relation in/out types if applicable.
+    let rel_in_type = ""
+    let rel_out_type = ""
+    let rel_in_single: Option<str> = .None
+    let rel_out_single: Option<str> = .None
+    if table.kind is .Relation {
+        let in_ts = TypeSpec.Record(table.in_tables.clone())
+        let out_ts = TypeSpec.Record(table.out_tables.clone())
+        let in_info = typegen_resolve_value_type(mut ctx, in_ts, "${naming.row_type}_in", 0)?
+        let out_info = typegen_resolve_value_type(mut ctx, out_ts, "${naming.row_type}_out", 0)?
+        rel_in_type = in_info.blood_type
+        rel_out_type = out_info.blood_type
+        let uniq_in = typegen_unique_targets(table.in_tables)
+        if uniq_in.len() == 1 { rel_in_single = .Some(uniq_in[0].clone()) }
+        let uniq_out = typegen_unique_targets(table.out_tables)
+        if uniq_out.len() == 1 { rel_out_single = .Some(uniq_out[0].clone()) }
+    }
+
+    // Analyze declared top-level fields (folding any remaining non-wildcard dotted fields for codegen).
+    let (codegen_fields, readonly_paths) = typegen_fold_dotted_fields_for_codegen(table.fields, table.options.mode is .Full)
+    let used_field_idents: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = used_field_idents.insert("id")
+    if table.kind is .Relation {
+        let _ = used_field_idents.insert("in")
+        let _ = used_field_idents.insert("out")
+    }
+    let fields: Vec<TableFieldMeta> = []
+    for f in codegen_fields {
+        if f.name == "id" || f.name.contains(".") || f.name.contains("*") || f.name.contains("[") { continue }
+        if (table.kind is .Relation) && (f.name == "in" || f.name == "out") { continue }
+        let base = typegen_snake_base(f.name)
+        let alloc = typegen_alloc_ident(mut used_field_idents, base, false)
+        let ident = typegen_format_ident(alloc)
+        let hint = "${naming.row_type}_${alloc}"
+        let resolved = typegen_analyze_struct_field(mut ctx, f.name, ident, f.type_spec, hint, 0)?
+        let is_computed = FieldSpec.is_computed(f)
+        let is_readonly = f.read_only || is_computed
+        let has_default = FieldSpec.has_default(f)
+        let is_optional = TypeSpec.is_optional(f.type_spec)
+        let allows_null = !typegen_is_any_mode(resolved.mode) && TypeSpec.allows_null(f.type_spec)
+        fields.push(TableFieldMeta {
+            spec: f.clone(),
+            resolved: move resolved,
+            base_alloc: move alloc,
+            is_computed,
+            is_readonly,
+            has_default,
+            is_optional,
+            allows_null,
+        })
+    }
+
+    // Emit any auxiliary nested structs & enums created while analyzing this table's fields.
+    for aux in move std.mem.take(mut ctx.aux_defs) {
+        out.push(aux)
+    }
+
+    // 2. Row struct + ToValue + FromValue (always non-Copy because `id: claret.Ref<...>` holds RecordId/str).
+    out.push("@derive(Eq)\npub struct ${naming.row_type} {\n")
+    out.push("    id: claret.Ref<${naming.marker_type}>,\n")
+    if table.kind is .Relation {
+        out.push("    r#in: $rel_in_type,\n")
+        out.push("    out: $rel_out_type,\n")
+    }
+    for fm in fields {
+        out.push("    ${fm.resolved.ident}: ${fm.resolved.row_type},\n")
+    }
+    out.push("}\n\n")
+
+    out.push("impl claret.ToValue for ${naming.row_type} {\n")
+    out.push("    fn to_value(x: ${naming.row_type}) -> claret.Value {\n")
+    out.push("        let pairs: Vec<(str, claret.Value)> = []\n")
+    out.push("        pairs.push((\"id\", claret.ToValue.to_value(x.id)))\n")
+    if table.kind is .Relation {
+        out.push("        pairs.push((\"in\", claret.ToValue.to_value(x.r#in)))\n")
+        out.push("        pairs.push((\"out\", claret.ToValue.to_value(x.out)))\n")
+    }
+    for fm in fields {
+        typegen_emit_field_encode(mut out, fm.resolved)
+    }
+    out.push("        claret.Value.Object(move pairs)\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+
+    out.push("impl claret.FromValue for ${naming.row_type} {\n")
+    out.push("    fn from_value(v: claret.Value) -> ${naming.row_type} fails { claret.DecodeError } {\n")
+    out.push("        let r = claret.ObjectReader.from_value(v)?\n")
+    if (table.options.mode is .Full) && ctx.options.strict_unknown_fields {
+        let allowed: Vec<str> = ["\"id\""]
+        if table.kind is .Relation {
+            allowed.push("\"in\"")
+            allowed.push("\"out\"")
+        }
+        for fm in fields {
+            allowed.push(typegen_blood_str(fm.resolved.raw_name))
+        }
+        out.push("        r.reject_unknown([${std.text.join(allowed, ", ")}])?\n")
+    }
+    out.push("        let f_id = r.require<claret.Ref<${naming.marker_type}>>(\"id\")?\n")
+    if table.kind is .Relation {
+        out.push("        let f_in = r.require<$rel_in_type>(\"in\")?\n")
+        out.push("        let f_out = r.require<$rel_out_type>(\"out\")?\n")
+    }
+    for i in 0..fields.len() {
+        typegen_emit_field_decode(mut out, "f_$i", fields[i].resolved)?
+    }
+    out.push("        ${naming.row_type} {\n")
+    out.push("            id: move f_id,\n")
+    if table.kind is .Relation {
+        out.push("            r#in: move f_in,\n")
+        out.push("            out: move f_out,\n")
+    }
+    for i in 0..fields.len() {
+        let rf = fields[i].resolved
+        if rf.row_is_copy {
+            out.push("            ${rf.ident}: f_$i,\n")
+        } else {
+            out.push("            ${rf.ident}: move f_$i,\n")
+        }
+    }
+    out.push("        }\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+
+    // 3. Create input struct (Option 1A) — always non-Copy because `id: Option<claret.Ref<...>>`.
+    out.push("@derive(Eq)\npub struct ${naming.create_type} {\n")
+    out.push("    id: Option<claret.Ref<${naming.marker_type}>> = .None,\n")
+    if table.kind is .Relation {
+        out.push("    r#in: Option<$rel_in_type> = .None,\n")
+        out.push("    out: Option<$rel_out_type> = .None,\n")
+    }
+    for fm in fields {
+        if fm.is_computed { continue }
+        let any_like = typegen_is_any_mode(fm.resolved.mode)
+        if any_like {
+            if fm.has_default || fm.is_optional || TypeSpec.allows_null(fm.spec.type_spec) {
+                out.push("    ${fm.resolved.ident}: claret.FieldPresence<claret.Value> = .Absent,\n")
+            } else {
+                out.push("    ${fm.resolved.ident}: claret.Value,\n")
+            }
+        } else if fm.has_default || fm.allows_null {
+            out.push("    ${fm.resolved.ident}: claret.FieldPresence<${fm.resolved.core.blood_type}> = .Absent,\n")
+        } else if fm.is_optional {
+            out.push("    ${fm.resolved.ident}: Option<${fm.resolved.core.blood_type}> = .None,\n")
+        } else {
+            out.push("    ${fm.resolved.ident}: ${fm.resolved.core.blood_type},\n")
+        }
+    }
+    out.push("}\n\n")
+
+    out.push("impl claret.ToValue for ${naming.create_type} {\n")
+    out.push("    fn to_value(x: ${naming.create_type}) -> claret.Value {\n")
+    out.push("        let pairs: Vec<(str, claret.Value)> = []\n")
+    out.push("        if x.id is .Some(val) {\n")
+    out.push("            pairs.push((\"id\", claret.ToValue.to_value(val)))\n")
+    out.push("        }\n")
+    if table.kind is .Relation {
+        out.push("        if x.r#in is .Some(val) {\n")
+        out.push("            pairs.push((\"in\", claret.ToValue.to_value(val)))\n")
+        out.push("        }\n")
+        out.push("        if x.out is .Some(val) {\n")
+        out.push("            pairs.push((\"out\", claret.ToValue.to_value(val)))\n")
+        out.push("        }\n")
+    }
+    for fm in fields {
+        if fm.is_computed { continue }
+        let key_lit = typegen_blood_str(fm.resolved.raw_name)
+        let access = "x.${fm.resolved.ident}"
+        let any_like = typegen_is_any_mode(fm.resolved.mode)
+        let uses_presence = if any_like {
+            fm.has_default || fm.is_optional || TypeSpec.allows_null(fm.spec.type_spec)
+        } else {
+            fm.has_default || fm.allows_null
+        }
+        if uses_presence {
+            out.push("        match $access {\n")
+            out.push("            .Absent => (),\n")
+            out.push("            .None => pairs.push(($key_lit, claret.Value.None)),\n")
+            out.push("            .Null => pairs.push(($key_lit, claret.Value.Null)),\n")
+            out.push("            .Present(val) => pairs.push(($key_lit, claret.ToValue.to_value(val))),\n")
+            out.push("        }\n")
+        } else if !any_like && fm.is_optional {
+            out.push("        if $access is .Some(val) {\n")
+            out.push("            pairs.push(($key_lit, claret.ToValue.to_value(val)))\n")
+            out.push("        }\n")
+        } else {
+            out.push("        pairs.push(($key_lit, claret.ToValue.to_value($access)))\n")
+        }
+    }
+    out.push("        claret.Value.Object(move pairs)\n")
+    out.push("    }\n")
+    out.push("}\n\n")
+
+    // 4. Patch input struct (Option 1A): omits id, COMPUTED, READONLY, and relation in/out.
+    let patch_fields: Vec<TableFieldMeta> = []
+    let patch_all_copy = true
+    for fm in fields {
+        if fm.is_computed || fm.is_readonly { continue }
+        if !fm.resolved.core.is_copy { patch_all_copy = false }
+        patch_fields.push(fm.clone())
+    }
+    let patch_derive = if patch_all_copy { "@derive(Copy, Eq)" } else { "@derive(Eq)" }
+    if patch_fields.is_empty() {
+        out.push("$patch_derive\npub struct ${naming.patch_type} {}\n\n")
+        out.push("impl claret.ToValue for ${naming.patch_type} {\n")
+        out.push("    fn to_value(_x: ${naming.patch_type}) -> claret.Value {\n")
+        out.push("        claret.Value.Object([])\n")
+        out.push("    }\n")
+        out.push("}\n\n")
+    } else {
+        out.push("$patch_derive\npub struct ${naming.patch_type} {\n")
+        for fm in patch_fields {
+            let any_like = typegen_is_any_mode(fm.resolved.mode)
+            if any_like || fm.is_optional || fm.allows_null {
+                let inner_ty = if any_like { "claret.Value" } else { fm.resolved.core.blood_type.clone() }
+                out.push("    ${fm.resolved.ident}: claret.FieldPresence<$inner_ty> = .Absent,\n")
+            } else {
+                out.push("    ${fm.resolved.ident}: Option<${fm.resolved.core.blood_type}> = .None,\n")
+            }
+        }
+        out.push("}\n\n")
+        out.push("impl claret.ToValue for ${naming.patch_type} {\n")
+        out.push("    fn to_value(x: ${naming.patch_type}) -> claret.Value {\n")
+        out.push("        let pairs: Vec<(str, claret.Value)> = []\n")
+        for fm in patch_fields {
+            let key_lit = typegen_blood_str(fm.resolved.raw_name)
+            let access = "x.${fm.resolved.ident}"
+            let any_like = typegen_is_any_mode(fm.resolved.mode)
+            if any_like || fm.is_optional || fm.allows_null {
+                out.push("        match $access {\n")
+                out.push("            .Absent => (),\n")
+                out.push("            .None => pairs.push(($key_lit, claret.Value.None)),\n")
+                out.push("            .Null => pairs.push(($key_lit, claret.Value.Null)),\n")
+                out.push("            .Present(val) => pairs.push(($key_lit, claret.ToValue.to_value(val))),\n")
+                out.push("        }\n")
+            } else {
+                out.push("        if $access is .Some(val) {\n")
+                out.push("            pairs.push(($key_lit, claret.ToValue.to_value(val)))\n")
+                out.push("        }\n")
+            }
+        }
+        out.push("        claret.Value.Object(move pairs)\n")
+        out.push("    }\n")
+        out.push("}\n\n")
+    }
+
+    // 5. Typed Field & LinkField accessors on MarkerTable.
+    let used_methods: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = used_methods.insert("table_name")
+    let _ = used_methods.insert("schema")
+    let _ = used_methods.insert("copy")
+    let _ = used_methods.insert("clone")
+    let _ = used_methods.insert("id")
+    out.push("pub fn ${naming.marker_type}.id() -> claret.Field<${naming.marker_type}, claret.Ref<${naming.marker_type}>, claret.ReadOnly> {\n")
+    out.push("    claret.Field.read_only(\"id\")\n")
+    out.push("}\n\n")
+
+    if table.kind is .Relation {
+        let _ = used_methods.insert("in")
+        let _ = used_methods.insert("out")
+        if rel_in_single is .Some(in_tbl) {
+            let m = if ctx.marker_map.get_view(in_tbl) is .Some(found) { found.to_owned() } else { "${typegen_upper_camel(in_tbl)}Table" }
+            out.push("pub fn ${naming.marker_type}.r#in() -> claret.LinkField<${naming.marker_type}, $m, claret.ReadOnly> {\n")
+            out.push("    claret.LinkField.read_only(\"in\")\n")
+            out.push("}\n\n")
+        } else {
+            out.push("pub fn ${naming.marker_type}.r#in() -> claret.Field<${naming.marker_type}, $rel_in_type, claret.ReadOnly> {\n")
+            out.push("    claret.Field.read_only(\"in\")\n")
+            out.push("}\n\n")
+        }
+        if rel_out_single is .Some(out_tbl) {
+            let m = if ctx.marker_map.get_view(out_tbl) is .Some(found) { found.to_owned() } else { "${typegen_upper_camel(out_tbl)}Table" }
+            out.push("pub fn ${naming.marker_type}.out() -> claret.LinkField<${naming.marker_type}, $m, claret.ReadOnly> {\n")
+            out.push("    claret.LinkField.read_only(\"out\")\n")
+            out.push("}\n\n")
+        } else {
+            out.push("pub fn ${naming.marker_type}.out() -> claret.Field<${naming.marker_type}, $rel_out_type, claret.ReadOnly> {\n")
+            out.push("    claret.Field.read_only(\"out\")\n")
+            out.push("}\n\n")
+        }
+    }
+
+    // Allocate top-level field accessor names first, then nested dotted field accessors.
+    let field_method_bases: Vec<str> = Vec.with_capacity(fields.len())
+    for fm in fields {
+        let alloc = typegen_alloc_ident(mut used_methods, fm.base_alloc, false)
+        let method_ident = typegen_format_ident(alloc)
+        field_method_bases.push(alloc.clone())
+        let mode_type = if fm.is_readonly { "claret.ReadOnly" } else { "claret.Writable" }
+        let ctor = if fm.is_readonly { "read_only" } else { "writable" }
+        if typegen_single_record_target(fm.spec.type_spec) is .Some(target_tbl) {
+            let target_marker = if ctx.marker_map.get_view(target_tbl) is .Some(m) {
+                m.to_owned()
+            } else {
+                "${typegen_upper_camel(target_tbl)}Table"
+            }
+            out.push("pub fn ${naming.marker_type}.$method_ident() -> claret.LinkField<${naming.marker_type}, $target_marker, $mode_type> {\n")
+            out.push("    claret.LinkField.$ctor(${typegen_blood_str(fm.resolved.raw_name)})\n")
+            out.push("}\n\n")
+        } else {
+            let field_ty = typegen_accessor_value_type(fm.resolved.core, fm.resolved.mode)
+            out.push("pub fn ${naming.marker_type}.$method_ident() -> claret.Field<${naming.marker_type}, $field_ty, $mode_type> {\n")
+            out.push("    claret.Field.$ctor(${typegen_blood_str(fm.resolved.raw_name)})\n")
+            out.push("}\n\n")
+        }
+    }
+    for i in 0..fields.len() {
+        let fm = fields[i]
+        typegen_emit_nested_accessors(
+            ctx,
+            mut out,
+            mut used_methods,
+            NestedAccessorTarget {
+                marker_type: naming.marker_type.clone(),
+                parent_path: fm.resolved.raw_name.clone(),
+                parent_method_base: field_method_bases[i].clone(),
+                parent_struct_type: fm.resolved.core.blood_type.clone(),
+                parent_readonly: fm.is_readonly,
+            },
+            readonly_paths,
+            0,
+        )
+    }
+
+    // 6. Embedded Table.schema() builder (when emit_orm == true).
+    if ctx.options.emit_orm {
+        out.push(typegen_emit_table_schema_fn(table, naming.marker_type)?)
+    }
+
+    out
+}
+
+priv fn typegen_emit_functions_and_orm(
+    mut ctx: TypegenCtx,
+    orm: Orm,
+) -> str fails { SchemaError } {
+    if !ctx.options.emit_orm {
+        return ""
+    }
+    let out = ""
+    let used_fns: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = used_fns.insert("orm")
+    let fn_schema_names: Vec<str> = []
+
+    for func in orm.functions() {
+        let bare = orm_strip_fn_prefix(func.name)
+        let fn_base = "fn_${typegen_snake_base(bare.replace("::", "_"))}"
+        let call_name_raw = typegen_alloc_ident(mut used_fns, fn_base, false)
+        let call_ident = typegen_format_ident(call_name_raw)
+        let schema_fn_raw = typegen_alloc_ident(mut used_fns, "${call_name_raw}_schema", false)
+        let schema_fn_ident = typegen_format_ident(schema_fn_raw)
+        fn_schema_names.push(schema_fn_ident.clone())
+
+        // Resolve param & return Blood types (emitting any aux types into ctx.aux_defs).
+        let used_params: std.BTreeSet<str> = std.BTreeSet.new()
+        let _ = used_params.insert("claret")
+        let _ = used_params.insert("decimal")
+        let _ = used_params.insert(schema_fn_raw.clone())
+        let param_sigs: Vec<str> = Vec.with_capacity(func.params.len())
+        let param_vals: Vec<str> = Vec.with_capacity(func.params.len())
+        let param_specs: Vec<str> = Vec.with_capacity(func.params.len())
+        for p in func.params {
+            let palloc = typegen_alloc_ident(mut used_params, typegen_snake_base(p.name), false)
+            let pident = typegen_format_ident(palloc)
+            let pinfo = typegen_resolve_value_type(mut ctx, p.type_spec, "Fn_${typegen_upper_camel(bare)}_${palloc}", 0)?
+            param_sigs.push("$pident: ${pinfo.blood_type}")
+            param_vals.push("claret.ToValue.to_value($pident)")
+            let pcanon = TypeSpec.to_canonical(p.type_spec, true)?
+            param_specs.push("            claret.FnParam { name: ${typegen_blood_str(p.name)}, type_spec: claret.TypeSpec.parse(${typegen_blood_str(pcanon)})? },")
+        }
+        let ret_info = typegen_resolve_value_type(mut ctx, func.returns, "Fn_${typegen_upper_camel(bare)}_ret", 0)?
+        let ret_canon = TypeSpec.to_canonical(func.returns, true)?
+
+        for aux in move std.mem.take(mut ctx.aux_defs) {
+            out.push(aux)
+        }
+
+        // fn_<name>_schema()
+        out.push("pub fn $schema_fn_ident() -> claret.FnSchema fails { claret.SchemaError } {\n")
+        out.push("    claret.FnSchema {\n")
+        out.push("        name: ${typegen_blood_str(bare)},\n")
+        if param_specs.is_empty() {
+            out.push("        params: [],\n")
+        } else {
+            out.push("        params: [\n${std.text.join(param_specs, "\n")}\n        ],\n")
+        }
+        out.push("        returns: claret.TypeSpec.parse(${typegen_blood_str(ret_canon)})?,\n")
+        out.push("        may_write: ${if func.may_write { "true" } else { "false" }},\n")
+        if func.body is .Some(b) {
+            out.push("        body: .Some(${typegen_blood_str(b)}),\n")
+        }
+        if func.permissions is .Some(perms) {
+            out.push("        permissions: .Some(${typegen_permissions_expr(perms)}),\n")
+        }
+        if func.comment is .Some(c) {
+            out.push("        comment: .Some(${typegen_blood_str(c)}),\n")
+        }
+        out.push("    }\n")
+        out.push("}\n\n")
+
+        // fn_<name>(...)
+        out.push("pub fn $call_ident(${std.text.join(param_sigs, ", ")}) -> claret.Expr<${ret_info.blood_type}> fails { claret.SchemaError, claret.ValidationError } {\n")
+        out.push("    $schema_fn_ident()?.call_values<${ret_info.blood_type}>([${std.text.join(param_vals, ", ")}])?\n")
+        out.push("}\n\n")
+    }
+
+    // Collect safe non-secret database entities (never bake ACCESS/USER credentials into generated source).
+    let safe_entities: Vec<str> = []
+    for ent in orm.entities {
+        if ent.kind == "ACCESS" || ent.kind == "USER" { continue }
+        if orm.opaque_keys.contains(schema_entity_key(ent)) { continue }
+        safe_entities.push(ent.statement.clone())
+    }
+
+    // Module-level orm()
+    let strict_links_str = if ctx.external_stubs.is_empty() { "true" } else { "false" }
+    let has_extras = !safe_entities.is_empty() || !fn_schema_names.is_empty()
+    let tbl_calls: Vec<str> = Vec.with_capacity(ctx.table_namings.len())
+    for naming in ctx.table_namings {
+        tbl_calls.push("            ${naming.marker_type}.schema()?,")
+    }
+    let tbls_expr = if tbl_calls.is_empty() {
+        "[]"
+    } else {
+        "[\n${std.text.join(tbl_calls, "\n")}\n        ]"
+    }
+    let new_expr = "claret.Orm.new(\n        $tbls_expr,\n        claret.OrmOptions { validate: true, strict_links: $strict_links_str },\n    )?"
+
+    out.push("pub fn orm() -> claret.Orm fails { claret.SchemaError } {\n")
+    if !has_extras {
+        out.push("    $new_expr\n")
+        out.push("}\n")
+    } else {
+        out.push("    let reg = $new_expr\n")
+        for stmt in safe_entities {
+            out.push("    reg = reg.with_entity(claret.schema_define(${typegen_blood_str(stmt)})?)?\n")
+        }
+        for fn_schema_name in fn_schema_names {
+            out.push("    reg = reg.with_function($fn_schema_name()?)?\n")
+        }
+        out.push("    reg\n")
         out.push("}\n")
     }
     out
+}
+
+priv fn typegen_render_blood(orm: Orm, options: TypegenOptions) -> str fails { SchemaError } {
+    typegen_validate_namespace(options.namespace_name)?
+    let used_types: std.BTreeSet<str> = std.BTreeSet.new()
+    typegen_seed_prelude_types(mut used_types)
+    let declared_names: std.BTreeSet<str> = std.BTreeSet.new()
+    let table_namings: Vec<TableNaming> = []
+    let marker_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+
+    // Pass 1: allocate deterministic, collision-free type names for every declared table.
+    let tables = orm.tables()
+    for table in tables {
+        let _ = declared_names.insert(table.name.clone())
+        let base = typegen_upper_camel(table.name)
+        let row_type = typegen_alloc_ident(mut used_types, base, true)
+        let marker_type = typegen_alloc_ident(mut used_types, "${row_type}Table", true)
+        let create_type = typegen_alloc_ident(mut used_types, "${row_type}Create", true)
+        let patch_type = typegen_alloc_ident(mut used_types, "${row_type}Patch", true)
+        marker_map.insert(table.name.clone(), marker_type.clone())
+        table_namings.push(TableNaming {
+            raw_name: table.name.clone(),
+            marker_type: move marker_type,
+            row_type: move row_type,
+            create_type: move create_type,
+            patch_type: move patch_type,
+        })
+    }
+
+    // Pass 2: discover external record<T> targets in partial schemas (never duplicating declared tables).
+    let seen_ext: std.BTreeSet<str> = std.BTreeSet.new()
+    let ext_order: Vec<str> = []
+    for table in tables {
+        if table.kind is .Relation {
+            for t in table.in_tables {
+                if !declared_names.contains(t) && seen_ext.insert(t.clone()) { ext_order.push(t.clone()) }
+            }
+            for t in table.out_tables {
+                if !declared_names.contains(t) && seen_ext.insert(t.clone()) { ext_order.push(t.clone()) }
+            }
+        }
+        for f in table.fields {
+            typegen_discover_external_in_ts(f.type_spec, declared_names, mut seen_ext, mut ext_order, 0)
+        }
+    }
+    if options.emit_orm {
+        for func in orm.functions() {
+            for p in func.params {
+                typegen_discover_external_in_ts(p.type_spec, declared_names, mut seen_ext, mut ext_order, 0)
+            }
+            typegen_discover_external_in_ts(func.returns, declared_names, mut seen_ext, mut ext_order, 0)
+        }
+    }
+
+    let external_stubs: Vec<(str, str)> = []
+    for ext in move ext_order {
+        let marker_type = typegen_alloc_ident(mut used_types, "${typegen_upper_camel(ext)}Table", true)
+        marker_map.insert(ext.clone(), marker_type.clone())
+        external_stubs.push((move ext, move marker_type))
+    }
+
+    let ctx = TypegenCtx {
+        options: options.clone(),
+        used_types: move used_types,
+        table_namings: move table_namings,
+        marker_map: move marker_map,
+        external_stubs: move external_stubs,
+        multi_ref_map: std.BTreeMap.new(),
+        multi_ref_defs: [],
+        aux_defs: [],
+        struct_fields: std.BTreeMap.new(),
+    }
+
+    // Pass 3: generate table sections and function/orm sections (collecting shared multi-ref enums).
+    let table_sections: Vec<str> = Vec.with_capacity(tables.len())
+    for i in 0..tables.len() {
+        table_sections.push(typegen_emit_table_section(mut ctx, tables[i], ctx.table_namings[i])?)
+    }
+    let tail_section = typegen_emit_functions_and_orm(mut ctx, orm)?
+
+    // Assemble final Blood file in deterministic order:
+    // header -> external stub markers -> shared multi-ref enums -> per-table sections -> functions & orm().
+    let out = "// Generated by Claret\n\nnamespace ${options.namespace_name}\n\n"
+    for stub in ctx.external_stubs {
+        out.push("@derive(Copy, Eq)\npub struct ${stub.1} {}\n\n")
+        out.push("impl claret.TableMarker for ${stub.1} {\n")
+        out.push("    fn table_name() -> str {\n")
+        out.push("        ${typegen_blood_str(stub.0)}\n")
+        out.push("    }\n")
+        out.push("}\n\n")
+    }
+    for mref in ctx.multi_ref_defs {
+        out.push(mref)
+    }
+    for sec in table_sections {
+        out.push(sec)
+    }
+    out.push(tail_section)
+    if !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+// ============================================================================
+// Public Entrypoints
+// ============================================================================
+
+pub fn orm_typegen(
+    orm: Orm,
+    format: SchemaFormat,
+    options: TypegenOptions = TypegenOptions {},
+) -> str fails { SchemaError } {
+    match format {
+        .Json => std.json.encode(typegen_schema_types_from_orm(orm)?),
+        .TypeScript => typegen_render_typescript(orm)?,
+        .Blood => typegen_render_blood(orm, options)?,
+    }
+}
+
+pub fn schema_typegen_with(
+    schema: Schema,
+    format: SchemaFormat,
+    options: TypegenOptions,
+) -> str fails { SchemaError } {
+    let orm = Orm.from_schema(schema, OrmOptions { validate: true, strict_links: false })?
+    orm_typegen(orm, format, options)?
+}
+
+pub fn schema_typegen(schema: Schema, format: SchemaFormat) -> str fails { SchemaError } {
+    schema_typegen_with(schema, format, TypegenOptions {})?
 }

@@ -1,12 +1,27 @@
-# Query builders
+# Query builders & typed ORM
 
-The library exports immutable Blood builders in the `claret` namespace. Each builder returns a new value after adding a clause. `build()` compiles a `Statement` with SurrealQL text, lossless `claret.Value` bindings (`vars: Map<str, Value>`), and a conservative `writes` flag for the client. Use `build_named("step_a")` when composing statements with independent binding names.
+The library exports immutable Blood builders and a schema-checked ORM in the `claret` namespace. Each builder returns a new value after adding a clause. `build()` compiles a `Statement` with SurrealQL text, lossless `claret.Value` bindings (`vars: Map<str, Value>`), and a conservative `writes` flag for the client. Use `build_named("step_a")` when composing statements with independent binding names.
+
+## Lossless core query builders
+
+Core query parameters and row decoding operate directly on `claret.ToValue` and `claret.FromValue` without JSON round-trips (retaining `param_json<T: std.Json>`, `Statement.bind_json`, `Session.fetch<T: std.Json>`, and `Model.decode_json` for explicit JSON interop).
 
 ```blood
-@derive(std.Json)
-pub struct Person {
+@derive(Eq)
+pub struct PersonRow {
     name: str,
     score: i64,
+}
+
+impl claret.FromValue for PersonRow {
+    fn from_value(v: claret.Value) -> PersonRow fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        r.reject_unknown(["name", "score"])?
+        PersonRow {
+            name: r.require<str>("name")?,
+            score: r.require<i64>("score")?,
+        }
+    }
 }
 
 pub fn list_active(tenant: str) -> claret.Statement fails { claret.QueryError } {
@@ -31,18 +46,21 @@ pub fn bump(tenant: str, key: str) -> claret.Statement fails { claret.QueryError
 }
 ```
 
-- `Model<Row>.named(name)` associates a table with a Blood type that derives `std.Json`. Use `create(row)` and `insert(rows)` for typed inputs. Pass the statement result to `decode` for one object or `decode_rows` for an array.
-- Use `field<T>()` to declare the Blood type of a SurrealQL field. Comparisons and assignments that accept a value of `T` check it at compile time. Use `param<T: std.Json>(value)` for JSON-compatible inputs and `param_value<T>(value: Value)` to bind lossless `claret.Value` variants directly (`Decimal`, `Bytes`, `Uuid`, `Datetime`, `Duration`, `RecordId`, `None`, `Null`, etc.). Use `eq_expr` to compare two typed expressions, such as a record field and `RecordId.value()`. `erase()` preserves the expression, its bindings, and its write flag for heterogeneous projections. Aliases use `as_field`.
-- `SELECT` supports `ONLY`, `VALUE`, `OMIT`, `WHERE`, `SPLIT`, `GROUP`, `ORDER`, `LIMIT`, `START`, `FETCH`, `TIMEOUT`, index hints, `EXPLAIN`, and expression targets (`select_from_expression`). `subquery<T>()` embeds a select as an expression. Consecutive `WHERE` calls combine using `AND`.
-- **Write-effect propagation (`may_write`):** Pure `SELECT` and `evaluate` statements compile with `writes = false`. Write potential propagates conservatively across expressions, nested subqueries, projections, predicates, sort keys, traversals, and `select_from_expression`. `custom<T>` (`fn::*`), `call<T>` invoking `fn::*` or `http::*` (matched case-insensitively), and `trusted_expression<T>` mark expressions as potentially writing (`writes = true`). Use `trusted_read_expression<T>` only for audited read-only SQL snippets (`writes = false`). `Write` and `Insert` statements always compile with `writes = true`.
-- **Write builders (`CREATE`, `UPDATE`, `UPSERT`, `DELETE`, `RELATE`) and `INSERT`:**
-  - `CONTENT`, `MERGE`, `PATCH`, `REPLACE`, and `SET` are supported on `CREATE`, `UPDATE`, `UPSERT`, and `RELATE`. `UNSET` is supported only on `UPDATE` and `UPSERT`. `UPDATE` and `UPSERT` require a data clause (`QueryError.MissingWriteData`); `DELETE` rejects all data clauses; `CREATE` and `RELATE` reject `WHERE`; `or_update()` is valid only on `RELATE`.
-  - Modification modes (`CONTENT`, `MERGE`, `PATCH`, `REPLACE`, `SET`/`UNSET`) are mutually exclusive: mixing incompatible modes (such as `.set(...).content(...)` or `.merge(...).patch(...)`) fails with `QueryError.InvalidClause` at `build()`.
-  - Repeated `.set(...)` and `.unset(...)` calls accumulate distinct field paths in order. Empty `.set([])` or `.unset([])` fails with `QueryError.InvalidClause`. Combining `SET` and `UNSET` folds unset fields into the `SET` clause as `` `field` = NONE ``; standalone `.unset(...)` emits `UNSET`.
-  - Exact duplicate paths and any path present in both `SET` and `UNSET` fail with `QueryError.InvalidClause`. On `CREATE` and `RELATE`, a dotted `SET` path (such as `"meta.tag"`) requires its root object (`"meta"`) to be set earlier in the same write; orphan or reversed dotted roots fail with `QueryError.InvalidClause`. On `UPDATE` and `UPSERT`, dotted `SET` paths are allowed without setting the parent object, while parent/child overlaps (such as `"meta"` together with `"meta.tag"`) fail with `QueryError.InvalidClause`.
-  - Table-wide `UPDATE`, `UPSERT`, and `DELETE` targets (`Table.target()`, `table_target()`, `Model.target()`) without a `WHERE` predicate fail with `QueryError.UnguardedBulkWrite` unless `.allow_bulk()` is called explicitly. Targeted record writes (`record`, `record_integer`, `RecordId.target`, `Target.records`, `Model.record`) and `CREATE` do not require `.allow_bulk()`.
-  - Set a return mode (`NONE`, `BEFORE`, `AFTER`, `DIFF`) or a non-empty `return_fields` projection. `INSERT` supports single or batch inputs (`insert` / `insert_expr`), non-empty `ON DUPLICATE KEY UPDATE` (with `insert_input`; empty `.on_duplicate([])` fails `QueryError.InvalidClause`), `IGNORE` (cannot be combined with `on_duplicate`), and `RELATION`.
-- `RecordId` has separate constructors for string, integer, array, and object keys. Use `Target.records` to target a non-empty list of IDs in one query. `Traversal` supports multiple hops, incoming, outgoing, and bidirectional edges, filtering on an edge or its endpoint, and nested `SELECT`. `recurse`, `collect`, and `shortest` create recursive path expressions with explicit depth bounds.
-- Use typed full-text and vector operators alongside `call<T>(name, args)` for built-in functions and `custom<T>(name, args)` for database functions. Compose `call` operands with typed fields, `param`, and `param_value`. The caller chooses the result type to match the server function.
-- Model field names, projection shapes, and graph adjacency are declared by the caller. Schema-aware compile-time field existence and result inference are still pending. Use `param_value` for lossless wire values or `RecordId.value()`, `datetime(...)`, and `point(...)` when a SurrealQL expression conversion is needed.
-- Identifiers accept ASCII letters, digits, and underscores and must start with a letter or underscore. The builder validates and quotes them. Field paths check each segment separately. `trusted_expression` accepts application-owned SurrealQL and conservatively marks it as potentially writing; `trusted_read_expression` opts into read-only classification for audited pure snippets. Keep runtime values in bindings.
+- **Lossless parameters & codecs (`lib/codec.blood`, `lib/query.blood`):** `param<T: ToValue>`, `Expr` comparison/collection/arithmetic/KNN operators, `set_field<T: ToValue>`, `Write.{content, merge, patch, replace}`, `insert<T: ToValue>`, and `Model<Row>` bind `claret.Value` directly without JSON serialization. Use `PatchOp.{add, replace, remove, change}` for lossless JSON Patch operations, `Nullable<T>` for explicit `T | null` values inside collections/tuples (while `Option<T>` strictly maps SurrealDB `option<T>` = `T | NONE` and rejects `Value.Null`), `ValueObject` / `TableName`, 2..=4-tuples, and phantom-typed `Ref<Table>` (enforcing table match at compile time and decode time).
+- **Schema-checked `Orm`, `TypeSpec`, & pre-dispatch validation (`lib/typespec.blood`, `lib/validate.blood`, `lib/orm.blood`):**
+  - Define tables with `table_schema` / `edge_schema`, typed `FieldSpec` (including `DEFAULT`, `DEFAULT ALWAYS`, client-side `lazy_default`, `READONLY`, `FLEXIBLE`, `COMPUTED`, accumulated `ASSERT` clauses, and `REFERENCE ON DELETE`), `IndexSpec`, `EventSpec`, `FnSchema`, and `Orm.new` / `Orm.from_named` / `Orm.from_schema`.
+  - `Orm.{build_create, build_update, build_upsert, build_replace, build_insert, build_relate, build_write}` and `TypedWrite` / `TypedInsert` validate payloads, `SET`/`UNSET`/`PATCH` clauses, `READONLY`/`COMPUTED` immutability, defaults, strict non-coercive types, and every row of multi-row `INSERT` batches **before dispatch** (`validate_override: .Some(false)` opts out per query). `ValidationError` / `ValidationIssue` are strictly redacted (path, typed kind, and expected schema label only — never received values, SQL, or secrets).
+- **Phantom-typed queries & compiled Blood `typegen` (`lib/schema_typegen.blood`):**
+  - `claret typegen SCHEMA blood [--namespace NAME]` emits compile-checked table markers (`PersonTable`), lossless row structs (`Person`), nested object structs, literal/union enums, `Create`/`Patch` input structs (`FieldPresence<T>` on defaulted/nullable fields), phantom-typed `Field<Table, T, Writable | ReadOnly>` and `LinkField<From, To, Mode>` accessors, embedded `TableSchema` / `orm()`, and typed `FnSchema` helpers.
+  - `TypedSelect<Table, Row>` enforces table alignment on `TablePredicate<Table>` / `TableSort<Table>`, traverses links via `LinkField.field(...)`, supports distinct `FromValue` projections via `select_as`, and executes over either `mut Session` (`fetch_all` / `fetch_one`) or `needs { QueryExecutor }` (`exec_all` / `exec_one`).
+  - `TypedWrite<Table, Row>` and `TypedInsert<Table, Row>` forbid writes to `ReadOnly` / `Computed` fields at Blood compile time and execute validated writes via `run_validated` / `run_validated_detailed` (on `Session`) or `exec_validated` / `exec_validated_detailed` (on `QueryExecutor`).
+- **Typed `DEFINE FUNCTION` (`FnSchema`):** Validates argument arity and types before dispatch, renders `DEFINE FUNCTION`, and conservatively marks calls `may_write: true` (`Statement.writes = true`) across `SELECT`, `evaluate`, and nested subqueries unless explicitly declared `may_write: false`.
+- **`SELECT`, write clauses, bulk guards, & traversals:**
+  - `SELECT` supports `ONLY`, `VALUE`, `OMIT`, `WHERE`, `SPLIT`, `GROUP`, `ORDER`, `LIMIT`, `START`, `FETCH`, `TIMEOUT`, index hints, `EXPLAIN`, and expression targets (`select_from_expression`). `subquery<T>()` embeds a select as an expression. Consecutive `WHERE` calls combine using `AND`.
+  - **Write-effect propagation (`may_write`):** Pure `SELECT` and `evaluate` statements compile with `writes = false`. Write potential propagates conservatively across expressions, nested subqueries, projections, predicates, sort keys, traversals, `FnSchema` calls (`may_write: true` default), `custom<T>` (`fn::*`), `call<T>` invoking `fn::*`/`http::*`, and `trusted_expression<T>`. Use `trusted_read_expression<T>` only for audited read-only SQL snippets. `Write` and `Insert` statements always compile with `writes = true`.
+  - **Write builders (`CREATE`, `UPDATE`, `UPSERT`, `DELETE`, `RELATE`) and `INSERT`:** `CONTENT`, `MERGE`, `PATCH`, `REPLACE`, and `SET` are supported on `CREATE`, `UPDATE`, `UPSERT`, and `RELATE` (mutually exclusive modification modes); `UNSET` is supported on `UPDATE` and `UPSERT` (folding with `SET` as `` `field` = NONE ``); table-wide `UPDATE`/`UPSERT`/`DELETE` without `WHERE` requires explicit `.allow_bulk()` (`QueryError.UnguardedBulkWrite`); `INSERT` supports batch inputs, `IGNORE`, `ON DUPLICATE KEY UPDATE`, and `RELATION`.
+  - `RecordId` supports string, integer, UUID, array, object, and range keys; `Traversal`, `recurse`, `collect`, and `shortest` support bounded multi-hop graph queries.
+- **Testing & live verification (`lib/testing.blood`):**
+  - `pub shareable service QueryExecutor` with linear `ExecTx` (`exec_begin`, `exec_tx_run`, `exec_commit`, `exec_cancel`, `exec_transaction`) runs application queries identically over `QueryExecutor.LiveSession` (backed by `LiveSessionHandle`, cancelling any active transaction on close) or zero-socket `QueryExecutor.Fake` (`FakeExecutor`, preserving `UnknownCommit` on writing/commit disconnects and recording lossless `FakeCall` bindings).
+  - `verify_drift` / `verify_drift_exec` inspect live `INFO FOR DB/TABLE STRUCTURE;` against declared `Orm` schemas while ignoring unmanaged objects; `verify_statements_offline` / `verify_statements_live` / `verify_sql_live` verify named statements offline and inside unconditionally rolled-back live transactions with redacted `StatementCheckReport` diagnostics.
+- Identifiers validate and quote every segment safely; keep runtime values in bindings and never interpolate untrusted input into SurrealQL.

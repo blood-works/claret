@@ -69,16 +69,405 @@ test "type generation distinguishes options, arrays, literals and links" {
     let json = schema_typegen(schema, .Json)?
     assert json.contains("\"type_name\":\"option<int>\"")
     assert json.contains("details.code")
+    assert json.contains("\"table_kind\":\"NORMAL\"")
     let ts = schema_typegen(schema, .TypeScript)?
     assert ts.contains("\"id\": RecordId<\"item\">")
     assert ts.contains("\"weight\"?: number | undefined")
     assert ts.contains("Array<RecordId<\"vendor\" | \"person\">>")
     assert ts.contains("\"draft\" | \"live\"")
+    assert ts.contains("export interface Tables")
     let blood = schema_typegen(schema, .Blood)?
-    assert blood.contains("pub struct Row_item")
-    assert blood.contains("r#weight: Option<i64>")
-    assert blood.contains("r#suppliers: Vec<str>")
-    assert !blood.contains("details.code")
+    assert !blood.contains("std.Json")
+    assert !blood.contains("std.json.Value")
+    assert blood.contains("namespace surreal_models")
+    assert blood.contains("pub struct VendorTable {}")
+    assert blood.contains("impl claret.TableMarker for VendorTable")
+    assert blood.contains("pub struct PersonTable {}")
+    assert blood.contains("impl claret.TableMarker for PersonTable")
+    assert blood.contains("pub struct ItemTable {}")
+    assert blood.contains("impl claret.TableMarker for ItemTable")
+    assert blood.contains("pub enum Ref_vendor_person")
+    assert blood.contains("claret.Ref<VendorTable>")
+    assert blood.contains("claret.Ref<PersonTable>")
+    assert blood.contains("pub enum Item_stage")
+    assert blood.contains("Draft")
+    assert blood.contains("Live")
+    assert blood.contains("pub struct Item_details")
+    assert blood.contains("code: str")
+    assert blood.contains("pub struct Item {")
+    assert blood.contains("id: claret.Ref<ItemTable>")
+    assert blood.contains("weight: Option<i64>")
+    assert blood.contains("suppliers: Vec<Ref_vendor_person>")
+    assert blood.contains("stage: Item_stage")
+    assert blood.contains("details: Item_details")
+    assert blood.contains("impl claret.FromValue for Item")
+    assert blood.contains("claret.ObjectReader.from_value")
+    assert blood.contains("impl claret.ToValue for Item")
+    assert blood.contains("pub struct ItemCreate")
+    assert blood.contains("weight: Option<i64> = .None")
+    assert blood.contains("pub struct ItemPatch")
+    assert blood.contains("weight: claret.FieldPresence<i64> = .Absent")
+    assert blood.contains("pub fn ItemTable.details_code()")
+    assert blood.contains("pub fn ItemTable.schema() -> claret.TableSchema")
+    assert blood.contains("pub fn orm() -> claret.Orm")
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= haystack.len() {
+        match try std.text.find_from(haystack, needle, pos) {
+            .Ok(found) => {
+                count += 1
+                pos = found + needle.len()
+            },
+            .Err(_) => break,
+        }
+    }
+    count
+}
+
+test "typegen handles Create/Patch Option 1A, relations, rich scalar types, functions, and TypegenOptions" {
+    let sql = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD first_name ON person TYPE string;
+        DEFINE FIELD last_name ON person TYPE string;
+        DEFINE FIELD score ON person TYPE int;
+        DEFINE FIELD balance ON person TYPE decimal;
+        DEFINE FIELD bio ON person TYPE option<string>;
+        DEFINE FIELD nickname ON person TYPE string | null;
+        DEFINE FIELD role ON person TYPE string DEFAULT 'member';
+        DEFINE FIELD created_by ON person TYPE string DEFAULT 'system' READONLY;
+        DEFINE FIELD full_name ON person TYPE string COMPUTED string::concat($this.first_name, ' ', $this.last_name);
+        DEFINE FIELD created_at ON person TYPE datetime;
+        DEFINE FIELD ttl ON person TYPE duration;
+        DEFINE FIELD uid ON person TYPE uuid;
+        DEFINE FIELD raw ON person TYPE bytes;
+        DEFINE FIELD loc ON person TYPE geometry<point>;
+        DEFINE FIELD area ON person TYPE geometry;
+        DEFINE FIELD span ON person TYPE range;
+        DEFINE FIELD attachment ON person TYPE file;
+        DEFINE FIELD pattern ON person TYPE regex;
+        DEFINE FIELD tags ON person TYPE set<string>;
+        DEFINE FIELD meta ON person TYPE object FLEXIBLE;
+        DEFINE FIELD mixed ON person TYPE string | int;
+
+        DEFINE TABLE article SCHEMAFULL;
+        DEFINE FIELD title ON article TYPE string;
+        DEFINE FIELD author ON article TYPE record<person>;
+
+        DEFINE TABLE authored TYPE RELATION IN person OUT article ENFORCED SCHEMAFULL;
+        DEFINE FIELD weight ON authored TYPE int DEFAULT 1;
+
+        DEFINE FUNCTION fn::greet($who: string) -> string { RETURN string::concat('Hello, ', $who); };
+    "#
+    let schema = schema_parse(sql)?
+    let blood = schema_typegen_with(schema, .Blood, TypegenOptions {
+        namespace_name: "my_app.models",
+        strict_unknown_fields: true,
+        emit_orm: true,
+    })?
+    assert blood.contains("namespace my_app.models")
+    assert !blood.contains("std.Json")
+    assert !blood.contains("std.json.Value")
+
+    // Rich lossless scalar/composite mappings.
+    assert blood.contains("balance: decimal.Decimal")
+    assert blood.contains("created_at: claret.Datetime")
+    assert blood.contains("ttl: claret.Duration")
+    assert blood.contains("uid: claret.Uuid")
+    assert blood.contains("raw: claret.ByteBuf")
+    assert blood.contains("loc: claret.Point")
+    assert blood.contains("area: claret.Geometry")
+    assert blood.contains("span: claret.ValueRange")
+    assert blood.contains("attachment: claret.FileRef")
+    assert blood.contains("pattern: claret.RegexPattern")
+    assert blood.contains("tags: claret.ValueSet<str>")
+    assert blood.contains("meta: claret.ValueObject")
+    assert blood.contains("pub enum Person_mixed")
+
+    // Create struct (Option 1A): omits computed, Option for plain option<T>, FieldPresence for DEFAULT or | null.
+    let create_start = blood.find("pub struct PersonCreate {")?
+    let create_end = std.text.find_from(blood, "\n}", create_start)?
+    let create_block = blood[create_start..create_end + 2].clone()
+    assert create_block.contains("id: Option<claret.Ref<PersonTable>> = .None")
+    assert create_block.contains("first_name: str")
+    assert create_block.contains("bio: Option<str> = .None")
+    assert create_block.contains("nickname: claret.FieldPresence<str> = .Absent")
+    assert create_block.contains("role: claret.FieldPresence<str> = .Absent")
+    assert create_block.contains("created_by: claret.FieldPresence<str> = .Absent")
+    assert !create_block.contains("full_name")
+
+    // Patch struct (Option 1A): omits id, computed, readonly; FieldPresence for optional/nullable; Option for required.
+    let patch_start = blood.find("pub struct PersonPatch {")?
+    let patch_end = std.text.find_from(blood, "\n}", patch_start)?
+    let patch_block = blood[patch_start..patch_end + 2].clone()
+    assert !patch_block.contains("    id:")
+    assert !patch_block.contains("created_by")
+    assert !patch_block.contains("full_name")
+    assert patch_block.contains("first_name: Option<str> = .None")
+    assert patch_block.contains("role: Option<str> = .None")
+    assert patch_block.contains("bio: claret.FieldPresence<str> = .Absent")
+    assert patch_block.contains("nickname: claret.FieldPresence<str> = .Absent")
+
+    // Accessors: ReadOnly vs Writable, LinkField, and relation in/out.
+    assert blood.contains("pub fn PersonTable.id() -> claret.Field<PersonTable, claret.Ref<PersonTable>, claret.ReadOnly>")
+    assert blood.contains("pub fn PersonTable.created_by() -> claret.Field<PersonTable, str, claret.ReadOnly>")
+    assert blood.contains("pub fn PersonTable.full_name() -> claret.Field<PersonTable, str, claret.ReadOnly>")
+    assert blood.contains("pub fn PersonTable.score() -> claret.Field<PersonTable, i64, claret.Writable>")
+    assert blood.contains("pub fn ArticleTable.author() -> claret.LinkField<ArticleTable, PersonTable, claret.Writable>")
+    assert blood.contains("pub fn AuthoredTable.r#in() -> claret.LinkField<AuthoredTable, PersonTable, claret.ReadOnly>")
+    assert blood.contains("pub fn AuthoredTable.out() -> claret.LinkField<AuthoredTable, ArticleTable, claret.ReadOnly>")
+
+    // AuthoredPatch omits in/out/id.
+    let edge_patch_start = blood.find("pub struct AuthoredPatch {")?
+    let edge_patch_end = std.text.find_from(blood, "\n}", edge_patch_start)?
+    let edge_patch_block = blood[edge_patch_start..edge_patch_end + 2].clone()
+    assert !edge_patch_block.contains("r#in")
+    assert !edge_patch_block.contains("out:")
+    assert !edge_patch_block.contains("id:")
+
+    // Typed function wrappers and escaped $$who inside embedded DDL string.
+    assert blood.contains("pub fn fn_greet_schema() -> claret.FnSchema")
+    assert blood.contains("pub fn fn_greet(who: str) -> claret.Expr<str>")
+    assert blood.contains(r"$$this.first_name")
+    assert blood.contains(r"$$who")
+
+    // orm_typegen with emit_orm = false and strict_unknown_fields = false.
+    let orm = Orm.from_schema(schema)?
+    let slim = orm_typegen(orm, .Blood, TypegenOptions {
+        namespace_name: "slim_models",
+        strict_unknown_fields: false,
+        emit_orm: false,
+    })?
+    assert slim.contains("namespace slim_models")
+    assert !slim.contains("reject_unknown")
+    assert !slim.contains("pub fn orm()")
+    assert !slim.contains("pub fn PersonTable.schema()")
+}
+
+test "typegen handles self-referential links, Blood keywords, and colliding field/table names cleanly" {
+    let sql = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD parent ON person TYPE option<record<person>>;
+        DEFINE FIELD `in` ON person TYPE string;
+        DEFINE FIELD `type` ON person TYPE string;
+        DEFINE FIELD `match` ON person TYPE int;
+        DEFINE FIELD `region` ON person TYPE string;
+        DEFINE FIELD `recur` ON person TYPE bool;
+        DEFINE FIELD `foo-bar` ON person TYPE string;
+        DEFINE FIELD `foo_bar` ON person TYPE int;
+        DEFINE FIELD `copy` ON person TYPE string;
+        DEFINE FIELD `schema` ON person TYPE string;
+
+        DEFINE TABLE `tag-item` SCHEMAFULL;
+        DEFINE FIELD name ON `tag-item` TYPE string;
+        DEFINE TABLE `tag_item` SCHEMAFULL;
+        DEFINE FIELD name ON `tag_item` TYPE string;
+    "#
+    let schema = schema_parse(sql)?
+    let blood = schema_typegen(schema, .Blood)?
+
+    // Review Focus #1: self-referential record<person> emits PersonTable exactly once!
+    assert count_occurrences(blood, "pub struct PersonTable {}") == 1
+    assert blood.contains("pub fn PersonTable.parent() -> claret.LinkField<PersonTable, PersonTable, claret.Writable>")
+
+    // Review Focus #2: Blood 0.0.25 keywords escaped with r#... and colliding names deterministically disambiguated.
+    assert blood.contains("r#in: str")
+    assert blood.contains("r#type: str")
+    assert blood.contains("r#match: i64")
+    assert blood.contains("r#region: str")
+    assert blood.contains("r#recur: bool")
+    assert blood.contains("foo_bar: str")
+    assert blood.contains("foo_bar_2: i64")
+    assert blood.contains("pub fn PersonTable.r#type()")
+    assert blood.contains("pub fn PersonTable.r#region()")
+    assert blood.contains("pub fn PersonTable.r#recur()")
+    assert blood.contains("pub fn PersonTable.copy_2()")
+    assert blood.contains("pub fn PersonTable.schema_2()")
+
+    // Colliding table names get deterministic distinct types.
+    assert blood.contains("pub struct TagItemTable {}")
+    assert blood.contains("pub struct TagItem {")
+    assert blood.contains("pub struct TagItem2Table {}")
+    assert blood.contains("pub struct TagItem2 {")
+
+    // Invalid namespace rejected.
+    assert (try schema_typegen_with(schema, .Blood, TypegenOptions { namespace_name: "" })) is .Err
+    assert (try schema_typegen_with(schema, .Blood, TypegenOptions { namespace_name: "bad-ns" })) is .Err
+    assert (try schema_typegen_with(schema, .Blood, TypegenOptions { namespace_name: "type" })) is .Err
+}
+
+test "typegen emits native Blood tuples for arity 2..=4 and checked newtype Vec<claret.Value> structs for arity 5+" {
+    let sql = r#"
+        DEFINE TABLE metric SCHEMAFULL;
+        DEFINE FIELD pair ON metric TYPE [string, int];
+        DEFINE FIELD triple ON metric TYPE [string, int, bool];
+        DEFINE FIELD quad ON metric TYPE [string, int, bool, string | null];
+        DEFINE FIELD quint ON metric TYPE [string, int, bool, float, string];
+        DEFINE FIELD choice ON metric TYPE [string, int, bool, float, string] | array<int>;
+        DEFINE FIELD many ON metric TYPE array<[string, int, bool, float, string]>;
+    "#
+    let schema = schema_parse(sql)?
+    let blood = schema_typegen(schema, .Blood)?
+    assert blood.contains("pair: (str, i64)")
+    assert blood.contains("triple: (str, i64, bool)")
+    assert blood.contains("quad: (str, i64, bool, claret.Nullable<str>)")
+    assert blood.contains("pub struct Metric_quint {\n    items: Vec<claret.Value>,")
+    assert blood.contains("quint: Metric_quint")
+    assert blood.contains("pub struct Metric_choice_tuple {\n    items: Vec<claret.Value>,")
+    assert blood.contains("Tuple(Metric_choice_tuple)")
+    assert blood.contains("decode_value<Metric_choice_tuple>(v)")
+    assert blood.contains("pub struct Metric_many_item {\n    items: Vec<claret.Value>,")
+    assert blood.contains("many: Vec<Metric_many_item>")
+    assert blood.contains("if items.len() != 5")
+    assert blood.contains("WrongCardinality")
+}
+
+test "typegen folds dotted and wildcard fields with READONLY modifiers in both Blood and TS" {
+    let sql = r#"
+        DEFINE TABLE doc SCHEMAFULL;
+        DEFINE FIELD meta ON doc TYPE object;
+        DEFINE FIELD meta.version ON doc TYPE int READONLY;
+        DEFINE FIELD meta.label ON doc TYPE string;
+        DEFINE FIELD items ON doc TYPE array<object>;
+        DEFINE FIELD items[*].sku ON doc TYPE string READONLY;
+        DEFINE FIELD items[*].qty ON doc TYPE int;
+    "#
+    let schema = schema_parse(sql)?
+    let types = schema_types(schema)?
+    assert types.tables.len() == 1
+    assert types.tables[0].table_kind == "NORMAL"
+    let blood = schema_typegen(schema, .Blood)?
+    assert blood.contains("pub struct Doc_meta")
+    assert blood.contains("version: i64")
+    assert blood.contains("label: str")
+    assert blood.contains("pub fn DocTable.meta_version() -> claret.Field<DocTable, i64, claret.ReadOnly>")
+    assert blood.contains("pub fn DocTable.meta_label() -> claret.Field<DocTable, str, claret.Writable>")
+    assert blood.contains("pub struct Doc_items_item")
+    assert blood.contains("sku: str")
+    assert blood.contains("qty: i64")
+    assert blood.contains("items: Vec<Doc_items_item>")
+    assert !blood.contains("Vec<claret.ValueObject>")
+
+    let ts = schema_typegen(schema, .TypeScript)?
+    assert ts.contains("\"meta\": { \"version\": number; \"label\": string }")
+    assert ts.contains("\"items\": Array<{ \"sku\": string; \"qty\": number }>")
+}
+
+test "typegen Round 1 fixes: non-Copy Uuid, prelude type reservation, and consistent option<any> null handling" {
+    let sql = r#"
+        DEFINE TABLE token SCHEMAFULL;
+        DEFINE FIELD uid ON token TYPE uuid;
+        DEFINE FIELD meta ON token TYPE object;
+        DEFINE FIELD meta.uid ON token TYPE uuid;
+        DEFINE FIELD alt ON token TYPE uuid | int;
+
+        DEFINE TABLE option SCHEMAFULL;
+        DEFINE FIELD label ON option TYPE option<string>;
+
+        DEFINE TABLE set SCHEMAFULL;
+        DEFINE FIELD tags ON set TYPE set<string>;
+
+        DEFINE TABLE bag SCHEMAFULL;
+        DEFINE FIELD payload ON bag TYPE option<any>;
+        DEFINE FIELD any_or_str ON bag TYPE any | string;
+    "#
+    let schema = schema_parse(sql)?
+    let blood = schema_typegen(schema, .Blood)?
+
+    // Fix 1: claret.Uuid is non-Copy -> TokenPatch, Token_meta, and Token_alt MUST use @derive(Eq), never @derive(Copy, Eq).
+    assert blood.contains("@derive(Eq)\npub struct TokenPatch {")
+    assert !blood.contains("@derive(Copy, Eq)\npub struct TokenPatch {")
+    assert blood.contains("@derive(Eq)\npub struct Token_meta {")
+    assert !blood.contains("@derive(Copy, Eq)\npub struct Token_meta {")
+    assert blood.contains("@derive(Eq)\npub enum Token_alt {")
+    assert !blood.contains("@derive(Copy, Eq)\npub enum Token_alt {")
+
+    // Fix 2: Blood @prelude types (`Option`, `Set`, etc.) are reserved and never shadowed.
+    assert !blood.contains("pub struct Option {")
+    assert !blood.contains("pub struct Set {")
+    assert blood.contains("pub struct Option2 {")
+    assert blood.contains("pub struct Option2Table {}")
+    assert blood.contains("pub struct Set2 {")
+    assert blood.contains("pub struct Set2Table {}")
+
+    // Fix 3: option<any> and any | string collapse to claret.Value using r.presence (accepting Null/None/Absent) consistently across Row/Create/Patch.
+    let bag_start = blood.find("pub struct Bag {")?
+    let bag_end = std.text.find_from(blood, "\n}", bag_start)?
+    let bag_block = blood[bag_start..bag_end + 2].clone()
+    assert bag_block.contains("payload: claret.Value")
+    assert !bag_block.contains("payload: Option<claret.Value>")
+    assert bag_block.contains("any_or_str: claret.Value")
+    assert blood.contains("r.presence<claret.Value>(\"payload\")?")
+    assert !blood.contains("r.optional<claret.Value>(\"payload\")?")
+
+    let bag_create_start = blood.find("pub struct BagCreate {")?
+    let bag_create_end = std.text.find_from(blood, "\n}", bag_create_start)?
+    let bag_create_block = blood[bag_create_start..bag_create_end + 2].clone()
+    assert bag_create_block.contains("payload: claret.FieldPresence<claret.Value> = .Absent")
+}
+
+test "typegen final hardening: SCHEMALESS implicit roots, i64.MIN literal unions, param shadowing, and emit_orm stubs" {
+    // 1. SCHEMALESS dotted-only implicit parent omits reject_unknown on Events_meta; SCHEMAFULL emits it.
+    let implicit_sql = r#"
+        DEFINE TABLE events SCHEMALESS;
+        DEFINE FIELD meta.tag ON events TYPE string;
+        DEFINE TABLE strict_events SCHEMAFULL;
+        DEFINE FIELD meta.tag ON strict_events TYPE string;
+    "#
+    let implicit_blood = schema_typegen(schema_parse(implicit_sql)?, .Blood)?
+    let ev_dec_start = implicit_blood.find("impl claret.FromValue for Events_meta {")?
+    let ev_dec_end = std.text.find_from(implicit_blood, "\n}\n", ev_dec_start)?
+    let ev_dec_block = implicit_blood[ev_dec_start..ev_dec_end + 2].clone()
+    assert !ev_dec_block.contains("r.reject_unknown")
+
+    let st_dec_start = implicit_blood.find("impl claret.FromValue for StrictEvents_meta {")?
+    let st_dec_end = std.text.find_from(implicit_blood, "\n}\n", st_dec_start)?
+    let st_dec_block = implicit_blood[st_dec_start..st_dec_end + 2].clone()
+    assert st_dec_block.contains("r.reject_unknown([\"tag\"])?")
+
+    // Also exercise typegen_fold_dotted_fields_for_codegen directly on an unfolded SCHEMALESS TableSchema.
+    let unfolded_ev = table_schema(
+        "events",
+        [FieldSpec { name: "meta.tag", type_spec: .String }],
+        SchemaTableOptions { mode: .Flexible, permissions: .None },
+    )?
+    let unfolded_blood = orm_typegen(Orm.new([move unfolded_ev])?, .Blood)?
+    let unf_dec_start = unfolded_blood.find("impl claret.FromValue for Events_meta {")?
+    let unf_dec_end = std.text.find_from(unfolded_blood, "\n}\n", unf_dec_start)?
+    let unf_dec_block = unfolded_blood[unf_dec_start..unf_dec_end + 2].clone()
+    assert !unf_dec_block.contains("r.reject_unknown")
+
+    // 2. Signed i64.MIN literal union never traps with integer_overflow and emits Neg9223372036854775808.
+    let lim_sql = "DEFINE TABLE lim SCHEMAFULL; DEFINE FIELD v ON lim TYPE -9223372036854775808 | 0;"
+    let lim_blood = schema_typegen(schema_parse(lim_sql)?, .Blood)?
+    assert lim_blood.contains("pub enum Lim_v {")
+    assert lim_blood.contains("Neg9223372036854775808")
+    assert lim_blood.contains("Int0")
+    assert lim_blood.contains("claret.Value.Int(std.i64.MIN)")
+
+    // 3. Function parameters named $claret / $decimal / schema_fn never shadow package or helper names,
+    //    and emit_orm: false suppresses function-only external table stubs.
+    let fn_sql = r#"
+        DEFINE TABLE item SCHEMAFULL;
+        DEFINE FIELD name ON item TYPE string;
+        DEFINE FUNCTION fn::shadow($claret: string, $decimal: decimal, $fn_shadow_schema: int, $ext: record<ghost_ext>) -> decimal {
+            RETURN $decimal;
+        };
+    "#
+    let fn_schema = schema_parse(fn_sql)?
+    let fn_with_orm = schema_typegen_with(fn_schema, .Blood, TypegenOptions { emit_orm: true })?
+    assert fn_with_orm.contains("pub struct GhostExtTable {}")
+    assert fn_with_orm.contains("pub fn fn_shadow(claret_2: str, decimal_2: decimal.Decimal, fn_shadow_schema_2: i64, ext: claret.Ref<GhostExtTable>) -> claret.Expr<decimal.Decimal>")
+    assert fn_with_orm.contains("claret.ToValue.to_value(claret_2)")
+    assert fn_with_orm.contains("claret.ToValue.to_value(decimal_2)")
+    assert fn_with_orm.contains("fn_shadow_schema()?.call_values<decimal.Decimal>")
+
+    let fn_no_orm = schema_typegen_with(fn_schema, .Blood, TypegenOptions { emit_orm: false })?
+    assert !fn_no_orm.contains("GhostExtTable")
+    assert !fn_no_orm.contains("fn_shadow")
 }
 
 test "legacy schema_snapshot accepts database access, user and nested NBSP credential markers" {
@@ -565,4 +954,576 @@ test "schema_review_snapshot returns ReviewSnapshot with ReviewEntity values and
     assert first.remove == "REMOVE TABLE item"
     let decoded = std.json.decode<ReviewSnapshot>(std.json.encode(snapshot))?
     assert decoded == snapshot
+}
+
+priv fn schema_test_lazy_default() -> Value {
+    .Str("lazy")
+}
+
+test "enriched schema_parse extracts table, field, index, and function metadata" {
+    let sql = r#"
+        DEFINE TABLE person TYPE NORMAL SCHEMAFULL;
+        DEFINE TABLE org TYPE ANY SCHEMALESS;
+        DEFINE TABLE knows TYPE RELATION IN person OUT person | org ENFORCED SCHEMAFULL;
+        DEFINE FIELD full_name ON person TYPE string COMPUTED string::concat($this.first, ' ', $this.last);
+        DEFINE FIELD tagged_comp ON person TYPE string COMPUTED string::concat($this.value, '!') COMMENT 'derived';
+        DEFINE FIELD created ON person TYPE datetime DEFAULT ALWAYS time::now() READONLY;
+        DEFINE FIELD role ON person TYPE string DEFAULT 'member';
+        DEFINE FIELD meta ON person TYPE object FLEXIBLE;
+        DEFINE FIELD items[*].name ON person TYPE string;
+        DEFINE INDEX idx_v ON doc FIELDS emb HNSW DIMENSION 3;
+        DEFINE INDEX idx_u ON person FIELDS role, created UNIQUE;
+        DEFINE INDEX idx_plain ON person FIELDS role;
+        DEFINE INDEX idx_ft ON person FIELDS full_name FULLTEXT ANALYZER simple;
+        DEFINE INDEX idx_cnt ON person COUNT;
+        DEFINE FUNCTION fn::add($a: int, $b: int) -> int { RETURN $a + $b; };
+        DEFINE FUNCTION fn::noop() { RETURN NONE; };
+        DEFINE FUNCTION fn::complex($xs: option<array<record<person | org>>>, $meta: { k: string }) -> { ok: bool } { RETURN { ok: true }; };
+    "#
+    let parsed = schema_parse(sql)?
+    assert parsed.definitions.len() == 17
+
+    let person = parsed.definitions[0]
+    assert person.kind == "TABLE"
+    assert person.table_kind == "NORMAL"
+    assert person.schemafull
+    assert !person.relation
+    assert !person.enforced
+
+    let org = parsed.definitions[1]
+    assert org.table_kind == "ANY"
+    assert !org.schemafull
+
+    let knows = parsed.definitions[2]
+    assert knows.kind == "TABLE"
+    assert knows.relation
+    assert knows.table_kind == "RELATION"
+    assert knows.in_tables == ["person"]
+    assert knows.out_tables == ["person", "org"]
+    assert knows.enforced
+    assert knows.schemafull
+
+    let full_name = parsed.definitions[3]
+    assert full_name.kind == "FIELD"
+    assert full_name.type_name == "string"
+    assert full_name.computed
+    assert full_name.computed_expr == r"string::concat($this.first, ' ', $this.last)"
+    assert !full_name.has_default
+    assert !full_name.default_always
+
+    let tagged_comp = parsed.definitions[4]
+    assert tagged_comp.computed
+    assert tagged_comp.computed_expr == r"string::concat($this.value, '!')"
+
+    let created = parsed.definitions[5]
+    assert created.type_name == "datetime"
+    assert created.has_default
+    assert created.default_always
+    assert created.read_only
+    assert !created.computed
+
+    let role = parsed.definitions[6]
+    assert role.has_default
+    assert !role.default_always
+    assert !role.read_only
+
+    let meta = parsed.definitions[7]
+    assert meta.flexible
+    assert meta.type_name == "object"
+
+    let wildcard = parsed.definitions[8]
+    assert wildcard.name == "items[*].name"
+    assert wildcard.scope == "person"
+    assert wildcard.type_name == "string"
+
+    let idx_v = parsed.definitions[9]
+    assert idx_v.index_kind == "HNSW"
+    assert idx_v.index_fields == ["emb"]
+
+    let idx_u = parsed.definitions[10]
+    assert idx_u.index_kind == "UNIQUE"
+    assert idx_u.index_fields == ["role", "created"]
+
+    let idx_plain = parsed.definitions[11]
+    assert idx_plain.index_kind == "STANDARD"
+    assert idx_plain.index_fields == ["role"]
+
+    let idx_ft = parsed.definitions[12]
+    assert idx_ft.index_kind == "FULLTEXT"
+    assert idx_ft.index_fields == ["full_name"]
+
+    let idx_cnt = parsed.definitions[13]
+    assert idx_cnt.index_kind == "COUNT"
+    assert idx_cnt.index_fields.is_empty()
+
+    let fn_add = parsed.definitions[14]
+    assert fn_add.kind == "FUNCTION"
+    assert fn_add.name == "fn::add"
+    assert fn_add.fn_params == [("a", "int"), ("b", "int")]
+    assert fn_add.fn_return == "int"
+
+    let fn_noop = parsed.definitions[15]
+    assert fn_noop.fn_params.is_empty()
+    assert fn_noop.fn_return.is_empty()
+
+    let fn_complex = parsed.definitions[16]
+    assert fn_complex.fn_params == [("xs", "option<array<record<person | org>>>"), ("meta", "{ k: string }")]
+    assert fn_complex.fn_return == "{ ok: bool }"
+
+    // JSON round-trip preserves enriched metadata.
+    let roundtrip = std.json.decode<SchemaDefinition>(std.json.encode(knows))?
+    assert roundtrip == knows
+    let fn_roundtrip = std.json.decode<SchemaDefinition>(std.json.encode(fn_add))?
+    assert fn_roundtrip == fn_add
+}
+
+test "schema_field_typed renders modifiers, assertions, references, wildcards and rejects invalid specs" {
+    let flex_field = schema_field_typed("person", FieldSpec {
+        name: "meta",
+        type_spec: TypeSpec.flexible_object([])?,
+        flexible: true,
+        comment: .Some("extra metadata"),
+    })?
+    assert flex_field.flexible
+    assert flex_field.statement.contains("TYPE object FLEXIBLE")
+    assert flex_field.statement.contains("COMMENT")
+
+    let wildcard_field = schema_field_typed("order", FieldSpec {
+        name: "items[*].name",
+        type_spec: .String,
+    })?
+    assert wildcard_field.name == "items[*].name"
+    assert wildcard_field.statement.contains("DEFINE FIELD `items`[*].`name` ON TABLE `order` TYPE string")
+    assert schema_review_snapshot(wildcard_field.statement)?.entities.len() == 1
+
+    let ro_default_always = schema_field_typed("person", FieldSpec {
+        name: "created",
+        type_spec: .Datetime,
+        read_only: true,
+        default_spec: .Some(.Server { expr: "time::now()", always: true }),
+    })?
+    assert ro_default_always.read_only
+    assert ro_default_always.has_default
+    assert ro_default_always.default_always
+    assert ro_default_always.statement.contains("DEFAULT ALWAYS time::now()")
+    assert ro_default_always.statement.contains("READONLY")
+
+    let val_default = schema_field_typed("person", FieldSpec {
+        name: "role",
+        type_spec: .String,
+        default_spec: .Some(.ServerValue { value: .Str("member"), always: false }),
+        assertions: [r"$value != ''", r"string::len($value) <= 32"],
+    })?
+    assert val_default.has_default
+    assert !val_default.default_always
+    assert val_default.statement.contains("DEFAULT 'member'")
+    assert val_default.statement.contains(r"ASSERT ($value != '') AND (string::len($value) <= 32)")
+
+    let comp = schema_field_typed("person", FieldSpec {
+        name: "full_name",
+        type_spec: .String,
+        read_only: true,
+        computed_expr: .Some(r"string::concat($this.first, ' ', $this.last)"),
+    })?
+    assert comp.computed
+    assert comp.computed_expr == r"string::concat($this.first, ' ', $this.last)"
+    assert comp.statement.contains(r"COMPUTED string::concat($this.first, ' ', $this.last)")
+
+    let ref_cascade = schema_field_typed("person", FieldSpec {
+        name: "org",
+        type_spec: TypeSpec.option(TypeSpec.record_one("org")?),
+        reference: .Some(ReferenceSpec { table: .Some("org"), on_delete: .Some(.Cascade) }),
+    })?
+    assert ref_cascade.statement.contains("REFERENCE ON DELETE CASCADE")
+
+    let ref_unset = schema_field_typed("person", FieldSpec {
+        name: "manager",
+        type_spec: TypeSpec.option(TypeSpec.record_one("person")?),
+        reference: .Some(ReferenceSpec { on_delete: .Some(.Unset) }),
+    })?
+    assert ref_unset.statement.contains("REFERENCE ON DELETE UNSET")
+
+    let ref_then = schema_field_typed("person", FieldSpec {
+        name: "mentor",
+        type_spec: TypeSpec.option(TypeSpec.record_one("person")?),
+        reference: .Some(ReferenceSpec { on_delete: .Some(.Then(r"UPDATE $this SET flagged = true")) }),
+    })?
+    assert ref_then.statement.contains(r"REFERENCE ON DELETE THEN (UPDATE $this SET flagged = true)")
+
+    // Rejects computed + default / lazy_default / value_expr.
+    assert (try schema_field_typed("person", FieldSpec {
+        name: "bad_comp",
+        type_spec: .String,
+        computed_expr: .Some("'x'"),
+        default_spec: .Some(.Server { expr: "'y'" }),
+    })) is .Err
+    assert (try schema_field_typed("person", FieldSpec {
+        name: "bad_lazy",
+        type_spec: .String,
+        computed_expr: .Some("'x'"),
+        lazy_default: .Some(schema_test_lazy_default),
+    })) is .Err
+
+    // Rejects multi-statement injection in clauses.
+    assert (try schema_field_typed("person", FieldSpec {
+        name: "inj1",
+        type_spec: .String,
+        computed_expr: .Some("'x'; DEFINE TABLE pwn"),
+    })) is .Err
+    assert (try schema_field_typed("person", FieldSpec {
+        name: "inj2",
+        type_spec: .String,
+        default_spec: .Some(.Server { expr: "'x'; DEFINE TABLE pwn" }),
+    })) is .Err
+    assert (try schema_field_typed("person", FieldSpec {
+        name: "inj3",
+        type_spec: .String,
+        assertions: [r"$value != ''; DEFINE TABLE pwn", r"true"],
+    })) is .Err
+    assert (try schema_field_typed("person", FieldSpec {
+        name: "inj4",
+        type_spec: TypeSpec.option(TypeSpec.record_one("person")?),
+        reference: .Some(ReferenceSpec { on_delete: .Some(.Then("true; DEFINE TABLE pwn")) }),
+    })) is .Err
+}
+
+test "Q29 entity builders cover analyzer, param, sequence, config, and typed access with secret redaction" {
+    // Analyzer: uppercases tokenizers/filters, rejects empty tokenizers and ';' injection.
+    let an = schema_analyzer("english_text", AnalyzerOptions {
+        tokenizers: ["blank", "class"],
+        filters: ["lowercase", "snowball(english)"],
+        comment: .Some("fulltext"),
+    })?
+    assert an.kind == "ANALYZER"
+    assert an.name == "english_text"
+    assert an.statement.contains("TOKENIZERS BLANK, CLASS")
+    assert an.statement.contains("FILTERS LOWERCASE, SNOWBALL(ENGLISH)")
+    assert an.statement.contains("COMMENT")
+    assert (try schema_analyzer("bad_empty", AnalyzerOptions { tokenizers: [] })) is .Err
+    assert (try schema_analyzer("bad_inj", AnalyzerOptions { tokenizers: ["blank; DEFINE TABLE pwn"] })) is .Err
+    assert (try schema_analyzer("bad_filt", AnalyzerOptions { tokenizers: ["blank"], filters: ["ascii; DEFINE TABLE pwn"] })) is .Err
+
+    // Param: strips leading '$', rejects injection.
+    let p1 = schema_param(r"$app_name", ParamOptions { value_expr: "'claret'", comment: .Some("name") })?
+    let p2 = schema_param("app_name", ParamOptions { value_expr: "'claret'" })?
+    assert p1.kind == "PARAM"
+    assert p1.name == "app_name"
+    assert p2.name == "app_name"
+    assert p1.statement.contains(r"DEFINE PARAM $app_name VALUE 'claret'")
+    assert (try schema_param(r"$bad", ParamOptions { value_expr: "'x'; DEFINE TABLE pwn" })) is .Err
+    assert (try schema_param("", ParamOptions { value_expr: "1" })) is .Err
+
+    // Sequence: always emits BATCH 1000 START 0 by default, rejects batch == 0.
+    let seq_def = schema_sequence("order_seq", SequenceOptions {})?
+    assert seq_def.kind == "SEQUENCE"
+    assert seq_def.name == "order_seq"
+    assert seq_def.statement.contains("BATCH 1000 START 0")
+    let seq_custom = schema_sequence("custom_seq", SequenceOptions { batch: 50, start: 100 })?
+    assert seq_custom.statement.contains("BATCH 50 START 100")
+    assert (try schema_sequence("bad_seq", SequenceOptions { batch: 0 })) is .Err
+
+    // Config GraphQL & API.
+    let gql_auto = schema_config_graphql(GraphqlConfigOptions {})?
+    assert gql_auto.kind == "CONFIG"
+    assert gql_auto.name == "GRAPHQL"
+    assert gql_auto.statement == "DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS AUTO"
+    let gql_inc = schema_config_graphql(GraphqlConfigOptions {
+        tables: .Include(["person", "article"]),
+        functions: .None,
+    })?
+    assert gql_inc.statement.contains("TABLES INCLUDE `person`, `article` FUNCTIONS NONE")
+    assert (try schema_config_graphql(GraphqlConfigOptions { tables: .Include([]) })) is .Err
+
+    let api_cfg = schema_config_api(ApiConfigOptions { permissions: .Full })?
+    assert api_cfg.kind == "CONFIG"
+    assert api_cfg.name == "API"
+    assert api_cfg.statement == "DEFINE CONFIG API PERMISSIONS FULL"
+    assert (try schema_config_api(ApiConfigOptions { permissions: .Rules("FULL; DEFINE TABLE pwn") })) is .Err
+
+    // Access: Record -> opaque == true.
+    let rec_acc = schema_access_typed("account", AccessOptions {
+        kind: .Record {
+            signup: .Some(r"CREATE person SET email = $email"),
+            signin: .Some(r"SELECT * FROM person WHERE email = $email"),
+        },
+        duration: AccessDuration { token: .Some("15m"), session: .Some("12h") },
+    })?
+    assert rec_acc.opaque
+    assert rec_acc.definition.kind == "ACCESS"
+    assert rec_acc.definition.scope == "DATABASE"
+    assert rec_acc.definition.statement.contains("TYPE RECORD")
+    assert rec_acc.definition.statement.contains("SIGNUP (")
+    assert rec_acc.definition.statement.contains("SIGNIN (")
+    assert rec_acc.definition.statement.contains("DURATION FOR TOKEN 15m, FOR SESSION 12h")
+
+    // Access: Jwt with inline key -> opaque == true; with url -> opaque == false.
+    let jwt_key = schema_access_typed("jwt_sec", AccessOptions {
+        kind: .Jwt {
+            algorithm: .Some("HS256"),
+            key: .Some("secret-value-xyz"),
+        },
+    })?
+    assert jwt_key.opaque
+    assert jwt_key.definition.statement.contains("TYPE JWT ALGORITHM HS256")
+
+    let jwt_url = schema_access_typed("jwt_jwks", AccessOptions {
+        kind: .Jwt {
+            url: .Some("https://issuer.example/.well-known/jwks.json"),
+        },
+    })?
+    assert !jwt_url.opaque
+    assert jwt_url.definition.statement.contains("TYPE JWT URL 'https://issuer.example/.well-known/jwks.json'")
+    assert jwt_url.definition.statement.contains("DURATION FOR SESSION NONE")
+
+    // Access: Bearer -> opaque == false with default FOR GRANT 4w2d, FOR TOKEN 1h, FOR SESSION NONE.
+    let bearer_user = schema_access_typed("api_key", AccessOptions {
+        kind: .Bearer { target: .User },
+    })?
+    assert !bearer_user.opaque
+    assert bearer_user.definition.statement.contains("TYPE BEARER FOR USER")
+    assert bearer_user.definition.statement.contains("DURATION FOR GRANT 4w2d, FOR TOKEN 1h, FOR SESSION NONE")
+
+    let bearer_rec = schema_access_typed("rec_key", AccessOptions {
+        kind: .Bearer { target: .Record },
+        duration: AccessDuration { token: .Some("30m") },
+    })?
+    assert !bearer_rec.opaque
+    assert bearer_rec.definition.statement.contains("TYPE BEARER FOR RECORD")
+    assert bearer_rec.definition.statement.contains("DURATION FOR GRANT 4w2d, FOR TOKEN 30m, FOR SESSION NONE")
+
+    // Access validation guards.
+    assert (try schema_access_typed("bad_grant_rec", AccessOptions {
+        kind: .Record { signin: .Some("SELECT * FROM person") },
+        duration: AccessDuration { grant: .Some("1d") },
+    })) is .Err
+    assert (try schema_access_typed("bad_grant_jwt", AccessOptions {
+        kind: .Jwt { url: .Some("https://issuer.example/jwks.json") },
+        duration: AccessDuration { grant: .Some("1d") },
+    })) is .Err
+    assert (try schema_access_typed("bad_mix", AccessOptions {
+        kind: .Jwt { url: .Some("https://issuer.example/jwks.json"), key: .Some("secret") },
+    })) is .Err
+    assert (try schema_access_typed("bad_alg", AccessOptions {
+        kind: .Jwt { algorithm: .Some("MD5"), key: .Some("secret") },
+    })) is .Err
+    assert (try schema_access_typed("bad_inj_rec", AccessOptions {
+        kind: .Record { signin: .Some("SELECT * FROM person); DEFINE TABLE pwn") },
+    })) is .Err
+    assert (try schema_access_typed("bad_inj_dur", AccessOptions {
+        kind: .Bearer { target: .User },
+        duration: AccessDuration { token: .Some("1h; DEFINE TABLE pwn") },
+    })) is .Err
+
+    // Review Focus #4 (secret redaction): schema_review_snapshot MUST refuse with zero secret/name leak.
+    assert_review_refused(
+        jwt_key.definition.statement,
+        ["secret-value-xyz", "jwt_sec"],
+    )
+}
+
+test "upgraded schema_check validates nested fields, record links, readonly, computed, unset, and record tables" {
+    let schema = schema_parse(r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD name ON person TYPE string;
+        DEFINE FIELD nickname ON person TYPE option<string>;
+        DEFINE FIELD created ON person TYPE datetime DEFAULT time::now() READONLY;
+        DEFINE FIELD full_name ON person TYPE string COMPUTED string::concat($this.name, '!');
+        DEFINE FIELD meta ON person TYPE object FLEXIBLE;
+
+        DEFINE TABLE article SCHEMAFULL;
+        DEFINE FIELD title ON article TYPE string;
+        DEFINE FIELD author ON article TYPE record<person>;
+        DEFINE FIELD reviewer ON article TYPE option<record<person>>;
+        DEFINE FIELD details ON article TYPE object;
+        DEFINE FIELD details.code ON article TYPE string;
+        DEFINE FIELD items ON article TYPE array<object>;
+        DEFINE FIELD items[*].label ON article TYPE string;
+
+        DEFINE TABLE knows TYPE RELATION IN person OUT person ENFORCED SCHEMAFULL;
+        DEFINE FIELD weight ON knows TYPE int;
+    "#)?
+
+    // Valid queries: nested dotted field, wildcard field, flexible object child, record-link dereference,
+    // CREATE SET on READONLY, UNSET on optional field, valid RELATE.
+    assert schema_check(schema, "SELECT details.code, items[*].label, author.name, reviewer.nickname FROM article WHERE author = person:p1 AND author.name = 'Ada';")?.is_empty()
+    assert schema_check(schema, "SELECT meta.anything FROM person;")?.is_empty()
+    assert schema_check(schema, "CREATE person SET name = 'Ada', created = time::now();")?.is_empty()
+    assert schema_check(schema, "UPDATE person:p1 UNSET nickname;")?.is_empty()
+    assert schema_check(schema, "RELATE person:p1->knows->person:p2 SET weight = 1;")?.is_empty()
+
+    // Reject unknown dotted child (details.bogus -> unknown-field).
+    let bad_dot = schema_check(schema, "SELECT details.bogus FROM article;")?
+    assert bad_dot.len() == 1
+    assert bad_dot[0].code == "unknown-field"
+
+    // Reject unknown target field across record link (author.bogus -> unknown-field).
+    let bad_link = schema_check(schema, "SELECT author.bogus FROM article;")?
+    assert bad_link.len() == 1
+    assert bad_link[0].code == "unknown-field"
+
+    // Reject UPDATE SET on READONLY (readonly-field).
+    let bad_ro = schema_check(schema, "UPDATE person:p1 SET created = time::now();")?
+    assert bad_ro.len() == 1
+    assert bad_ro[0].code == "readonly-field"
+
+    // Reject UPSERT SET on READONLY (readonly-field).
+    let bad_ro_upsert = schema_check(schema, "UPSERT person:p1 SET created = time::now();")?
+    assert bad_ro_upsert.len() == 1
+    assert bad_ro_upsert[0].code == "readonly-field"
+
+    // Reject CREATE and UPDATE on COMPUTED (computed-field).
+    let bad_comp_create = schema_check(schema, "CREATE person SET name = 'Ada', full_name = 'Ada!';")?
+    assert bad_comp_create.len() == 1
+    assert bad_comp_create[0].code == "computed-field"
+
+    let bad_comp_update = schema_check(schema, "UPDATE person:p1 SET full_name = 'Ada!';")?
+    assert bad_comp_update.len() == 1
+    assert bad_comp_update[0].code == "computed-field"
+
+    // Reject UNSET on required field (unset-required).
+    let bad_unset = schema_check(schema, "UPDATE person:p1 UNSET name;")?
+    assert bad_unset.len() == 1
+    assert bad_unset[0].code == "unset-required"
+
+    // Reject wrong record table in WHERE and SET (wrong-record-table).
+    let bad_rec_where = schema_check(schema, "SELECT title FROM article WHERE author = article:a1;")?
+    assert bad_rec_where.len() == 1
+    assert bad_rec_where[0].code == "wrong-record-table"
+
+    let bad_rec_set = schema_check(schema, "UPDATE article:a1 SET author = article:a2;")?
+    assert bad_rec_set.len() == 1
+    assert bad_rec_set[0].code == "wrong-record-table"
+
+    // Reject scalar type mismatch in SET (type-mismatch).
+    let bad_set_type = schema_check(schema, "UPDATE person:p1 SET name = 42;")?
+    assert bad_set_type.len() == 1
+    assert bad_set_type[0].code == "type-mismatch"
+
+    // Reject unknown relation edge table in RELATE (unknown-table).
+    let bad_relate = schema_check(schema, "RELATE person:p1->missing_edge->person:p2;")?
+    assert bad_relate.len() == 1
+    assert bad_relate[0].code == "unknown-table"
+
+    // Inline TypeSpec.Object dotted fields and non-false-positive permissions/partial index parsing.
+    let inline_schema = schema_parse(r#"
+        DEFINE TABLE box TYPE NORMAL SCHEMAFULL PERMISSIONS FOR select WHERE enforced = false;
+        DEFINE FIELD spec ON box TYPE { code: string, count: int };
+        DEFINE FIELD note ON box TYPE string PERMISSIONS WHERE readonly = false;
+        DEFINE INDEX idx_partial ON box FIELDS note WHERE unique = true;
+    "#)?
+    assert !inline_schema.definitions[0].enforced
+    assert !inline_schema.definitions[2].read_only
+    assert inline_schema.definitions[3].index_kind == "STANDARD"
+    assert schema_check(inline_schema, "SELECT spec.code FROM box WHERE spec.count >= 1;")?.is_empty()
+    let bad_inline = schema_check(inline_schema, "SELECT spec.bogus FROM box WHERE spec.count = 'no';")?
+    assert bad_inline.len() == 2
+    assert bad_inline[0].code == "unknown-field"
+    assert bad_inline[1].code == "type-mismatch"
+}
+
+test "round 1 regressions: trailing line comments cannot erase DDL clauses, empty quoted idents never trap, and GraphQL fn:: prefix stays unquoted" {
+    // 1. Trailing line comments (--, //, #) in schema_field_typed, schema_analyzer, and schema_param
+    //    must never comment out subsequent DDL clauses.
+    let f_dash = schema_field_typed("person", FieldSpec {
+        name: "role",
+        type_spec: .String,
+        read_only: true,
+        default_spec: .Some(.Server { expr: "'guest' -- default role" }),
+        assertions: [r"$value != '' // non-empty"],
+        reference: .Some(ReferenceSpec { on_delete: .Some(.Unset) }),
+        permissions: .Some(.None),
+    })?
+    assert f_dash.has_default
+    assert f_dash.read_only
+    assert f_dash.statement.contains("DEFAULT 'guest'")
+    assert f_dash.statement.contains("READONLY")
+    assert f_dash.statement.contains(r"ASSERT $value != ''")
+    assert f_dash.statement.contains("REFERENCE ON DELETE UNSET")
+    assert f_dash.statement.contains("PERMISSIONS NONE")
+    assert !f_dash.statement.contains("--")
+    assert !f_dash.statement.contains("//")
+
+    let f_hash = schema_field_typed("person", FieldSpec {
+        name: "bio",
+        type_spec: .String,
+        read_only: true,
+        value_expr: .Some(r"string::trim($value) # normalize"),
+        assertions: [r"$value != '' -- a", r"string::len($value) <= 80 # b"],
+        permissions: .Some(.None),
+    })?
+    assert f_hash.read_only
+    assert f_hash.statement.contains(r"VALUE string::trim($value) READONLY")
+    assert f_hash.statement.contains(r"ASSERT ($value != '') AND (string::len($value) <= 80) PERMISSIONS NONE")
+    assert !f_hash.statement.contains("#")
+    assert !f_hash.statement.contains("--")
+
+    let f_comp = schema_field_typed("person", FieldSpec {
+        name: "label",
+        type_spec: .String,
+        computed_expr: .Some(r"string::concat($this.role, '!') // computed"),
+        comment: .Some("derived label"),
+    })?
+    assert f_comp.computed
+    assert f_comp.computed_expr == r"string::concat($this.role, '!')"
+    assert f_comp.statement.contains("COMMENT")
+    assert !f_comp.statement.contains("//")
+
+    let an_comments = schema_analyzer("safe_text", AnalyzerOptions {
+        tokenizers: ["blank -- split spaces", "class // split class"],
+        filters: ["lowercase # fold case", "snowball(english) -- stem"],
+        comment: .Some("clean analyzer"),
+    })?
+    assert an_comments.statement.contains("TOKENIZERS BLANK, CLASS")
+    assert an_comments.statement.contains("FILTERS LOWERCASE, SNOWBALL(ENGLISH)")
+    assert an_comments.statement.contains("COMMENT")
+    assert !an_comments.statement.contains("--")
+    assert !an_comments.statement.contains("//")
+    assert !an_comments.statement.contains("#")
+    assert (try schema_analyzer("bad_embedded", AnalyzerOptions {
+        tokenizers: ["blank"],
+        filters: ["snowball(english -- embedded\n)"],
+    })) is .Err
+
+    let p_dash = schema_param(r"$env", ParamOptions { value_expr: "'dev' -- env note", comment: .Some("environment") })?
+    assert p_dash.statement.contains(r"DEFINE PARAM $env VALUE 'dev' COMMENT")
+    assert !p_dash.statement.contains("--")
+    let p_slash = schema_param(r"$ver", ParamOptions { value_expr: "1 // version", comment: .Some("v1") })?
+    assert p_slash.statement.contains(r"DEFINE PARAM $ver VALUE 1 COMMENT")
+    assert !p_slash.statement.contains("//")
+    let p_hash = schema_param(r"$tag", ParamOptions { value_expr: "'alpha' # tag", comment: .Some("release") })?
+    assert p_hash.statement.contains(r"DEFINE PARAM $tag VALUE 'alpha' COMMENT")
+    assert !p_hash.statement.contains("#")
+
+    // 2. Empty quoted identifiers in schema_check must return diagnostics cleanly without trapping.
+    let person_schema = schema_parse("DEFINE TABLE person SCHEMAFULL; DEFINE FIELD name ON person TYPE string;")?
+    let empty_proj_bt = schema_check(person_schema, "SELECT `` FROM person;")?
+    assert empty_proj_bt.len() == 1
+    assert empty_proj_bt[0].code == "unknown-field"
+
+    let empty_proj_angle = schema_check(person_schema, "SELECT ⟨⟩ FROM person;")?
+    assert empty_proj_angle.len() == 1
+    assert empty_proj_angle[0].code == "unknown-field"
+
+    let empty_where_bt = schema_check(person_schema, "SELECT name FROM person WHERE `` = 1;")?
+    assert empty_where_bt.len() == 1
+    assert empty_where_bt[0].code == "unknown-field"
+
+    let empty_where_angle = schema_check(person_schema, "SELECT name FROM person WHERE ⟨⟩ = 1;")?
+    assert empty_where_angle.len() == 1
+    assert empty_where_angle[0].code == "unknown-field"
+
+    let empty_tbl = schema_check(person_schema, "SELECT name FROM ``;")?
+    assert empty_tbl.len() == 1
+    assert empty_tbl[0].code == "unknown-table"
+
+    // 3. GraphQL CONFIG FUNCTIONS INCLUDE preserves leading fn:: prefix unquoted.
+    let gql_fn = schema_config_graphql(GraphqlConfigOptions {
+        tables: .None,
+        functions: .Include(["fn::add", "FN::math::mul"]),
+    })?
+    assert gql_fn.statement == "DEFINE CONFIG GRAPHQL TABLES NONE FUNCTIONS INCLUDE fn::`add`, fn::`math`::`mul`"
+    assert !gql_fn.statement.contains("`fn`::")
+    assert (try schema_config_graphql(GraphqlConfigOptions {
+        functions: .Include(["fn::"]),
+    })) is .Err
 }

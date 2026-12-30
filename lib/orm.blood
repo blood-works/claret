@@ -1,0 +1,2777 @@
+namespace claret
+
+// ============================================================================
+// Table, Index, Event, & Function Schema Descriptors (Q20, Q24, Q26, Q27, Q30)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum TableKind {
+    Normal
+    Relation
+    Any
+}
+
+pub struct IndexSpec {
+    name: str,
+    fields: Vec<str>,
+    kind: SchemaIndexKind = .Standard,
+}
+
+@derive(Eq)
+pub struct EventSpec {
+    name: str,
+    when: str,
+    body: str,
+}
+
+pub struct TableSchema {
+    name: str,
+    kind: TableKind = .Normal,
+    options: SchemaTableOptions = SchemaTableOptions {},
+    /// Single canonical store for both stored and computed (`computed_expr.is_some()`) fields.
+    fields: Vec<FieldSpec> = [],
+    indexes: Vec<IndexSpec> = [],
+    events: Vec<EventSpec> = [],
+    in_tables: Vec<str> = [],
+    out_tables: Vec<str> = [],
+    enforced: bool = false,
+}
+
+priv fn orm_table_definition(t: TableSchema) -> SchemaDefinition fails { SchemaError } {
+    match t.kind {
+        .Normal => schema_table(t.name, t.options)?,
+        .Relation => schema_relation(t.name, t.in_tables, t.out_tables, t.enforced, t.options)?,
+        .Any => {
+            let sql = "DEFINE TABLE ${schema_identifier(t.name)?} TYPE ANY"
+            schema_table_tail(mut sql, t.options)
+            schema_one_definition(sql)?
+        },
+    }
+}
+
+priv fn orm_validate_table_schema(t: TableSchema) fails { SchemaError } {
+    let _ = orm_table_definition(t)?
+    for tbl in t.in_tables {
+        let _ = schema_identifier(tbl)?
+    }
+    for tbl in t.out_tables {
+        let _ = schema_identifier(tbl)?
+    }
+    let _ = flatten_fields(t.fields)?
+    let idx_names: std.BTreeSet<str> = std.BTreeSet.new()
+    for idx in t.indexes {
+        if !idx_names.insert(idx.name.clone()) {
+            fail .Duplicate { kind: "INDEX", name: idx.name.clone(), scope: t.name.clone() }
+        }
+        let _ = schema_index(t.name, idx.name, idx.fields, idx.kind)?
+    }
+    let ev_names: std.BTreeSet<str> = std.BTreeSet.new()
+    for ev in t.events {
+        if !ev_names.insert(ev.name.clone()) {
+            fail .Duplicate { kind: "EVENT", name: ev.name.clone(), scope: t.name.clone() }
+        }
+        let _ = schema_event(t.name, ev.name, EventOptions { when: ev.when.clone(), body: ev.body.clone() })?
+    }
+}
+
+pub fn table_schema(
+    name: str,
+    fields: Vec<FieldSpec>,
+    options: SchemaTableOptions = SchemaTableOptions {},
+) -> TableSchema fails { SchemaError } {
+    let t = TableSchema {
+        name: name.clone(),
+        kind: .Normal,
+        options: options.clone(),
+        fields: fields.clone(),
+    }
+    orm_validate_table_schema(t)?
+    t
+}
+
+pub fn edge_schema(
+    name: str,
+    in_tables: Vec<str>,
+    out_tables: Vec<str>,
+    enforced: bool,
+    fields: Vec<FieldSpec> = [],
+    options: SchemaTableOptions = SchemaTableOptions {},
+) -> TableSchema fails { SchemaError } {
+    let t = TableSchema {
+        name: name.clone(),
+        kind: .Relation,
+        options: options.clone(),
+        fields: fields.clone(),
+        in_tables: in_tables.clone(),
+        out_tables: out_tables.clone(),
+        enforced,
+    }
+    orm_validate_table_schema(t)?
+    t
+}
+
+pub fn TableSchema.with_field(t: TableSchema, field: FieldSpec) -> TableSchema fails { SchemaError } {
+    FieldSpec.validate(field)?
+    for existing in t.fields {
+        if existing.name == field.name {
+            fail .Duplicate { kind: "FIELD", name: field.name.clone(), scope: t.name.clone() }
+        }
+    }
+    let next_fields = t.fields.clone()
+    next_fields.push(field.clone())
+    let _ = flatten_fields(next_fields)?
+    TableSchema { fields: move next_fields, ..t.clone() }
+}
+
+pub fn TableSchema.with_computed(
+    t: TableSchema,
+    name: str,
+    type_spec: TypeSpec,
+    expr_sql: str,
+    permissions: Option<SchemaPermissions> = .None,
+    comment: Option<str> = .None,
+) -> TableSchema fails { SchemaError } {
+    let clean = schema_check_single_expr(expr_sql)?
+    let spec = FieldSpec {
+        name: name.clone(),
+        type_spec: type_spec.clone(),
+        read_only: true,
+        computed_expr: .Some(move clean),
+        permissions: permissions.clone(),
+        comment: comment.clone(),
+    }
+    t.with_field(spec)?
+}
+
+pub fn TableSchema.with_index(t: TableSchema, index: IndexSpec) -> TableSchema fails { SchemaError } {
+    for existing in t.indexes {
+        if existing.name == index.name {
+            fail .Duplicate { kind: "INDEX", name: index.name.clone(), scope: t.name.clone() }
+        }
+    }
+    let _ = schema_index(t.name, index.name, index.fields, index.kind)?
+    let next_indexes = t.indexes.clone()
+    next_indexes.push(index.clone())
+    TableSchema { indexes: move next_indexes, ..t.clone() }
+}
+
+pub fn TableSchema.with_event(t: TableSchema, event: EventSpec) -> TableSchema fails { SchemaError } {
+    for existing in t.events {
+        if existing.name == event.name {
+            fail .Duplicate { kind: "EVENT", name: event.name.clone(), scope: t.name.clone() }
+        }
+    }
+    let _ = schema_event(t.name, event.name, EventOptions { when: event.when.clone(), body: event.body.clone() })?
+    let next_events = t.events.clone()
+    next_events.push(event.clone())
+    TableSchema { events: move next_events, ..t.clone() }
+}
+
+pub fn TableSchema.with_options(t: TableSchema, options: SchemaTableOptions) -> TableSchema fails { SchemaError } {
+    let next = TableSchema { options: options.clone(), ..t.clone() }
+    let _ = orm_table_definition(next)?
+    next
+}
+
+pub fn TableSchema.find_field(t: TableSchema, name: str) -> Option<FieldSpec> {
+    for f in t.fields {
+        if f.name == name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+pub fn TableSchema.computed_statements(t: TableSchema) -> Vec<SchemaDefinition> fails { SchemaError } {
+    let out: Vec<SchemaDefinition> = []
+    for f in t.fields {
+        if FieldSpec.is_computed(f) {
+            out.push(schema_field_typed(t.name, f)?)
+        }
+    }
+    out
+}
+
+pub fn TableSchema.ddl_statements(t: TableSchema) -> Vec<SchemaDefinition> fails { SchemaError } {
+    let out: Vec<SchemaDefinition> = []
+    out.push(orm_table_definition(t)?)
+    let flat = flatten_fields(t.fields)?
+    for ff in flat {
+        if !FieldSpec.is_computed(ff.field) {
+            out.push(schema_field_typed(t.name, ff.field)?)
+        }
+    }
+    for ff in flat {
+        if FieldSpec.is_computed(ff.field) {
+            out.push(schema_field_typed(t.name, ff.field)?)
+        }
+    }
+    for idx in t.indexes {
+        out.push(schema_index(t.name, idx.name, idx.fields, idx.kind)?)
+    }
+    for ev in t.events {
+        out.push(schema_event(t.name, ev.name, EventOptions { when: ev.when.clone(), body: ev.body.clone() })?)
+    }
+    out
+}
+
+pub fn safe_parse_table(table: TableSchema, value: Value, mode: ValidationMode) -> Result<Value, ValidationError> {
+    safe_parse_fields(
+        table.name,
+        table.options.mode is .Full,
+        table.kind is .Relation,
+        table.in_tables,
+        table.out_tables,
+        table.fields,
+        value,
+        mode,
+    )
+}
+
+// ============================================================================
+// FnSchema: Typed Custom SurrealQL Functions (Q30)
+// ============================================================================
+
+@derive(Eq)
+pub struct FnParam {
+    name: str,
+    type_spec: TypeSpec,
+}
+
+pub struct FnSchema {
+    name: str,
+    params: Vec<FnParam> = [],
+    returns: TypeSpec = .Any,
+    /// Defaults to `true` (conservative write safety for `UnknownCommit` preservation).
+    may_write: bool = true,
+    body: Option<str> = .None,
+    permissions: Option<SchemaPermissions> = .None,
+    comment: Option<str> = .None,
+}
+
+priv fn orm_strip_fn_prefix(raw: str) -> str {
+    if starts_with_ascii_ci(raw, "fn::") {
+        raw[4..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn orm_valid_fn_bare_name(bare: str) -> bool {
+    if bare.is_empty() {
+        return false
+    }
+    for seg in bare.split("::") {
+        if (try query_identifier(seg)).is_err() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn orm_check_balanced_body(body: str) -> str fails { SchemaError } {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        fail .Syntax { offset: 0, message: "function body cannot be empty" }
+    }
+    let tokens = schema_lex(trimmed)?
+    if tokens.is_empty() {
+        fail .Syntax { offset: 0, message: "function body cannot be empty" }
+    }
+    let stack: Vec<str> = []
+    for tok in tokens {
+        schema_balanced(mut stack, tok)?
+    }
+    if !stack.is_empty() {
+        fail .Syntax { offset: trimmed.len(), message: "unterminated delimiter in function body" }
+    }
+    trimmed
+}
+
+pub fn FnSchema.call_values<R>(f: FnSchema, args: Vec<Value>) -> Expr<R> fails { ValidationError } {
+    let bare = orm_strip_fn_prefix(f.name)
+    if !orm_valid_fn_bare_name(bare) {
+        fail ValidationError {
+            subject: "fn::(invalid)",
+            issues: [ValidationIssue {
+                path: "(function)",
+                kind: .UnsupportedValue,
+                expected: "valid fn:: identifier",
+            }],
+        }
+    }
+    let full_name = "fn::$bare"
+    if args.len() != f.params.len() {
+        fail ValidationError {
+            subject: full_name,
+            issues: [ValidationIssue {
+                path: "(args)",
+                kind: .InvalidArity,
+                expected: "${f.params.len()} arguments",
+            }],
+        }
+    }
+    let issues: Vec<ValidationIssue> = []
+    for i in 0..args.len() {
+        let arg_issues = validate_value(f.params[i].type_spec, args[i], "arg[$i]")
+        for iss in move arg_issues {
+            issues.push(move iss)
+        }
+    }
+    if !issues.is_empty() {
+        fail ValidationError { subject: full_name, issues: move issues }
+    }
+    let expr_args: Vec<Expression> = Vec.with_capacity(args.len())
+    for arg in args {
+        expr_args.push(query_expr_binding(arg))
+    }
+    query_fn_call_expr<R>(full_name, expr_args, f.may_write) catch {
+        _ => fail ValidationError {
+            subject: "fn::(invalid)",
+            issues: [ValidationIssue {
+                path: "(function)",
+                kind: .UnsupportedValue,
+                expected: "valid fn:: identifier",
+            }],
+        },
+    }
+}
+
+pub fn FnSchema.call_exprs<R>(f: FnSchema, args: Vec<Expression>) -> Expr<R> fails { ValidationError } {
+    let bare = orm_strip_fn_prefix(f.name)
+    if !orm_valid_fn_bare_name(bare) {
+        fail ValidationError {
+            subject: "fn::(invalid)",
+            issues: [ValidationIssue {
+                path: "(function)",
+                kind: .UnsupportedValue,
+                expected: "valid fn:: identifier",
+            }],
+        }
+    }
+    let full_name = "fn::$bare"
+    if args.len() != f.params.len() {
+        fail ValidationError {
+            subject: full_name,
+            issues: [ValidationIssue {
+                path: "(args)",
+                kind: .InvalidArity,
+                expected: "${f.params.len()} arguments",
+            }],
+        }
+    }
+    let issues: Vec<ValidationIssue> = []
+    for i in 0..args.len() {
+        if query_expr_single_binding(args[i]) is .Some(val) {
+            let arg_issues = validate_value(f.params[i].type_spec, val, "arg[$i]")
+            for iss in move arg_issues {
+                issues.push(move iss)
+            }
+        }
+    }
+    if !issues.is_empty() {
+        fail ValidationError { subject: full_name, issues: move issues }
+    }
+    query_fn_call_expr<R>(full_name, args.clone(), f.may_write) catch {
+        _ => fail ValidationError {
+            subject: "fn::(invalid)",
+            issues: [ValidationIssue {
+                path: "(function)",
+                kind: .UnsupportedValue,
+                expected: "valid fn:: identifier",
+            }],
+        },
+    }
+}
+
+pub fn FnSchema.to_definition(f: FnSchema) -> SchemaDefinition fails { SchemaError } {
+    let bare = orm_strip_fn_prefix(f.name)
+    if !orm_valid_fn_bare_name(bare) {
+        fail .Syntax { offset: 0, message: "invalid function name" }
+    }
+    let .Some(raw_body) = f.body else {
+        fail .Unsupported { message: "function definition requires a body" }
+    }
+    let body = orm_check_balanced_body(raw_body)?
+    let seen_params: std.BTreeSet<str> = std.BTreeSet.new()
+    let param_parts: Vec<str> = Vec.with_capacity(f.params.len())
+    for p in f.params {
+        let pname = schema_validate_param_name(p.name)?
+        if !seen_params.insert(pname.clone()) {
+            fail .Duplicate { kind: "PARAM", name: pname, scope: "fn::$bare" }
+        }
+        let ptype = TypeSpec.to_surql(p.type_spec, true)?
+        param_parts.push("$$$pname: $ptype")
+    }
+    let ret_sql = TypeSpec.to_surql(f.returns, true)?
+    let sql = "DEFINE FUNCTION fn::$bare(${std.text.join(param_parts, ", ")}) -> $ret_sql { $body }"
+    if f.permissions is .Some(perms) {
+        sql.push(schema_permissions_checked(perms)?)
+    }
+    if f.comment is .Some(comment) {
+        sql.push(" COMMENT ${std.json.encode(comment)}")
+    }
+    schema_one_definition(sql)?
+}
+
+// ============================================================================
+// Orm Registry, Schema Round-Trip, DDL Generation, & Pre-Dispatch Builders
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct OrmOptions {
+    validate: bool = true,
+    strict_links: bool = true,
+}
+
+@derive(Eq)
+pub enum OrmBuildError {
+    UnknownTable
+    Query(QueryError)
+    Validation(ValidationError)
+}
+
+@derive(Eq)
+pub enum OrmExecError {
+    Build(OrmBuildError)
+    Db(DbError)
+}
+
+pub struct Orm {
+    priv tables: Vec<TableSchema> = [],
+    priv aliases: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    priv functions: Vec<FnSchema> = [],
+    priv entities: Vec<SchemaDefinition> = [],
+    priv opaque_keys: std.BTreeSet<str> = std.BTreeSet.new(),
+    options: OrmOptions = OrmOptions {},
+}
+
+priv fn orm_check_typespec_links(
+    ts: TypeSpec,
+    known: std.BTreeSet<str>,
+    owner: str,
+    depth: u64,
+) fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: 0, message: "type nesting exceeds maximum depth" }
+    }
+    match ts {
+        .Record(targets) => {
+            for target in targets {
+                if !known.contains(target) {
+                    fail .Unsupported { message: "unresolved record link target '$target' on $owner" }
+                }
+            }
+        },
+        .Option(inner) => orm_check_typespec_links(inner.view(), known, owner, depth + 1)?,
+        .Array { item, .. } => orm_check_typespec_links(item.view(), known, owner, depth + 1)?,
+        .Set { item, .. } => orm_check_typespec_links(item.view(), known, owner, depth + 1)?,
+        .Tuple(items) => {
+            for item in items {
+                orm_check_typespec_links(item, known, owner, depth + 1)?
+            }
+        },
+        .Object { fields, .. } => {
+            for pair in fields {
+                orm_check_typespec_links(pair.1, known, owner, depth + 1)?
+            }
+        },
+        .Union(arms) => {
+            for arm in arms {
+                orm_check_typespec_links(arm, known, owner, depth + 1)?
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn orm_validate_tables_and_links(tables: Vec<TableSchema>, options: OrmOptions) fails { SchemaError } {
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for t in tables {
+        orm_validate_table_schema(t)?
+        if !known.insert(t.name.clone()) {
+            fail .Duplicate { kind: "TABLE", name: t.name.clone(), scope: "" }
+        }
+    }
+    if options.strict_links {
+        for t in tables {
+            if t.kind is .Relation {
+                for in_t in t.in_tables {
+                    if !known.contains(in_t) {
+                        fail .Unsupported { message: "unresolved relation IN table '$in_t' on '${t.name}'" }
+                    }
+                }
+                for out_t in t.out_tables {
+                    if !known.contains(out_t) {
+                        fail .Unsupported { message: "unresolved relation OUT table '$out_t' on '${t.name}'" }
+                    }
+                }
+            }
+            for f in t.fields {
+                let owner = "'${t.name}.${f.name}'"
+                orm_check_typespec_links(f.type_spec, known, owner, 0)?
+                if f.reference is .Some(ref_spec) {
+                    if ref_spec.table is .Some(ref_tbl) {
+                        if !known.contains(ref_tbl) {
+                            fail .Unsupported { message: "unresolved REFERENCE table '$ref_tbl' on $owner" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn Orm.new(tables: Vec<TableSchema>, options: OrmOptions = OrmOptions {}) -> Orm fails { SchemaError } {
+    orm_validate_tables_and_links(tables, options)?
+    Orm {
+        tables: tables.clone(),
+        options,
+    }
+}
+
+pub fn Orm.from_named(
+    entries: Vec<(str, TableSchema)>,
+    options: OrmOptions = OrmOptions {},
+) -> Orm fails { SchemaError } {
+    let tables: Vec<TableSchema> = Vec.with_capacity(entries.len())
+    let seen_aliases: std.BTreeSet<str> = std.BTreeSet.new()
+    let seen_tables: std.BTreeSet<str> = std.BTreeSet.new()
+    for entry in entries {
+        let alias = entry.0
+        let tbl = entry.1
+        let _ = schema_identifier(alias)?
+        if !seen_aliases.insert(alias.clone()) {
+            fail .Duplicate { kind: "TABLE", name: alias.clone(), scope: "alias" }
+        }
+        if !seen_tables.insert(tbl.name.clone()) {
+            fail .Duplicate { kind: "TABLE", name: tbl.name.clone(), scope: "" }
+        }
+        tables.push(tbl.clone())
+    }
+    // Reject ambiguous alias collisions where an alias for table A equals the canonical name of table B.
+    let alias_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for entry in entries {
+        let alias = entry.0
+        let tbl = entry.1
+        if alias != tbl.name {
+            if seen_tables.contains(alias) {
+                fail .Duplicate { kind: "TABLE", name: alias.clone(), scope: "alias" }
+            }
+            alias_map.insert(alias.clone(), tbl.name.clone())
+        }
+    }
+    orm_validate_tables_and_links(tables, options)?
+    Orm {
+        tables: move tables,
+        aliases: move alias_map,
+        options,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Orm.from_schema: Full Schema -> Orm Reconstruction (Review Focus #1)
+// ---------------------------------------------------------------------------
+
+priv fn orm_slice_tokens(statement: str, tokens: Vec<SchemaToken>, start: u64, end: u64) -> str {
+    if start >= end || start >= tokens.len() {
+        return ""
+    }
+    let last = if end <= tokens.len() { end - 1 } else { tokens.len() - 1 }
+    statement[tokens[start].start..tokens[last].end].clone()
+}
+
+priv fn orm_skip_def_head(tokens: Vec<SchemaToken>, is_path: bool, is_qualified: bool) -> u64 fails { SchemaError } {
+    let name_at: u64 = 2
+    if schema_kw(tokens, name_at, "OVERWRITE") {
+        name_at += 1
+    } else if schema_kw(tokens, name_at, "IF") && schema_kw(tokens, name_at + 1, "NOT") && schema_kw(tokens, name_at + 2, "EXISTS") {
+        name_at += 3
+    }
+    let parsed_name = schema_parse_name(tokens, name_at, is_path, is_qualified, false)?
+    parsed_name.next
+}
+
+priv fn orm_parse_table_options(def: SchemaDefinition) -> SchemaTableOptions fails { SchemaError } {
+    let tokens = schema_lex(def.statement)?
+    let mode: SchemaTableMode = if def.schemafull { .Full } else { .Flexible }
+    let permissions: SchemaPermissions = .None
+    let comment: Option<str> = .None
+    let changefeed: Option<str> = .None
+    let view_query: Option<str> = .None
+    let stack: Vec<str> = []
+    let i = orm_skip_def_head(tokens, false, false)?
+    while i < tokens.len() {
+        if stack.is_empty() {
+            if schema_kw(tokens, i, "AS") {
+                let s = i + 1
+                let e = s
+                let vstack: Vec<str> = []
+                while e < tokens.len() {
+                    if vstack.is_empty() && (schema_kw(tokens, e, "CHANGEFEED") || schema_kw(tokens, e, "PERMISSIONS") || schema_kw(tokens, e, "COMMENT")) {
+                        break
+                    }
+                    schema_balanced(mut vstack, tokens[e])?
+                    e += 1
+                }
+                if e > s {
+                    view_query = .Some(orm_slice_tokens(def.statement, tokens, s, e))
+                }
+                i = e
+                continue
+            }
+            if schema_kw(tokens, i, "CHANGEFEED") {
+                let s = i + 1
+                let e = s
+                let cstack: Vec<str> = []
+                while e < tokens.len() {
+                    if cstack.is_empty() && (schema_kw(tokens, e, "PERMISSIONS") || schema_kw(tokens, e, "COMMENT")) {
+                        break
+                    }
+                    schema_balanced(mut cstack, tokens[e])?
+                    e += 1
+                }
+                if e > s {
+                    changefeed = .Some(orm_slice_tokens(def.statement, tokens, s, e))
+                }
+                i = e
+                continue
+            }
+            if schema_kw(tokens, i, "PERMISSIONS") {
+                if schema_kw(tokens, i + 1, "NONE") {
+                    permissions = .None
+                    i += 2
+                    continue
+                }
+                if schema_kw(tokens, i + 1, "FULL") {
+                    permissions = .Full
+                    i += 2
+                    continue
+                }
+                let s = i + 1
+                let e = s
+                let pstack: Vec<str> = []
+                while e < tokens.len() {
+                    if pstack.is_empty() && schema_kw(tokens, e, "COMMENT") {
+                        break
+                    }
+                    schema_balanced(mut pstack, tokens[e])?
+                    e += 1
+                }
+                if e > s {
+                    permissions = .Rules(orm_slice_tokens(def.statement, tokens, s, e))
+                }
+                i = e
+                continue
+            }
+            if schema_kw(tokens, i, "COMMENT") && i + 1 < tokens.len() {
+                if schema_unquote_string_literal(tokens[i + 1].text) is .Some(c) {
+                    comment = .Some(move c)
+                }
+                i += 2
+                continue
+            }
+        }
+        schema_balanced(mut stack, tokens[i])?
+        i += 1
+    }
+    SchemaTableOptions { mode, permissions, comment, changefeed, view_query }
+}
+
+priv fn orm_mark_object_or_collection_flexible(ts: TypeSpec, depth: u64) -> TypeSpec {
+    if depth > MAX_TYPE_DEPTH {
+        return ts.clone()
+    }
+    match ts {
+        .Object { fields, .. } => .Object { fields: fields.clone(), flexible: true },
+        .Option(inner) => .Option(Box.new(orm_mark_object_or_collection_flexible(inner.view(), depth + 1))),
+        .Array { item, max } => .Array { item: Box.new(orm_mark_object_or_collection_flexible(item.view(), depth + 1)), max },
+        .Set { item, max } => .Set { item: Box.new(orm_mark_object_or_collection_flexible(item.view(), depth + 1)), max },
+        _ => ts.clone(),
+    }
+}
+
+priv fn orm_parse_field_spec(def: SchemaDefinition) -> FieldSpec fails { SchemaError } {
+    let type_spec = if def.type_name.is_empty() {
+        TypeSpec.Any
+    } else {
+        TypeSpec.parse(def.type_name)?
+    }
+    let tokens = schema_lex(def.statement)?
+    let name_at: u64 = 2
+    if schema_kw(tokens, name_at, "OVERWRITE") {
+        name_at += 1
+    } else if schema_kw(tokens, name_at, "IF") && schema_kw(tokens, name_at + 1, "NOT") && schema_kw(tokens, name_at + 2, "EXISTS") {
+        name_at += 3
+    }
+    let parsed_name = schema_parse_name(tokens, name_at, true, false, false)?
+    let i = parsed_name.next
+    if schema_kw(tokens, i, "ON") {
+        i += 1
+        if schema_kw(tokens, i, "TABLE") { i += 1 }
+        let tbl = schema_parse_name(tokens, i, false, false, false)?
+        i = tbl.next
+    }
+
+    let flexible = def.flexible
+    let read_only = def.read_only || def.computed
+    let default_spec: Option<DefaultSpec> = .None
+    let value_expr: Option<str> = .None
+    let computed_expr: Option<str> = if def.computed { .Some(def.computed_expr.clone()) } else { .None }
+    let assertions: Vec<str> = []
+    let reference: Option<ReferenceSpec> = .None
+    let permissions: Option<SchemaPermissions> = .None
+    let comment: Option<str> = .None
+
+    let stack: Vec<str> = []
+    while i < tokens.len() {
+        if stack.is_empty() {
+            if schema_kw(tokens, i, "FLEXIBLE") {
+                flexible = true
+                i += 1
+                continue
+            }
+            if schema_kw(tokens, i, "READONLY") {
+                read_only = true
+                i += 1
+                continue
+            }
+            if schema_kw(tokens, i, "TYPE") {
+                let parsed_type = schema_field_type_end(def.statement, tokens, i + 1)?
+                i = parsed_type.1
+                continue
+            }
+            if schema_kw(tokens, i, "COMPUTED") {
+                let expr_start = i + 1
+                let expr_end = schema_field_expr_end(tokens, expr_start)?
+                if expr_end > expr_start {
+                    computed_expr = .Some(orm_slice_tokens(def.statement, tokens, expr_start, expr_end))
+                }
+                read_only = true
+                i = expr_end
+                continue
+            }
+            if schema_kw(tokens, i, "DEFAULT") {
+                let always = false
+                let expr_start = i + 1
+                if schema_kw(tokens, expr_start, "ALWAYS") {
+                    always = true
+                    expr_start += 1
+                }
+                let expr_end = schema_field_expr_end(tokens, expr_start)?
+                if expr_end > expr_start {
+                    default_spec = .Some(.Server {
+                        expr: orm_slice_tokens(def.statement, tokens, expr_start, expr_end),
+                        always,
+                    })
+                }
+                i = expr_end
+                continue
+            }
+            if schema_kw(tokens, i, "VALUE") {
+                let expr_start = i + 1
+                let expr_end = schema_field_expr_end(tokens, expr_start)?
+                if expr_end > expr_start {
+                    value_expr = .Some(orm_slice_tokens(def.statement, tokens, expr_start, expr_end))
+                }
+                i = expr_end
+                continue
+            }
+            if schema_kw(tokens, i, "ASSERT") {
+                let expr_start = i + 1
+                let expr_end = schema_field_expr_end(tokens, expr_start)?
+                if expr_end > expr_start {
+                    assertions.push(orm_slice_tokens(def.statement, tokens, expr_start, expr_end))
+                }
+                i = expr_end
+                continue
+            }
+            if schema_kw(tokens, i, "REFERENCE") {
+                let on_delete: Option<OnDeleteAction> = .None
+                i += 1
+                if schema_kw(tokens, i, "ON") && schema_kw(tokens, i + 1, "DELETE") {
+                    i += 2
+                    if schema_kw(tokens, i, "CASCADE") {
+                        on_delete = .Some(.Cascade)
+                        i += 1
+                    } else if schema_kw(tokens, i, "IGNORE") {
+                        on_delete = .Some(.Ignore)
+                        i += 1
+                    } else if schema_kw(tokens, i, "REJECT") {
+                        on_delete = .Some(.Reject)
+                        i += 1
+                    } else if schema_kw(tokens, i, "UNSET") {
+                        on_delete = .Some(.Unset)
+                        i += 1
+                    } else if schema_kw(tokens, i, "THEN") {
+                        let expr_start = i + 1
+                        let expr_end = schema_field_expr_end(tokens, expr_start)?
+                        if expr_end > expr_start {
+                            on_delete = .Some(.Then(orm_slice_tokens(def.statement, tokens, expr_start, expr_end)))
+                        }
+                        i = expr_end
+                    }
+                }
+                reference = .Some(ReferenceSpec { table: .None, on_delete })
+                continue
+            }
+            if schema_kw(tokens, i, "PERMISSIONS") {
+                if schema_kw(tokens, i + 1, "NONE") {
+                    permissions = .Some(.None)
+                    i += 2
+                    continue
+                }
+                if schema_kw(tokens, i + 1, "FULL") {
+                    permissions = .Some(.Full)
+                    i += 2
+                    continue
+                }
+                let s = i + 1
+                let e = s
+                let pstack: Vec<str> = []
+                while e < tokens.len() {
+                    if pstack.is_empty() && schema_kw(tokens, e, "COMMENT") {
+                        break
+                    }
+                    schema_balanced(mut pstack, tokens[e])?
+                    e += 1
+                }
+                if e > s {
+                    permissions = .Some(.Rules(orm_slice_tokens(def.statement, tokens, s, e)))
+                }
+                i = e
+                continue
+            }
+            if schema_kw(tokens, i, "COMMENT") && i + 1 < tokens.len() {
+                if schema_unquote_string_literal(tokens[i + 1].text) is .Some(c) {
+                    comment = .Some(move c)
+                }
+                i += 2
+                continue
+            }
+        }
+        schema_balanced(mut stack, tokens[i])?
+        i += 1
+    }
+
+    let final_ts = if flexible {
+        orm_mark_object_or_collection_flexible(type_spec, 0)
+    } else {
+        type_spec
+    }
+    if computed_expr.is_some() {
+        default_spec = .None
+        value_expr = .None
+        read_only = true
+    }
+    FieldSpec {
+        name: def.name.clone(),
+        type_spec: move final_ts,
+        flexible,
+        read_only,
+        default_spec: move default_spec,
+        value_expr: move value_expr,
+        computed_expr: move computed_expr,
+        assertions: move assertions,
+        reference: move reference,
+        permissions: move permissions,
+        comment: move comment,
+    }
+}
+
+priv fn orm_strip_trailing_wildcards(seg: str) -> (str, u64) {
+    let end = seg.len()
+    let count: u64 = 0
+    while end >= 3 && std.text.matches_at(seg, end - 3, "[*]") {
+        end -= 3
+        count += 1
+    }
+    (seg[0..end].clone(), count)
+}
+
+priv fn orm_field_root_name(path: str) -> str {
+    let dot = path.find(".") ?? path.len()
+    let head = path[0..dot].clone()
+    let (base, _) = orm_strip_trailing_wildcards(head)
+    base
+}
+
+priv fn orm_field_is_plain_foldable(f: FieldSpec) -> bool {
+    if FieldSpec.is_computed(f) || f.read_only || f.default_spec.is_some() || f.lazy_default.is_some()
+        || f.value_expr.is_some() || !f.assertions.is_empty() || f.reference.is_some()
+        || f.permissions.is_some() || f.comment.is_some() {
+        return false
+    }
+    if f.flexible && !typespec_extract_flexible(f.type_spec, 0) {
+        return false
+    }
+    if f.name.contains(".*") || f.name.ends_with("[*]") {
+        return false
+    }
+    true
+}
+
+priv fn orm_split_path_parent(path: str) -> Option<(str, u64, str)> {
+    let parts = path.split(".")
+    if parts.len() < 2 {
+        return .None
+    }
+    let child_key = parts[parts.len() - 1]
+    if child_key.is_empty() || child_key == "*" || child_key.contains("[") || child_key.contains("]") {
+        return .None
+    }
+    let parent_parts: Vec<str> = Vec.with_capacity(parts.len() - 1)
+    for i in 0..(parts.len() - 1) {
+        parent_parts.push(parts[i].clone())
+    }
+    let last_parent_seg = parent_parts[parent_parts.len() - 1]
+    let (clean_last, wildcards) = orm_strip_trailing_wildcards(last_parent_seg)
+    if clean_last.is_empty() || clean_last == "*" || clean_last.contains("[") || clean_last.contains("]") {
+        return .None
+    }
+    parent_parts[parent_parts.len() - 1] = clean_last
+    let parent_path = std.text.join(parent_parts, ".")
+    .Some((move parent_path, wildcards, child_key.clone()))
+}
+
+priv fn orm_insert_object_child(
+    ts: TypeSpec,
+    wildcards: u64,
+    child_key: str,
+    child_ts: TypeSpec,
+    depth: u64,
+) -> Option<TypeSpec> {
+    if depth > MAX_TYPE_DEPTH {
+        return .None
+    }
+    match ts {
+        .Option(inner) => {
+            let .Some(updated) = orm_insert_object_child(inner.view(), wildcards, child_key, child_ts, depth + 1) else {
+                return .None
+            }
+            .Some(.Option(Box.new(move updated)))
+        },
+        .Array { item, max } if wildcards > 0 => {
+            let .Some(updated) = orm_insert_object_child(item.view(), wildcards - 1, child_key, child_ts, depth + 1) else {
+                return .None
+            }
+            .Some(.Array { item: Box.new(move updated), max })
+        },
+        .Set { item, max } if wildcards > 0 => {
+            let .Some(updated) = orm_insert_object_child(item.view(), wildcards - 1, child_key, child_ts, depth + 1) else {
+                return .None
+            }
+            .Some(.Set { item: Box.new(move updated), max })
+        },
+        .Object { fields, flexible } if wildcards == 0 => {
+            for pair in fields {
+                if pair.0 == child_key {
+                    return .None
+                }
+            }
+            let next_fields = fields.clone()
+            next_fields.push((child_key.clone(), child_ts.clone()))
+            .Some(.Object { fields: move next_fields, flexible })
+        },
+        _ => .None,
+    }
+}
+
+priv fn orm_find_node_index(nodes: Vec<FieldSpec>, path: str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].name == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn orm_try_fold_root_group(root: str, group: Vec<FieldSpec>, schemafull: bool) -> Option<FieldSpec> {
+    let has_dotted = false
+    for f in group {
+        if f.name != root {
+            has_dotted = true
+            if !orm_field_is_plain_foldable(f) {
+                return .None
+            }
+            if orm_split_path_parent(f.name).is_none() {
+                return .None
+            }
+        }
+    }
+    if !has_dotted {
+        return .None
+    }
+
+    let nodes: Vec<FieldSpec> = []
+    let has_explicit_root = false
+    for f in group {
+        if f.name == root {
+            if FieldSpec.is_computed(f) {
+                return .None
+            }
+            has_explicit_root = true
+        }
+        nodes.push(f.clone())
+    }
+
+    // Synthesize missing parent object nodes (only when wildcards == 0 so we never guess Array vs Set).
+    let added = true
+    while added {
+        added = false
+        let snap_len = nodes.len()
+        for i in 0..snap_len {
+            let cur_name = nodes[i].name.clone()
+            if cur_name == root { continue }
+            let .Some((parent_path, wildcards, _)) = orm_split_path_parent(cur_name) else {
+                return .None
+            }
+            if orm_find_node_index(nodes, parent_path).is_none() {
+                if wildcards > 0 {
+                    return .None
+                }
+                nodes.push(FieldSpec {
+                    name: move parent_path,
+                    type_spec: .Object { fields: [], flexible: !schemafull },
+                    flexible: !schemafull,
+                })
+                added = true
+            }
+        }
+    }
+    if !has_explicit_root && orm_find_node_index(nodes, root).is_none() {
+        return .None
+    }
+
+    let max_depth: u64 = 1
+    for node in nodes {
+        let d = node.name.split(".").len()
+        if d > max_depth {
+            max_depth = d
+        }
+    }
+    if max_depth > MAX_TYPE_DEPTH {
+        return .None
+    }
+
+    let depth = max_depth
+    while depth >= 2 {
+        for i in 0..nodes.len() {
+            if nodes[i].name.split(".").len() != depth {
+                continue
+            }
+            let child_node = nodes[i].clone()
+            let .Some((parent_path, wildcards, child_key)) = orm_split_path_parent(child_node.name) else {
+                return .None
+            }
+            let .Some(parent_idx) = orm_find_node_index(nodes, parent_path) else {
+                return .None
+            }
+            if FieldSpec.is_computed(nodes[parent_idx]) {
+                return .None
+            }
+            let child_ts = if child_node.flexible {
+                orm_mark_object_or_collection_flexible(child_node.type_spec, 0)
+            } else {
+                child_node.type_spec
+            }
+            let .Some(updated_ts) = orm_insert_object_child(
+                nodes[parent_idx].type_spec,
+                wildcards,
+                child_key,
+                child_ts,
+                0,
+            ) else {
+                return .None
+            }
+            nodes[parent_idx].type_spec = move updated_ts
+        }
+        depth -= 1
+    }
+
+    let .Some(root_idx) = orm_find_node_index(nodes, root) else {
+        return .None
+    }
+    let result = nodes[root_idx].clone()
+    if (try FieldSpec.validate(result)).is_err() {
+        return .None
+    }
+    if (try flatten_fields([result.clone()])).is_err() {
+        return .None
+    }
+    .Some(move result)
+}
+
+priv fn orm_reconstruct_nested_fields(raw_fields: Vec<FieldSpec>, schemafull: bool) -> Vec<FieldSpec> {
+    let root_order: Vec<str> = []
+    let seen_roots: std.BTreeSet<str> = std.BTreeSet.new()
+    for f in raw_fields {
+        let root = orm_field_root_name(f.name)
+        if seen_roots.insert(root.clone()) {
+            root_order.push(move root)
+        }
+    }
+
+    let out: Vec<FieldSpec> = []
+    for root in root_order {
+        let group: Vec<FieldSpec> = []
+        for f in raw_fields {
+            if orm_field_root_name(f.name) == root {
+                group.push(f.clone())
+            }
+        }
+        if group.len() == 1 && !group[0].name.contains(".") {
+            out.push(group[0].clone())
+        } else if orm_try_fold_root_group(root, group, schemafull) is .Some(folded) {
+            out.push(move folded)
+        } else {
+            for f in group {
+                out.push(f.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn orm_parse_index_spec(def: SchemaDefinition) -> IndexSpec fails { SchemaError } {
+    let kind: SchemaIndexKind = match def.index_kind {
+        "" | "STANDARD" => .Standard,
+        "UNIQUE" => .Unique,
+        "COUNT" => .Count,
+        "SPATIAL" => .Spatial,
+        "FULLTEXT" => {
+            let tokens = schema_lex(def.statement)?
+            let i = orm_skip_def_head(tokens, false, false)?
+            if schema_kw(tokens, i, "ON") {
+                i += 1
+                if schema_kw(tokens, i, "TABLE") { i += 1 }
+                let tbl = schema_parse_name(tokens, i, false, false, false)?
+                i = tbl.next
+            }
+            let analyzer = ""
+            let tuning = ""
+            let in_fulltext = false
+            while i < tokens.len() {
+                if !in_fulltext && (schema_kw(tokens, i, "FIELDS") || schema_kw(tokens, i, "COLUMNS")) {
+                    i += 1
+                    while i < tokens.len() {
+                        let col = schema_parse_name(tokens, i, true, false, false)?
+                        i = col.next
+                        if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == "," {
+                            i += 1
+                            continue
+                        }
+                        break
+                    }
+                    continue
+                }
+                if schema_kw(tokens, i, "FULLTEXT") || schema_kw(tokens, i, "SEARCH") {
+                    in_fulltext = true
+                    i += 1
+                    continue
+                }
+                if in_fulltext && schema_kw(tokens, i, "ANALYZER") && i + 1 < tokens.len() {
+                    analyzer = schema_unquote_name(tokens[i + 1].text)
+                    let tstart = i + 2
+                    let tend = tstart
+                    while tend < tokens.len() && !schema_kw(tokens, tend, "COMMENT") {
+                        tend += 1
+                    }
+                    if tend > tstart {
+                        tuning = orm_slice_tokens(def.statement, tokens, tstart, tend)
+                    }
+                    break
+                }
+                i += 1
+            }
+            if analyzer.is_empty() {
+                fail .Syntax { offset: 0, message: "FULLTEXT index missing ANALYZER" }
+            }
+            .FullText { analyzer: move analyzer, tuning: move tuning }
+        },
+        "HNSW" | "DISKANN" | "MTREE" | "BRUTEFORCE" => {
+            let tokens = schema_lex(def.statement)?
+            let i = orm_skip_def_head(tokens, false, false)?
+            if schema_kw(tokens, i, "ON") {
+                i += 1
+                if schema_kw(tokens, i, "TABLE") { i += 1 }
+                let tbl = schema_parse_name(tokens, i, false, false, false)?
+                i = tbl.next
+            }
+            let dimensions: u64 = 0
+            let tuning = ""
+            let in_vec = false
+            while i < tokens.len() {
+                if !in_vec && (schema_kw(tokens, i, "FIELDS") || schema_kw(tokens, i, "COLUMNS")) {
+                    i += 1
+                    while i < tokens.len() {
+                        let col = schema_parse_name(tokens, i, true, false, false)?
+                        i = col.next
+                        if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == "," {
+                            i += 1
+                            continue
+                        }
+                        break
+                    }
+                    continue
+                }
+                if schema_kw(tokens, i, def.index_kind) {
+                    in_vec = true
+                    i += 1
+                    continue
+                }
+                if in_vec && schema_kw(tokens, i, "DIMENSION") && i + 1 < tokens.len() {
+                    dimensions = std.num.parse_u64(tokens[i + 1].text) catch {
+                        _ => fail .Syntax { offset: tokens[i + 1].start, message: "invalid vector index DIMENSION" },
+                    }
+                    let tstart = i + 2
+                    let tend = tstart
+                    while tend < tokens.len() && !schema_kw(tokens, tend, "COMMENT") {
+                        tend += 1
+                    }
+                    if tend > tstart {
+                        tuning = orm_slice_tokens(def.statement, tokens, tstart, tend)
+                    }
+                    break
+                }
+                i += 1
+            }
+            if dimensions == 0 {
+                fail .Unsupported { message: "vector index missing valid DIMENSION" }
+            }
+            .Vector { method: def.index_kind.clone(), dimensions, tuning: move tuning }
+        },
+        _ => fail .Unsupported { message: "unsupported index kind ${def.index_kind}" },
+    }
+    IndexSpec {
+        name: def.name.clone(),
+        fields: def.index_fields.clone(),
+        kind: move kind,
+    }
+}
+
+priv fn orm_parse_event_spec(def: SchemaDefinition) -> EventSpec fails { SchemaError } {
+    let tokens = schema_lex(def.statement)?
+    let start_i = orm_skip_def_head(tokens, false, false)?
+    if schema_kw(tokens, start_i, "ON") {
+        start_i += 1
+        if schema_kw(tokens, start_i, "TABLE") { start_i += 1 }
+        let tbl = schema_parse_name(tokens, start_i, false, false, false)?
+        start_i = tbl.next
+    }
+    let stack: Vec<str> = []
+    let when_at: Option<u64> = .None
+    let then_at: Option<u64> = .None
+    for i in start_i..tokens.len() {
+        if stack.is_empty() {
+            if when_at.is_none() && schema_kw(tokens, i, "WHEN") {
+                when_at = .Some(i)
+            } else if when_at.is_some() && then_at.is_none() && schema_kw(tokens, i, "THEN") {
+                then_at = .Some(i)
+                break
+            }
+        }
+        schema_balanced(mut stack, tokens[i])?
+    }
+    let .Some(w_idx) = when_at else {
+        fail .Syntax { offset: 0, message: "event missing WHEN clause" }
+    }
+    let .Some(t_idx) = then_at else {
+        fail .Syntax { offset: 0, message: "event missing THEN clause" }
+    }
+    let when_sql = orm_slice_tokens(def.statement, tokens, w_idx + 1, t_idx)
+    if when_sql.is_empty() {
+        fail .Syntax { offset: tokens[w_idx].end, message: "event WHEN expression cannot be empty" }
+    }
+    let b_start = t_idx + 1
+    if b_start >= tokens.len() {
+        fail .Syntax { offset: def.statement.len(), message: "event missing THEN body" }
+    }
+    let body_sql = if tokens[b_start].kind == .Symbol && tokens[b_start].text == "{" {
+        let bstack: Vec<str> = []
+        let close_idx = b_start
+        while close_idx < tokens.len() {
+            schema_balanced(mut bstack, tokens[close_idx])?
+            if bstack.is_empty() { break }
+            close_idx += 1
+        }
+        if !bstack.is_empty() || close_idx >= tokens.len() {
+            fail .Syntax { offset: tokens[b_start].start, message: "unterminated event THEN block" }
+        }
+        def.statement[tokens[b_start].end..tokens[close_idx].start].trim()
+    } else {
+        let b_end = b_start
+        let bstack: Vec<str> = []
+        while b_end < tokens.len() {
+            if bstack.is_empty() && schema_kw(tokens, b_end, "COMMENT") {
+                break
+            }
+            schema_balanced(mut bstack, tokens[b_end])?
+            b_end += 1
+        }
+        orm_slice_tokens(def.statement, tokens, b_start, b_end)
+    }
+    EventSpec {
+        name: def.name.clone(),
+        when: move when_sql,
+        body: move body_sql,
+    }
+}
+
+priv fn orm_parse_fn_schema(def: SchemaDefinition) -> FnSchema fails { SchemaError } {
+    let bare = orm_strip_fn_prefix(def.name)
+    let params: Vec<FnParam> = Vec.with_capacity(def.fn_params.len())
+    for pair in def.fn_params {
+        let ts = if pair.1.is_empty() { TypeSpec.Any } else { TypeSpec.parse(pair.1)? }
+        params.push(FnParam { name: pair.0.clone(), type_spec: move ts })
+    }
+    let returns = if def.fn_return.is_empty() { TypeSpec.Any } else { TypeSpec.parse(def.fn_return)? }
+
+    let tokens = schema_lex(def.statement)?
+    let name_at: u64 = 2
+    if schema_kw(tokens, name_at, "OVERWRITE") {
+        name_at += 1
+    } else if schema_kw(tokens, name_at, "IF") && schema_kw(tokens, name_at + 1, "NOT") && schema_kw(tokens, name_at + 2, "EXISTS") {
+        name_at += 3
+    }
+    let parsed_name = schema_parse_name(tokens, name_at, false, true, false)?
+    let sig = schema_parse_function_sig(def.statement, tokens, parsed_name.next)?
+    let i = sig.2
+
+    let body: Option<str> = .None
+    if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == "{" {
+        let bstack: Vec<str> = []
+        let close_idx = i
+        while close_idx < tokens.len() {
+            schema_balanced(mut bstack, tokens[close_idx])?
+            if bstack.is_empty() { break }
+            close_idx += 1
+        }
+        if !bstack.is_empty() || close_idx >= tokens.len() {
+            fail .Syntax { offset: tokens[i].start, message: "unterminated function body" }
+        }
+        body = .Some(def.statement[tokens[i].end..tokens[close_idx].start].trim())
+        i = close_idx + 1
+    }
+
+    let permissions: Option<SchemaPermissions> = .None
+    let comment: Option<str> = .None
+    while i < tokens.len() {
+        if schema_kw(tokens, i, "PERMISSIONS") {
+            if schema_kw(tokens, i + 1, "NONE") {
+                permissions = .Some(.None)
+                i += 2
+                continue
+            }
+            if schema_kw(tokens, i + 1, "FULL") {
+                permissions = .Some(.Full)
+                i += 2
+                continue
+            }
+            let s = i + 1
+            let e = s
+            let pstack: Vec<str> = []
+            while e < tokens.len() {
+                if pstack.is_empty() && schema_kw(tokens, e, "COMMENT") {
+                    break
+                }
+                schema_balanced(mut pstack, tokens[e])?
+                e += 1
+            }
+            if e > s {
+                permissions = .Some(.Rules(orm_slice_tokens(def.statement, tokens, s, e)))
+            }
+            i = e
+            continue
+        }
+        if schema_kw(tokens, i, "COMMENT") && i + 1 < tokens.len() {
+            if schema_unquote_string_literal(tokens[i + 1].text) is .Some(c) {
+                comment = .Some(move c)
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+
+    FnSchema {
+        name: move bare,
+        params: move params,
+        returns: move returns,
+        may_write: true,
+        body: move body,
+        permissions: move permissions,
+        comment: move comment,
+    }
+}
+
+priv fn orm_access_def_is_opaque(def: SchemaDefinition) -> bool fails { SchemaError } {
+    let tokens = schema_lex(def.statement)?
+    let start_i = orm_skip_def_head(tokens, false, false)?
+    if schema_kw(tokens, start_i, "ON") {
+        start_i += 2
+    }
+    let has_record = false
+    let has_jwt_key = false
+    for i in start_i..tokens.len() {
+        if schema_kw(tokens, i, "TYPE") && schema_kw(tokens, i + 1, "RECORD") {
+            has_record = true
+        }
+        if schema_kw(tokens, i, "KEY") {
+            has_jwt_key = true
+        }
+    }
+    has_record || has_jwt_key
+}
+
+pub fn Orm.from_schema(schema: Schema, options: OrmOptions = OrmOptions {}) -> Orm fails { SchemaError } {
+    let tables: Vec<TableSchema> = []
+    let table_names: std.BTreeSet<str> = std.BTreeSet.new()
+    let functions: Vec<FnSchema> = []
+    let entities: Vec<SchemaDefinition> = []
+    let opaque_keys: std.BTreeSet<str> = std.BTreeSet.new()
+
+    // Pass 1: register tables, functions, and non-table entities.
+    for def in schema.definitions {
+        if def.kind == "TABLE" {
+            let kind: TableKind = if def.relation || def.table_kind == "RELATION" {
+                .Relation
+            } else if def.table_kind == "ANY" {
+                .Any
+            } else {
+                .Normal
+            }
+            let opts = orm_parse_table_options(def)?
+            if !table_names.insert(def.name.clone()) {
+                fail .Duplicate { kind: "TABLE", name: def.name.clone(), scope: "" }
+            }
+            tables.push(TableSchema {
+                name: def.name.clone(),
+                kind,
+                options: move opts,
+                in_tables: def.in_tables.clone(),
+                out_tables: def.out_tables.clone(),
+                enforced: def.enforced,
+            })
+        } else if def.kind == "FUNCTION" {
+            functions.push(orm_parse_fn_schema(def)?)
+        } else if def.kind != "FIELD" && def.kind != "INDEX" && def.kind != "EVENT" {
+            if def.kind == "ACCESS" && orm_access_def_is_opaque(def)? {
+                let _ = opaque_keys.insert(schema_entity_key(def))
+            }
+            entities.push(def.clone())
+        }
+    }
+
+    // Pass 2: validate all FIELD/INDEX/EVENT definitions target declared tables,
+    // reconstruct nested Object TypeSpecs from dotted paths, and attach indexes/events.
+    for def in schema.definitions {
+        if (def.kind == "FIELD" || def.kind == "INDEX" || def.kind == "EVENT") && !table_names.contains(def.scope) {
+            fail .Unsupported { message: "${def.kind} '${def.name}' references undeclared table '${def.scope}'" }
+        }
+    }
+
+    for ti in 0..tables.len() {
+        let tname = tables[ti].name.clone()
+        let raw_fields: Vec<FieldSpec> = []
+        let idxs: Vec<IndexSpec> = []
+        let evs: Vec<EventSpec> = []
+        for def in schema.definitions {
+            if def.scope != tname { continue }
+            if def.kind == "FIELD" {
+                raw_fields.push(orm_parse_field_spec(def)?)
+            } else if def.kind == "INDEX" {
+                idxs.push(orm_parse_index_spec(def)?)
+            } else if def.kind == "EVENT" {
+                evs.push(orm_parse_event_spec(def)?)
+            }
+        }
+        tables[ti].fields = orm_reconstruct_nested_fields(raw_fields, tables[ti].options.mode is .Full)
+        tables[ti].indexes = move idxs
+        tables[ti].events = move evs
+    }
+
+    orm_validate_tables_and_links(tables, options)?
+
+    let orm = Orm {
+        tables: move tables,
+        options,
+    }
+    for ent in entities {
+        let key = schema_entity_key(ent)
+        orm = orm.with_entity(ent)?
+        if opaque_keys.contains(key) {
+            let _ = orm.opaque_keys.insert(key)
+        }
+    }
+    for func in functions {
+        orm = orm.with_function(func)?
+    }
+    orm
+}
+
+// ---------------------------------------------------------------------------
+// Orm Registration, Inspection, & Deterministic DDL Rendering
+// ---------------------------------------------------------------------------
+
+pub fn Orm.with_function(orm: Orm, func: FnSchema) -> Orm fails { SchemaError } {
+    let bare = orm_strip_fn_prefix(func.name)
+    if !orm_valid_fn_bare_name(bare) {
+        fail .Syntax { offset: 0, message: "invalid function name" }
+    }
+    let seen_params: std.BTreeSet<str> = std.BTreeSet.new()
+    let norm_params: Vec<FnParam> = Vec.with_capacity(func.params.len())
+    for p in func.params {
+        let pname = schema_validate_param_name(p.name)?
+        if !seen_params.insert(pname.clone()) {
+            fail .Duplicate { kind: "PARAM", name: pname, scope: "fn::$bare" }
+        }
+        TypeSpec.validate(p.type_spec)?
+        norm_params.push(FnParam { name: move pname, type_spec: p.type_spec.clone() })
+    }
+    TypeSpec.validate(func.returns)?
+    let normalized = FnSchema {
+        name: bare.clone(),
+        params: move norm_params,
+        returns: func.returns.clone(),
+        may_write: func.may_write,
+        body: func.body.clone(),
+        permissions: func.permissions.clone(),
+        comment: func.comment.clone(),
+    }
+    if normalized.body.is_some() {
+        let _ = normalized.to_definition()?
+    }
+    for existing in orm.functions {
+        if existing.name == bare {
+            fail .Duplicate { kind: "FUNCTION", name: "fn::$bare", scope: "" }
+        }
+    }
+    let next = orm.clone()
+    next.functions.push(move normalized)
+    next
+}
+
+pub fn Orm.with_entity(orm: Orm, definition: SchemaDefinition) -> Orm fails { SchemaError } {
+    if definition.kind == "TABLE" || definition.kind == "FIELD" || definition.kind == "INDEX"
+        || definition.kind == "EVENT" || definition.kind == "FUNCTION" {
+        fail .Unsupported { message: "use table or function registration for ${definition.kind} definitions" }
+    }
+    let key = schema_entity_key(definition)
+    for existing in orm.entities {
+        if schema_entity_key(existing) == key {
+            fail .Duplicate { kind: definition.kind.clone(), name: definition.name.clone(), scope: definition.scope.clone() }
+        }
+    }
+    let next = orm.clone()
+    next.entities.push(definition.clone())
+    next
+}
+
+pub fn Orm.with_access(orm: Orm, access: AccessDefinition) -> Orm fails { SchemaError } {
+    let next = orm.with_entity(access.definition)?
+    if access.opaque {
+        let _ = next.opaque_keys.insert(schema_entity_key(access.definition))
+    }
+    next
+}
+
+pub fn Orm.tables(orm: Orm) -> Vec<TableSchema> {
+    orm.tables.clone()
+}
+
+pub fn Orm.functions(orm: Orm) -> Vec<FnSchema> {
+    orm.functions.clone()
+}
+
+pub fn Orm.table(orm: Orm, name: str) -> Option<TableSchema> {
+    for t in orm.tables {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    if orm.aliases.get_view(name) is .Some(canonical) {
+        let target_name = canonical.to_owned()
+        for t in orm.tables {
+            if t.name == target_name {
+                return .Some(t.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn Orm.function(orm: Orm, name: str) -> Option<FnSchema> {
+    let bare = orm_strip_fn_prefix(name)
+    for f in orm.functions {
+        if f.name == bare {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+pub fn Orm.to_schema(orm: Orm) -> Schema fails { SchemaError } {
+    let schema = Schema {}
+    // 1. Non-table database entities (analyzers/params/sequences/configs/accesses).
+    for ent in orm.entities {
+        schema = schema.with_definition(ent)?
+    }
+    // 2. Tables.
+    for t in orm.tables {
+        schema = schema.with_definition(orm_table_definition(t)?)?
+    }
+    // 3. Flattened stored (non-computed) fields.
+    for t in orm.tables {
+        let flat = flatten_fields(t.fields)?
+        for ff in flat {
+            if !FieldSpec.is_computed(ff.field) {
+                schema = schema.with_definition(schema_field_typed(t.name, ff.field)?)?
+            }
+        }
+    }
+    // 4. Computed fields.
+    for t in orm.tables {
+        for comp in t.computed_statements()? {
+            schema = schema.with_definition(comp)?
+        }
+    }
+    // 5. Indexes.
+    for t in orm.tables {
+        for idx in t.indexes {
+            schema = schema.with_definition(schema_index(t.name, idx.name, idx.fields, idx.kind)?)?
+        }
+    }
+    // 6. Events.
+    for t in orm.tables {
+        for ev in t.events {
+            schema = schema.with_definition(schema_event(t.name, ev.name, EventOptions {
+                when: ev.when.clone(),
+                body: ev.body.clone(),
+            })?)?
+        }
+    }
+    // 7. Functions (that have a body to define).
+    for f in orm.functions {
+        if f.body.is_some() {
+            schema = schema.with_definition(f.to_definition()?)?
+        }
+    }
+    schema
+}
+
+pub fn Orm.generate_ddl(orm: Orm) -> str fails { SchemaError } {
+    schema_render(orm.to_schema()?)
+}
+
+// ---------------------------------------------------------------------------
+// Orm Pre-Dispatch Validated Write & Insert Builders (Q23)
+// ---------------------------------------------------------------------------
+
+pub fn Orm.build_write(
+    orm: Orm,
+    table: str,
+    write: Write,
+    validate_override: Option<bool> = .None,
+) -> Statement fails { OrmBuildError } {
+    let .Some(tbl) = orm.table(table) else {
+        fail .UnknownTable
+    }
+    let should_validate = validate_override ?? orm.options.validate
+    let prepared = if should_validate {
+        match validate_and_prepare_write_fields(
+            tbl.name,
+            tbl.options.mode is .Full,
+            tbl.kind is .Relation,
+            tbl.in_tables,
+            tbl.out_tables,
+            tbl.fields,
+            write,
+        ) {
+            .Ok(w) => w,
+            .Err(ve) => fail .Validation(move ve),
+        }
+    } else {
+        write.clone()
+    }
+    prepared.build() catch {
+        qe => fail .Query(qe),
+    }
+}
+
+pub fn Orm.build_create<T: ToValue>(
+    orm: Orm,
+    table: str,
+    data: T,
+    validate_override: Option<bool> = .None,
+) -> Statement fails { OrmBuildError } {
+    let .Some(tbl) = orm.table(table) else {
+        fail .UnknownTable
+    }
+    let target = table_target(tbl.name) catch {
+        qe => fail .Query(qe),
+    }
+    let w = create(target).content(data)
+    orm.build_write(tbl.name, w, validate_override)?
+}
+
+pub fn Orm.build_update<T: ToValue>(
+    orm: Orm,
+    id: RecordId,
+    patch: T,
+    validate_override: Option<bool> = .None,
+) -> Statement fails { OrmBuildError } {
+    let .Some(tbl) = orm.table(id.table()) else {
+        fail .UnknownTable
+    }
+    let w = update(id.target()).merge(patch)
+    orm.build_write(tbl.name, w, validate_override)?
+}
+
+pub fn Orm.build_upsert<T: ToValue>(
+    orm: Orm,
+    id: RecordId,
+    data: T,
+    validate_override: Option<bool> = .None,
+) -> Statement fails { OrmBuildError } {
+    let .Some(tbl) = orm.table(id.table()) else {
+        fail .UnknownTable
+    }
+    let w = upsert(id.target()).content(data)
+    orm.build_write(tbl.name, w, validate_override)?
+}
+
+pub fn Orm.build_replace<T: ToValue>(
+    orm: Orm,
+    id: RecordId,
+    data: T,
+    validate_override: Option<bool> = .None,
+) -> Statement fails { OrmBuildError } {
+    let .Some(tbl) = orm.table(id.table()) else {
+        fail .UnknownTable
+    }
+    let w = update(id.target()).replace(data)
+    orm.build_write(tbl.name, w, validate_override)?
+}
+
+pub fn Orm.build_insert(
+    orm: Orm,
+    table: str,
+    insert_q: Insert,
+    validate_override: Option<bool> = .None,
+) -> Statement fails { OrmBuildError } {
+    let .Some(tbl) = orm.table(table) else {
+        fail .UnknownTable
+    }
+    if query_insert_table_name(insert_q) != tbl.name {
+        fail .Query(.InvalidClause)
+    }
+    let should_validate = validate_override ?? orm.options.validate
+    let prepared = if should_validate {
+        match validate_and_prepare_insert_fields(
+            tbl.name,
+            tbl.options.mode is .Full,
+            tbl.kind is .Relation,
+            tbl.in_tables,
+            tbl.out_tables,
+            tbl.fields,
+            insert_q,
+        ) {
+            .Ok(ins) => ins,
+            .Err(ve) => fail .Validation(move ve),
+        }
+    } else {
+        insert_q.clone()
+    }
+    prepared.build() catch {
+        qe => fail .Query(qe),
+    }
+}
+
+pub fn Orm.exec_write(
+    orm: Orm,
+    table: str,
+    write: Write,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { QueryExecutor }
+    fails { OrmExecError } {
+    let st = orm.build_write(table, write, validate_override) catch {
+        be => fail .Build(be),
+    }
+    exec_values(st, options) catch {
+        de => fail .Db(de),
+    }
+}
+
+pub fn Orm.exec_create<T: ToValue>(
+    orm: Orm,
+    table: str,
+    data: T,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { QueryExecutor }
+    fails { OrmExecError } {
+    let st = orm.build_create(table, data, validate_override) catch {
+        be => fail .Build(be),
+    }
+    exec_values(st, options) catch {
+        de => fail .Db(de),
+    }
+}
+
+pub fn Orm.exec_update<T: ToValue>(
+    orm: Orm,
+    id: RecordId,
+    patch: T,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { QueryExecutor }
+    fails { OrmExecError } {
+    let st = orm.build_update(id, patch, validate_override) catch {
+        be => fail .Build(be),
+    }
+    exec_values(st, options) catch {
+        de => fail .Db(de),
+    }
+}
+
+pub fn Orm.exec_upsert<T: ToValue>(
+    orm: Orm,
+    id: RecordId,
+    data: T,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { QueryExecutor }
+    fails { OrmExecError } {
+    let st = orm.build_upsert(id, data, validate_override) catch {
+        be => fail .Build(be),
+    }
+    exec_values(st, options) catch {
+        de => fail .Db(de),
+    }
+}
+
+pub fn Orm.exec_replace<T: ToValue>(
+    orm: Orm,
+    id: RecordId,
+    data: T,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { QueryExecutor }
+    fails { OrmExecError } {
+    let st = orm.build_replace(id, data, validate_override) catch {
+        be => fail .Build(be),
+    }
+    exec_values(st, options) catch {
+        de => fail .Db(de),
+    }
+}
+
+pub fn Orm.exec_insert(
+    orm: Orm,
+    table: str,
+    insert_q: Insert,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { QueryExecutor }
+    fails { OrmExecError } {
+    let st = orm.build_insert(table, insert_q, validate_override) catch {
+        be => fail .Build(be),
+    }
+    exec_values(st, options) catch {
+        de => fail .Db(de),
+    }
+}
+
+priv fn orm_validate_relate_endpoint(
+    ep_path: str,
+    rid: RecordId,
+    table_targets: Vec<str>,
+    field_opt: Option<FieldSpec>,
+    mut issues: Vec<ValidationIssue>,
+) {
+    let val = Value.RecordId(rid.clone())
+    let table_issues = validate_value(.Record(table_targets.clone()), val, ep_path)
+    for iss in move table_issues {
+        if !issues.contains(iss) {
+            issues.push(move iss)
+        }
+    }
+    if field_opt is .Some(ep_field) {
+        let field_issues = validate_value(validate_effective_spec(ep_field), val, ep_path)
+        for iss in move field_issues {
+            if !issues.contains(iss) {
+                issues.push(move iss)
+            }
+        }
+    }
+}
+
+pub fn Orm.build_relate(
+    orm: Orm,
+    from: RecordId,
+    edge: str,
+    to: RecordId,
+    data: Option<Value> = .None,
+    validate_override: Option<bool> = .None,
+) -> Statement fails { OrmBuildError } {
+    let .Some(tbl) = orm.table(edge) else {
+        fail .UnknownTable
+    }
+    let via = Table.named(tbl.name) catch {
+        qe => fail .Query(qe),
+    }
+    let base_write = relate(from, via, to)
+    let w = match data {
+        .Some(v) => base_write.content_value(v),
+        .None => base_write,
+    }
+    let should_validate = validate_override ?? orm.options.validate
+    if !should_validate {
+        return w.build() catch { qe => fail .Query(qe) }
+    }
+    let endpoint_issues: Vec<ValidationIssue> = []
+    if tbl.kind is .Normal {
+        endpoint_issues.push(ValidationIssue {
+            path: "(root)",
+            kind: .TypeMismatch,
+            expected: "relation table",
+        })
+    }
+    orm_validate_relate_endpoint("in", from, tbl.in_tables, tbl.find_field("in"), mut endpoint_issues)
+    orm_validate_relate_endpoint("out", to, tbl.out_tables, tbl.find_field("out"), mut endpoint_issues)
+    let data_res = validate_and_prepare_write_fields(
+        tbl.name,
+        tbl.options.mode is .Full,
+        tbl.kind is .Relation,
+        tbl.in_tables,
+        tbl.out_tables,
+        tbl.fields,
+        w,
+    )
+    match move data_res {
+        .Ok(prepared) => {
+            if !endpoint_issues.is_empty() {
+                fail .Validation(ValidationError { subject: tbl.name.clone(), issues: move endpoint_issues })
+            }
+            prepared.build() catch { qe => fail .Query(qe) }
+        },
+        .Err(ve) => {
+            let merged = endpoint_issues
+            for iss in ve.issues {
+                merged.push(iss.clone())
+            }
+            fail .Validation(ValidationError { subject: tbl.name.clone(), issues: move merged })
+        },
+    }
+}
+
+// ============================================================================
+// Phantom-Typed Compile-Time Query Builders (Q20, Q25)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct Writable {}
+
+@derive(Copy, Eq)
+pub struct ReadOnly {}
+
+@derive(Eq)
+pub struct Field<Table, T, Mode> {
+    priv path: str,
+}
+
+@derive(Eq)
+pub struct LinkField<From, To, Mode> {
+    priv path: str,
+}
+
+pub struct TablePredicate<Table> {
+    priv expr: Option<Expr<bool>>,
+    priv error: Option<QueryError> = .None,
+}
+
+pub struct TableSort<Table> {
+    priv expr: Option<Expression>,
+    priv sort: Sort,
+    priv error: Option<QueryError> = .None,
+}
+
+pub struct TableAssignment<Table> {
+    priv assignment: Option<Assignment>,
+    priv error: Option<QueryError> = .None,
+}
+
+// --- Field constructors & read operations (any Mode) ---
+
+pub fn Field.writable<Table, T>(path: str) -> Field<Table, T, Writable> {
+    Field { path: path.clone() }
+}
+
+pub fn Field.read_only<Table, T>(path: str) -> Field<Table, T, ReadOnly> {
+    Field { path: path.clone() }
+}
+
+pub fn Field.path<Table, T, Mode>(f: Field<Table, T, Mode>) -> str {
+    f.path.clone()
+}
+
+pub fn Field.expr<Table, T, Mode>(f: Field<Table, T, Mode>) -> Expr<T> fails { QueryError } {
+    field<T>(f.path)?
+}
+
+pub fn Field.eq<Table, T: ToValue, Mode>(f: Field<Table, T, Mode>, value: T) -> TablePredicate<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TablePredicate { expr: .Some(e.eq(value)), error: .None },
+        .Err(err) => TablePredicate { expr: .None, error: .Some(err) },
+    }
+}
+
+pub fn Field.ne<Table, T: ToValue, Mode>(f: Field<Table, T, Mode>, value: T) -> TablePredicate<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TablePredicate { expr: .Some(e.ne(value)), error: .None },
+        .Err(err) => TablePredicate { expr: .None, error: .Some(err) },
+    }
+}
+
+pub fn Field.gt<Table, T: ToValue, Mode>(f: Field<Table, T, Mode>, value: T) -> TablePredicate<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TablePredicate { expr: .Some(e.gt(value)), error: .None },
+        .Err(err) => TablePredicate { expr: .None, error: .Some(err) },
+    }
+}
+
+pub fn Field.gte<Table, T: ToValue, Mode>(f: Field<Table, T, Mode>, value: T) -> TablePredicate<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TablePredicate { expr: .Some(e.gte(value)), error: .None },
+        .Err(err) => TablePredicate { expr: .None, error: .Some(err) },
+    }
+}
+
+pub fn Field.lt<Table, T: ToValue, Mode>(f: Field<Table, T, Mode>, value: T) -> TablePredicate<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TablePredicate { expr: .Some(e.lt(value)), error: .None },
+        .Err(err) => TablePredicate { expr: .None, error: .Some(err) },
+    }
+}
+
+pub fn Field.lte<Table, T: ToValue, Mode>(f: Field<Table, T, Mode>, value: T) -> TablePredicate<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TablePredicate { expr: .Some(e.lte(value)), error: .None },
+        .Err(err) => TablePredicate { expr: .None, error: .Some(err) },
+    }
+}
+
+pub fn Field.one_of<Table, T: ToValue, Mode>(f: Field<Table, T, Mode>, values: Vec<T>) -> TablePredicate<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TablePredicate { expr: .Some(e.one_of(values)), error: .None },
+        .Err(err) => TablePredicate { expr: .None, error: .Some(err) },
+    }
+}
+
+pub fn Field.is_none<Table, T, Mode>(f: Field<Table, T, Mode>) -> TablePredicate<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TablePredicate { expr: .Some(e.is_none()), error: .None },
+        .Err(err) => TablePredicate { expr: .None, error: .Some(err) },
+    }
+}
+
+pub fn Field.is_null<Table, T, Mode>(f: Field<Table, T, Mode>) -> TablePredicate<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TablePredicate { expr: .Some(e.is_null()), error: .None },
+        .Err(err) => TablePredicate { expr: .None, error: .Some(err) },
+    }
+}
+
+pub fn Field.asc<Table, T, Mode>(f: Field<Table, T, Mode>) -> TableSort<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TableSort { expr: .Some(e.erase()), sort: .Asc, error: .None },
+        .Err(err) => TableSort { expr: .None, sort: .Asc, error: .Some(err) },
+    }
+}
+
+pub fn Field.desc<Table, T, Mode>(f: Field<Table, T, Mode>) -> TableSort<Table> {
+    match try field<T>(f.path) {
+        .Ok(e) => TableSort { expr: .Some(e.erase()), sort: .Desc, error: .None },
+        .Err(err) => TableSort { expr: .None, sort: .Desc, error: .Some(err) },
+    }
+}
+
+// --- Field write operations (ONLY `Writable` mode) ---
+
+pub fn Field.set<Table, T: ToValue>(f: Field<Table, T, Writable>, value: T) -> TableAssignment<Table> {
+    match try set_field(f.path, value) {
+        .Ok(a) => TableAssignment { assignment: .Some(move a), error: .None },
+        .Err(err) => TableAssignment { assignment: .None, error: .Some(err) },
+    }
+}
+
+pub fn Field.assign<Table, T>(f: Field<Table, T, Writable>, op: AssignmentOp, value: Expr<T>) -> TableAssignment<Table> {
+    match try assign(f.path, op, value) {
+        .Ok(a) => TableAssignment { assignment: .Some(move a), error: .None },
+        .Err(err) => TableAssignment { assignment: .None, error: .Some(err) },
+    }
+}
+
+// --- LinkField constructors & operations ---
+
+pub fn LinkField.writable<From, To>(path: str) -> LinkField<From, To, Writable> {
+    LinkField { path: path.clone() }
+}
+
+pub fn LinkField.read_only<From, To>(path: str) -> LinkField<From, To, ReadOnly> {
+    LinkField { path: path.clone() }
+}
+
+pub fn LinkField.path<From, To, Mode>(lf: LinkField<From, To, Mode>) -> str {
+    lf.path.clone()
+}
+
+pub fn LinkField.as_field<From, To, Mode>(lf: LinkField<From, To, Mode>) -> Field<From, Ref<To>, Mode> {
+    Field { path: lf.path.clone() }
+}
+
+pub fn LinkField.eq<From, To, Mode>(lf: LinkField<From, To, Mode>, target: Ref<To>) -> TablePredicate<From> {
+    lf.as_field().eq(target)
+}
+
+pub fn LinkField.field<From, To, Mode, U, M2>(
+    lf: LinkField<From, To, Mode>,
+    target: Field<To, U, M2>,
+) -> Field<From, U, ReadOnly> {
+    Field { path: "${lf.path}.${target.path}" }
+}
+
+pub fn LinkField.set<From, To>(lf: LinkField<From, To, Writable>, target: Ref<To>) -> TableAssignment<From> {
+    lf.as_field().set(target)
+}
+
+// --- TablePredicate combinators ---
+
+pub fn TablePredicate.and<Table>(left: TablePredicate<Table>, right: TablePredicate<Table>) -> TablePredicate<Table> {
+    if left.error is .Some(err) {
+        return TablePredicate { expr: .None, error: .Some(err) }
+    }
+    if right.error is .Some(err) {
+        return TablePredicate { expr: .None, error: .Some(err) }
+    }
+    match (left.expr, right.expr) {
+        (.Some(le), .Some(re)) => TablePredicate { expr: .Some(and(le, re)), error: .None },
+        _ => TablePredicate { expr: .None, error: .Some(.InvalidClause) },
+    }
+}
+
+pub fn TablePredicate.or<Table>(left: TablePredicate<Table>, right: TablePredicate<Table>) -> TablePredicate<Table> {
+    if left.error is .Some(err) {
+        return TablePredicate { expr: .None, error: .Some(err) }
+    }
+    if right.error is .Some(err) {
+        return TablePredicate { expr: .None, error: .Some(err) }
+    }
+    match (left.expr, right.expr) {
+        (.Some(le), .Some(re)) => TablePredicate { expr: .Some(or(le, re)), error: .None },
+        _ => TablePredicate { expr: .None, error: .Some(.InvalidClause) },
+    }
+}
+
+pub fn TablePredicate.negate<Table>(pred: TablePredicate<Table>) -> TablePredicate<Table> {
+    if pred.error is .Some(err) {
+        return TablePredicate { expr: .None, error: .Some(err) }
+    }
+    match pred.expr {
+        .Some(e) => TablePredicate { expr: .Some(negate(e)), error: .None },
+        .None => TablePredicate { expr: .None, error: .Some(.InvalidClause) },
+    }
+}
+
+// ============================================================================
+// TypedSelect<Table, Row>
+// ============================================================================
+
+pub struct TypedSelect<Table, Row> {
+    priv table_name: str,
+    priv columns: Vec<Expression> = [],
+    priv single: bool = false,
+    priv predicate: Option<Expr<bool>> = .None,
+    priv sorts: Vec<(Expression, Sort)> = [],
+    priv fetch_paths: Vec<str> = [],
+    priv row_limit: Option<u64> = .None,
+    priv offset: Option<u64> = .None,
+    priv error: Option<QueryError> = .None,
+}
+
+pub fn TypedSelect.from_table<Table: TableMarker, Row>() -> TypedSelect<Table, Row> {
+    TypedSelect { table_name: Table.table_name() }
+}
+
+pub fn TypedSelect.where<Table, Row>(q: TypedSelect<Table, Row>, pred: TablePredicate<Table>) -> TypedSelect<Table, Row> {
+    if q.error.is_some() {
+        return q.clone()
+    }
+    if pred.error is .Some(err) {
+        return TypedSelect { error: .Some(err), ..q.clone() }
+    }
+    let .Some(pe) = pred.expr else {
+        return TypedSelect { error: .Some(.InvalidClause), ..q.clone() }
+    }
+    let next_pred = if q.predicate is .Some(existing) {
+        and(existing, pe)
+    } else {
+        pe.clone()
+    }
+    TypedSelect { predicate: .Some(move next_pred), ..q.clone() }
+}
+
+pub fn TypedSelect.project<Table, Row>(q: TypedSelect<Table, Row>, columns: Vec<Expression>) -> TypedSelect<Table, Row> {
+    TypedSelect { columns: columns.clone(), ..q.clone() }
+}
+
+pub fn TypedSelect.select_as<Table, Row, Proj: FromValue>(
+    q: TypedSelect<Table, Row>,
+    columns: Vec<Expression>,
+) -> TypedSelect<Table, Proj> {
+    TypedSelect {
+        table_name: q.table_name.clone(),
+        columns: columns.clone(),
+        single: q.single,
+        predicate: q.predicate.clone(),
+        sorts: q.sorts.clone(),
+        fetch_paths: q.fetch_paths.clone(),
+        row_limit: q.row_limit,
+        offset: q.offset,
+        error: q.error,
+    }
+}
+
+pub fn TypedSelect.order_by<Table, Row>(q: TypedSelect<Table, Row>, sort: TableSort<Table>) -> TypedSelect<Table, Row> {
+    if q.error.is_some() {
+        return q.clone()
+    }
+    if sort.error is .Some(err) {
+        return TypedSelect { error: .Some(err), ..q.clone() }
+    }
+    let .Some(se) = sort.expr else {
+        return TypedSelect { error: .Some(.InvalidClause), ..q.clone() }
+    }
+    let next_sorts = q.sorts.clone()
+    next_sorts.push((se.clone(), sort.sort))
+    TypedSelect { sorts: move next_sorts, ..q.clone() }
+}
+
+pub fn TypedSelect.limit<Table, Row>(q: TypedSelect<Table, Row>, rows: u64) -> TypedSelect<Table, Row> {
+    TypedSelect { row_limit: .Some(rows), ..q.clone() }
+}
+
+pub fn TypedSelect.start<Table, Row>(q: TypedSelect<Table, Row>, offset: u64) -> TypedSelect<Table, Row> {
+    TypedSelect { offset: .Some(offset), ..q.clone() }
+}
+
+pub fn TypedSelect.only<Table, Row>(q: TypedSelect<Table, Row>) -> TypedSelect<Table, Row> {
+    TypedSelect { single: true, ..q.clone() }
+}
+
+pub fn TypedSelect.fetch<Table, Row>(q: TypedSelect<Table, Row>, paths: Vec<str>) -> TypedSelect<Table, Row> {
+    TypedSelect { fetch_paths: paths.clone(), ..q.clone() }
+}
+
+pub fn TypedSelect.build<Table, Row>(q: TypedSelect<Table, Row>) -> Statement fails { QueryError } {
+    if q.error is .Some(err) {
+        fail err
+    }
+    let sel = select(q.table_name)?
+    if !q.columns.is_empty() {
+        sel = sel.project(q.columns)
+    }
+    if q.single {
+        sel = sel.only()
+    }
+    if q.predicate is .Some(pred) {
+        sel = sel.where(pred)
+    }
+    for pair in q.sorts {
+        sel = query_select_order_by_expr(sel, pair.0, pair.1)
+    }
+    if !q.fetch_paths.is_empty() {
+        sel = sel.fetch(q.fetch_paths)?
+    }
+    if q.row_limit is .Some(n) {
+        sel = sel.limit(n)
+    }
+    if q.offset is .Some(n) {
+        sel = sel.start(n)
+    }
+    sel.build()?
+}
+
+pub fn TypedSelect.fetch_all<Table, Row: FromValue>(
+    q: TypedSelect<Table, Row>,
+    mut session: Session,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let st = q.build() catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    session.fetch_value<Vec<Row>>(st, options)?
+}
+
+pub fn TypedSelect.fetch_one<Table, Row: FromValue>(
+    q: TypedSelect<Table, Row>,
+    mut session: Session,
+    options: RequestOptions = RequestOptions {},
+) -> Option<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    if q.single {
+        let st = q.build() catch {
+            _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+        }
+        return session.fetch_value<Option<Row>>(st, options)?
+    }
+    let limited = if q.row_limit.is_none() { q.limit(1) } else { q.clone() }
+    let st = limited.build() catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    let items = session.fetch_value<Vec<Row>>(st, options)?
+    items.reverse()
+    (try items.pop()).ok()
+}
+
+pub fn TypedSelect.exec_all<Table, Row: FromValue>(
+    q: TypedSelect<Table, Row>,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Row>
+    needs { QueryExecutor }
+    fails { DbError } {
+    let st = q.build() catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    exec_fetch_value<Vec<Row>>(st, options)?
+}
+
+pub fn TypedSelect.exec_one<Table, Row: FromValue>(
+    q: TypedSelect<Table, Row>,
+    options: RequestOptions = RequestOptions {},
+) -> Option<Row>
+    needs { QueryExecutor }
+    fails { DbError } {
+    if q.single {
+        let st = q.build() catch {
+            _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+        }
+        return exec_fetch_value<Option<Row>>(st, options)?
+    }
+    let limited = if q.row_limit.is_none() { q.limit(1) } else { q.clone() }
+    let st = limited.build() catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    let items = exec_fetch_value<Vec<Row>>(st, options)?
+    items.reverse()
+    (try items.pop()).ok()
+}
+
+// ============================================================================
+// TypedWrite<Table, Row> & TypedInsert<Table, Row>
+// ============================================================================
+
+priv fn orm_decode_write_rows<Row: FromValue>(values: Vec<Value>, single: bool) -> Vec<Row> fails { DbError } {
+    if values.len() != 1 {
+        fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed }
+    }
+    match values[0] {
+        .None => [],
+        other if single => {
+            let row = Value.decode_value<Row>(other) catch {
+                _ => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed },
+            }
+            [move row]
+        },
+        .Array(xs) => {
+            let out: Vec<Row> = Vec.with_capacity(xs.len())
+            for item in xs {
+                let row = Value.decode_value<Row>(item) catch {
+                    _ => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed },
+                }
+                out.push(move row)
+            }
+            out
+        },
+        _ => fail DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed },
+    }
+}
+
+pub struct TypedWrite<Table, Row> {
+    priv table_name: str,
+    priv write: Option<Write>,
+    priv error: Option<QueryError> = .None,
+}
+
+pub fn TypedWrite.create<Table: TableMarker, Row, Input: ToValue>(input: Input) -> TypedWrite<Table, Row> {
+    let tname = Table.table_name()
+    match try table_target(tname) {
+        .Ok(target) => TypedWrite {
+            table_name: move tname,
+            write: .Some(create(target).content(input)),
+            error: .None,
+        },
+        .Err(err) => TypedWrite {
+            table_name: move tname,
+            write: .None,
+            error: .Some(err),
+        },
+    }
+}
+
+pub fn TypedWrite.update_record<Table: TableMarker, Row>(id: Ref<Table>) -> TypedWrite<Table, Row> {
+    TypedWrite {
+        table_name: Table.table_name(),
+        write: .Some(update(id.target())),
+        error: .None,
+    }
+}
+
+pub fn TypedWrite.upsert_record<Table: TableMarker, Row, Input: ToValue>(
+    id: Ref<Table>,
+    input: Input,
+) -> TypedWrite<Table, Row> {
+    TypedWrite {
+        table_name: Table.table_name(),
+        write: .Some(upsert(id.target()).content(input)),
+        error: .None,
+    }
+}
+
+pub fn TypedWrite.delete_record<Table: TableMarker, Row>(id: Ref<Table>) -> TypedWrite<Table, Row> {
+    TypedWrite {
+        table_name: Table.table_name(),
+        write: .Some(delete(id.target())),
+        error: .None,
+    }
+}
+
+pub fn TypedWrite.set<Table, Row>(
+    q: TypedWrite<Table, Row>,
+    assignments: Vec<TableAssignment<Table>>,
+) -> TypedWrite<Table, Row> {
+    if q.error.is_some() {
+        return q.clone()
+    }
+    let .Some(w) = q.write else {
+        return TypedWrite { error: .Some(.InvalidClause), ..q.clone() }
+    }
+    let raw: Vec<Assignment> = Vec.with_capacity(assignments.len())
+    for a in assignments {
+        if a.error is .Some(err) {
+            return TypedWrite { error: .Some(err), ..q.clone() }
+        }
+        let .Some(inner) = a.assignment else {
+            return TypedWrite { error: .Some(.InvalidClause), ..q.clone() }
+        }
+        raw.push(inner.clone())
+    }
+    TypedWrite { write: .Some(w.set(raw)), ..q.clone() }
+}
+
+pub fn TypedWrite.patch_input<Table, Row, Patch: ToValue>(
+    q: TypedWrite<Table, Row>,
+    patch: Patch,
+) -> TypedWrite<Table, Row> {
+    if q.error.is_some() {
+        return q.clone()
+    }
+    let .Some(w) = q.write else {
+        return TypedWrite { error: .Some(.InvalidClause), ..q.clone() }
+    }
+    TypedWrite { write: .Some(w.merge(patch)), ..q.clone() }
+}
+
+pub fn TypedWrite.where<Table, Row>(
+    q: TypedWrite<Table, Row>,
+    pred: TablePredicate<Table>,
+) -> TypedWrite<Table, Row> {
+    if q.error.is_some() {
+        return q.clone()
+    }
+    if pred.error is .Some(err) {
+        return TypedWrite { error: .Some(err), ..q.clone() }
+    }
+    let .Some(pe) = pred.expr else {
+        return TypedWrite { error: .Some(.InvalidClause), ..q.clone() }
+    }
+    let .Some(w) = q.write else {
+        return TypedWrite { error: .Some(.InvalidClause), ..q.clone() }
+    }
+    TypedWrite { write: .Some(w.where(pe)), ..q.clone() }
+}
+
+pub fn TypedWrite.only<Table, Row>(q: TypedWrite<Table, Row>) -> TypedWrite<Table, Row> {
+    if q.error.is_some() {
+        return q.clone()
+    }
+    let .Some(w) = q.write else {
+        return TypedWrite { error: .Some(.InvalidClause), ..q.clone() }
+    }
+    TypedWrite { write: .Some(w.only()), ..q.clone() }
+}
+
+pub fn TypedWrite.returning<Table, Row>(q: TypedWrite<Table, Row>, output: ReturnMode) -> TypedWrite<Table, Row> {
+    if q.error.is_some() {
+        return q.clone()
+    }
+    let .Some(w) = q.write else {
+        return TypedWrite { error: .Some(.InvalidClause), ..q.clone() }
+    }
+    TypedWrite { write: .Some(w.returning(output)), ..q.clone() }
+}
+
+pub fn TypedWrite.build<Table, Row>(q: TypedWrite<Table, Row>) -> Statement fails { QueryError } {
+    let _ = query_identifier(q.table_name)?
+    if q.error is .Some(err) {
+        fail err
+    }
+    let .Some(w) = q.write else {
+        fail .InvalidClause
+    }
+    w.build()?
+}
+
+pub fn TypedWrite.build_validated<Table, Row>(
+    q: TypedWrite<Table, Row>,
+    orm: Orm,
+    validate_override: Option<bool> = .None,
+) -> Statement fails { OrmBuildError } {
+    let _ = query_identifier(q.table_name) catch {
+        qe => fail .Query(qe),
+    }
+    if q.error is .Some(err) {
+        fail .Query(err)
+    }
+    let .Some(w) = q.write else {
+        fail .Query(.InvalidClause)
+    }
+    orm.build_write(q.table_name, w, validate_override)?
+}
+
+pub fn TypedWrite.run_validated<Table, Row: FromValue>(
+    q: TypedWrite<Table, Row>,
+    orm: Orm,
+    mut session: Session,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let st = q.build_validated(orm, validate_override) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    let single = match q.write {
+        .Some(w) => query_write_is_single(w),
+        .None => false,
+    }
+    let values = session.execute(st, options)?
+    orm_decode_write_rows<Row>(values, single)?
+}
+
+pub fn TypedWrite.run_validated_detailed<Table, Row: FromValue>(
+    q: TypedWrite<Table, Row>,
+    orm: Orm,
+    mut session: Session,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { OrmExecError } {
+    let st = q.build_validated(orm, validate_override) catch {
+        be => fail .Build(be),
+    }
+    let single = match q.write {
+        .Some(w) => query_write_is_single(w),
+        .None => false,
+    }
+    let values = session.execute(st, options) catch {
+        de => fail .Db(de),
+    }
+    orm_decode_write_rows<Row>(values, single) catch {
+        de => fail .Db(de),
+    }
+}
+
+pub fn TypedWrite.exec_validated<Table, Row: FromValue>(
+    q: TypedWrite<Table, Row>,
+    orm: Orm,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Row>
+    needs { QueryExecutor }
+    fails { DbError } {
+    let st = q.build_validated(orm, validate_override) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    let single = match q.write {
+        .Some(w) => query_write_is_single(w),
+        .None => false,
+    }
+    let values = exec_values(st, options)?
+    orm_decode_write_rows<Row>(values, single)?
+}
+
+pub fn TypedWrite.exec_validated_detailed<Table, Row: FromValue>(
+    q: TypedWrite<Table, Row>,
+    orm: Orm,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Row>
+    needs { QueryExecutor }
+    fails { OrmExecError } {
+    let st = q.build_validated(orm, validate_override) catch {
+        be => fail .Build(be),
+    }
+    let single = match q.write {
+        .Some(w) => query_write_is_single(w),
+        .None => false,
+    }
+    let values = exec_values(st, options) catch {
+        de => fail .Db(de),
+    }
+    orm_decode_write_rows<Row>(values, single) catch {
+        de => fail .Db(de),
+    }
+}
+
+pub struct TypedInsert<Table, Row> {
+    priv table_name: str,
+    priv insert_q: Option<Insert>,
+    priv error: Option<QueryError> = .None,
+}
+
+pub fn TypedInsert.into<Table: TableMarker, Row, Input: ToValue>(rows: Vec<Input>) -> TypedInsert<Table, Row> {
+    let tname = Table.table_name()
+    match try claret.Table.named(tname) {
+        .Ok(tbl) => TypedInsert {
+            table_name: move tname,
+            insert_q: .Some(insert(tbl, rows)),
+            error: .None,
+        },
+        .Err(err) => TypedInsert {
+            table_name: move tname,
+            insert_q: .None,
+            error: .Some(err),
+        },
+    }
+}
+
+pub fn TypedInsert.ignore<Table, Row>(q: TypedInsert<Table, Row>) -> TypedInsert<Table, Row> {
+    if q.error.is_some() {
+        return q.clone()
+    }
+    let .Some(ins) = q.insert_q else {
+        return TypedInsert { error: .Some(.InvalidClause), ..q.clone() }
+    }
+    TypedInsert { insert_q: .Some(ins.ignore()), ..q.clone() }
+}
+
+pub fn TypedInsert.build<Table, Row>(q: TypedInsert<Table, Row>) -> Statement fails { QueryError } {
+    let _ = query_identifier(q.table_name)?
+    if q.error is .Some(err) {
+        fail err
+    }
+    let .Some(ins) = q.insert_q else {
+        fail .InvalidClause
+    }
+    ins.build()?
+}
+
+pub fn TypedInsert.build_validated<Table, Row>(
+    q: TypedInsert<Table, Row>,
+    orm: Orm,
+    validate_override: Option<bool> = .None,
+) -> Statement fails { OrmBuildError } {
+    let _ = query_identifier(q.table_name) catch {
+        qe => fail .Query(qe),
+    }
+    if q.error is .Some(err) {
+        fail .Query(err)
+    }
+    let .Some(ins) = q.insert_q else {
+        fail .Query(.InvalidClause)
+    }
+    orm.build_insert(q.table_name, ins, validate_override)?
+}
+
+pub fn TypedInsert.run_validated<Table, Row: FromValue>(
+    q: TypedInsert<Table, Row>,
+    orm: Orm,
+    mut session: Session,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let st = q.build_validated(orm, validate_override) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    let values = session.execute(st, options)?
+    orm_decode_write_rows<Row>(values, false)?
+}
+
+pub fn TypedInsert.run_validated_detailed<Table, Row: FromValue>(
+    q: TypedInsert<Table, Row>,
+    orm: Orm,
+    mut session: Session,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Row>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { OrmExecError } {
+    let st = q.build_validated(orm, validate_override) catch {
+        be => fail .Build(be),
+    }
+    let values = session.execute(st, options) catch {
+        de => fail .Db(de),
+    }
+    orm_decode_write_rows<Row>(values, false) catch {
+        de => fail .Db(de),
+    }
+}
+
+pub fn TypedInsert.exec_validated<Table, Row: FromValue>(
+    q: TypedInsert<Table, Row>,
+    orm: Orm,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Row>
+    needs { QueryExecutor }
+    fails { DbError } {
+    let st = q.build_validated(orm, validate_override) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    let values = exec_values(st, options)?
+    orm_decode_write_rows<Row>(values, false)?
+}
+
+pub fn TypedInsert.exec_validated_detailed<Table, Row: FromValue>(
+    q: TypedInsert<Table, Row>,
+    orm: Orm,
+    validate_override: Option<bool> = .None,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Row>
+    needs { QueryExecutor }
+    fails { OrmExecError } {
+    let st = q.build_validated(orm, validate_override) catch {
+        be => fail .Build(be),
+    }
+    let values = exec_values(st, options) catch {
+        de => fail .Db(de),
+    }
+    orm_decode_write_rows<Row>(values, false) catch {
+        de => fail .Db(de),
+    }
+}

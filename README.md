@@ -19,7 +19,7 @@ Build a typed query in Blood, inspect the SurrealQL it produces and fetch rows o
 
 ## Query from Blood
 
-Find Ada’s score with the [example schema](examples/schema.surql). This excerpt uses an open session `s` and the `DemoRow` type from the [runnable example](cli/integration_tests.blood).
+Find Ada’s score with the [example schema](examples/schema.surql). Core query parameters and row decoders bind and decode lossless `claret.Value` via `ToValue`/`FromValue` and `ObjectReader` without JSON round-trips. This excerpt uses an open session `s` and a `PersonRow` implementing `claret.FromValue` (or generated directly by `claret typegen ... blood`).
 
 ```blood
 let name = claret.field<str>("name")?
@@ -30,7 +30,7 @@ let query = claret.select("person")?
     .project([name.erase(), score.erase()])
     .build()?
 
-let rows = s.fetch<Vec<DemoRow>>(query)?
+let rows = s.fetch_value<Vec<PersonRow>>(query)?
 ```
 
 Claret puts the value `"Ada"` in `query.vars` under `q0`. Here’s the complete text in `query.sql`.
@@ -39,7 +39,7 @@ Claret puts the value `"Ada"` in `query.vars` under `q0`. Here’s the complete 
 SELECT `name`, `score` FROM `person` WHERE (`name` = $q0)
 ```
 
-The [client](lib/client.blood) decodes each row into `name: str` and `score: i64` using `@derive(std.Json)`. Open the session with `claret.connect_local` and register `defer s.close()` immediately.
+For schema-checked workflows, generate phantom-typed models (`claret typegen SCHEMA blood --namespace my_models`) and execute queries through `TypedSelect`, `TypedWrite`, `TypedInsert`, `Orm`, and `QueryExecutor` (backed by `QueryExecutor.LiveSession` in production or zero-socket `QueryExecutor.Fake` in unit tests). Open live sessions with `claret.connect_local` / `claret.Session.connect` and register `defer s.close()` immediately. Explicit JSON interop remains available via `param_json`, `Statement.bind_json`, and `Session.fetch<T: std.Json>`.
 
 ## Try it
 
@@ -57,12 +57,12 @@ You should see `[]`. The checker found no issues in the [sample query](examples/
 ### Generate models
 
 ```sh
-./build/claret typegen examples/schema.surql blood
+./build/claret typegen examples/schema.surql blood --namespace demo_models
 ./build/claret typegen examples/schema.surql ts
 ./build/claret typegen examples/schema.surql json
 ```
 
-All three read the same schema. The Blood model includes a record ID, a string name and an integer score. TypeScript uses the SurrealDB SDK’s `RecordId`. JSON preserves the field metadata.
+All three read the same unified `TypeSpec` / `Orm` schema model. The Blood emitter generates lint-clean native Blood `0.0.25` modules with table markers, lossless `ToValue`/`FromValue` row structs (using `ObjectReader`, `Ref<Table>`, `Nullable<T>`, and direct `decimal.Decimal` where needed), `Create`/`Patch` input structs (`FieldPresence<T>` on defaulted/nullable fields), phantom-typed `Field` and `LinkField` accessors, embedded `TableSchema` / `orm()`, and typed `DEFINE FUNCTION` helpers. TypeScript uses the SurrealDB SDK’s `RecordId`. JSON preserves field metadata.
 
 ### Preview a schema change
 
@@ -85,7 +85,7 @@ blood run scripts/blood/live_smoke.blood
 
 The [fixture](scripts/blood/live_smoke.blood) starts SurrealDB 4.1.5 in memory on loopback with a random password and outbound connections disabled. It verifies the server version, runs a bound CLI query and disables Blood’s verdict cache for the test run. It closes the temporary Colima forward if one was needed and stops the container on exit.
 
-The [integration suite](cli/integration_tests.blood) runs 13 isolated per-case database tests covering connection guards and `--deny-net` egress refusal, multi-principal scoped auth/token lifecycle/permissions/introspection (`C02`, `Q28`, `Q50`), session isolation/forking and concurrent reset-verified `SessionPool` (`C03`), hostile strings and full lossless `claret.Value` fidelity plus `ObjectReader` presence (`C05`, `C10`, `C11`, `Q01`), multi-statement vs. atomic `batch` accounting, decode-after-write and request cancellation/timeouts, stored writes and enforced graph relations, interactive gRPC transactions, real MVCC write conflicts, and lost `CommitTransaction` / writing-`SELECT` replies through a loopback gRPC fault proxy.
+The [integration suite](cli/integration_tests.blood) runs 19 isolated per-case database tests covering connection guards and `--deny-net` egress refusal, multi-principal scoped auth/token lifecycle/permissions/introspection (`C02`, `Q28`, `Q50`), session isolation/forking and concurrent reset-verified `SessionPool` (`C03`), hostile strings and full lossless `claret.Value` fidelity plus `ObjectReader` presence (`C05`, `C10`, `C11`, `Q01`), multi-statement vs. atomic `batch` accounting, decode-after-write and request cancellation/timeouts, stored writes and enforced graph relations, interactive gRPC transactions, real MVCC write conflicts, lost `CommitTransaction` / writing-`SELECT` replies through a loopback gRPC fault proxy, plus the Milestone 2b live suite covering compiled Blood generated models (`Q20`, `Q25`), scalar/composite round-trips and pre-dispatch batch refusal (`Q21–Q23`), defaults/`DEFAULT ALWAYS`/`READONLY`/`COMPUTED` fields (`Q24`), flattened DDL/indexes/events/entities (`Q26–Q27`, `Q29`), typed `DEFINE FUNCTION` (`Q30`), and live `INFO FOR DB/TABLE STRUCTURE` drift, rolled-back statement verification, and `QueryExecutor.LiveSession` teardown (`K44`).
 
 <details>
 <summary>Manual Docker setup and CLI environment variables</summary>
@@ -120,11 +120,11 @@ The CLI requires a database name beginning with `dev_`. The test requires `dev_c
 
 | Area | Available now | Still open |
 | --- | --- | --- |
-| [Client](lib/client.blood) | Native Blood gRPC + Protobuf sessions (`pkg/grpc` + `pkg/proto`, `surrealdb-protocol` `v0.15.0`), `EndpointConfig`, multi-principal `AuthSpec` (root/NS/DB/bearer/record/token) and token lifecycle, `Session.fork`, reset-verified concurrent `SessionPool` (`pkg/pool`), `pkg/decimal` and full lossless `claret.Value` / `ToValue` / `FromValue` / `ObjectReader` codecs, per-statement `ExecutionReport`, atomic `batch`, request deadlines/cancellation, `retry_on_conflict`, linear/scoped interactive transactions and phase-aware redacted `DbError` (`WriteState`) | Optional HTTP `/api`, WebSocket+CBOR v2 and Arrow transports, typed `Run` RPC wrapper and live `Subscribe` queries (M2c / M5) |
-| [ORM](QUERY.md) | Immutable builders, conservative `may_write` propagation, lossless `param_value`, `SET` accumulation/`UNSET` folding, `CREATE MERGE`/`PATCH`/`REPLACE`, table-wide bulk-write guard, enforced relations and bidirectional traversal | Schema-derived field checks, result inference and broader `SELECT`/FTS/vector live coverage |
-| [Schema](SCHEMA.md) | SurrealQL parser, hardened `schema_review_snapshot` secret/escape/redaction guard, Blood definitions, diagnostics and offline generation | Full grammar, live `INFO` catalog comparison and watch mode |
+| [Client](lib/client.blood) | Native Blood gRPC + Protobuf sessions (`pkg/grpc` + `pkg/proto`, `surrealdb-protocol` `v0.15.0`), `EndpointConfig`, multi-principal `AuthSpec` (root/NS/DB/bearer/record/token) and token lifecycle, `Session.fork`, reset-verified concurrent `SessionPool` (`pkg/pool`), `pkg/decimal` and full lossless `claret.Value` / `ToValue` / `FromValue` / `ObjectReader` / `Nullable<T>` / `Ref<Table>` codecs, per-statement `ExecutionReport`, atomic `batch`, request deadlines/cancellation, `retry_on_conflict`, linear/scoped interactive transactions and phase-aware redacted `DbError` (`WriteState`) | Optional HTTP `/api`, WebSocket+CBOR v2 and Arrow transports, typed `Run` RPC wrapper and live `Subscribe` queries (M2c / M5) |
+| [ORM](QUERY.md) | Lossless `ToValue`/`FromValue` query builders (`PatchOp`, strict `Option<T>` vs `Nullable<T>`, `Ref<Table>`), unified `TypeSpec` IR & field flattening, `TableSchema`/`FnSchema`/`Orm` registry, strictly redacted pre-dispatch runtime validation (`safe_parse_table`, per-verb write matrix, multi-row `INSERT` batch refusal), phantom-typed `Field`/`LinkField`/`TypedSelect`/`TypedWrite`/`TypedInsert`, and `QueryExecutor` (`LiveSession` + zero-socket `FakeExecutor`) | 23 standalone SurrealQL function namespaces and extended `SELECT`/FTS/vector/recursion live matrix (M2c) |
+| [Schema](SCHEMA.md) | SurrealQL parser & `TypeSpec` IR, hardened `schema_review_snapshot` secret/escape/redaction guard, typed `Q29` entity builders (`ANALYZER`, `PARAM`, `SEQUENCE`, `CONFIG`, `ACCESS`), upgraded dotted/link/protected-field `schema_check`, compiled phantom-typed Blood `typegen` (with compile-fail harness), live `INFO FOR DB/TABLE STRUCTURE` drift (`verify_drift`) and rolled-back statement verification (`verify_statements_live`) | Persistent-engine migrations, SurrealKit TOML project config/sync/watch mode, and declarative TOML test runner (M3 / M4) |
 | [Rollouts](ROLLOUT.md) | Compile-time separated `ReviewPlan` previews, guarded `RolloutState` transitions, module ordering, rollback, repair and drift checks | Durable on-DB execution, persistent-engine recovery and project commands |
-| [CLI](cli/main.blood) | `check`, `typegen`, secret-guarded `plan`, pre-validated gRPC `query` | Applying migrations and managing multiple targets |
+| [CLI](cli/main.blood) | `check`, `typegen` (`blood\|json\|ts`, `--namespace`), secret-guarded `plan`, pre-validated gRPC `query` | Applying migrations and managing multiple targets |
 
 **Write safety.** Write potential propagates automatically through `custom`, `fn::*`/`http::*` calls, `trusted_expression` and subqueries (`writes = true`; hand-constructed `Statement` defaults to `writes = true`, while `trusted_read_expression` marks audited read-only SQL). If a write or `COMMIT` returns `DbError` with `kind: .UnknownCommit` (`write_state: .Unknown`), reconcile state from a fresh session before retrying. Blood’s pre-alpha TLS and crypto remain unaudited.
 
@@ -135,9 +135,9 @@ blood run scripts/blood/verify_offline.blood
 ./build/claret --help
 ```
 
-The [offline check](scripts/blood/README.md) verifies `.proto` checksums, frozen `check`, `lint`, `live_smoke.blood -- --check`, offline tests, CLI build, `verify_preview.blood` safety probes and `--help`. The Milestone 2a offline run exited 0 with 0 lint errors/warnings (2 `swappable_str_params` advice notices in `lib/auth.blood`), 11/11 preview safety probes passing, 122 passes and 13 expected live skips (`135` total). The VM fuzz sweep (`--engine vm --seeds 0:64 -k "fuzz"`) passed 3/3 suites (`192` cases). Disposable live runs against fresh SurrealDB 4.1.5 servers (`BLOOD_NO_VERDICT_CACHE=1`) exited 0 with all 135 tests passing (`0` failed, `0` skipped, `0` refused).
+The [offline check](scripts/blood/README.md) verifies `.proto` checksums, frozen `check`, `lint`, `live_smoke.blood -- --check`, offline tests, CLI build, `verify_typegen.blood` (generated Blood compile + 0 lint findings + 5 negative compile-fail fixtures), `verify_preview.blood` safety probes, and `--help`. The Milestone 2b offline run exited 0 with 0 lint errors/warnings (5 advice notices: 2 `swappable_str_params` in `lib/auth.blood`, 3 `bool_param_flag` in `lib/validate.blood`), 8/8 compiled Blood typegen & negative compile-fail checks passing, 11/11 preview safety probes passing, 183 passes and 19 expected live skips (`202` total). The VM fuzz sweep (`--engine vm --seeds 0:64 -k "fuzz"`) passed 4/4 suites (`256` cases). Two consecutive disposable live runs against fresh SurrealDB 4.1.5 servers (`BLOOD_NO_VERDICT_CACHE=1`) exited 0 with all 202 tests passing (`0` failed, `0` skipped, `0` refused).
 
-See the [project brief](PROJECT_BRIEF.md), [delivery plan](PLAN.md), [verification baseline](docs/baseline.md) and [reference sources](references/README.md) for the Milestone 2a and Milestone 1 exit demonstrations and remaining Surqlize and SurrealKit comparisons.
+See the [project brief](PROJECT_BRIEF.md), [delivery plan](PLAN.md), [verification baseline](docs/baseline.md) and [reference sources](references/README.md) for the Milestone 2b, Milestone 2a, and Milestone 1 exit demonstrations and remaining Surqlize and SurrealKit comparisons.
 
 ## License
 

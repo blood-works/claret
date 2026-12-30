@@ -1,0 +1,716 @@
+namespace claret
+
+priv fn typespec_test_lazy_default() -> Value {
+    .Int(42)
+}
+
+priv fn typespec_assert_roundtrip(src: str, expected: TypeSpec) fails { SchemaError } {
+    let parsed = TypeSpec.parse(src)?
+    assert parsed == expected
+    let canonical = TypeSpec.to_canonical(parsed, true)?
+    let reparsed = TypeSpec.parse(canonical)?
+    assert reparsed == parsed
+}
+
+priv fn typespec_flat_paths(flat: Vec<FlatField>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in flat {
+        out.push(item.path.clone())
+    }
+    out
+}
+
+test "typespec scalar and composite builders cover all Q21 and Q22 types" {
+    let scalars: Vec<TypeSpec> = [
+        TypeSpec.any(),
+        TypeSpec.never(),
+        TypeSpec.none(),
+        TypeSpec.null(),
+        TypeSpec.bool(),
+        TypeSpec.string(),
+        TypeSpec.int(),
+        TypeSpec.bigint(),
+        TypeSpec.i8(),
+        TypeSpec.i16(),
+        TypeSpec.i32(),
+        TypeSpec.i64(),
+        TypeSpec.u8(),
+        TypeSpec.u16(),
+        TypeSpec.u32(),
+        TypeSpec.u64(),
+        TypeSpec.float(),
+        TypeSpec.f16(),
+        TypeSpec.f32(),
+        TypeSpec.f64(),
+        TypeSpec.number(),
+        TypeSpec.decimal(),
+        TypeSpec.big_decimal(),
+        TypeSpec.duration(),
+        TypeSpec.datetime(),
+        TypeSpec.plain_date(),
+        TypeSpec.plain_time(),
+        TypeSpec.naive_timestamp(),
+        TypeSpec.interval(),
+        TypeSpec.bytes(),
+        TypeSpec.uuid(),
+        TypeSpec.range(),
+        TypeSpec.geometry(),
+        TypeSpec.point(),
+        TypeSpec.geometry_kind(.Line),
+        TypeSpec.geometry_kind(.Polygon),
+        TypeSpec.geometry_kind(.MultiPoint),
+        TypeSpec.geometry_kind(.MultiLine),
+        TypeSpec.geometry_kind(.MultiPolygon),
+        TypeSpec.geometry_kind(.Collection),
+        TypeSpec.file(),
+        TypeSpec.regex(),
+        TypeSpec.any_record(),
+        TypeSpec.literal_str("draft"),
+        TypeSpec.literal_int(-7),
+        TypeSpec.literal_bool(true),
+    ]
+    assert TypeSpec.bigint() == .Int
+    assert TypeSpec.point() == .Geometry(.Some(.Point))
+    assert TypeSpec.any_record() == .Record([])
+    for ts in scalars {
+        TypeSpec.validate(ts)?
+        assert !TypeSpec.describe(ts).is_empty()
+    }
+
+    let lit_f = TypeSpec.literal_float(-3.5)?
+    assert lit_f == .Literal(.Float(-3.5))
+    let rec_one = TypeSpec.record_one("person")?
+    assert rec_one == .Record(["person"])
+    let rec_many = TypeSpec.record(["user", "post"])?
+    assert rec_many == .Record(["user", "post"])
+    let opt = TypeSpec.option(TypeSpec.string())
+    assert opt == .Option(Box.new(.String))
+    let arr = TypeSpec.array(TypeSpec.int(), .Some(10))?
+    assert arr == .Array { item: Box.new(.Int), max: .Some(10) }
+    let arr_unbounded = TypeSpec.array(TypeSpec.int())?
+    assert arr_unbounded == .Array { item: Box.new(.Int), max: .None }
+    let set_t = TypeSpec.set(TypeSpec.string(), .Some(5))?
+    assert set_t == .Set { item: Box.new(.String), max: .Some(5) }
+    let tup = TypeSpec.tuple([TypeSpec.string(), TypeSpec.int()])?
+    assert tup == .Tuple([.String, .Int])
+    let obj = TypeSpec.object([("a", TypeSpec.string()), ("b", TypeSpec.option(TypeSpec.int()))])?
+    assert obj == .Object { fields: [("a", .String), ("b", .Option(Box.new(.Int)))], flexible: false }
+    let flex = TypeSpec.flexible_object([("k", TypeSpec.any())])?
+    assert flex == .Object { fields: [("k", .Any)], flexible: true }
+    let uni = TypeSpec.union([TypeSpec.literal_str("draft"), TypeSpec.literal_str("live")])?
+    assert uni == .Union([.Literal(.Str("draft")), .Literal(.Str("live"))])
+
+    // Single-arm and nested TypeSpec.union normalize identically to TypeSpec.parse.
+    let single_uni = TypeSpec.union([TypeSpec.string()])?
+    assert single_uni == .String
+    assert TypeSpec.parse(TypeSpec.to_canonical(single_uni, true)?)? == single_uni
+    let nested_uni = TypeSpec.union([TypeSpec.string(), TypeSpec.union([TypeSpec.int(), TypeSpec.bool()])?])?
+    assert nested_uni == .Union([.String, .Int, .Bool])
+    assert TypeSpec.parse(TypeSpec.to_canonical(nested_uni, true)?)? == nested_uni
+
+    TypeSpec.validate(lit_f)?
+    TypeSpec.validate(rec_one)?
+    TypeSpec.validate(rec_many)?
+    TypeSpec.validate(opt)?
+    TypeSpec.validate(arr)?
+    TypeSpec.validate(set_t)?
+    TypeSpec.validate(tup)?
+    TypeSpec.validate(obj)?
+    TypeSpec.validate(flex)?
+    TypeSpec.validate(uni)?
+}
+
+test "typespec parse and to_canonical round-trip losslessly" {
+    typespec_assert_roundtrip("any", .Any)?
+    typespec_assert_roundtrip("never", .Never)?
+    typespec_assert_roundtrip("none", .None)?
+    typespec_assert_roundtrip("null", .Null)?
+    typespec_assert_roundtrip("bool", .Bool)?
+    typespec_assert_roundtrip("string", .String)?
+    typespec_assert_roundtrip("int", .Int)?
+    typespec_assert_roundtrip("bigint", .Int)?
+    typespec_assert_roundtrip("i8", .I8)?
+    typespec_assert_roundtrip("i16", .I16)?
+    typespec_assert_roundtrip("i32", .I32)?
+    typespec_assert_roundtrip("i64", .I64)?
+    typespec_assert_roundtrip("u8", .U8)?
+    typespec_assert_roundtrip("u16", .U16)?
+    typespec_assert_roundtrip("u32", .U32)?
+    typespec_assert_roundtrip("u64", .U64)?
+    typespec_assert_roundtrip("float", .Float)?
+    typespec_assert_roundtrip("f16", .F16)?
+    typespec_assert_roundtrip("f32", .F32)?
+    typespec_assert_roundtrip("f64", .F64)?
+    typespec_assert_roundtrip("number", .Number)?
+    typespec_assert_roundtrip("decimal", .Decimal)?
+    typespec_assert_roundtrip("bigdecimal", .BigDecimal)?
+    typespec_assert_roundtrip("duration", .Duration)?
+    typespec_assert_roundtrip("datetime", .Datetime)?
+    typespec_assert_roundtrip("date", .PlainDate)?
+    typespec_assert_roundtrip("time", .PlainTime)?
+    typespec_assert_roundtrip("timestamp", .NaiveTimestamp)?
+    typespec_assert_roundtrip("interval", .Interval)?
+    typespec_assert_roundtrip("bytes", .Bytes)?
+    typespec_assert_roundtrip("uuid", .Uuid)?
+    typespec_assert_roundtrip("range", .Range)?
+    typespec_assert_roundtrip("geometry", .Geometry(.None))?
+    typespec_assert_roundtrip("geometry<point>", .Geometry(.Some(.Point)))?
+    typespec_assert_roundtrip("geometry<line>", .Geometry(.Some(.Line)))?
+    typespec_assert_roundtrip("geometry<polygon>", .Geometry(.Some(.Polygon)))?
+    typespec_assert_roundtrip("geometry<multipoint>", .Geometry(.Some(.MultiPoint)))?
+    typespec_assert_roundtrip("geometry<multiline>", .Geometry(.Some(.MultiLine)))?
+    typespec_assert_roundtrip("geometry<multipolygon>", .Geometry(.Some(.MultiPolygon)))?
+    typespec_assert_roundtrip("geometry<collection>", .Geometry(.Some(.Collection)))?
+    typespec_assert_roundtrip("file", .File)?
+    typespec_assert_roundtrip("regex", .Regex)?
+    typespec_assert_roundtrip("record", .Record([]))?
+    typespec_assert_roundtrip("record<user | post>", .Record(["user", "post"]))?
+    typespec_assert_roundtrip("record<`my-table` | `order`>", .Record(["my-table", "order"]))?
+
+    typespec_assert_roundtrip("option<string>", TypeSpec.option(.String))?
+    typespec_assert_roundtrip("array", TypeSpec.array(.Any)?)?
+    typespec_assert_roundtrip("array<string, 10>", TypeSpec.array(.String, .Some(10))?)?
+    typespec_assert_roundtrip("set", TypeSpec.set(.Any)?)?
+    typespec_assert_roundtrip("set<string, 5>", TypeSpec.set(.String, .Some(5))?)?
+    typespec_assert_roundtrip("[string, int]", TypeSpec.tuple([.String, .Int])?)?
+    typespec_assert_roundtrip(
+        "{ a: string, b: option<int> }",
+        TypeSpec.object([("a", .String), ("b", TypeSpec.option(.Int))])?,
+    )?
+    typespec_assert_roundtrip("object", TypeSpec.object([])?)?
+    typespec_assert_roundtrip("{}", TypeSpec.object([])?)?
+
+    // Enum lowers to literal union (or single literal) and round-trips via canonical form.
+    typespec_assert_roundtrip(
+        "enum<'draft', 'live'>",
+        TypeSpec.union([TypeSpec.literal_str("draft"), TypeSpec.literal_str("live")])?,
+    )?
+    typespec_assert_roundtrip("enum<'only'>", TypeSpec.literal_str("only"))?
+    typespec_assert_roundtrip(
+        "'draft' | 'live'",
+        TypeSpec.union([TypeSpec.literal_str("draft"), TypeSpec.literal_str("live")])?,
+    )?
+    typespec_assert_roundtrip("'it\\'s\\nline2'", TypeSpec.literal_str("it's\nline2"))?
+
+    // Numeric & boolean literals, including negative literals inside generics (`<-` split) and i64.MIN.
+    typespec_assert_roundtrip("-42", TypeSpec.literal_int(-42))?
+    typespec_assert_roundtrip("-9223372036854775808", TypeSpec.literal_int(-9223372036854775808))?
+    typespec_assert_roundtrip("9223372036854775807", TypeSpec.literal_int(9223372036854775807))?
+    typespec_assert_roundtrip("-3.14", TypeSpec.literal_float(-3.14)?)?
+    typespec_assert_roundtrip("0.0", TypeSpec.literal_float(0.0)?)?
+    typespec_assert_roundtrip("1.0", TypeSpec.literal_float(1.0)?)?
+    typespec_assert_roundtrip("1e5", TypeSpec.literal_float(100000.0)?)?
+    typespec_assert_roundtrip("1.5e+5", TypeSpec.literal_float(150000.0)?)?
+    typespec_assert_roundtrip("1.5e-5", TypeSpec.literal_float(1.5e-5)?)?
+    typespec_assert_roundtrip("1e25", TypeSpec.literal_float(1e25)?)?
+    typespec_assert_roundtrip("option<-1>", TypeSpec.option(TypeSpec.literal_int(-1)))?
+    typespec_assert_roundtrip("array<-2.5>", TypeSpec.array(TypeSpec.literal_float(-2.5)?)?)?
+    typespec_assert_roundtrip(
+        "true | false",
+        TypeSpec.union([TypeSpec.literal_bool(true), TypeSpec.literal_bool(false)])?,
+    )?
+
+    // Nested unions, enum inside union, and case-insensitive keywords.
+    typespec_assert_roundtrip(
+        "string | (int | bool)",
+        TypeSpec.union([.String, .Int, .Bool])?,
+    )?
+    typespec_assert_roundtrip(
+        "string | enum<'a', 'b'>",
+        TypeSpec.union([.String, TypeSpec.literal_str("a"), TypeSpec.literal_str("b")])?,
+    )?
+    typespec_assert_roundtrip(
+        "OPTION<ARRAY<OPTION<RECORD<user | post>>>>",
+        TypeSpec.option(TypeSpec.array(TypeSpec.option(TypeSpec.record(["user", "post"])?))?),
+    )?
+    typespec_assert_roundtrip(
+        "{ a: string } | string",
+        TypeSpec.union([TypeSpec.object([("a", .String)])?, .String])?,
+    )?
+
+    // Exact canonical string checks for narrow widths & inline objects.
+    assert TypeSpec.to_canonical(.I8)? == "i8"
+    assert TypeSpec.to_canonical(.U64)? == "u64"
+    assert TypeSpec.to_canonical(.F16)? == "f16"
+    assert TypeSpec.to_canonical(.BigDecimal)? == "bigdecimal"
+    assert TypeSpec.to_canonical(.PlainDate)? == "date"
+    assert TypeSpec.to_canonical(.PlainTime)? == "time"
+    assert TypeSpec.to_canonical(.NaiveTimestamp)? == "timestamp"
+    assert TypeSpec.to_canonical(.Interval)? == "interval"
+    assert TypeSpec.to_canonical(.Never)? == "never"
+    let obj = TypeSpec.object([("a", .String), ("b", TypeSpec.option(.Int))])?
+    assert TypeSpec.to_canonical(obj, false)? == "object"
+    assert TypeSpec.to_canonical(obj, true)? == "{ `a`: string, `b`: option<int> }"
+    assert TypeSpec.to_canonical(TypeSpec.literal_float(1.0)?)? == "1.0"
+}
+
+test "typespec to_surql widens 4.1.5 types and refuses unsupported DDL types" {
+    assert TypeSpec.to_surql(.I8)? == "int"
+    assert TypeSpec.to_surql(.I16)? == "int"
+    assert TypeSpec.to_surql(.I32)? == "int"
+    assert TypeSpec.to_surql(.I64)? == "int"
+    assert TypeSpec.to_surql(.Int)? == "int"
+    assert TypeSpec.to_surql(.U8)? == "int"
+    assert TypeSpec.to_surql(.U16)? == "int"
+    assert TypeSpec.to_surql(.U32)? == "int"
+    assert TypeSpec.to_surql(.U64)? == "int | decimal"
+    assert TypeSpec.to_surql(TypeSpec.option(.U64))? == "option<int | decimal>"
+    assert TypeSpec.to_surql(.F16)? == "float"
+    assert TypeSpec.to_surql(.F32)? == "float"
+    assert TypeSpec.to_surql(.F64)? == "float"
+    assert TypeSpec.to_surql(.Float)? == "float"
+    assert TypeSpec.to_surql(.BigDecimal)? == "decimal"
+    assert TypeSpec.to_surql(.Decimal)? == "decimal"
+
+    // Deduplication in widened unions.
+    assert TypeSpec.to_surql(TypeSpec.union([.I8, .I32, .U32])?)? == "int"
+    assert TypeSpec.to_surql(TypeSpec.union([.U64, .Int])?)? == "int | decimal"
+    assert TypeSpec.to_surql(TypeSpec.union([.F16, .F32])?)? == "float"
+
+    // Object top-level vs inline (and inside tuple/union).
+    let obj = TypeSpec.object([("a", .String), ("b", TypeSpec.option(.Int))])?
+    assert TypeSpec.to_surql(obj)? == "object"
+    assert TypeSpec.to_surql(obj, true)? == "{ `a`: string, `b`: option<int> }"
+    assert TypeSpec.to_surql(TypeSpec.array(obj)?)? == "array<object>"
+    assert TypeSpec.to_surql(TypeSpec.union([obj.clone(), .String])?)? == "{ `a`: string, `b`: option<int> } | string"
+    assert TypeSpec.to_surql(TypeSpec.tuple([obj, .I32])?)? == "[{ `a`: string, `b`: option<int> }, int]"
+    assert TypeSpec.to_surql(TypeSpec.record(["user", "post"])?)? == "record<`user` | `post`>"
+    assert TypeSpec.to_surql(TypeSpec.array(.String, .Some(10))?)? == "array<string, 10>"
+    assert TypeSpec.to_surql(TypeSpec.set(.String, .Some(5))?)? == "set<string, 5>"
+    assert TypeSpec.to_surql(TypeSpec.point())? == "geometry<point>"
+
+    // DDL-unsupported arms must fail SchemaError.Unsupported.
+    let unsupported: Vec<TypeSpec> = [
+        .PlainDate,
+        .PlainTime,
+        .NaiveTimestamp,
+        .Interval,
+        .Never,
+        TypeSpec.option(.PlainDate),
+        TypeSpec.array(.Interval)?,
+        TypeSpec.union([.String, .Never])?,
+        TypeSpec.tuple([.PlainTime])?,
+    ]
+    for bad in unsupported {
+        match try TypeSpec.to_surql(bad) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err is .Unsupported,
+        }
+    }
+    let bad_inline = TypeSpec.object([("ts", .NaiveTimestamp)])?
+    match try TypeSpec.to_surql(bad_inline, true) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err is .Unsupported,
+    }
+}
+
+test "typespec rejects invalid parse inputs, builders, and excessive nesting depth" {
+    let invalid_inputs: Vec<str> = [
+        "",
+        "   ",
+        "array<string, 1, 10>",
+        "array<string, 0>",
+        "set<string, 0>",
+        "set<string, 1, 10>",
+        "range<int>",
+        "[]",
+        "bogus_type",
+        "option",
+        "option<>",
+        "option<string",
+        "record<>",
+        "record<user | >",
+        "record<'user'>",
+        "enum<>",
+        "enum<1, 2>",
+        "geometry<unknown>",
+        "geometry<point | line>",
+        "{ a: string, a: int }",
+        "{ : string }",
+        "string int",
+        "string |",
+        "| string",
+        "()",
+        "123abc",
+        "1.2.3",
+        "1e",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "1e309",
+        "-1e309",
+        "array<string, 18446744073709551616>",
+        "'unterminated",
+        "'bad\\qescape'",
+    ]
+    for bad in invalid_inputs {
+        assert (try TypeSpec.parse(bad)) is .Err
+    }
+
+    // 32-level nesting succeeds; 33-level and 40-level fail.
+    let ok_deep = ""
+    for _ in 0..32 { ok_deep.push("option<") }
+    ok_deep.push("string")
+    for _ in 0..32 { ok_deep.push(">") }
+    let parsed_32 = TypeSpec.parse(ok_deep)?
+    assert TypeSpec.is_optional(parsed_32)
+
+    let deep_33 = "option<$ok_deep>"
+    assert (try TypeSpec.parse(deep_33)) is .Err
+
+    let deep_40 = ""
+    for _ in 0..40 { deep_40.push("option<") }
+    deep_40.push("string")
+    for _ in 0..40 { deep_40.push(">") }
+    assert (try TypeSpec.parse(deep_40)) is .Err
+
+    // Builder rejections.
+    assert (try TypeSpec.tuple([])) is .Err
+    assert (try TypeSpec.union([])) is .Err
+    assert (try TypeSpec.array(.String, .Some(0))) is .Err
+    assert (try TypeSpec.set(.String, .Some(0))) is .Err
+    assert (try TypeSpec.object([("a", .String), ("a", .Int)])) is .Err
+    assert (try TypeSpec.object([("", .String)])) is .Err
+    assert (try TypeSpec.record([""])) is .Err
+    assert (try TypeSpec.record_one("")) is .Err
+    assert (try TypeSpec.literal_float(std.f64.from_bits(0x7ff8_0000_0000_0000))) is .Err
+    assert (try TypeSpec.literal_float(std.f64.from_bits(0x7ff0_0000_0000_0000))) is .Err
+    assert (try TypeSpec.literal_float(std.f64.from_bits(0xfff0_0000_0000_0000))) is .Err
+
+    // Direct invalid enum values fail validate / printers.
+    assert (try TypeSpec.validate(.Tuple([]))) is .Err
+    assert (try TypeSpec.to_canonical(.Union([]))) is .Err
+    assert (try TypeSpec.to_surql(.Array { item: Box.new(.String), max: .Some(0) })) is .Err
+}
+
+test "typespec optionality, nullability, unwrap_option, and describe" {
+    assert TypeSpec.is_optional(TypeSpec.option(.String))
+    assert TypeSpec.is_optional(.None)
+    assert TypeSpec.is_optional(TypeSpec.union([.String, .None])?)
+    assert TypeSpec.is_optional(TypeSpec.union([.String, TypeSpec.option(.Int)])?)
+    assert !TypeSpec.is_optional(.String)
+    assert !TypeSpec.is_optional(.Null)
+    assert !TypeSpec.is_optional(.Any)
+    assert !TypeSpec.is_optional(TypeSpec.union([.String, .Null])?)
+
+    assert TypeSpec.allows_null(.Null)
+    assert TypeSpec.allows_null(.Any)
+    assert TypeSpec.allows_null(TypeSpec.option(.Null))
+    assert TypeSpec.allows_null(TypeSpec.option(.Any))
+    assert TypeSpec.allows_null(TypeSpec.union([.String, .Null])?)
+    assert TypeSpec.allows_null(TypeSpec.option(TypeSpec.union([.String, .Null])?))
+    assert !TypeSpec.allows_null(TypeSpec.option(.String))
+    assert !TypeSpec.allows_null(.None)
+    assert !TypeSpec.allows_null(.String)
+
+    assert TypeSpec.unwrap_option(TypeSpec.option(.String)) == .String
+    assert TypeSpec.unwrap_option(TypeSpec.option(TypeSpec.option(TypeSpec.record_one("person")?))) == .Record(["person"])
+    assert TypeSpec.unwrap_option(TypeSpec.union([TypeSpec.record_one("person")?, .None])?) == .Record(["person"])
+    assert TypeSpec.unwrap_option(TypeSpec.union([.String, .Int, .None])?) == .Union([.String, .Int])
+    assert TypeSpec.unwrap_option(TypeSpec.option(TypeSpec.union([.String, .Null])?)) == .Union([.String, .Null])
+    assert TypeSpec.unwrap_option(.String) == .String
+
+    // Unwrapping option arms nested inside multi-arm unions removes optionality completely.
+    let opt_in_union = TypeSpec.union([TypeSpec.option(.String), .Int])?
+    assert TypeSpec.is_optional(opt_in_union)
+    let unwrapped_opt_union = TypeSpec.unwrap_option(opt_in_union)
+    assert unwrapped_opt_union == .Union([.String, .Int])
+    assert !TypeSpec.is_optional(unwrapped_opt_union)
+
+    let opt_none_union = TypeSpec.union([TypeSpec.option(.None), .String])?
+    assert TypeSpec.is_optional(opt_none_union)
+    let unwrapped_opt_none = TypeSpec.unwrap_option(opt_none_union)
+    assert unwrapped_opt_none == .String
+    assert !TypeSpec.is_optional(unwrapped_opt_none)
+
+    let opt_nested_union = TypeSpec.union([TypeSpec.option(TypeSpec.union([.String, .Int])?), .Bool])?
+    assert TypeSpec.unwrap_option(opt_nested_union) == .Union([.String, .Int, .Bool])
+    assert !TypeSpec.is_optional(TypeSpec.unwrap_option(opt_nested_union))
+    assert TypeSpec.unwrap_option(TypeSpec.union([TypeSpec.option(.None), .None])?) == .None
+
+    assert TypeSpec.describe(TypeSpec.array(.String, .Some(10))?) == "array<string, 10>"
+    assert TypeSpec.describe(TypeSpec.record(["user", "post"])?) == "record<user | post>"
+}
+
+test "field_spec helpers, validation, and flatten_fields Q26 semantics" {
+    let ref_spec = ReferenceSpec { table: .Some("person"), on_delete: .Some(.Cascade) }
+    assert ref_spec == ReferenceSpec { table: .Some("person"), on_delete: .Some(.Cascade) }
+    assert OnDeleteAction.Then(r"DELETE $this") == .Then(r"DELETE $this")
+    assert DefaultSpec.Server { expr: "time::now()", always: true } == .Server { expr: "time::now()", always: true }
+    assert DefaultSpec.ServerValue { value: .Int(1), always: false } == .ServerValue { value: .Int(1), always: false }
+
+    let computed_f = FieldSpec {
+        name: "full_name",
+        type_spec: .String,
+        computed_expr: .Some(r"string::concat($this.first, ' ', $this.last)"),
+    }
+    assert FieldSpec.is_computed(computed_f)
+    assert !FieldSpec.has_default(computed_f)
+    assert !FieldSpec.has_default_always(computed_f)
+    FieldSpec.validate(computed_f)?
+
+    let server_default_always = FieldSpec {
+        name: "updated_at",
+        type_spec: .Datetime,
+        default_spec: .Some(.Server { expr: "time::now()", always: true }),
+    }
+    assert !FieldSpec.is_computed(server_default_always)
+    assert FieldSpec.has_default(server_default_always)
+    assert FieldSpec.has_default_always(server_default_always)
+    FieldSpec.validate(server_default_always)?
+
+    let lazy_f = FieldSpec {
+        name: "score",
+        type_spec: .Int,
+        lazy_default: .Some(typespec_test_lazy_default),
+    }
+    assert FieldSpec.has_default(lazy_f)
+    assert !FieldSpec.has_default_always(lazy_f)
+    FieldSpec.validate(lazy_f)?
+
+    // Address nested object flattens parent-before-child.
+    let addr_flat = flatten_fields([
+        FieldSpec {
+            name: "address",
+            type_spec: TypeSpec.object([("street", .String), ("zip", .String)])?,
+        },
+    ])?
+    assert typespec_flat_paths(addr_flat) == ["address", "address.street", "address.zip"]
+
+    // Array of nested objects flattens through [*] without emitting items[*].
+    let items_flat = flatten_fields([
+        FieldSpec {
+            name: "items",
+            type_spec: TypeSpec.array(TypeSpec.object([
+                ("name", .String),
+                ("meta", TypeSpec.object([("sku", .String)])?),
+            ])?)?,
+        },
+    ])?
+    let items_paths = typespec_flat_paths(items_flat)
+    assert items_paths == ["items", "items[*].name", "items[*].meta", "items[*].meta.sku"]
+    assert !items_paths.contains("items[*]")
+
+    // Option<Set<Object>> flattens via [*].
+    let tags_flat = flatten_fields([
+        FieldSpec {
+            name: "tags",
+            type_spec: TypeSpec.option(TypeSpec.set(TypeSpec.object([("label", .String)])?)?),
+        },
+    ])?
+    assert typespec_flat_paths(tags_flat) == ["tags", "tags[*].label"]
+
+    // Nested 2D array of objects attaches [*][*].
+    let grid_flat = flatten_fields([
+        FieldSpec {
+            name: "grid",
+            type_spec: TypeSpec.array(TypeSpec.array(TypeSpec.object([("v", .Int)])?)?)?,
+        },
+    ])?
+    assert typespec_flat_paths(grid_flat) == ["grid", "grid[*][*].v"]
+
+    // Objects inside Tuple, Union, or computed fields are NOT flattened.
+    let opaque_flat = flatten_fields([
+        FieldSpec {
+            name: "pair",
+            type_spec: TypeSpec.tuple([TypeSpec.object([("a", .String)])?, .Int])?,
+        },
+        FieldSpec {
+            name: "choice",
+            type_spec: TypeSpec.union([TypeSpec.object([("a", .String)])?, .String])?,
+        },
+        FieldSpec {
+            name: "derived",
+            type_spec: TypeSpec.object([("a", .String)])?,
+            computed_expr: .Some("{ a: 'x' }"),
+        },
+    ])?
+    assert typespec_flat_paths(opaque_flat) == ["pair", "choice", "derived"]
+
+    // Computed + default / lazy_default / value_expr conflicts fail SchemaError.Unsupported.
+    let bad_computed_default = FieldSpec {
+        name: "bad1",
+        type_spec: .String,
+        computed_expr: .Some("'x'"),
+        default_spec: .Some(.Server { expr: "'y'" }),
+    }
+    match try FieldSpec.validate(bad_computed_default) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err is .Unsupported,
+    }
+    let bad_computed_lazy = FieldSpec {
+        name: "bad2",
+        type_spec: .Int,
+        computed_expr: .Some("1"),
+        lazy_default: .Some(typespec_test_lazy_default),
+    }
+    match try flatten_fields([bad_computed_lazy]) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err is .Unsupported,
+    }
+    let bad_computed_value = FieldSpec {
+        name: "bad3",
+        type_spec: .String,
+        computed_expr: .Some("'x'"),
+        value_expr: .Some("'y'"),
+    }
+    match try FieldSpec.validate(bad_computed_value) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err is .Unsupported,
+    }
+
+    // Flexible object flag propagates through flatten_fields.
+    let flex_flat = flatten_fields([
+        FieldSpec {
+            name: "meta",
+            type_spec: TypeSpec.flexible_object([
+                ("inner", TypeSpec.flexible_object([])?),
+            ])?,
+        },
+    ])?
+    assert typespec_flat_paths(flex_flat) == ["meta", "meta.inner"]
+    assert flex_flat[0].field.flexible
+    assert flex_flat[1].field.flexible
+
+    // Invalid field names (including *[*] wildcard variants) and empty clause expressions are rejected.
+    let bad_names: Vec<str> = ["", "*", "*[*]", "a.*[*]", "*[*][*]", ".a", "a.", "a..b", "[*].a", "a[0]"]
+    for bad_name in move bad_names {
+        assert (try FieldSpec.validate(FieldSpec { name: move bad_name, type_spec: .String })) is .Err
+    }
+
+    // Flattening rejects object keys containing path metacharacters so every FlatField stays valid.
+    let bad_flat_keys: Vec<str> = [".bad", "a[0]", "a[*]", "*", "a.b"]
+    for bad_key in move bad_flat_keys {
+        let obj_ts = TypeSpec.object([(move bad_key, .String)])?
+        match try flatten_fields([FieldSpec { name: "meta", type_spec: move obj_ts }]) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err is .Unsupported,
+        }
+    }
+
+    // Every emitted FlatField from valid flattening passes FieldSpec.validate.
+    for flat_item in items_flat {
+        FieldSpec.validate(flat_item.field)?
+    }
+    assert (try FieldSpec.validate(FieldSpec {
+        name: "a",
+        type_spec: .String,
+        computed_expr: .Some("   "),
+    })) is .Err
+    assert (try FieldSpec.validate(FieldSpec {
+        name: "a",
+        type_spec: .String,
+        default_spec: .Some(.Server { expr: "" }),
+    })) is .Err
+    assert (try FieldSpec.validate(FieldSpec {
+        name: "a",
+        type_spec: .String,
+        assertions: [""],
+    })) is .Err
+    assert (try FieldSpec.validate(FieldSpec {
+        name: "a",
+        type_spec: .String,
+        reference: .Some(ReferenceSpec { table: .Some(""), on_delete: .None }),
+    })) is .Err
+    assert (try FieldSpec.validate(FieldSpec {
+        name: "a",
+        type_spec: .String,
+        reference: .Some(ReferenceSpec { table: .Some("person"), on_delete: .Some(.Then(" ")) }),
+    })) is .Err
+
+    // Duplicate flattened paths fail SchemaError.Duplicate in either order.
+    let dup1 = try flatten_fields([
+        FieldSpec { name: "address", type_spec: TypeSpec.object([("street", .String)])? },
+        FieldSpec { name: "address.street", type_spec: .String },
+    ])
+    match dup1 {
+        .Ok(_) => assert false,
+        .Err(err) => assert err is .Duplicate,
+    }
+    let dup2 = try flatten_fields([
+        FieldSpec { name: "address.street", type_spec: .String },
+        FieldSpec { name: "address", type_spec: TypeSpec.object([("street", .String)])? },
+    ])
+    match dup2 {
+        .Ok(_) => assert false,
+        .Err(err) => assert err is .Duplicate,
+    }
+}
+
+priv fn fuzz_check_input(src: str) fails { SchemaError } {
+    match try TypeSpec.parse(src) {
+        .Err(_) => (),
+        .Ok(parsed) => {
+            TypeSpec.validate(parsed)?
+            let canonical = TypeSpec.to_canonical(parsed, true)?
+            let reparsed = TypeSpec.parse(canonical)?
+            assert reparsed == parsed
+            let _ = TypeSpec.describe(parsed)
+            let _ = TypeSpec.is_optional(parsed)
+            let _ = TypeSpec.allows_null(parsed)
+            let unwrapped = TypeSpec.unwrap_option(parsed)
+            if !(unwrapped is .None) {
+                assert !TypeSpec.is_optional(unwrapped)
+            }
+        },
+    }
+}
+
+priv fn fuzz_gen_valid_type(mut t: std.Tape, depth: u64) -> str {
+    let cap: u64 = if depth >= 4 { 10 } else { 19 }
+    match t.pick(cap) {
+        0 => "string",
+        1 => "int",
+        2 => "i8",
+        3 => "u64",
+        4 => "f16",
+        5 => "bool",
+        6 => "date",
+        7 => "geometry<point>",
+        8 => "'draft'",
+        9 => "-42",
+        10 => "option<${fuzz_gen_valid_type(mut t, depth + 1)}>",
+        11 => "array<${fuzz_gen_valid_type(mut t, depth + 1)}, ${t.uint_span(1, 20)}>",
+        12 => "set<${fuzz_gen_valid_type(mut t, depth + 1)}>",
+        13 => "[${fuzz_gen_valid_type(mut t, depth + 1)}, ${fuzz_gen_valid_type(mut t, depth + 1)}]",
+        14 => "{ a: ${fuzz_gen_valid_type(mut t, depth + 1)}, b: ${fuzz_gen_valid_type(mut t, depth + 1)} }",
+        15 => "${fuzz_gen_valid_type(mut t, depth + 1)} | ${fuzz_gen_valid_type(mut t, depth + 1)}",
+        16 => "record<user | post>",
+        17 => "enum<'a', 'b'>",
+        _ => "-3.25",
+    }
+}
+
+test "typespec parse fuzz never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // 1. Raw UTF-8 and ASCII strings never trap.
+    fuzz_check_input(t.utf8(64))?
+    fuzz_check_input(t.ascii(64))?
+
+    // 2. Random token soup exercising lexer/parser edges, delimiters, and numeric syntax.
+    let alphabet: Vec<str> = [
+        "option", "array", "set", "record", "geometry", "enum", "object",
+        "string", "int", "bigint", "i8", "u64", "f16", "bigdecimal",
+        "date", "time", "timestamp", "interval", "range", "any", "never",
+        "none", "null", "true", "false", "point", "user", "post",
+        "<", ">", "[", "]", "{", "}", "(", ")", "|", ",", ":", "-", ".",
+        "<-", "->", "'a'", "'it\\'s'", "\"b\"", "`k`", "0", "1", "10", "3.14", "1e-5", " ",
+    ]
+    let n = t.uint_span(0, 18)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..n {
+        let tok = alphabet[t.pick(alphabet.len())]
+        buf.push_str(tok)
+        if t.bool() {
+            buf.push_byte(' ')
+        }
+    }
+    let soup = buf.to_str() ?? ""
+    fuzz_check_input(soup)?
+
+    // 3. Valid random recursive TypeSpec expressions always parse & round-trip identically.
+    let valid_src = fuzz_gen_valid_type(mut t, 0)
+    let parsed = TypeSpec.parse(valid_src)?
+    let canonical = TypeSpec.to_canonical(parsed, true)?
+    let reparsed = TypeSpec.parse(canonical)?
+    assert reparsed == parsed
+}

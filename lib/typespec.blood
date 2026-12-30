@@ -1,0 +1,1441 @@
+namespace claret
+
+priv const MAX_TYPE_DEPTH: u64 = 32
+
+@derive(Copy, Eq)
+pub enum GeometryKind {
+    Point
+    Line
+    Polygon
+    MultiPoint
+    MultiLine
+    MultiPolygon
+    Collection
+}
+
+@derive(Eq)
+pub enum LiteralValue {
+    Str(str)
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+}
+
+@derive(Eq)
+pub enum TypeSpec {
+    Any
+    Never
+    None
+    Null
+    Bool
+    String
+    Int
+    I8
+    I16
+    I32
+    I64
+    U8
+    U16
+    U32
+    U64
+    Float
+    F16
+    F32
+    F64
+    Number
+    Decimal
+    BigDecimal
+    Duration
+    Datetime
+    PlainDate
+    PlainTime
+    NaiveTimestamp
+    Interval
+    Bytes
+    Uuid
+    Range
+    Geometry(Option<GeometryKind>)
+    File
+    Regex
+    /// Empty vec => untyped `record`; non-empty => `record<t1 | t2>`.
+    Record(Vec<str>)
+    Option(Box<TypeSpec>)
+    Array { item: Box<TypeSpec>, max: Option<u64> = .None }
+    Tuple(Vec<TypeSpec>)
+    Set { item: Box<TypeSpec>, max: Option<u64> = .None }
+    Object { fields: Vec<(str, TypeSpec)>, flexible: bool = false }
+    Union(Vec<TypeSpec>)
+    Literal(LiteralValue)
+}
+
+@derive(Eq)
+pub enum OnDeleteAction {
+    Cascade
+    Ignore
+    Reject
+    Unset
+    Then(str)
+}
+
+@derive(Eq)
+pub struct ReferenceSpec {
+    table: Option<str> = .None,
+    on_delete: Option<OnDeleteAction> = .None,
+}
+
+@derive(Eq)
+pub enum DefaultSpec {
+    /// Server-side expression (`DEFAULT <expr>` or `DEFAULT ALWAYS <expr>`).
+    Server { expr: str, always: bool = false }
+    /// Server-side literal data value rendered safely as SurrealQL data (`DEFAULT <lit>`).
+    ServerValue { value: Value, always: bool = false }
+}
+
+pub struct FieldSpec {
+    name: str,
+    type_spec: TypeSpec,
+    flexible: bool = false,
+    read_only: bool = false,
+    default_spec: Option<DefaultSpec> = .None,
+    /// Client-side lazy default evaluated during write construction; emits no DDL DEFAULT.
+    lazy_default: Option<fn() -> Value> = .None,
+    value_expr: Option<str> = .None,
+    /// SurrealDB 4 `COMPUTED <expr>` field; single canonical store for computed fields.
+    computed_expr: Option<str> = .None,
+    assertions: Vec<str> = [],
+    reference: Option<ReferenceSpec> = .None,
+    permissions: Option<SchemaPermissions> = .None,
+    comment: Option<str> = .None,
+}
+
+pub struct FlatField {
+    path: str,
+    field: FieldSpec,
+}
+
+// ---------------------------------------------------------------------------
+// TypeSpec Constructors
+// ---------------------------------------------------------------------------
+
+pub fn TypeSpec.string() -> TypeSpec { .String }
+pub fn TypeSpec.bool() -> TypeSpec { .Bool }
+pub fn TypeSpec.int() -> TypeSpec { .Int }
+pub fn TypeSpec.bigint() -> TypeSpec { .Int }
+pub fn TypeSpec.i8() -> TypeSpec { .I8 }
+pub fn TypeSpec.i16() -> TypeSpec { .I16 }
+pub fn TypeSpec.i32() -> TypeSpec { .I32 }
+pub fn TypeSpec.i64() -> TypeSpec { .I64 }
+pub fn TypeSpec.u8() -> TypeSpec { .U8 }
+pub fn TypeSpec.u16() -> TypeSpec { .U16 }
+pub fn TypeSpec.u32() -> TypeSpec { .U32 }
+pub fn TypeSpec.u64() -> TypeSpec { .U64 }
+pub fn TypeSpec.float() -> TypeSpec { .Float }
+pub fn TypeSpec.f16() -> TypeSpec { .F16 }
+pub fn TypeSpec.f32() -> TypeSpec { .F32 }
+pub fn TypeSpec.f64() -> TypeSpec { .F64 }
+pub fn TypeSpec.number() -> TypeSpec { .Number }
+pub fn TypeSpec.decimal() -> TypeSpec { .Decimal }
+pub fn TypeSpec.big_decimal() -> TypeSpec { .BigDecimal }
+pub fn TypeSpec.duration() -> TypeSpec { .Duration }
+pub fn TypeSpec.datetime() -> TypeSpec { .Datetime }
+pub fn TypeSpec.plain_date() -> TypeSpec { .PlainDate }
+pub fn TypeSpec.plain_time() -> TypeSpec { .PlainTime }
+pub fn TypeSpec.naive_timestamp() -> TypeSpec { .NaiveTimestamp }
+pub fn TypeSpec.interval() -> TypeSpec { .Interval }
+pub fn TypeSpec.bytes() -> TypeSpec { .Bytes }
+pub fn TypeSpec.uuid() -> TypeSpec { .Uuid }
+pub fn TypeSpec.range() -> TypeSpec { .Range }
+pub fn TypeSpec.geometry() -> TypeSpec { .Geometry(.None) }
+pub fn TypeSpec.point() -> TypeSpec { .Geometry(.Some(.Point)) }
+pub fn TypeSpec.geometry_kind(kind: GeometryKind) -> TypeSpec { .Geometry(.Some(kind)) }
+pub fn TypeSpec.file() -> TypeSpec { .File }
+pub fn TypeSpec.regex() -> TypeSpec { .Regex }
+pub fn TypeSpec.any() -> TypeSpec { .Any }
+pub fn TypeSpec.never() -> TypeSpec { .Never }
+pub fn TypeSpec.none() -> TypeSpec { .None }
+pub fn TypeSpec.null() -> TypeSpec { .Null }
+pub fn TypeSpec.any_record() -> TypeSpec { .Record([]) }
+pub fn TypeSpec.literal_str(value: str) -> TypeSpec { .Literal(.Str(value.clone())) }
+pub fn TypeSpec.literal_int(value: i64) -> TypeSpec { .Literal(.Int(value)) }
+pub fn TypeSpec.literal_bool(value: bool) -> TypeSpec { .Literal(.Bool(value)) }
+
+pub fn TypeSpec.literal_float(value: f64) -> TypeSpec fails { SchemaError } {
+    if !std.f64.is_finite(value) {
+        fail .Unsupported { message: "non-finite float literal" }
+    }
+    .Literal(.Float(value))
+}
+
+pub fn TypeSpec.record(tables: Vec<str>) -> TypeSpec fails { SchemaError } {
+    for tbl in tables {
+        let _ = schema_identifier(tbl)?
+    }
+    .Record(tables.clone())
+}
+
+pub fn TypeSpec.record_one(table: str) -> TypeSpec fails { SchemaError } {
+    let _ = schema_identifier(table)?
+    .Record([table.clone()])
+}
+
+pub fn TypeSpec.option(inner: TypeSpec) -> TypeSpec {
+    .Option(Box.new(inner.clone()))
+}
+
+pub fn TypeSpec.array(item: TypeSpec, max: Option<u64> = .None) -> TypeSpec fails { SchemaError } {
+    let ts = TypeSpec.Array { item: Box.new(item.clone()), max }
+    TypeSpec.validate(ts)?
+    ts
+}
+
+pub fn TypeSpec.set(item: TypeSpec, max: Option<u64> = .None) -> TypeSpec fails { SchemaError } {
+    let ts = TypeSpec.Set { item: Box.new(item.clone()), max }
+    TypeSpec.validate(ts)?
+    ts
+}
+
+pub fn TypeSpec.tuple(items: Vec<TypeSpec>) -> TypeSpec fails { SchemaError } {
+    let ts = TypeSpec.Tuple(items.clone())
+    TypeSpec.validate(ts)?
+    ts
+}
+
+pub fn TypeSpec.object(fields: Vec<(str, TypeSpec)>) -> TypeSpec fails { SchemaError } {
+    let ts = TypeSpec.Object { fields: fields.clone(), flexible: false }
+    TypeSpec.validate(ts)?
+    ts
+}
+
+pub fn TypeSpec.flexible_object(fields: Vec<(str, TypeSpec)>) -> TypeSpec fails { SchemaError } {
+    let ts = TypeSpec.Object { fields: fields.clone(), flexible: true }
+    TypeSpec.validate(ts)?
+    ts
+}
+
+pub fn TypeSpec.union(arms: Vec<TypeSpec>) -> TypeSpec fails { SchemaError } {
+    if arms.is_empty() {
+        fail .Syntax { offset: 0, message: "union requires at least one arm" }
+    }
+    for arm in arms {
+        TypeSpec.validate(arm)?
+    }
+    let flat: Vec<TypeSpec> = []
+    for arm in arms {
+        typespec_push_union_arm(mut flat, arm.clone())
+    }
+    if flat.is_empty() {
+        fail .Syntax { offset: 0, message: "union requires at least one arm" }
+    }
+    let ts = if flat.len() == 1 {
+        flat[0].clone()
+    } else {
+        TypeSpec.Union(move flat)
+    }
+    TypeSpec.validate(ts)?
+    ts
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+priv fn typespec_validate_inner(ts: TypeSpec, depth: u64) fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: 0, message: "type nesting exceeds maximum depth" }
+    }
+    match ts {
+        .Record(tables) => {
+            for tbl in tables {
+                let _ = schema_identifier(tbl)?
+            }
+        },
+        .Option(inner) => typespec_validate_inner(inner.view(), depth + 1)?,
+        .Array { item, max } => {
+            if max == .Some(0) {
+                fail .Unsupported { message: "array max length must be at least 1" }
+            }
+            typespec_validate_inner(item.view(), depth + 1)?
+        },
+        .Set { item, max } => {
+            if max == .Some(0) {
+                fail .Unsupported { message: "set max length must be at least 1" }
+            }
+            typespec_validate_inner(item.view(), depth + 1)?
+        },
+        .Tuple(items) => {
+            if items.is_empty() {
+                fail .Syntax { offset: 0, message: "tuple requires at least one element type" }
+            }
+            for elem in items {
+                typespec_validate_inner(elem, depth + 1)?
+            }
+        },
+        .Object { fields, .. } => {
+            let keys: std.BTreeSet<str> = std.BTreeSet.new()
+            for pair in fields {
+                let _ = schema_identifier(pair.0)?
+                if !keys.insert(pair.0.clone()) {
+                    fail .Duplicate { kind: "FIELD", name: pair.0.clone(), scope: "object" }
+                }
+                typespec_validate_inner(pair.1, depth + 1)?
+            }
+        },
+        .Union(arms) => {
+            if arms.is_empty() {
+                fail .Syntax { offset: 0, message: "union requires at least one arm" }
+            }
+            for arm in arms {
+                typespec_validate_inner(arm, depth + 1)?
+            }
+        },
+        .Literal(.Float(x)) => {
+            if !std.f64.is_finite(x) {
+                fail .Unsupported { message: "non-finite float literal" }
+            }
+        },
+        .Any | .Never | .None | .Null | .Bool | .String | .Int | .I8 | .I16 | .I32 | .I64 |
+            .U8 | .U16 | .U32 | .U64 | .Float | .F16 | .F32 | .F64 | .Number | .Decimal |
+            .BigDecimal | .Duration | .Datetime | .PlainDate | .PlainTime | .NaiveTimestamp |
+            .Interval | .Bytes | .Uuid | .Range | .Geometry(_) | .File | .Regex | .Literal(_) => (),
+    }
+}
+
+pub fn TypeSpec.validate(ts: TypeSpec) fails { SchemaError } {
+    typespec_validate_inner(ts, 0)?
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-Descent Parser
+// ---------------------------------------------------------------------------
+
+priv fn typespec_geometry_name(kind: GeometryKind) -> str {
+    match kind {
+        .Point => "point",
+        .Line => "line",
+        .Polygon => "polygon",
+        .MultiPoint => "multipoint",
+        .MultiLine => "multiline",
+        .MultiPolygon => "multipolygon",
+        .Collection => "collection",
+    }
+}
+
+priv fn typespec_parse_geometry_kind(word: str) -> Option<GeometryKind> {
+    match schema_upper(word) {
+        "POINT" => .Some(.Point),
+        "LINE" => .Some(.Line),
+        "POLYGON" => .Some(.Polygon),
+        "MULTIPOINT" => .Some(.MultiPoint),
+        "MULTILINE" => .Some(.MultiLine),
+        "MULTIPOLYGON" => .Some(.MultiPolygon),
+        "COLLECTION" => .Some(.Collection),
+        _ => .None,
+    }
+}
+
+priv fn typespec_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn typespec_is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !typespec_is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn typespec_valid_number_str(s: str) -> bool {
+    let n = s.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    if s.byte(0) == 45 {
+        i = 1
+        if i >= n { return false }
+    }
+    let int_start = i
+    while i < n && typespec_is_digit(s.byte(i)) {
+        i += 1
+    }
+    if i == int_start { return false }
+    if i < n && s.byte(i) == 46 {
+        i += 1
+        let frac_start = i
+        while i < n && typespec_is_digit(s.byte(i)) {
+            i += 1
+        }
+        if i == frac_start { return false }
+    }
+    if i < n && (s.byte(i) == 101 || s.byte(i) == 69) {
+        i += 1
+        if i < n && (s.byte(i) == 43 || s.byte(i) == 45) {
+            i += 1
+        }
+        let exp_start = i
+        while i < n && typespec_is_digit(s.byte(i)) {
+            i += 1
+        }
+        if i == exp_start { return false }
+    }
+    i == n
+}
+
+priv fn typespec_lex(src: str) -> Vec<SchemaToken> fails { SchemaError } {
+    let raw = schema_lex(src)?
+    let out: Vec<SchemaToken> = Vec.with_capacity(raw.len())
+    for tok in move raw {
+        if tok.kind == .Symbol && tok.text == "<-" {
+            out.push(SchemaToken { text: "<", start: tok.start, end: tok.start + 1, kind: .Symbol })
+            out.push(SchemaToken { text: "-", start: tok.start + 1, end: tok.end, kind: .Symbol })
+        } else {
+            out.push(move tok)
+        }
+    }
+    out
+}
+
+priv fn typespec_token_at(tokens: Vec<SchemaToken>, idx: u64) -> Option<SchemaToken> {
+    if idx < tokens.len() {
+        .Some(tokens[idx].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn typespec_peek_symbol(tokens: Vec<SchemaToken>, idx: u64, sym: str) -> bool {
+    let .Some(tok) = tokens.get_view(idx) else { return false }
+    tok.kind == .Symbol && tok.text == sym
+}
+
+priv fn typespec_expect_symbol(tokens: Vec<SchemaToken>, mut idx: u64, sym: str, end_off: u64) fails { SchemaError } {
+    let .Some(tok) = tokens.get_view(idx) else {
+        fail .Syntax { offset: end_off, message: "expected '$sym'" }
+    }
+    if tok.kind != .Symbol || tok.text != sym {
+        fail .Syntax { offset: tok.start, message: "expected '$sym'" }
+    }
+    idx += 1
+}
+
+priv fn typespec_parse_table_name(tok: SchemaToken) -> str fails { SchemaError } {
+    let raw = if tok.kind == .Word {
+        tok.text.clone()
+    } else if tok.kind == .Quoted && (tok.text.starts_with("`") || tok.text.starts_with("⟨")) {
+        schema_unquote_name(tok.text)
+    } else {
+        fail .Syntax { offset: tok.start, message: "expected record table name" }
+    }
+    let _ = schema_identifier(raw)?
+    raw
+}
+
+priv fn typespec_parse_object_key(tok: SchemaToken) -> str fails { SchemaError } {
+    let raw = if tok.kind == .Word {
+        tok.text.clone()
+    } else if tok.kind == .Quoted {
+        if tok.text.starts_with("`") || tok.text.starts_with("⟨") {
+            schema_unquote_name(tok.text)
+        } else if tok.text.starts_with("'") || tok.text.starts_with("\"") {
+            let .Some(s) = schema_unquote_string_literal(tok.text) else {
+                fail .Syntax { offset: tok.start, message: "invalid object field key" }
+            }
+            s
+        } else {
+            fail .Syntax { offset: tok.start, message: "invalid object field key" }
+        }
+    } else {
+        fail .Syntax { offset: tok.start, message: "expected object field key" }
+    }
+    let _ = schema_identifier(raw)?
+    raw
+}
+
+priv fn typespec_parse_number(tokens: Vec<SchemaToken>, mut idx: u64, end_off: u64) -> TypeSpec fails { SchemaError } {
+    let .Some(first) = typespec_token_at(tokens, idx) else {
+        fail .Syntax { offset: end_off, message: "expected numeric literal" }
+    }
+    let start_off = first.start
+    let neg = false
+    let minus_end: u64 = 0
+    if first.kind == .Symbol && first.text == "-" {
+        neg = true
+        minus_end = first.end
+        idx += 1
+    }
+    let .Some(w0) = typespec_token_at(tokens, idx) else {
+        fail .Syntax { offset: start_off, message: "expected digits after '-'" }
+    }
+    if neg && w0.start != minus_end {
+        fail .Syntax { offset: w0.start, message: "unexpected whitespace after '-'" }
+    }
+    if w0.kind != .Word || w0.text.is_empty() || !typespec_is_digit(w0.text.byte(0)) {
+        fail .Syntax { offset: w0.start, message: "expected numeric literal" }
+    }
+    let raw = std.bytes.Bytes.new()
+    if neg {
+        raw.push_byte(45)
+    }
+    raw.push_str(w0.text)
+    let last_end = w0.end
+    idx += 1
+    let is_float = w0.text.contains("e") || w0.text.contains("E")
+
+    if !is_float {
+        if typespec_token_at(tokens, idx) is .Some(dot) {
+            if dot.kind == .Symbol && dot.text == "." && dot.start == last_end {
+                let .Some(frac) = typespec_token_at(tokens, idx + 1) else {
+                    fail .Syntax { offset: dot.start, message: "expected fractional digits" }
+                }
+                if frac.kind != .Word || frac.start != dot.end || frac.text.is_empty() || !typespec_is_digit(frac.text.byte(0)) {
+                    fail .Syntax { offset: frac.start, message: "invalid float literal" }
+                }
+                raw.push_byte(46)
+                raw.push_str(frac.text)
+                last_end = frac.end
+                idx += 2
+                is_float = true
+            }
+        }
+    }
+
+    let raw_len = raw.len()
+    if raw_len > 0 {
+        let last_b = raw.view_of()[raw_len - 1]
+        if last_b == 101 || last_b == 69 {
+            let .Some(sign) = typespec_token_at(tokens, idx) else {
+                fail .Syntax { offset: start_off, message: "incomplete scientific notation literal" }
+            }
+            if sign.kind != .Symbol || (sign.text != "+" && sign.text != "-") || sign.start != last_end {
+                fail .Syntax { offset: sign.start, message: "invalid scientific notation literal" }
+            }
+            let .Some(exp) = typespec_token_at(tokens, idx + 1) else {
+                fail .Syntax { offset: sign.start, message: "missing exponent digits" }
+            }
+            if exp.kind != .Word || exp.start != sign.end || !typespec_is_all_digits(exp.text) {
+                fail .Syntax { offset: exp.start, message: "invalid exponent digits" }
+            }
+            raw.push_str(sign.text)
+            raw.push_str(exp.text)
+            idx += 2
+            is_float = true
+        }
+    }
+
+    let text = raw.to_str() catch {
+        _ => fail .Syntax { offset: start_off, message: "invalid numeric literal" },
+    }
+    if !typespec_valid_number_str(text) {
+        fail .Syntax { offset: start_off, message: "invalid numeric literal" }
+    }
+    if is_float {
+        let x = std.num.parse_f64(text) catch {
+            _ => fail .Syntax { offset: start_off, message: "invalid float literal" },
+        }
+        if !std.f64.is_finite(x) {
+            fail .Syntax { offset: start_off, message: "non-finite float literal" }
+        }
+        return .Literal(.Float(x))
+    }
+    let n = std.num.parse_i64(text) catch {
+        _ => fail .Syntax { offset: start_off, message: "invalid integer literal" },
+    }
+    .Literal(.Int(n))
+}
+
+priv fn typespec_parse_collection(tokens: Vec<SchemaToken>, mut idx: u64, depth: u64, end_off: u64, is_set: bool) -> TypeSpec fails { SchemaError } {
+    if !typespec_peek_symbol(tokens, idx, "<") {
+        return if is_set {
+            .Set { item: Box.new(.Any), max: .None }
+        } else {
+            .Array { item: Box.new(.Any), max: .None }
+        }
+    }
+    idx += 1
+    let item = typespec_parse_union(tokens, mut idx, depth + 1, end_off)?
+    let max: Option<u64> = .None
+    if typespec_peek_symbol(tokens, idx, ",") {
+        idx += 1
+        let .Some(bound_tok) = typespec_token_at(tokens, idx) else {
+            fail .Syntax { offset: end_off, message: "expected collection max length" }
+        }
+        if bound_tok.kind != .Word || !typespec_is_all_digits(bound_tok.text) {
+            fail .Syntax { offset: bound_tok.start, message: "invalid collection length bound" }
+        }
+        let n = std.num.parse_u64(bound_tok.text) catch {
+            _ => fail .Syntax { offset: bound_tok.start, message: "collection length bound overflow" },
+        }
+        if n == 0 {
+            fail .Unsupported { message: "collection max length must be at least 1" }
+        }
+        max = .Some(n)
+        idx += 1
+        if typespec_peek_symbol(tokens, idx, ",") {
+            fail .Unsupported { message: "collection accepts at most one length bound" }
+        }
+    }
+    typespec_expect_symbol(tokens, mut idx, ">", end_off)?
+    if is_set {
+        .Set { item: Box.new(move item), max }
+    } else {
+        .Array { item: Box.new(move item), max }
+    }
+}
+
+priv fn typespec_parse_atom(tokens: Vec<SchemaToken>, mut idx: u64, depth: u64, end_off: u64) -> TypeSpec fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: end_off, message: "type nesting exceeds maximum depth" }
+    }
+    let .Some(tok) = typespec_token_at(tokens, idx) else {
+        fail .Syntax { offset: end_off, message: "unexpected end of type expression" }
+    }
+    if tok.kind == .Quoted {
+        if tok.text.starts_with("'") || tok.text.starts_with("\"") {
+            let .Some(unquoted) = schema_unquote_string_literal(tok.text) else {
+                fail .Syntax { offset: tok.start, message: "invalid string literal" }
+            }
+            idx += 1
+            return .Literal(.Str(move unquoted))
+        }
+        fail .Syntax { offset: tok.start, message: "unexpected quoted token in type expression" }
+    }
+    if tok.kind == .Symbol {
+        if tok.text == "-" {
+            return typespec_parse_number(tokens, mut idx, end_off)?
+        }
+        if tok.text == "(" {
+            idx += 1
+            let inner = typespec_parse_union(tokens, mut idx, depth + 1, end_off)?
+            typespec_expect_symbol(tokens, mut idx, ")", end_off)?
+            return inner
+        }
+        if tok.text == "[" {
+            idx += 1
+            if typespec_peek_symbol(tokens, idx, "]") {
+                fail .Syntax { offset: tok.start, message: "tuple requires at least one element type" }
+            }
+            let items: Vec<TypeSpec> = []
+            while true {
+                let elem = typespec_parse_union(tokens, mut idx, depth + 1, end_off)?
+                items.push(move elem)
+                if typespec_peek_symbol(tokens, idx, ",") {
+                    idx += 1
+                    continue
+                }
+                break
+            }
+            typespec_expect_symbol(tokens, mut idx, "]", end_off)?
+            return .Tuple(move items)
+        }
+        if tok.text == "{" {
+            idx += 1
+            let fields: Vec<(str, TypeSpec)> = []
+            let keys: std.BTreeSet<str> = std.BTreeSet.new()
+            if !typespec_peek_symbol(tokens, idx, "}") {
+                while true {
+                    let .Some(key_tok) = typespec_token_at(tokens, idx) else {
+                        fail .Syntax { offset: end_off, message: "expected object field key" }
+                    }
+                    let key = typespec_parse_object_key(key_tok)?
+                    idx += 1
+                    typespec_expect_symbol(tokens, mut idx, ":", end_off)?
+                    let field_ts = typespec_parse_union(tokens, mut idx, depth + 1, end_off)?
+                    if !keys.insert(key.clone()) {
+                        fail .Duplicate { kind: "FIELD", name: key, scope: "object" }
+                    }
+                    fields.push((move key, move field_ts))
+                    if typespec_peek_symbol(tokens, idx, ",") {
+                        idx += 1
+                        if typespec_peek_symbol(tokens, idx, "}") {
+                            break
+                        }
+                        continue
+                    }
+                    break
+                }
+            }
+            typespec_expect_symbol(tokens, mut idx, "}", end_off)?
+            return .Object { fields: move fields, flexible: false }
+        }
+        fail .Syntax { offset: tok.start, message: "unexpected symbol in type expression" }
+    }
+
+    // Word token: numeric literal, keyword, or parameterized type.
+    if !tok.text.is_empty() && typespec_is_digit(tok.text.byte(0)) {
+        return typespec_parse_number(tokens, mut idx, end_off)?
+    }
+    let upper = schema_upper(tok.text)
+    idx += 1
+    match upper {
+        "ANY" => .Any,
+        "NEVER" => .Never,
+        "NONE" => .None,
+        "NULL" => .Null,
+        "BOOL" => .Bool,
+        "STRING" => .String,
+        "INT" | "BIGINT" => .Int,
+        "I8" => .I8,
+        "I16" => .I16,
+        "I32" => .I32,
+        "I64" => .I64,
+        "U8" => .U8,
+        "U16" => .U16,
+        "U32" => .U32,
+        "U64" => .U64,
+        "FLOAT" => .Float,
+        "F16" => .F16,
+        "F32" => .F32,
+        "F64" => .F64,
+        "NUMBER" => .Number,
+        "DECIMAL" => .Decimal,
+        "BIGDECIMAL" => .BigDecimal,
+        "DURATION" => .Duration,
+        "DATETIME" => .Datetime,
+        "DATE" => .PlainDate,
+        "TIME" => .PlainTime,
+        "TIMESTAMP" => .NaiveTimestamp,
+        "INTERVAL" => .Interval,
+        "BYTES" => .Bytes,
+        "UUID" => .Uuid,
+        "FILE" => .File,
+        "REGEX" => .Regex,
+        "TRUE" => .Literal(.Bool(true)),
+        "FALSE" => .Literal(.Bool(false)),
+        "RANGE" => {
+            if typespec_peek_symbol(tokens, idx, "<") {
+                fail .Unsupported { message: "range does not accept type parameters" }
+            }
+            .Range
+        },
+        "OBJECT" => {
+            if typespec_peek_symbol(tokens, idx, "<") {
+                fail .Unsupported { message: "object does not accept angle-bracket parameters" }
+            }
+            .Object { fields: [], flexible: false }
+        },
+        "OPTION" => {
+            typespec_expect_symbol(tokens, mut idx, "<", end_off)?
+            let inner = typespec_parse_union(tokens, mut idx, depth + 1, end_off)?
+            typespec_expect_symbol(tokens, mut idx, ">", end_off)?
+            .Option(Box.new(move inner))
+        },
+        "ARRAY" => typespec_parse_collection(tokens, mut idx, depth, end_off, false)?,
+        "SET" => typespec_parse_collection(tokens, mut idx, depth, end_off, true)?,
+        "RECORD" => {
+            if !typespec_peek_symbol(tokens, idx, "<") {
+                return .Record([])
+            }
+            idx += 1
+            let tables: Vec<str> = []
+            while true {
+                let .Some(tbl_tok) = typespec_token_at(tokens, idx) else {
+                    fail .Syntax { offset: end_off, message: "expected record table name" }
+                }
+                tables.push(typespec_parse_table_name(tbl_tok)?)
+                idx += 1
+                if typespec_peek_symbol(tokens, idx, "|") {
+                    idx += 1
+                    continue
+                }
+                break
+            }
+            typespec_expect_symbol(tokens, mut idx, ">", end_off)?
+            .Record(move tables)
+        },
+        "GEOMETRY" => {
+            if !typespec_peek_symbol(tokens, idx, "<") {
+                return .Geometry(.None)
+            }
+            idx += 1
+            let .Some(kind_tok) = typespec_token_at(tokens, idx) else {
+                fail .Syntax { offset: end_off, message: "expected geometry kind" }
+            }
+            if kind_tok.kind != .Word {
+                fail .Syntax { offset: kind_tok.start, message: "expected geometry kind" }
+            }
+            let .Some(kind) = typespec_parse_geometry_kind(kind_tok.text) else {
+                fail .Unsupported { message: "unsupported geometry kind" }
+            }
+            idx += 1
+            if typespec_peek_symbol(tokens, idx, "|") {
+                fail .Unsupported { message: "multi-kind geometry is not supported" }
+            }
+            typespec_expect_symbol(tokens, mut idx, ">", end_off)?
+            .Geometry(.Some(kind))
+        },
+        "ENUM" => {
+            typespec_expect_symbol(tokens, mut idx, "<", end_off)?
+            if typespec_peek_symbol(tokens, idx, ">") {
+                fail .Syntax { offset: tok.start, message: "enum requires at least one string literal" }
+            }
+            let arms: Vec<TypeSpec> = []
+            while true {
+                let .Some(item_tok) = typespec_token_at(tokens, idx) else {
+                    fail .Syntax { offset: end_off, message: "expected string literal in enum" }
+                }
+                if item_tok.kind != .Quoted || !(item_tok.text.starts_with("'") || item_tok.text.starts_with("\"")) {
+                    fail .Syntax { offset: item_tok.start, message: "enum items must be string literals" }
+                }
+                let .Some(unquoted) = schema_unquote_string_literal(item_tok.text) else {
+                    fail .Syntax { offset: item_tok.start, message: "invalid string literal in enum" }
+                }
+                arms.push(.Literal(.Str(move unquoted)))
+                idx += 1
+                if typespec_peek_symbol(tokens, idx, ",") {
+                    idx += 1
+                    continue
+                }
+                break
+            }
+            typespec_expect_symbol(tokens, mut idx, ">", end_off)?
+            if arms.len() == 1 {
+                arms[0].clone()
+            } else {
+                .Union(move arms)
+            }
+        },
+        _ => fail .Syntax { offset: tok.start, message: "unknown type name" },
+    }
+}
+
+priv fn typespec_push_union_arm(mut arms: Vec<TypeSpec>, move arm: TypeSpec) {
+    match move arm {
+        .Union(nested) => {
+            for sub in move nested {
+                typespec_push_union_arm(mut arms, move sub)
+            }
+        },
+        other => arms.push(move other),
+    }
+}
+
+priv fn typespec_parse_union(tokens: Vec<SchemaToken>, mut idx: u64, depth: u64, end_off: u64) -> TypeSpec fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: end_off, message: "type nesting exceeds maximum depth" }
+    }
+    let first = typespec_parse_atom(tokens, mut idx, depth, end_off)?
+    if !typespec_peek_symbol(tokens, idx, "|") {
+        return first
+    }
+    let arms: Vec<TypeSpec> = []
+    typespec_push_union_arm(mut arms, move first)
+    while typespec_peek_symbol(tokens, idx, "|") {
+        idx += 1
+        let next = typespec_parse_atom(tokens, mut idx, depth, end_off)?
+        typespec_push_union_arm(mut arms, move next)
+    }
+    if arms.len() == 1 {
+        arms[0].clone()
+    } else {
+        .Union(move arms)
+    }
+}
+
+pub fn TypeSpec.parse(src: str) -> TypeSpec fails { SchemaError } {
+    let tokens = typespec_lex(src)?
+    if tokens.is_empty() {
+        fail .Syntax { offset: 0, message: "empty type expression" }
+    }
+    let idx: u64 = 0
+    let parsed = typespec_parse_union(tokens, mut idx, 0, src.len())?
+    if idx < tokens.len() {
+        fail .Syntax { offset: tokens[idx].start, message: "unexpected trailing token in type expression" }
+    }
+    TypeSpec.validate(parsed)?
+    parsed
+}
+
+// ---------------------------------------------------------------------------
+// Printers: to_canonical, to_surql, describe
+// ---------------------------------------------------------------------------
+
+priv fn typespec_format_string_literal(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(39)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        match b {
+            92 => out.push_str("\\\\"),
+            39 => out.push_str("\\'"),
+            10 => out.push_str("\\n"),
+            13 => out.push_str("\\r"),
+            9 => out.push_str("\\t"),
+            0 => out.push_str("\\0"),
+            _ => out.push_byte(b),
+        }
+    }
+    out.push_byte(39)
+    out.to_str() ?? "''"
+}
+
+priv fn typespec_format_float_literal(x: f64) -> str fails { SchemaError } {
+    if !std.f64.is_finite(x) {
+        fail .Unsupported { message: "non-finite float literal" }
+    }
+    let rendered = std.json.Value.from_f64(x).encode()
+    if !rendered.contains(".") && !rendered.contains("e") && !rendered.contains("E") {
+        "$rendered.0"
+    } else {
+        rendered
+    }
+}
+
+priv fn typespec_format_literal(lit: LiteralValue) -> str fails { SchemaError } {
+    match lit {
+        .Str(s) => typespec_format_string_literal(s),
+        .Int(n) => {
+            let out = ""
+            std.text.push_i64(mut out, n)
+            out
+        },
+        .Float(x) => typespec_format_float_literal(x)?,
+        .Bool(b) => if b { "true" } else { "false" },
+    }
+}
+
+priv fn typespec_format_record(tables: Vec<str>) -> str fails { SchemaError } {
+    if tables.is_empty() {
+        return "record"
+    }
+    let names: Vec<str> = Vec.with_capacity(tables.len())
+    for tbl in tables {
+        names.push(schema_identifier(tbl)?)
+    }
+    "record<${std.text.join(names, " | ")}>"
+}
+
+priv fn typespec_render_canonical(ts: TypeSpec, inline_object: bool, depth: u64) -> str fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: 0, message: "type nesting exceeds maximum depth" }
+    }
+    match ts {
+        .Any => "any",
+        .Never => "never",
+        .None => "none",
+        .Null => "null",
+        .Bool => "bool",
+        .String => "string",
+        .Int => "int",
+        .I8 => "i8",
+        .I16 => "i16",
+        .I32 => "i32",
+        .I64 => "i64",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .Float => "float",
+        .F16 => "f16",
+        .F32 => "f32",
+        .F64 => "f64",
+        .Number => "number",
+        .Decimal => "decimal",
+        .BigDecimal => "bigdecimal",
+        .Duration => "duration",
+        .Datetime => "datetime",
+        .PlainDate => "date",
+        .PlainTime => "time",
+        .NaiveTimestamp => "timestamp",
+        .Interval => "interval",
+        .Bytes => "bytes",
+        .Uuid => "uuid",
+        .Range => "range",
+        .Geometry(.None) => "geometry",
+        .Geometry(.Some(kind)) => "geometry<${typespec_geometry_name(kind)}>",
+        .File => "file",
+        .Regex => "regex",
+        .Record(tables) => typespec_format_record(tables)?,
+        .Option(inner) => "option<${typespec_render_canonical(inner.view(), inline_object, depth + 1)?}>",
+        .Array { item, max } => {
+            let elem = typespec_render_canonical(item.view(), inline_object, depth + 1)?
+            match max {
+                .None => "array<$elem>",
+                .Some(n) => "array<$elem, $n>",
+            }
+        },
+        .Set { item, max } => {
+            let elem = typespec_render_canonical(item.view(), inline_object, depth + 1)?
+            match max {
+                .None => "set<$elem>",
+                .Some(n) => "set<$elem, $n>",
+            }
+        },
+        .Tuple(items) => {
+            let parts: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                parts.push(typespec_render_canonical(item, true, depth + 1)?)
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { fields, .. } => {
+            if !inline_object || fields.is_empty() {
+                return "object"
+            }
+            let parts: Vec<str> = Vec.with_capacity(fields.len())
+            for pair in fields {
+                let k = schema_identifier(pair.0)?
+                let v = typespec_render_canonical(pair.1, true, depth + 1)?
+                parts.push("$k: $v")
+            }
+            "{ ${std.text.join(parts, ", ")} }"
+        },
+        .Union(arms) => {
+            let parts: Vec<str> = Vec.with_capacity(arms.len())
+            for arm in arms {
+                parts.push(typespec_render_canonical(arm, true, depth + 1)?)
+            }
+            std.text.join(parts, " | ")
+        },
+        .Literal(lit) => typespec_format_literal(lit)?,
+    }
+}
+
+pub fn TypeSpec.to_canonical(ts: TypeSpec, inline_object: bool = false) -> str fails { SchemaError } {
+    TypeSpec.validate(ts)?
+    typespec_render_canonical(ts, inline_object, 0)?
+}
+
+priv fn typespec_push_surql_arm(mut arms: Vec<str>, mut seen: std.BTreeSet<str>, arm: TypeSpec, depth: u64) fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: 0, message: "type nesting exceeds maximum depth" }
+    }
+    match arm {
+        .Union(nested) => {
+            for sub in nested {
+                typespec_push_surql_arm(mut arms, mut seen, sub, depth + 1)?
+            }
+        },
+        .U64 => {
+            if seen.insert("int") { arms.push("int") }
+            if seen.insert("decimal") { arms.push("decimal") }
+        },
+        _ => {
+            let rendered = typespec_render_surql(arm, true, depth + 1)?
+            if seen.insert(rendered.clone()) {
+                arms.push(move rendered)
+            }
+        },
+    }
+}
+
+priv fn typespec_render_surql(ts: TypeSpec, inline_object: bool, depth: u64) -> str fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: 0, message: "type nesting exceeds maximum depth" }
+    }
+    match ts {
+        .Any => "any",
+        .Never => fail .Unsupported { message: "never type is not supported in SurrealDB 4.1.5 DDL" },
+        .None => "none",
+        .Null => "null",
+        .Bool => "bool",
+        .String => "string",
+        .Int | .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 => "int",
+        .U64 => "int | decimal",
+        .Float | .F16 | .F32 | .F64 => "float",
+        .Number => "number",
+        .Decimal | .BigDecimal => "decimal",
+        .Duration => "duration",
+        .Datetime => "datetime",
+        .PlainDate => fail .Unsupported { message: "date type is not supported in SurrealDB 4.1.5 DDL" },
+        .PlainTime => fail .Unsupported { message: "time type is not supported in SurrealDB 4.1.5 DDL" },
+        .NaiveTimestamp => fail .Unsupported { message: "timestamp type is not supported in SurrealDB 4.1.5 DDL" },
+        .Interval => fail .Unsupported { message: "interval type is not supported in SurrealDB 4.1.5 DDL" },
+        .Bytes => "bytes",
+        .Uuid => "uuid",
+        .Range => "range",
+        .Geometry(.None) => "geometry",
+        .Geometry(.Some(kind)) => "geometry<${typespec_geometry_name(kind)}>",
+        .File => "file",
+        .Regex => "regex",
+        .Record(tables) => typespec_format_record(tables)?,
+        .Option(inner) => "option<${typespec_render_surql(inner.view(), inline_object, depth + 1)?}>",
+        .Array { item, max } => {
+            let elem = typespec_render_surql(item.view(), inline_object, depth + 1)?
+            match max {
+                .None => "array<$elem>",
+                .Some(n) => "array<$elem, $n>",
+            }
+        },
+        .Set { item, max } => {
+            let elem = typespec_render_surql(item.view(), inline_object, depth + 1)?
+            match max {
+                .None => "set<$elem>",
+                .Some(n) => "set<$elem, $n>",
+            }
+        },
+        .Tuple(items) => {
+            let parts: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                parts.push(typespec_render_surql(item, true, depth + 1)?)
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { fields, .. } => {
+            if !inline_object || fields.is_empty() {
+                return "object"
+            }
+            let parts: Vec<str> = Vec.with_capacity(fields.len())
+            for pair in fields {
+                let k = schema_identifier(pair.0)?
+                let v = typespec_render_surql(pair.1, true, depth + 1)?
+                parts.push("$k: $v")
+            }
+            "{ ${std.text.join(parts, ", ")} }"
+        },
+        .Union(arms) => {
+            let rendered: Vec<str> = []
+            let seen: std.BTreeSet<str> = std.BTreeSet.new()
+            for arm in arms {
+                typespec_push_surql_arm(mut rendered, mut seen, arm, depth)?
+            }
+            std.text.join(rendered, " | ")
+        },
+        .Literal(lit) => typespec_format_literal(lit)?,
+    }
+}
+
+pub fn TypeSpec.to_surql(ts: TypeSpec, inline_object: bool = false) -> str fails { SchemaError } {
+    TypeSpec.validate(ts)?
+    typespec_render_surql(ts, inline_object, 0)?
+}
+
+priv fn typespec_describe_inner(ts: TypeSpec, depth: u64) -> str {
+    if depth > MAX_TYPE_DEPTH {
+        return "..."
+    }
+    match ts {
+        .Any => "any",
+        .Never => "never",
+        .None => "none",
+        .Null => "null",
+        .Bool => "bool",
+        .String => "string",
+        .Int => "int",
+        .I8 => "i8",
+        .I16 => "i16",
+        .I32 => "i32",
+        .I64 => "i64",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .Float => "float",
+        .F16 => "f16",
+        .F32 => "f32",
+        .F64 => "f64",
+        .Number => "number",
+        .Decimal => "decimal",
+        .BigDecimal => "bigdecimal",
+        .Duration => "duration",
+        .Datetime => "datetime",
+        .PlainDate => "date",
+        .PlainTime => "time",
+        .NaiveTimestamp => "timestamp",
+        .Interval => "interval",
+        .Bytes => "bytes",
+        .Uuid => "uuid",
+        .Range => "range",
+        .Geometry(.None) => "geometry",
+        .Geometry(.Some(kind)) => "geometry<${typespec_geometry_name(kind)}>",
+        .File => "file",
+        .Regex => "regex",
+        .Record(tables) => {
+            if tables.is_empty() {
+                "record"
+            } else {
+                "record<${std.text.join(tables, " | ")}>"
+            }
+        },
+        .Option(inner) => "option<${typespec_describe_inner(inner.view(), depth + 1)}>",
+        .Array { item, max } => {
+            let elem = typespec_describe_inner(item.view(), depth + 1)
+            match max {
+                .None => "array<$elem>",
+                .Some(n) => "array<$elem, $n>",
+            }
+        },
+        .Set { item, max } => {
+            let elem = typespec_describe_inner(item.view(), depth + 1)
+            match max {
+                .None => "set<$elem>",
+                .Some(n) => "set<$elem, $n>",
+            }
+        },
+        .Tuple(items) => {
+            let parts: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                parts.push(typespec_describe_inner(item, depth + 1))
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { .. } => "object",
+        .Union(arms) => {
+            let parts: Vec<str> = Vec.with_capacity(arms.len())
+            for arm in arms {
+                parts.push(typespec_describe_inner(arm, depth + 1))
+            }
+            std.text.join(parts, " | ")
+        },
+        .Literal(lit) => match lit {
+            .Str(s) => typespec_format_string_literal(s),
+            .Int(n) => {
+                let out = ""
+                std.text.push_i64(mut out, n)
+                out
+            },
+            .Float(x) => if std.f64.is_finite(x) {
+                let rendered = std.json.Value.from_f64(x).encode()
+                if !rendered.contains(".") && !rendered.contains("e") && !rendered.contains("E") {
+                    "$rendered.0"
+                } else {
+                    rendered
+                }
+            } else {
+                "float"
+            },
+            .Bool(b) => if b { "true" } else { "false" },
+        },
+    }
+}
+
+pub fn TypeSpec.describe(ts: TypeSpec) -> str {
+    typespec_describe_inner(ts, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Optionality, Nullability, & Unwrapping
+// ---------------------------------------------------------------------------
+
+priv fn typespec_is_optional_inner(ts: TypeSpec, depth: u64) -> bool {
+    if depth > MAX_TYPE_DEPTH { return false }
+    match ts {
+        .Option(_) | .None => true,
+        .Union(arms) => {
+            for arm in arms {
+                if typespec_is_optional_inner(arm, depth + 1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn TypeSpec.is_optional(ts: TypeSpec) -> bool {
+    typespec_is_optional_inner(ts, 0)
+}
+
+priv fn typespec_allows_null_inner(ts: TypeSpec, depth: u64) -> bool {
+    if depth > MAX_TYPE_DEPTH { return false }
+    match ts {
+        .Null | .Any => true,
+        .Option(inner) => typespec_allows_null_inner(inner.view(), depth + 1),
+        .Union(arms) => {
+            for arm in arms {
+                if typespec_allows_null_inner(arm, depth + 1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn TypeSpec.allows_null(ts: TypeSpec) -> bool {
+    typespec_allows_null_inner(ts, 0)
+}
+
+priv fn typespec_unwrap_option_inner(ts: TypeSpec, depth: u64) -> TypeSpec {
+    if depth > MAX_TYPE_DEPTH { return ts.clone() }
+    match ts {
+        .Option(inner) => typespec_unwrap_option_inner(inner.view(), depth + 1),
+        .Union(arms) => {
+            let kept: Vec<TypeSpec> = []
+            for arm in arms {
+                let unwrapped = typespec_unwrap_option_inner(arm, depth + 1)
+                if unwrapped is .None { continue }
+                typespec_push_union_arm(mut kept, move unwrapped)
+            }
+            if kept.is_empty() {
+                .None
+            } else if kept.len() == 1 {
+                kept[0].clone()
+            } else {
+                .Union(move kept)
+            }
+        },
+        _ => ts.clone(),
+    }
+}
+
+pub fn TypeSpec.unwrap_option(ts: TypeSpec) -> TypeSpec {
+    typespec_unwrap_option_inner(ts, 0)
+}
+
+// ---------------------------------------------------------------------------
+// FieldSpec Helpers, Validation, & Flattening (Q24, Q26)
+// ---------------------------------------------------------------------------
+
+pub fn FieldSpec.is_computed(f: FieldSpec) -> bool {
+    f.computed_expr.is_some()
+}
+
+pub fn FieldSpec.has_default(f: FieldSpec) -> bool {
+    f.default_spec.is_some() || f.lazy_default.is_some()
+}
+
+pub fn FieldSpec.has_default_always(f: FieldSpec) -> bool {
+    match f.default_spec {
+        .Some(.Server { always, .. }) => always,
+        .Some(.ServerValue { always, .. }) => always,
+        .None => false,
+    }
+}
+
+priv fn typespec_validate_field_path(path: str) fails { SchemaError } {
+    let _ = schema_split_field_segments(path)?
+}
+
+pub fn FieldSpec.validate(f: FieldSpec) fails { SchemaError } {
+    typespec_validate_field_path(f.name)?
+    TypeSpec.validate(f.type_spec)?
+    if f.computed_expr is .Some(expr) {
+        if expr.trim().is_empty() {
+            fail .Syntax { offset: 0, message: "computed expression cannot be empty" }
+        }
+        if f.default_spec.is_some() || f.lazy_default.is_some() || f.value_expr.is_some() {
+            fail .Unsupported { message: "computed field cannot combine with default or value expression" }
+        }
+    }
+    if f.default_spec is .Some(.Server { expr, .. }) {
+        if expr.trim().is_empty() {
+            fail .Syntax { offset: 0, message: "default expression cannot be empty" }
+        }
+    }
+    if f.value_expr is .Some(expr) {
+        if expr.trim().is_empty() {
+            fail .Syntax { offset: 0, message: "value expression cannot be empty" }
+        }
+    }
+    for assertion in f.assertions {
+        if assertion.trim().is_empty() {
+            fail .Syntax { offset: 0, message: "assertion expression cannot be empty" }
+        }
+    }
+    if f.reference is .Some(ref_spec) {
+        if ref_spec.table is .Some(tbl) {
+            let _ = schema_identifier(tbl)?
+        }
+        if ref_spec.on_delete is .Some(.Then(expr)) {
+            if expr.trim().is_empty() {
+                fail .Syntax { offset: 0, message: "reference ON DELETE THEN expression cannot be empty" }
+            }
+        }
+    }
+}
+
+priv fn typespec_extract_flexible(ts: TypeSpec, depth: u64) -> bool {
+    if depth > MAX_TYPE_DEPTH { return false }
+    match ts {
+        .Object { flexible, .. } => flexible,
+        .Option(inner) => typespec_extract_flexible(inner.view(), depth + 1),
+        _ => false,
+    }
+}
+
+priv fn typespec_validate_flat_key(name: str) fails { SchemaError } {
+    let _ = schema_identifier(name)?
+    if name == "*" || name.contains(".") || name.contains("[") || name.contains("]") {
+        fail .Unsupported { message: "object field key cannot contain path metacharacters during flattening" }
+    }
+}
+
+priv fn typespec_flatten_children(
+    mut out: Vec<FlatField>,
+    mut seen: std.BTreeSet<str>,
+    parent_path: str,
+    ts: TypeSpec,
+    depth: u64,
+) fails { SchemaError } {
+    if depth > MAX_TYPE_DEPTH {
+        fail .Syntax { offset: 0, message: "type nesting exceeds maximum depth" }
+    }
+    let cur = ts.clone()
+    let wildcards: u64 = 0
+    let hops: u64 = 0
+    while hops <= MAX_TYPE_DEPTH {
+        match cur {
+            .Option(inner) => {
+                cur = inner.get()
+                hops += 1
+            },
+            .Array { item, .. } => {
+                cur = item.get()
+                wildcards += 1
+                hops += 1
+            },
+            .Set { item, .. } => {
+                cur = item.get()
+                wildcards += 1
+                hops += 1
+            },
+            .Object { fields, .. } => {
+                if fields.is_empty() { return }
+                let prefix = std.bytes.Bytes.with_capacity(parent_path.len() + wildcards * 3)
+                prefix.push_str(parent_path)
+                for _ in 0..wildcards {
+                    prefix.push_str("[*]")
+                }
+                let prefix_str = prefix.to_str() catch {
+                    _ => fail .Syntax { offset: 0, message: "invalid field path" },
+                }
+                for pair in fields {
+                    let child_name = pair.0
+                    let child_spec = pair.1
+                    typespec_validate_flat_key(child_name)?
+                    let child_path = "$prefix_str.$child_name"
+                    if !seen.insert(child_path.clone()) {
+                        fail .Duplicate { kind: "FIELD", name: child_path, scope: "" }
+                    }
+                    let child_field = FieldSpec {
+                        name: child_path.clone(),
+                        type_spec: child_spec.clone(),
+                        flexible: typespec_extract_flexible(child_spec, 0),
+                    }
+                    out.push(FlatField { path: child_path.clone(), field: move child_field })
+                    typespec_flatten_children(mut out, mut seen, child_path, child_spec, depth + 1)?
+                }
+                return
+            },
+            _ => return,
+        }
+    }
+    fail .Syntax { offset: 0, message: "type nesting exceeds maximum depth" }
+}
+
+pub fn flatten_fields(fields: Vec<FieldSpec>) -> Vec<FlatField> fails { SchemaError } {
+    let out: Vec<FlatField> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for f in fields {
+        FieldSpec.validate(f)?
+        if !seen.insert(f.name.clone()) {
+            fail .Duplicate { kind: "FIELD", name: f.name.clone(), scope: "" }
+        }
+        let emitted = FieldSpec {
+            name: f.name.clone(),
+            type_spec: f.type_spec.clone(),
+            flexible: f.flexible || typespec_extract_flexible(f.type_spec, 0),
+            read_only: f.read_only,
+            default_spec: f.default_spec.clone(),
+            lazy_default: f.lazy_default,
+            value_expr: f.value_expr.clone(),
+            computed_expr: f.computed_expr.clone(),
+            assertions: f.assertions.clone(),
+            reference: f.reference.clone(),
+            permissions: f.permissions.clone(),
+            comment: f.comment.clone(),
+        }
+        out.push(FlatField { path: f.name.clone(), field: move emitted })
+        if !FieldSpec.is_computed(f) {
+            typespec_flatten_children(mut out, mut seen, f.name, f.type_spec, 0)?
+        }
+    }
+    out
+}

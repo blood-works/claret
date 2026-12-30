@@ -1,0 +1,1179 @@
+namespace claret
+
+@derive(Copy, Eq)
+priv struct FakeUserTable {}
+
+impl TableMarker for FakeUserTable {
+    fn table_name() -> str {
+        "user"
+    }
+}
+
+@derive(Eq)
+priv struct FakeUserRow {
+    id: Ref<FakeUserTable>,
+    name: str,
+    age: i64,
+}
+
+impl FromValue for FakeUserRow {
+    fn from_value(v: Value) -> FakeUserRow fails { DecodeError } {
+        let r = ObjectReader.from_value(v)?
+        r.reject_unknown(["id", "name", "age"])?
+        FakeUserRow {
+            id: r.require<Ref<FakeUserTable>>("id")?,
+            name: r.require<str>("name")?,
+            age: r.require<i64>("age")?,
+        }
+    }
+}
+
+@derive(Eq)
+priv struct FakeUserCreate {
+    name: str,
+    age: i64,
+}
+
+impl ToValue for FakeUserCreate {
+    fn to_value(x: FakeUserCreate) -> Value {
+        .Object([
+            ("name", .Str(x.name.clone())),
+            ("age", .Int(x.age)),
+        ])
+    }
+}
+
+priv fn testing_user_orm() -> Orm fails { SchemaError } {
+    let user_tbl = table_schema(
+        "user",
+        [
+            FieldSpec { name: "name", type_spec: .String },
+            FieldSpec { name: "age", type_spec: .I32 },
+            FieldSpec { name: "creator", type_spec: .String, read_only: true, default_spec: .Some(.Server { expr: "'system'", always: false }) },
+            FieldSpec { name: "label", type_spec: .String, read_only: true, computed_expr: .Some(r"string::concat($this.name, '!')") },
+        ],
+        SchemaTableOptions { mode: .Full, permissions: .None },
+    )?
+    Orm.new([move user_tbl])?
+}
+
+priv fn testing_drift_orm() -> Orm fails { SchemaError } {
+    let details_spec = TypeSpec.object([("code", .String)])?
+    let item_obj = TypeSpec.object([("sku", .String)])?
+    let person_tbl = table_schema(
+        "person",
+        [
+            FieldSpec { name: "name", type_spec: .String },
+            FieldSpec { name: "age", type_spec: .I32 },
+            FieldSpec { name: "big_u", type_spec: .U64 },
+            FieldSpec { name: "ratio", type_spec: .F32 },
+            FieldSpec { name: "bio", type_spec: TypeSpec.option(.String) },
+            FieldSpec { name: "nick", type_spec: TypeSpec.union([.String, .Null])? },
+            FieldSpec { name: "creator", type_spec: .String, read_only: true, default_spec: .Some(.Server { expr: "'sys'", always: false }) },
+            FieldSpec { name: "details", type_spec: move details_spec },
+            FieldSpec { name: "tags", type_spec: TypeSpec.array(.String)? },
+            FieldSpec { name: "items", type_spec: TypeSpec.array(item_obj)? },
+            FieldSpec { name: "`odd.name`", type_spec: .String },
+            FieldSpec { name: "full_label", type_spec: .String, read_only: true, computed_expr: .Some(r"string::concat($this.name, '!')") },
+            FieldSpec { name: "parent", type_spec: TypeSpec.option(TypeSpec.record_one("person")?) },
+        ],
+        SchemaTableOptions { mode: .Full, permissions: .None },
+    )?
+    person_tbl = person_tbl.with_index(IndexSpec { name: "idx_name", fields: ["name"], kind: .Unique })?
+    person_tbl = person_tbl.with_index(IndexSpec { name: "idx_std", fields: ["age"], kind: .Standard })?
+    person_tbl = person_tbl.with_index(IndexSpec { name: "idx_cnt", fields: [], kind: .Count })?
+    person_tbl = person_tbl.with_index(IndexSpec { name: "idx_ft", fields: ["name"], kind: .FullText { analyzer: "simple_az" } })?
+    person_tbl = person_tbl.with_index(IndexSpec { name: "idx_tags", fields: ["tags.*", "`odd.name`", "items[*].sku"], kind: .Standard })?
+
+    let loose_tbl = TableSchema {
+        name: "loose",
+        kind: .Any,
+        options: SchemaTableOptions { mode: .Flexible, permissions: .None },
+    }
+    let authored_tbl = edge_schema(
+        "authored",
+        ["person"],
+        ["loose"],
+        true,
+        [FieldSpec { name: "weight", type_spec: .Int, default_spec: .Some(.Server { expr: "1", always: false }) }],
+        SchemaTableOptions { mode: .Full, permissions: .None },
+    )?
+    let bare_rel_tbl = edge_schema(
+        "bare_rel",
+        [],
+        [],
+        false,
+        [],
+        SchemaTableOptions { mode: .Full, permissions: .None },
+    )?
+
+    Orm.new([move person_tbl, move loose_tbl, move authored_tbl, move bare_rel_tbl])?
+}
+
+// Exact SurrealDB 4.1.5 `INFO FOR DB STRUCTURE;` Value shape (pinned from live 4.1.5 probe).
+priv fn fixture_db_info_415() -> Value {
+    .Object([
+        ("accesses", .Array([])),
+        ("analyzers", .Array([])),
+        ("tables", .Array([
+            .Object([
+                ("drop", .Bool(false)),
+                ("id", .Int(2)),
+                ("kind", .Object([
+                    ("enforced", .Bool(true)),
+                    ("in", .Array([.Table("person")])),
+                    ("kind", .Str("RELATION")),
+                    ("out", .Array([.Table("loose")])),
+                ])),
+                ("name", .Str("authored")),
+                ("schemafull", .Bool(true)),
+            ]),
+            .Object([
+                ("drop", .Bool(false)),
+                ("id", .Int(3)),
+                ("kind", .Object([
+                    ("enforced", .Bool(false)),
+                    ("kind", .Str("RELATION")),
+                ])),
+                ("name", .Str("bare_rel")),
+                ("schemafull", .Bool(true)),
+            ]),
+            .Object([
+                ("drop", .Bool(false)),
+                ("id", .Int(1)),
+                ("kind", .Object([("kind", .Str("ANY"))])),
+                ("name", .Str("loose")),
+                ("schemafull", .Bool(false)),
+            ]),
+            .Object([
+                ("drop", .Bool(false)),
+                ("id", .Int(0)),
+                ("kind", .Object([("kind", .Str("NORMAL"))])),
+                ("name", .Str("person")),
+                ("schemafull", .Bool(true)),
+            ]),
+            // Unmanaged table that verify_drift must ignore.
+            .Object([
+                ("drop", .Bool(false)),
+                ("id", .Int(99)),
+                ("kind", .Object([("kind", .Str("NORMAL"))])),
+                ("name", .Str("unmanaged_audit")),
+                ("schemafull", .Bool(false)),
+            ]),
+        ])),
+    ])
+}
+
+// Exact SurrealDB 4.1.5 `INFO FOR TABLE person STRUCTURE;` Value shape.
+priv fn fixture_person_table_info_415() -> Value {
+    .Object([
+        ("events", .Array([])),
+        ("fields", .Array([
+            .Object([("kind", .Str("string")), ("name", .Str("`odd.name`")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("int")), ("name", .Str("age")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("int | decimal")), ("name", .Str("big_u")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("none | string")), ("name", .Str("bio")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("default", .Str("'sys'")), ("default_always", .Bool(false)), ("kind", .Str("string")), ("name", .Str("creator")), ("readonly", .Bool(true)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("object")), ("name", .Str("details")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("string")), ("name", .Str("details.code")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("computed", .Str(r"string::concat($this.name, '!')")), ("kind", .Str("string")), ("name", .Str("full_label")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("array<object>")), ("name", .Str("items")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            // Auto-created wildcard element field (unmanaged in declared flatten_fields; must be ignored).
+            .Object([("kind", .Str("object")), ("name", .Str("items.*")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("string")), ("name", .Str("items.*.sku")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("string")), ("name", .Str("name")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("string | null")), ("name", .Str("nick")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("none | record<person>")), ("name", .Str("parent")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("float")), ("name", .Str("ratio")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("array<string>")), ("name", .Str("tags")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            .Object([("kind", .Str("string")), ("name", .Str("tags.*")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+            // Unmanaged extra column must be ignored.
+            .Object([("kind", .Str("string")), ("name", .Str("legacy_extra")), ("readonly", .Bool(false)), ("table", .Str("person"))]),
+        ])),
+        ("indexes", .Array([
+            .Object([("cols", .Array([])), ("index", .Str("COUNT")), ("name", .Str("idx_cnt")), ("table", .Str("person"))]),
+            .Object([("cols", .Array([.Str("name")])), ("index", .Str("FULLTEXT ANALYZER simple_az BM25(1.2,0.75)")), ("name", .Str("idx_ft")), ("table", .Str("person"))]),
+            .Object([("cols", .Array([.Str("name")])), ("index", .Str("UNIQUE")), ("name", .Str("idx_name")), ("table", .Str("person"))]),
+            .Object([("cols", .Array([.Str("age")])), ("index", .Str("")), ("name", .Str("idx_std")), ("table", .Str("person"))]),
+            .Object([("cols", .Array([.Str("tags.*"), .Str("`odd.name`"), .Str("items.*.sku")])), ("index", .Str("")), ("name", .Str("idx_tags")), ("table", .Str("person"))]),
+            // Unmanaged extra index must be ignored.
+            .Object([("cols", .Array([.Str("legacy_extra")])), ("index", .Str("")), ("name", .Str("idx_legacy")), ("table", .Str("person"))]),
+        ])),
+    ])
+}
+
+priv fn fixture_empty_table_info_415() -> Value {
+    .Object([
+        ("events", .Array([])),
+        ("fields", .Array([])),
+        ("indexes", .Array([])),
+    ])
+}
+
+priv fn fixture_authored_table_info_415() -> Value {
+    .Object([
+        ("events", .Array([])),
+        ("fields", .Array([
+            .Object([("kind", .Str("record<person>")), ("name", .Str("in")), ("readonly", .Bool(false)), ("table", .Str("authored"))]),
+            .Object([("kind", .Str("record<loose>")), ("name", .Str("out")), ("readonly", .Bool(false)), ("table", .Str("authored"))]),
+            .Object([("default", .Str("1")), ("default_always", .Bool(false)), ("kind", .Str("int")), ("name", .Str("weight")), ("readonly", .Bool(false)), ("table", .Str("authored"))]),
+        ])),
+        ("indexes", .Array([])),
+    ])
+}
+
+test "K44 FakeExecutor scripted replies, rule precedence, and lossless FakeCall recording" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let price = decimal.Decimal.parse("19.95")?
+    let rid = RecordId.new("user", .Str("ada"))?
+    let partial_report = ExecutionReport {
+        outcomes: [
+            .Ok { value: .Int(1) },
+            .Failed { kind: .StatementFailed, not_executed: false },
+            .Ok { value: .Int(3) },
+        ],
+        in_transaction: false,
+        writes: true,
+    }
+
+    // Queue FIFO replies covering every scripted variant.
+    fake.push_reply(.Ok([.Str("first")]))
+    fake.push_reply(.Report(partial_report.clone()))
+    fake.push_reply(.Conflict)
+    fake.push_reply(.Denied)
+    fake.push_reply(.AlreadyExists)
+    fake.push_reply(.Timeout)
+    fake.push_reply(.Cancelled)
+    fake.push_reply(.StatementFailed { statement_index: 2 })
+    fake.push_reply(.Error(DbError { kind: .NotFound, phase: .Query, write_state: .None }))
+
+    // Substring matchers take precedence over FIFO queue (`once: true` removes after 1 match).
+    fake.on_sql_contains("MATCH_ONCE", .Ok([.Int(42)]), true)
+    fake.on_sql_contains("MATCH_REPEAT", .Ok([.Bool(true)]), false)
+
+    assert fake.pending_replies() == 9
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        // 1. Substring once rule fires first without consuming FIFO queue.
+        let r_once = exec_fetch_value<i64>(Statement { sql: "RETURN /* MATCH_ONCE */ 42;", writes: false })?
+        assert r_once == 42
+        assert fake.pending_replies() == 9
+
+        // 2. Second call with MATCH_ONCE falls through to FIFO queue (`"first"`).
+        let st_vars = Statement { sql: "RETURN /* MATCH_ONCE */ $$price;", writes: false }
+            .bind_typed("price", price)
+            .bind_typed("who", rid.clone())
+        let r_fifo = exec_fetch_value<str>(st_vars)?
+        assert r_fifo == "first"
+        assert fake.pending_replies() == 8
+
+        // 3. Repeating matcher fires twice without draining FIFO.
+        assert exec_fetch_value<bool>(Statement { sql: "SELECT true FROM /* MATCH_REPEAT */ t;", writes: false })?
+        assert exec_fetch_value<bool>(Statement { sql: "SELECT true FROM /* MATCH_REPEAT */ t;", writes: false })?
+        assert fake.pending_replies() == 8
+
+        // 4. Partial multi-statement report.
+        let rep = exec_query(Statement { sql: "CREATE t:1; THROW 'x'; CREATE t:2;", writes: true })?
+        assert rep == partial_report
+        assert !rep.all_ok()
+        assert rep.has_any_ok()
+        assert rep.first_causal_failure() == .Some((1, .StatementFailed))
+
+        // 5. All remaining scripted error replies.
+        assert (try exec_values(Statement { sql: "SELECT 1;", writes: false })) ==
+            .Err(DbError { kind: .Conflict, phase: .Query, write_state: .None })
+        assert (try exec_values(Statement { sql: "SELECT 1;", writes: false })) ==
+            .Err(DbError { kind: .Denied, phase: .Query, write_state: .None })
+        assert (try exec_values(Statement { sql: "CREATE user:a;", writes: true })) ==
+            .Err(DbError { kind: .AlreadyExists, phase: .Query, write_state: .None })
+        assert (try exec_values(Statement { sql: "SELECT 1;", writes: false })) ==
+            .Err(DbError { kind: .Timeout, phase: .Query, write_state: .None })
+        assert (try exec_values(Statement { sql: "SELECT 1;", writes: false })) ==
+            .Err(DbError { kind: .Cancelled, phase: .Query, write_state: .None })
+        assert (try exec_values(Statement { sql: "SELECT 1;", writes: false })) ==
+            .Err(DbError { kind: .StatementFailed, phase: .Query, write_state: .None, statement_index: .Some(2) })
+        assert (try exec_values(Statement { sql: "SELECT 1;", writes: false })) ==
+            .Err(DbError { kind: .NotFound, phase: .Query, write_state: .None })
+        assert fake.pending_replies() == 0
+
+        // 6. Unscripted extra call fails loudly (no silent empty ok).
+        assert (try exec_values(Statement { sql: "SELECT 1;", writes: false })) ==
+            .Err(DbError { kind: .InvalidResponse, phase: .Query, write_state: .None })
+    }
+
+    // Inspect recorded calls & lossless Value vars.
+    assert fake.call_count() == 13
+    let calls = fake.calls()
+    assert calls[1].kind == .Statement
+    assert calls[1].writes == false
+    assert calls[1].tx_id == .None
+    assert calls[1].vars == [
+        ("price", .Decimal(price)),
+        ("who", .RecordId(rid)),
+    ]
+    assert calls[4].writes == true
+
+    fake.clear_calls()
+    assert fake.call_count() == 0
+    assert fake.calls().is_empty()
+}
+
+test "Review Focus #3 FakeReply.Disconnect write safety, FnSchema SELECT writes, and exec_transaction" {
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let mutate_fn = FnSchema {
+        name: "mutate",
+        params: [FnParam { name: "x", type_spec: .Int }],
+        returns: .Int,
+        // Default may_write == true!
+    }
+    let pure_fn = FnSchema {
+        name: "pure_add",
+        params: [FnParam { name: "x", type_spec: .Int }],
+        returns: .Int,
+        may_write: false,
+    }
+    let mutate_sel = select("user")?
+        .project([mutate_fn.call_values<i64>([.Int(1)])?.as_field("r")?])
+        .build()?
+    assert mutate_sel.writes
+
+    let pure_sel = select("user")?
+        .project([pure_fn.call_values<i64>([.Int(1)])?.as_field("r")?])
+        .build()?
+    assert !pure_sel.writes
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        // 1. Disconnect on writing CREATE -> UnknownCommit + WriteState.Unknown.
+        fake.push_reply(.Disconnect)
+        assert (try exec_values(Statement { sql: "CREATE user:1 SET name = 'a';", writes: true })) ==
+            .Err(DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown })
+
+        // 2. Disconnect on SELECT fn::mutate() (writes == true) -> UnknownCommit + WriteState.Unknown.
+        fake.push_reply(.Disconnect)
+        assert (try exec_values(mutate_sel)) ==
+            .Err(DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown })
+
+        // 3. Disconnect on writing batch -> UnknownCommit + WriteState.Unknown.
+        fake.push_reply(.Disconnect)
+        assert (try exec_batch([
+            Statement { sql: "CREATE user:1 SET name = 'a'", writes: true },
+            Statement { sql: "RETURN 1", writes: false },
+        ])) == .Err(DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown })
+
+        // 4. Disconnect on read-only SELECT (including may_write: false FnSchema) -> Unavailable + WriteState.None.
+        fake.push_reply(.Disconnect)
+        assert (try exec_values(pure_sel)) ==
+            .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+
+        // 5. exec_transaction commits cleanly on .Ok.
+        fake.push_reply(.Ok([.Int(7)]))
+        let tx_out = exec_transaction(RequestOptions {}) { tx =>
+            try exec_tx_fetch_value<i64>(tx, Statement { sql: "RETURN 7;", writes: false })
+        }?
+        assert tx_out == 7
+
+        // 6. exec_transaction cancels cleanly on .Err and turns InOpenTransaction -> WriteState.None.
+        fake.push_reply(.Ok([.Int(1)]))
+        let rollback_res: Result<i64, DbError> = try exec_transaction(RequestOptions {}) { tx =>
+            try {
+                let _ = exec_tx_values(tx, Statement { sql: "CREATE user:2 SET name = 'b';", writes: true })?
+                fail DbError { kind: .StatementFailed, phase: .Query, write_state: .InOpenTransaction }
+            }
+        }
+        assert rollback_res == .Err(DbError { kind: .StatementFailed, phase: .Query, write_state: .None })
+
+        // 7. exec_transaction preserves InOpenTransaction when cancel itself fails.
+        fake.push_reply(.Ok([.Int(1)]))
+        fake.push_cancel_reply(.Disconnect)
+        let stuck_res: Result<i64, DbError> = try exec_transaction(RequestOptions {}) { tx =>
+            try {
+                let _ = exec_tx_values(tx, Statement { sql: "CREATE user:3 SET name = 'c';", writes: true })?
+                fail DbError { kind: .StatementFailed, phase: .Query, write_state: .InOpenTransaction }
+            }
+        }
+        assert stuck_res == .Err(DbError { kind: .StatementFailed, phase: .Query, write_state: .InOpenTransaction })
+
+        // 8. exec_transaction preserves UnknownCommit on commit_tx Disconnect!
+        fake.push_reply(.Ok([.Int(1)]))
+        fake.push_commit_reply(.Disconnect)
+        let ambig_res: Result<i64, DbError> = try exec_transaction(RequestOptions {}) { tx =>
+            try {
+                let _ = exec_tx_values(tx, Statement { sql: "CREATE user:4 SET name = 'd';", writes: true })?
+                1
+            }
+        }
+        assert ambig_res == .Err(DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown })
+    }
+
+    let calls = fake.calls()
+    let saw_commit = false
+    let saw_cancel = false
+    for c in calls {
+        if c.kind == .TxCommit { saw_commit = true }
+        if c.kind == .TxCancel { saw_cancel = true }
+    }
+    assert saw_commit
+    assert saw_cancel
+}
+
+test "Review Focus #3 pre-dispatch invalid ORM writes and inserts fail before touching FakeExecutor" {
+    let orm = testing_user_orm()?
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    let ada_ref = Ref.text<FakeUserTable>("ada")?
+    let bad_create = ValueObject.new()
+        .with("name", .Str("Ada"))
+        .with("age", .Str("not-an-int"))
+        .with("label", .Str("computed-write-attempt"))
+    let bad_patch = ValueObject.new()
+        .with("creator", .Str("attempted-readonly-mutation"))
+    let bad_batch: Vec<Value> = [
+        .Object([("name", .Str("Good")), ("age", .Int(30))]),
+        .Object([("name", .Str("Bad")), ("age", .Str("wrong-type"))]),
+    ]
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        // Invalid TypedWrite.create fails pre-dispatch (0 calls on FakeExecutor).
+        let w_bad = TypedWrite.create<FakeUserTable, FakeUserRow, ValueObject>(bad_create.clone())
+        assert (try w_bad.exec_validated(orm, .None)) ==
+            .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        match try w_bad.exec_validated_detailed(orm, .None) {
+            .Err(.Build(.Validation(ve))) => {
+                assert ve.subject == "user"
+                assert ve.issues.len() >= 2
+                // Strictly redacted: no received value strings in issues.
+                for iss in ve.issues {
+                    assert !iss.expected.contains("not-an-int")
+                    assert !iss.expected.contains("computed-write-attempt")
+                }
+            },
+            _ => assert false,
+        }
+        assert fake.call_count() == 0
+
+        // Invalid READONLY update fails pre-dispatch (0 calls on FakeExecutor).
+        let u_bad = TypedWrite.update_record<FakeUserTable, FakeUserRow>(ada_ref.clone()).patch_input(bad_patch.clone())
+        assert (try u_bad.exec_validated(orm, .None)) ==
+            .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        assert fake.call_count() == 0
+
+        // Invalid 2nd row in TypedInsert batch fails pre-dispatch (0 calls on FakeExecutor).
+        let ins_bad = TypedInsert.into<FakeUserTable, FakeUserRow, Value>(bad_batch)
+        assert (try ins_bad.exec_validated(orm, .None)) ==
+            .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        match try ins_bad.exec_validated_detailed(orm, .None) {
+            .Err(.Build(.Validation(ve))) => {
+                assert ve.issues.len() == 1
+                assert ve.issues[0].path == "[1].age"
+                assert ve.issues[0].kind == .TypeMismatch
+            },
+            _ => assert false,
+        }
+        assert fake.call_count() == 0
+
+        // Orm.exec_create / exec_update / exec_upsert / exec_replace / exec_insert also refuse pre-dispatch.
+        assert (try orm.exec_create("user", bad_create)) is .Err(.Build(.Validation(_)))
+        assert (try orm.exec_update(ada_ref.record_id(), bad_patch)) is .Err(.Build(.Validation(_)))
+        assert fake.call_count() == 0
+
+        // Valid TypedSelect, TypedWrite, TypedInsert, and Orm.exec_create DO reach FakeExecutor and decode rows.
+        let ada_row_val = Value.Object([
+            ("id", .RecordId(ada_ref.record_id())),
+            ("name", .Str("Ada")),
+            ("age", .Int(36)),
+        ])
+        fake.push_reply(.Ok([.Array([ada_row_val.clone()])]))
+        let created = TypedWrite.create<FakeUserTable, FakeUserRow, FakeUserCreate>(
+            FakeUserCreate { name: "Ada", age: 36 },
+        ).exec_validated(orm)?
+        assert created.len() == 1
+        assert created[0].name == "Ada"
+        assert created[0].age == 36
+        assert fake.call_count() == 1
+
+        fake.push_reply(.Ok([.Array([ada_row_val.clone()])]))
+        let all_rows = TypedSelect.from_table<FakeUserTable, FakeUserRow>().exec_all()?
+        assert all_rows.len() == 1
+        assert all_rows[0].id == ada_ref
+
+        fake.push_reply(.Ok([.Array([ada_row_val.clone()])]))
+        let one_row = TypedSelect.from_table<FakeUserTable, FakeUserRow>().exec_one()?
+        assert one_row == .Some(FakeUserRow { id: ada_ref.clone(), name: "Ada", age: 36 })
+
+        fake.push_reply(.Ok([.Array([ada_row_val.clone()])]))
+        let ins_ok = TypedInsert.into<FakeUserTable, FakeUserRow, FakeUserCreate>(
+            [FakeUserCreate { name: "Ada", age: 36 }],
+        ).exec_validated(orm)?
+        assert ins_ok.len() == 1
+        assert fake.call_count() == 4
+    }
+}
+
+test "Review Focus #5 verify_drift_exec matches realistic SurrealDB 4.1.5 INFO STRUCTURE fixtures" {
+    let orm = testing_drift_orm()?
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    fake.on_sql_contains("INFO FOR DB STRUCTURE", .Ok([fixture_db_info_415()]), false)
+    fake.on_sql_contains("INFO FOR TABLE `person` STRUCTURE", .Ok([fixture_person_table_info_415()]), false)
+    fake.on_sql_contains("INFO FOR TABLE `loose` STRUCTURE", .Ok([fixture_empty_table_info_415()]), false)
+    fake.on_sql_contains("INFO FOR TABLE `authored` STRUCTURE", .Ok([fixture_authored_table_info_415()]), false)
+    fake.on_sql_contains("INFO FOR TABLE `bare_rel` STRUCTURE", .Ok([fixture_empty_table_info_415()]), false)
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let drifts = verify_drift_exec(orm)?
+        assert drifts.is_empty()
+    }
+}
+
+test "Review Focus #5 verify_drift_exec reports all 11 SchemaDriftKind variants" {
+    let orm = testing_drift_orm()?
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+
+    // Inject deliberate drift across tables, fields, and indexes:
+    // - `bare_rel` missing -> MissingTable
+    // - `loose` is NORMAL instead of ANY, and schemafull=true instead of false -> TableKindMismatch + SchemaModeMismatch
+    // - `authored` has enforced=false (declared true) and out=[person] (declared [loose]) -> RelationEnforcedMismatch + RelationEndpointsMismatch
+    // - `person`:
+    //   - `details.code` missing -> MissingField
+    //   - `age` live type `string` (declared `int`) -> FieldTypeMismatch
+    //   - `creator` live readonly=false (declared true) -> FieldReadOnlyMismatch
+    //   - `idx_std` missing -> MissingIndex
+    //   - `idx_name` live index="" (declared UNIQUE) -> IndexKindMismatch
+    //   - `idx_tags` live cols=["tags.*"] (missing `odd.name` and items.*.sku) -> IndexFieldsMismatch
+    let drifted_db = Value.Object([
+        ("tables", .Array([
+            .Object([
+                ("name", .Str("person")),
+                ("schemafull", .Bool(true)),
+                ("kind", .Object([("kind", .Str("NORMAL"))])),
+            ]),
+            .Object([
+                ("name", .Str("loose")),
+                ("schemafull", .Bool(true)),
+                ("kind", .Object([("kind", .Str("NORMAL"))])),
+            ]),
+            .Object([
+                ("name", .Str("authored")),
+                ("schemafull", .Bool(true)),
+                ("kind", .Object([
+                    ("kind", .Str("RELATION")),
+                    ("enforced", .Bool(false)),
+                    ("in", .Array([.Str("person")])),
+                    ("out", .Array([.Str("person")])),
+                ])),
+            ]),
+        ])),
+    ])
+
+    let drifted_person = Value.Object([
+        ("fields", .Array([
+            .Object([("kind", .Str("string")), ("name", .Str("`odd.name`")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("string")), ("name", .Str("age")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("int | decimal")), ("name", .Str("big_u")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("none | string")), ("name", .Str("bio")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("string")), ("name", .Str("creator")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("object")), ("name", .Str("details")), ("readonly", .Bool(false))]),
+            .Object([("computed", .Str(r"string::concat($this.name, '!')")), ("kind", .Str("string")), ("name", .Str("full_label")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("array<object>")), ("name", .Str("items")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("string")), ("name", .Str("items.*.sku")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("string")), ("name", .Str("name")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("string | null")), ("name", .Str("nick")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("none | record<person>")), ("name", .Str("parent")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("float")), ("name", .Str("ratio")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("array<string>")), ("name", .Str("tags")), ("readonly", .Bool(false))]),
+        ])),
+        ("indexes", .Array([
+            .Object([("cols", .Array([])), ("index", .Str("COUNT")), ("name", .Str("idx_cnt"))]),
+            .Object([("cols", .Array([.Str("name")])), ("index", .Str("FULLTEXT ANALYZER simple_az")), ("name", .Str("idx_ft"))]),
+            .Object([("cols", .Array([.Str("name")])), ("index", .Str("")), ("name", .Str("idx_name"))]),
+            .Object([("cols", .Array([.Str("tags.*")])), ("index", .Str("")), ("name", .Str("idx_tags"))]),
+        ])),
+    ])
+
+    fake.on_sql_contains("INFO FOR DB STRUCTURE", .Ok([drifted_db]), false)
+    fake.on_sql_contains("INFO FOR TABLE `person` STRUCTURE", .Ok([drifted_person]), false)
+    fake.on_sql_contains("INFO FOR TABLE `loose` STRUCTURE", .Ok([fixture_empty_table_info_415()]), false)
+    fake.on_sql_contains("INFO FOR TABLE `authored` STRUCTURE", .Ok([fixture_authored_table_info_415()]), false)
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let drifts = verify_drift_exec(orm)?
+        let has_missing_table = false
+        let has_kind = false
+        let has_mode = false
+        let has_enforced = false
+        let has_endpoints = false
+        let has_missing_field = false
+        let has_field_type = false
+        let has_field_ro = false
+        let has_missing_idx = false
+        let has_idx_kind = false
+        let has_idx_fields = false
+
+        for d in drifts {
+            match d.kind {
+                .MissingTable => if d.table == "bare_rel" { has_missing_table = true },
+                .TableKindMismatch => if d.table == "loose" { has_kind = true },
+                .SchemaModeMismatch => if d.table == "loose" { has_mode = true },
+                .RelationEnforcedMismatch => if d.table == "authored" { has_enforced = true },
+                .RelationEndpointsMismatch => if d.table == "authored" { has_endpoints = true },
+                .MissingField => if d.table == "person" && d.member == .Some("details.code") { has_missing_field = true },
+                .FieldTypeMismatch => if d.table == "person" && d.member == .Some("age") { has_field_type = true },
+                .FieldReadOnlyMismatch => if d.table == "person" && d.member == .Some("creator") { has_field_ro = true },
+                .MissingIndex => if d.table == "person" && d.member == .Some("idx_std") { has_missing_idx = true },
+                .IndexKindMismatch => if d.table == "person" && d.member == .Some("idx_name") { has_idx_kind = true },
+                .IndexFieldsMismatch => if d.table == "person" && d.member == .Some("idx_tags") { has_idx_fields = true },
+            }
+        }
+        assert has_missing_table
+        assert has_kind
+        assert has_mode
+        assert has_enforced
+        assert has_endpoints
+        assert has_missing_field
+        assert has_field_type
+        assert has_field_ro
+        assert has_missing_idx
+        assert has_idx_kind
+        assert has_idx_fields
+        assert drifts.len() == 11
+    }
+
+    // Symmetric COMPUTED drift regression:
+    // SurrealDB 4.1.5 reports `computed: "<expr>"` alongside `readonly: false`.
+    // 1. Declared writable (non-computed) vs live COMPUTED -> declared: "writable", live: "computed"
+    // 2. Declared readonly (non-computed) vs live COMPUTED -> declared: "readonly", live: "computed"
+    // 3. Declared COMPUTED vs live non-computed writable -> declared: "computed", live: "writable"
+    let user_orm = testing_user_orm()?
+    let comp_fake = FakeExecutor.new()
+    defer FakeExecutor.close(move comp_fake)
+    let user_db_info = Value.Object([
+        ("tables", .Array([
+            .Object([
+                ("name", .Str("user")),
+                ("schemafull", .Bool(true)),
+                ("kind", .Object([("kind", .Str("NORMAL"))])),
+            ]),
+        ])),
+    ])
+    let user_table_info = Value.Object([
+        ("fields", .Array([
+            .Object([("computed", .Str("'derived'")), ("kind", .Str("string")), ("name", .Str("name")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("int")), ("name", .Str("age")), ("readonly", .Bool(false))]),
+            .Object([("computed", .Str("'derived-creator'")), ("kind", .Str("string")), ("name", .Str("creator")), ("readonly", .Bool(false))]),
+            .Object([("kind", .Str("string")), ("name", .Str("label")), ("readonly", .Bool(false))]),
+        ])),
+        ("indexes", .Array([])),
+    ])
+    comp_fake.on_sql_contains("INFO FOR DB STRUCTURE", .Ok([user_db_info]), false)
+    comp_fake.on_sql_contains("INFO FOR TABLE `user` STRUCTURE", .Ok([user_table_info]), false)
+    provide { QueryExecutor.Fake(comp_fake.handle()) } {
+        let comp_drifts = verify_drift_exec(user_orm)?
+        assert comp_drifts == [
+            SchemaDrift {
+                kind: .FieldReadOnlyMismatch,
+                table: "user",
+                member: .Some("name"),
+                declared: "writable",
+                live: "computed",
+            },
+            SchemaDrift {
+                kind: .FieldReadOnlyMismatch,
+                table: "user",
+                member: .Some("creator"),
+                declared: "readonly",
+                live: "computed",
+            },
+            SchemaDrift {
+                kind: .FieldReadOnlyMismatch,
+                table: "user",
+                member: .Some("label"),
+                declared: "computed",
+                live: "writable",
+            },
+        ]
+    }
+}
+
+test "K44 verify_statements_offline catches schema and syntax issues with zero SQL or value leakage" {
+    let orm = testing_user_orm()?
+    let secret_marker = "SYNTHETIC_SECRET_VALUE_9991"
+    let report = verify_statements_offline(orm, [
+        ("ok_query", "SELECT name, age FROM user WHERE age >= 18;"),
+        ("bad_table", "SELECT name FROM ghost_table WHERE name = '$secret_marker';"),
+        ("bad_field", "SELECT secret_col FROM user WHERE name = '$secret_marker';"),
+        ("bad_readonly", "UPDATE user:1 SET creator = '$secret_marker';"),
+        ("bad_computed", "CREATE user:1 SET name = 'a', age = 1, label = '$secret_marker';"),
+        ("bad_syntax", "SELECT name FROM user WHERE (name = '$secret_marker';"),
+        ("bad_empty", "   "),
+    ])
+    assert report.checked == 7
+    assert report.server_version == .None
+    assert !report.is_ok()
+
+    let saw_unknown_table = false
+    let saw_unknown_field = false
+    let saw_readonly = false
+    let saw_computed = false
+    let saw_syntax = false
+    let saw_empty = false
+
+    for iss in report.issues {
+        // Strict redaction: no SQL or synthetic secret value ever appears in issue fields.
+        assert !iss.name.contains(secret_marker)
+        assert !iss.code.contains(secret_marker)
+        assert !iss.code.contains("SELECT")
+        assert !iss.code.contains("UPDATE")
+        assert !iss.code.contains("CREATE")
+        if iss.name == "bad_table" && iss.kind == .SchemaDiagnostic && iss.code == "unknown-table" {
+            saw_unknown_table = true
+        }
+        if iss.name == "bad_field" && iss.kind == .SchemaDiagnostic && iss.code == "unknown-field" {
+            saw_unknown_field = true
+        }
+        if iss.name == "bad_readonly" && iss.kind == .SchemaDiagnostic && iss.code == "readonly-field" {
+            saw_readonly = true
+        }
+        if iss.name == "bad_computed" && iss.kind == .SchemaDiagnostic && iss.code == "computed-field" {
+            saw_computed = true
+        }
+        if iss.name == "bad_syntax" && iss.kind == .SyntaxError {
+            saw_syntax = true
+        }
+        if iss.name == "bad_empty" && iss.kind == .SyntaxError {
+            saw_empty = true
+        }
+        assert iss.name != "ok_query"
+    }
+    assert saw_unknown_table
+    assert saw_unknown_field
+    assert saw_readonly
+    assert saw_computed
+    assert saw_syntax
+    assert saw_empty
+}
+
+test "K44 FakeExecutor preflight guards, tx lifecycle errors, and Orm.exec_* helpers" {
+    let orm = testing_user_orm()?
+    let fake = FakeExecutor.new()
+    let fake2 = fake.share()
+    defer FakeExecutor.close(move fake)
+    defer FakeExecutor.close(move fake2)
+
+    let ada_ref = Ref.text<FakeUserTable>("ada")?
+    let ada_rid = ada_ref.record_id()
+    let ada_val = Value.Object([
+        ("id", .RecordId(ada_rid.clone())),
+        ("name", .Str("Ada")),
+        ("age", .Int(36)),
+    ])
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        // Empty SQL & invalid variable name & Unsupported value fail at Phase.Build with 0 calls recorded.
+        assert (try exec_query(Statement { sql: "   ", writes: false })) ==
+            .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        let bad_var_st = Statement { sql: "RETURN 1;", writes: false }.bind_value("1bad", .Int(1))
+        assert (try exec_query(bad_var_st)) ==
+            .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        let unsup_st = Statement { sql: "RETURN $$x;", writes: false }.bind_value("x", .Unsupported { kind_tag: "x" })
+        assert (try exec_query(unsup_st)) ==
+            .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        assert fake2.call_count() == 0
+
+        // Empty batch returns empty ok without needing a scripted reply.
+        assert exec_batch([])? == []
+
+        // Scripted begin failure leaves no active transaction.
+        fake.push_begin_reply(.Denied)
+        match try exec_begin() {
+            .Ok(bad_tx) => {
+                exec_cancel(move bad_tx)?
+                assert false
+            },
+            .Err(err) => assert err == DbError { kind: .Denied, phase: .Begin, write_state: .None },
+        }
+        assert fake2.pending_replies() == 0
+
+        // Active tx guards: non-tx query/batch refused, raw BEGIN/COMMIT in tx refused, double begin refused.
+        let tx = exec_begin()?
+        assert (try exec_query(Statement { sql: "SELECT 1;", writes: false })) ==
+            .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+        assert (try exec_batch([Statement { sql: "SELECT 1", writes: false }])) ==
+            .Err(DbError { kind: .InvalidInput, phase: .Begin, write_state: .None })
+        assert (try exec_tx_run(tx, Statement { sql: "COMMIT TRANSACTION;", writes: true })) ==
+            .Err(DbError { kind: .InvalidInput, phase: .Build, write_state: .None })
+        match try exec_begin() {
+            .Ok(bad_tx) => {
+                let _ = try exec_cancel(move bad_tx)
+                exec_cancel(move tx)?
+                assert false
+            },
+            .Err(err) => {
+                assert err == DbError { kind: .InvalidInput, phase: .Begin, write_state: .None }
+                exec_cancel(move tx)?
+            },
+        }
+
+        // Orm.exec_upsert, exec_replace, exec_insert, exec_write happy paths + FakeCall.var inspection.
+        let valid_user = FakeUserCreate { name: "Ada", age: 36 }
+        fake.push_reply(.Ok([.Array([ada_val.clone()])]))
+        let up = orm.exec_upsert(ada_rid.clone(), valid_user.clone())?
+        assert up.len() == 1
+
+        fake.push_reply(.Ok([.Array([ada_val.clone()])]))
+        let rep = orm.exec_replace(ada_rid.clone(), valid_user.clone())?
+        assert rep.len() == 1
+
+        fake.push_reply(.Ok([.Array([ada_val.clone()])]))
+        let ins_rows: Vec<FakeUserCreate> = [valid_user.clone()]
+        let ins_q = insert(Table.named("user")?, ins_rows)
+        let ins_res = orm.exec_insert("user", ins_q)?
+        assert ins_res.len() == 1
+
+        fake.push_reply(.Ok([.Array([ada_val.clone()])]))
+        let w = update(ada_rid.target()).set([set_field("age", 37i64)?])
+        let wr = orm.exec_write("user", w)?
+        assert wr.len() == 1
+    }
+
+    let calls = fake.calls()
+    let last_call = calls[calls.len() - 1]
+    assert last_call.var("q0") == .Some(.Str("user"))
+    assert last_call.var("q1") == .Some(.Str("ada"))
+    assert last_call.var("q2") == .Some(.Int(37))
+    assert last_call.var("missing") == .None
+
+    // Verify into_handle transfers ownership cleanly into QueryExecutor.Fake.
+    let owned_fake = FakeExecutor.new()
+    owned_fake.push_reply(.Ok([.Str("transferred")]))
+    provide { QueryExecutor.Fake(FakeExecutor.into_handle(move owned_fake)) } {
+        assert exec_fetch_value<str>(Statement { sql: "RETURN 'transferred';", writes: false })? == "transferred"
+    }
+}
+
+priv struct LiveMockCounts {
+    attach: std.sync.Atomic<u64>,
+    begin: std.sync.Atomic<u64>,
+    query: std.sync.Atomic<u64>,
+    commit: std.sync.Atomic<u64>,
+    cancel: std.sync.Atomic<u64>,
+    detach: std.sync.Atomic<u64>,
+}
+
+priv fn live_mock_uuid(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16 {
+        out.push(((seed.to_u64() + i) % 251 + 1).to_u8())
+    }
+    out
+}
+
+priv fn live_mock_serve_one(
+    listener: std.os.Fd,
+    counts: LiveMockCounts,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+    let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Buffered }) catch {
+        http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. } | http.FetchError.Timeout {} | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return,
+    }
+    defer socket.close()
+
+    let session_id = live_mock_uuid(7)
+    let tx_seq: u8 = 0
+    while !stop.load(.Acquire) {
+        let ev_opt: Option<http.H2Event> = try {
+            socket.next(std.sys.Clock.now() + 10_000_000u64)?
+        } catch {
+            http.FetchError.Timeout {} => continue,
+            http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
+            | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. } | http.FetchError.Cancelled {}
+            | http.FetchError.Network { .. } | http.FetchError.Tls { .. } | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => break,
+            http.H2Error { .. } => break,
+        }
+        let .Some(ev) = move ev_opt else { break }
+        let http.H2Event.Message { stream, message } = move ev else { continue }
+        let head = grpc.parse_request_headers(message.headers) catch { grpc.Status { .. } => break }
+        let path = head.path
+
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
+            let _ = counts.attach.fetch_add(1, .SeqCst)
+            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
+            }
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/BeginTransaction" {
+            let _ = counts.begin.fetch_add(1, .SeqCst)
+            tx_seq += 1
+            let resp = surrealdb.protocol.rpc.v1.BeginTransactionResponse {
+                transaction: .Some(surrealdb.protocol.v1.Uuid { bytes: live_mock_uuid(100 + tx_seq) }),
+            }
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.BeginTransactionResponse.encode(resp)))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CommitTransaction" {
+            let _ = counts.commit.fetch_add(1, .SeqCst)
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.CommitTransactionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CancelTransaction" {
+            let _ = counts.cancel.fetch_add(1, .SeqCst)
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.CancelTransactionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
+            let _ = counts.detach.fetch_add(1, .SeqCst)
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            continue
+        }
+        if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Query" {
+            let _ = counts.query.fetch_add(1, .SeqCst)
+            let begin_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Begin(surrealdb.protocol.rpc.v1.QueryBegin { statement_count: 1 })),
+            }
+            let batch_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+                    query_index: 0,
+                    batch_index: 0,
+                    kind: .Single,
+                    payload: .Some(.Values(surrealdb.protocol.rpc.v1.ValueBatch {
+                        values: [surrealdb.protocol.v1.Value { value: .Some(.Int64(99)) }],
+                    })),
+                })),
+            }
+            let end_f = surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.End(surrealdb.protocol.rpc.v1.QueryEnd { result_count: 1 })),
+            }
+            let body: Vec<u8> = []
+            body.append_move(pool_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(begin_f)))
+            body.append_move(pool_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(batch_f)))
+            body.append_move(pool_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(end_f)))
+            pool_mock_respond_ok(mut socket, stream, move body)
+            continue
+        }
+        pool_mock_respond_status(mut socket, stream, grpc.Status.unimplemented("unknown"))
+    }
+}
+
+test "Review Focus #3 LiveSessionHandle.close cancels lingering uncommitted transaction and detaches session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let counts = LiveMockCounts {
+            attach: std.sync.Atomic.new(0u64),
+            begin: std.sync.Atomic.new(0u64),
+            query: std.sync.Atomic.new(0u64),
+            commit: std.sync.Atomic.new(0u64),
+            cancel: std.sync.Atomic.new(0u64),
+            detach: std.sync.Atomic.new(0u64),
+        }
+        let stop = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork { live_mock_serve_one(listener, counts, stop) }
+            defer {
+                stop.store(true, .Release)
+                srv.join_ok()
+            }
+
+            let session = Session.connect(EndpointConfig.local(port))?
+            let live = LiveSessionHandle.new(move session)
+            defer LiveSessionHandle.close(move live)
+            let live_copy = live.share()
+            LiveSessionHandle.close(move live_copy)
+
+            // First borrow via `.handle()` while `live` stays owned by caller.
+            provide { QueryExecutor.LiveSession(live.handle()) } {
+                let committed_val = exec_transaction(RequestOptions {}) { tx =>
+                    try exec_tx_fetch_value<i64>(tx, Statement { sql: "RETURN 99;", writes: false })
+                }?
+                assert committed_val == 99
+            }
+
+            // Open a second transaction via `into_handle(live.share())` and exit WITHOUT committing/cancelling:
+            // when `defer LiveSessionHandle.close(move live)` drops the final refcount, it MUST cancel the open tx and detach!
+            let live2 = live.share()
+            provide { QueryExecutor.LiveSession(LiveSessionHandle.into_handle(move live2)) } {
+                let leaked_tx_id = QueryExecutor.begin_tx(RequestOptions {})?
+                assert leaked_tx_id == 2
+                let _ = QueryExecutor.tx_run_statement(leaked_tx_id, Statement { sql: "RETURN 99;", writes: true }, RequestOptions {})?
+                // Deliberately do NOT call commit_tx or cancel_tx before leaving provide!
+            }
+        }
+
+        assert counts.attach.load(.SeqCst) == 1
+        assert counts.begin.load(.SeqCst) == 2
+        assert counts.query.load(.SeqCst) == 2
+        assert counts.commit.load(.SeqCst) == 1
+        assert counts.cancel.load(.SeqCst) == 1
+        assert counts.detach.load(.SeqCst) == 1
+    }
+}
+
+test "verify_drift_exec redacts unrecognized live server strings and rejects malformed table kind types" {
+    let sentinel = "secret-raw-server-marker"
+    let tbl_a = table_schema(
+        "alpha",
+        [
+            FieldSpec { name: "note", type_spec: .String },
+            FieldSpec { name: "day", type_spec: .String },
+        ],
+        SchemaTableOptions { mode: .Full, permissions: .None },
+    )?
+    tbl_a = tbl_a.with_index(IndexSpec { name: "idx_kind", fields: ["note"], kind: .Unique })?
+    tbl_a = tbl_a.with_index(IndexSpec { name: "idx_cols", fields: ["note"], kind: .Standard })?
+    let tbl_b = table_schema("beta", [], SchemaTableOptions { mode: .Full, permissions: .None })?
+    let tbl_c = TableSchema {
+        name: "gamma",
+        kind: .Any,
+        options: SchemaTableOptions { mode: .Flexible, permissions: .None },
+    }
+    let orm = Orm.new([move tbl_a, move tbl_b, move tbl_c])?
+
+    // 1. Unrecognized live table kind (both Object.kind and Str forms), unrecognized index kind,
+    //    unrecognized live field types (parse failure & to_surql failure), and malformed index cols
+    //    must NEVER echo raw server text into SchemaDrift.live — mapping to "<unrecognized>" instead.
+    //    Absent/None/Null table kind maps cleanly to "ANY".
+    let fake = FakeExecutor.new()
+    defer FakeExecutor.close(move fake)
+    let db_info = Value.Object([
+        ("tables", .Array([
+            .Object([
+                ("name", .Str("alpha")),
+                ("schemafull", .Bool(true)),
+                ("kind", .Object([("kind", .Str(sentinel.clone()))])),
+            ]),
+            .Object([
+                ("name", .Str("beta")),
+                ("schemafull", .Bool(true)),
+                ("kind", .Str(sentinel.clone())),
+            ]),
+            .Object([
+                ("name", .Str("gamma")),
+                ("schemafull", .Bool(false)),
+                ("kind", .Null),
+            ]),
+        ])),
+    ])
+    let alpha_info = Value.Object([
+        ("fields", .Array([
+            .Object([("kind", .Str(sentinel.clone())), ("name", .Str("note")), ("readonly", .Bool(false))]),
+            // Parses to TypeSpec.PlainDate but fails TypeSpec.to_surql -> must also redact to "<unrecognized>".
+            .Object([("kind", .Str("date")), ("name", .Str("day")), ("readonly", .Bool(false))]),
+        ])),
+        ("indexes", .Array([
+            .Object([("cols", .Array([.Str("note")])), ("index", .Str("$sentinel ANALYZER raw")), ("name", .Str("idx_kind"))]),
+            .Object([("cols", .Array([.Str("`$sentinel")])), ("index", .Str("")), ("name", .Str("idx_cols"))]),
+        ])),
+    ])
+    fake.on_sql_contains("INFO FOR DB STRUCTURE", .Ok([db_info]), false)
+    fake.on_sql_contains("INFO FOR TABLE `alpha` STRUCTURE", .Ok([alpha_info]), false)
+    fake.on_sql_contains("INFO FOR TABLE `beta` STRUCTURE", .Ok([fixture_empty_table_info_415()]), false)
+    fake.on_sql_contains("INFO FOR TABLE `gamma` STRUCTURE", .Ok([fixture_empty_table_info_415()]), false)
+
+    provide { QueryExecutor.Fake(fake.handle()) } {
+        let drifts = verify_drift_exec(orm)?
+        let upper_sentinel = schema_upper(sentinel)
+        for d in drifts {
+            assert !d.live.contains(sentinel)
+            assert !d.live.contains(upper_sentinel)
+            assert !d.declared.contains(sentinel)
+            assert !d.table.contains(sentinel)
+        }
+        assert drifts == [
+            SchemaDrift {
+                kind: .TableKindMismatch,
+                table: "alpha",
+                member: .None,
+                declared: "NORMAL",
+                live: "<unrecognized>",
+            },
+            SchemaDrift {
+                kind: .FieldTypeMismatch,
+                table: "alpha",
+                member: .Some("note"),
+                declared: "string",
+                live: "<unrecognized>",
+            },
+            SchemaDrift {
+                kind: .FieldTypeMismatch,
+                table: "alpha",
+                member: .Some("day"),
+                declared: "string",
+                live: "<unrecognized>",
+            },
+            SchemaDrift {
+                kind: .IndexKindMismatch,
+                table: "alpha",
+                member: .Some("idx_kind"),
+                declared: "UNIQUE",
+                live: "<unrecognized>",
+            },
+            SchemaDrift {
+                kind: .IndexFieldsMismatch,
+                table: "alpha",
+                member: .Some("idx_cols"),
+                declared: "note",
+                live: "<unrecognized>",
+            },
+            SchemaDrift {
+                kind: .TableKindMismatch,
+                table: "beta",
+                member: .None,
+                declared: "NORMAL",
+                live: "<unrecognized>",
+            },
+        ]
+    }
+
+    // 2. Non-Object / non-Str / non-empty table "kind" (e.g. Int(123), Bool(true)) fails InvalidResponse.
+    let bad_kind_int = Value.Object([
+        ("tables", .Array([
+            .Object([
+                ("name", .Str("alpha")),
+                ("schemafull", .Bool(true)),
+                ("kind", .Int(123)),
+            ]),
+        ])),
+    ])
+    let bad_kind_bool = Value.Object([
+        ("tables", .Array([
+            .Object([
+                ("name", .Str("alpha")),
+                ("schemafull", .Bool(true)),
+                ("kind", .Bool(true)),
+            ]),
+        ])),
+    ])
+    let fake_err = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_err)
+    fake_err.push_reply(.Ok([bad_kind_int]))
+    fake_err.push_reply(.Ok([bad_kind_bool]))
+    provide { QueryExecutor.Fake(fake_err.handle()) } {
+        assert (try verify_drift_exec(orm)) ==
+            .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+        assert (try verify_drift_exec(orm)) ==
+            .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+    }
+}
+
+

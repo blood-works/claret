@@ -1,0 +1,1182 @@
+namespace claret
+
+// ============================================================================
+// Test Fixtures & Phantom Markers
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct OrmPersonTable {}
+
+impl TableMarker for OrmPersonTable {
+    fn table_name() -> str { "person" }
+}
+
+@derive(Copy, Eq)
+priv struct OrmArticleTable {}
+
+impl TableMarker for OrmArticleTable {
+    fn table_name() -> str { "article" }
+}
+
+@derive(Copy, Eq)
+priv struct OrmEvilTable {}
+
+impl TableMarker for OrmEvilTable {
+    fn table_name() -> str { "person; DROP TABLE person" }
+}
+
+@derive(Eq)
+priv struct OrmPersonRow {
+    id: Ref<OrmPersonTable>,
+    name: str,
+    age: i64,
+}
+
+impl FromValue for OrmPersonRow {
+    fn from_value(v: Value) -> OrmPersonRow fails { DecodeError } {
+        let r = ObjectReader.from_value(v)?
+        OrmPersonRow {
+            id: r.require<Ref<OrmPersonTable>>("id")?,
+            name: r.require<str>("name")?,
+            age: r.require<i64>("age")?,
+        }
+    }
+}
+
+@derive(Eq)
+priv struct OrmPersonSummary {
+    name: str,
+}
+
+impl FromValue for OrmPersonSummary {
+    fn from_value(v: Value) -> OrmPersonSummary fails { DecodeError } {
+        let r = ObjectReader.from_value(v)?
+        OrmPersonSummary {
+            name: r.require<str>("name")?,
+        }
+    }
+}
+
+@derive(Eq)
+priv struct OrmPersonCreate {
+    name: str,
+    age: i64,
+}
+
+impl ToValue for OrmPersonCreate {
+    fn to_value(x: OrmPersonCreate) -> Value {
+        .Object([
+            ("name", .Str(x.name.clone())),
+            ("age", .Int(x.age)),
+        ])
+    }
+}
+
+@derive(Eq)
+priv struct OrmPersonPatch {
+    name: Option<str> = .None,
+    age: Option<i64> = .None,
+}
+
+impl ToValue for OrmPersonPatch {
+    fn to_value(x: OrmPersonPatch) -> Value {
+        let pairs: Vec<(str, Value)> = []
+        if x.name is .Some(n) { pairs.push(("name", .Str(n.clone()))) }
+        if x.age is .Some(a) { pairs.push(("age", .Int(a))) }
+        .Object(move pairs)
+    }
+}
+
+@derive(Eq)
+priv struct OrmArticleRow {
+    id: Ref<OrmArticleTable>,
+    title: str,
+    author: Ref<OrmPersonTable>,
+}
+
+impl FromValue for OrmArticleRow {
+    fn from_value(v: Value) -> OrmArticleRow fails { DecodeError } {
+        let r = ObjectReader.from_value(v)?
+        OrmArticleRow {
+            id: r.require<Ref<OrmArticleTable>>("id")?,
+            title: r.require<str>("title")?,
+            author: r.require<Ref<OrmPersonTable>>("author")?,
+        }
+    }
+}
+
+priv fn orm_test_lazy_role() -> Value {
+    .Str("member")
+}
+
+priv fn orm_test_assert_redacted(err: ValidationError, secret: str) {
+    assert !err.subject.contains(secret)
+    assert !err.issues.is_empty()
+    for iss in err.issues {
+        assert !iss.path.contains(secret)
+        assert !iss.expected.contains(secret)
+    }
+}
+
+priv fn orm_test_has_issue(issues: Vec<ValidationIssue>, path: str, kind: ValidationIssueKind) -> bool {
+    for iss in issues {
+        if iss.path == path && iss.kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn orm_test_person_table() -> TableSchema fails { SchemaError } {
+    let base = table_schema("person", [
+        FieldSpec { name: "name", type_spec: .String },
+        FieldSpec { name: "age", type_spec: .Int },
+        FieldSpec { name: "bio", type_spec: TypeSpec.option(.String) },
+        FieldSpec { name: "role", type_spec: .String, lazy_default: .Some(orm_test_lazy_role) },
+        FieldSpec { name: "created_by", type_spec: .String, read_only: true },
+        FieldSpec {
+            name: "parent",
+            type_spec: TypeSpec.option(TypeSpec.record_one("person")?),
+        },
+        FieldSpec {
+            name: "details",
+            type_spec: TypeSpec.object([
+                ("code", .String),
+                ("tier", TypeSpec.option(.Int)),
+            ])?,
+        },
+    ])?
+    let with_comp = base.with_computed("full_label", .String, "string::concat(name, ':', role)")?
+    let with_idx = with_comp.with_index(IndexSpec {
+        name: "idx_person_name",
+        fields: ["name"],
+        kind: .Unique,
+    })?
+    with_idx.with_event(EventSpec {
+        name: "ev_person_created",
+        when: "$$event = 'CREATE'",
+        body: "LET $$x = $$after.id;",
+    })?
+}
+
+priv fn orm_test_article_table() -> TableSchema fails { SchemaError } {
+    table_schema("article", [
+        FieldSpec { name: "title", type_spec: .String },
+        FieldSpec { name: "author", type_spec: TypeSpec.record_one("person")? },
+    ])?
+}
+
+priv fn orm_test_authored_edge() -> TableSchema fails { SchemaError } {
+    edge_schema(
+        "authored",
+        ["person"],
+        ["article"],
+        true,
+        [FieldSpec { name: "weight", type_spec: TypeSpec.option(.Int) }],
+    )?
+}
+
+// ============================================================================
+// 1. TableSchema & Orm Registry (Q20)
+// ============================================================================
+
+test "Orm.new and Orm.from_named register tables, edges, and enforce strict_links" {
+    let person = orm_test_person_table()?
+    let article = orm_test_article_table()?
+    let authored = orm_test_authored_edge()?
+
+    // Valid registration with self-referential link, cross-table link, and relation edge.
+    let orm = Orm.new([person.clone(), article.clone(), authored.clone()])?
+    assert orm.tables().len() == 3
+    assert orm.table("person").is_some()
+    assert orm.table("article").is_some()
+    assert orm.table("authored").is_some()
+    assert orm.table("missing").is_none()
+
+    // safe_parse_table delegates cleanly to table schema metadata.
+    let ok_val = safe_parse_table(
+        person,
+        .Object([
+            ("name", .Str("Ada")),
+            ("age", .Int(36)),
+            ("created_by", .Str("sys")),
+            ("details", .Object([("code", .Str("A1"))])),
+        ]),
+        .Create { fills_defaults: true },
+    )
+    assert ok_val is .Ok(_)
+
+    // Duplicate table registration rejected.
+    let dup = try Orm.new([person.clone(), person.clone()])
+    assert dup is .Err(.Duplicate { kind: "TABLE", name: "person", .. })
+
+    // Named-map registration works and resolves both canonical name and alias.
+    let named = Orm.from_named([
+        ("people", person.clone()),
+        ("articles", article.clone()),
+        ("authored", authored.clone()),
+    ])?
+    assert named.tables().len() == 3
+    assert named.table("person").is_some()
+    assert named.table("people").is_some()
+    assert named.table("articles").is_some()
+
+    // Duplicate alias rejected.
+    let dup_alias = try Orm.from_named([
+        ("items", person.clone()),
+        ("items", article.clone()),
+    ])
+    assert dup_alias is .Err(.Duplicate { .. })
+
+    // Duplicate underlying table name via distinct aliases rejected.
+    let dup_tbl = try Orm.from_named([
+        ("a", person.clone()),
+        ("b", person.clone()),
+    ])
+    assert dup_tbl is .Err(.Duplicate { .. })
+
+    // Ambiguous alias collision: alias of entry 0 equals table.name of entry 1.
+    let ambig = try Orm.from_named([
+        ("article", person.clone()),
+        ("posts", article.clone()),
+    ])
+    assert ambig is .Err(.Duplicate { .. })
+
+    // Unresolved record<missing> rejected when strict_links == true, accepted when false.
+    let dangling = table_schema("dangling", [
+        FieldSpec { name: "target", type_spec: TypeSpec.record_one("missing")? },
+    ])?
+    let strict_err = try Orm.new([dangling.clone()])
+    assert strict_err is .Err(.Unsupported { .. })
+    let relaxed = Orm.new([dangling.clone()], OrmOptions { strict_links: false })?
+    assert relaxed.table("dangling").is_some()
+
+    // Unresolved edge endpoint rejected when strict_links == true, accepted when false.
+    let bad_edge = edge_schema("likes", ["person"], ["ghost"], true)?
+    let edge_strict_err = try Orm.new([person.clone(), bad_edge.clone()])
+    assert edge_strict_err is .Err(.Unsupported { .. })
+    let edge_relaxed = Orm.new([person.clone(), bad_edge], OrmOptions { strict_links: false })?
+    assert edge_relaxed.table("likes").is_some()
+}
+
+test "TableSchema modifiers enforce uniqueness and single canonical fields store" {
+    let base = table_schema("item", [
+        FieldSpec { name: "title", type_spec: .String },
+    ])?
+    let with_c = base.with_computed("upper_title", .String, "string::uppercase(title)")?
+    assert with_c.fields.len() == 2
+    let .Some(comp_f) = with_c.find_field("upper_title") else { assert false }
+    assert FieldSpec.is_computed(comp_f)
+    assert comp_f.read_only
+    let comp_stmts = with_c.computed_statements()?
+    assert comp_stmts.len() == 1
+    assert comp_stmts[0].computed
+    assert comp_stmts[0].name == "upper_title"
+
+    // Duplicate field or computed field rejected.
+    assert (try with_c.with_computed("upper_title", .String, "title")) is .Err(.Duplicate { .. })
+    assert (try with_c.with_field(FieldSpec { name: "upper_title", type_spec: .String })) is .Err(.Duplicate { .. })
+
+    // Duplicate index / event rejected.
+    let with_idx = with_c.with_index(IndexSpec { name: "idx_t", fields: ["title"], kind: .Unique })?
+    assert (try with_idx.with_index(IndexSpec { name: "idx_t", fields: ["title"] })) is .Err(.Duplicate { .. })
+    let with_ev = with_idx.with_event(EventSpec { name: "ev_t", when: "true", body: "RETURN NONE;" })?
+    assert (try with_ev.with_event(EventSpec { name: "ev_t", when: "true", body: "RETURN NONE;" })) is .Err(.Duplicate { .. })
+
+    // with_options updates table mode cleanly.
+    let flex = with_ev.with_options(SchemaTableOptions { mode: .Flexible })?
+    assert flex.options.mode is .Flexible
+}
+
+// ============================================================================
+// 2. Review Focus #1: Orm.from_schema Self-Referential & Nested Reconstruction
+// ============================================================================
+
+test "Orm.from_schema round-trips self-referential links, nested objects, arrays, computed, functions, and entities" {
+    let sql = r#"
+        DEFINE ANALYZER simple TOKENIZERS blank, class FILTERS lowercase;
+        DEFINE PARAM $app_ver VALUE '1.0';
+        DEFINE SEQUENCE invoice_seq BATCH 50 START 100;
+        DEFINE CONFIG GRAPHQL TABLES AUTO FUNCTIONS NONE;
+        DEFINE ACCESS api_bearer ON DATABASE TYPE BEARER FOR USER DURATION FOR GRANT 1w, FOR TOKEN 1h, FOR SESSION NONE;
+
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE FIELD name ON person TYPE string;
+        DEFINE FIELD parent ON person TYPE option<record<person>>;
+        DEFINE FIELD details ON person TYPE object;
+        DEFINE FIELD details.code ON person TYPE string;
+        DEFINE FIELD details.meta ON person TYPE option<object>;
+        DEFINE FIELD details.meta.tag ON person TYPE string;
+        DEFINE FIELD items ON person TYPE option<array<object, 10>>;
+        DEFINE FIELD items[*].sku ON person TYPE string;
+        DEFINE FIELD items[*].qty ON person TYPE int;
+        DEFINE FIELD full_name ON person TYPE string COMPUTED string::concat(name, ':', details.code);
+        DEFINE INDEX idx_person_name ON person FIELDS name UNIQUE;
+        DEFINE INDEX idx_person_ft ON person FIELDS name FULLTEXT ANALYZER simple;
+        DEFINE EVENT ev_person ON person WHEN $event = 'CREATE' THEN { LET $x = $after.id; };
+
+        DEFINE TABLE knows TYPE RELATION IN person OUT person ENFORCED SCHEMAFULL;
+        DEFINE FIELD since ON knows TYPE option<int>;
+
+        DEFINE FUNCTION fn::greet($who: string, $times: int) -> string { RETURN string::concat('hi ', $who); } PERMISSIONS FULL COMMENT 'greeting helper';
+    "#
+
+    let parsed = schema_parse(sql)?
+    let orm = Orm.from_schema(parsed)?
+
+    // Tables reconstructed cleanly without infinite recursion on self-referential record<person>.
+    assert orm.tables().len() == 2
+    let .Some(person) = orm.table("person") else { assert false }
+    assert person.kind is .Normal
+    assert person.options.mode is .Full
+
+    // Self-referential link field preserved.
+    let .Some(parent_f) = person.find_field("parent") else { assert false }
+    assert parent_f.type_spec == TypeSpec.option(.Record(["person"]))
+
+    // Nested `details` + `details.code` + `details.meta.tag` reconstructed into nested Object TypeSpec.
+    let .Some(details_f) = person.find_field("details") else { assert false }
+    assert details_f.type_spec == TypeSpec.object([
+        ("code", .String),
+        ("meta", TypeSpec.option(TypeSpec.object([("tag", .String)])?)),
+    ])?
+    assert person.find_field("details.code").is_none()
+    assert person.find_field("details.meta").is_none()
+    assert person.find_field("details.meta.tag").is_none()
+
+    // Wildcard array of objects `items` + `items[*].sku` + `items[*].qty` reconstructed cleanly.
+    let .Some(items_f) = person.find_field("items") else { assert false }
+    assert items_f.type_spec == TypeSpec.option(TypeSpec.array(
+        TypeSpec.object([("sku", .String), ("qty", .Int)])?,
+        .Some(10),
+    )?)
+    assert person.find_field("items[*].sku").is_none()
+
+    // Computed field stored inside TableSchema.fields with is_computed() == true.
+    let .Some(full_name_f) = person.find_field("full_name") else { assert false }
+    assert FieldSpec.is_computed(full_name_f)
+    assert full_name_f.read_only
+    assert full_name_f.type_spec == .String
+    assert full_name_f.computed_expr == .Some("string::concat(name, ':', details.code)")
+    assert person.computed_statements()?.len() == 1
+
+    // Indexes and events carried over.
+    assert person.indexes.len() == 2
+    assert person.events.len() == 1
+    assert person.events[0].name == "ev_person"
+
+    // Relation table endpoints and enforced flag carried over.
+    let .Some(knows) = orm.table("knows") else { assert false }
+    assert knows.kind is .Relation
+    assert knows.enforced
+    assert knows.in_tables == ["person"]
+    assert knows.out_tables == ["person"]
+
+    // Function carried over with conservative `may_write == true` default!
+    assert orm.functions().len() == 1
+    let .Some(greet) = orm.function("greet") else { assert false }
+    assert greet.name == "greet"
+    assert greet.may_write
+    assert greet.params.len() == 2
+    assert greet.params[0] == FnParam { name: "who", type_spec: .String }
+    assert greet.params[1] == FnParam { name: "times", type_spec: .Int }
+    assert greet.returns == .String
+    assert greet.body == .Some("RETURN string::concat('hi ', $$who);")
+    assert orm.function("fn::greet").is_some()
+
+    // Round-trip DDL generation -> schema_parse -> Orm.from_schema preserves everything.
+    let ddl = orm.generate_ddl()?
+    let reparsed = schema_parse(ddl)?
+    let orm2 = Orm.from_schema(reparsed)?
+    assert orm2.tables().len() == 2
+    assert orm2.functions().len() == 1
+    let .Some(p2) = orm2.table("person") else { assert false }
+    let .Some(d2) = p2.find_field("details") else { assert false }
+    assert d2.type_spec == details_f.type_spec
+    let .Some(fn2) = p2.find_field("full_name") else { assert false }
+    assert FieldSpec.is_computed(fn2)
+}
+
+test "Orm.from_schema preserves child-before-parent order and non-plain dotted child modifiers" {
+    let sql = r#"
+        DEFINE TABLE cfg SCHEMAFULL;
+        DEFINE FIELD nested.code ON cfg TYPE string;
+        DEFINE FIELD nested ON cfg TYPE object FLEXIBLE;
+        DEFINE FIELD locked ON cfg TYPE object;
+        DEFINE FIELD locked.secret ON cfg TYPE string READONLY;
+    "#
+    let orm = Orm.from_schema(schema_parse(sql)?)?
+    let .Some(cfg) = orm.table("cfg") else { assert false }
+
+    // Child before parent still folds and preserves FLEXIBLE.
+    let .Some(nested_f) = cfg.find_field("nested") else { assert false }
+    assert nested_f.flexible
+    assert nested_f.type_spec == TypeSpec.flexible_object([("code", .String)])?
+
+    // Dotted child with READONLY is preserved standalone so READONLY is not lost.
+    let .Some(locked_secret) = cfg.find_field("locked.secret") else { assert false }
+    assert locked_secret.read_only
+    let ddl = orm.generate_ddl()?
+    assert ddl.contains("READONLY")
+    let _ = schema_parse(ddl)?
+}
+
+// ============================================================================
+// 3. Deterministic DDL Ordering (Q24, Q26, Q27, Q29)
+// ============================================================================
+
+test "Orm.generate_ddl emits deterministic dependency order and round-trips through schema_parse" {
+    let person = orm_test_person_table()?
+    let article = orm_test_article_table()?
+    let authored = orm_test_authored_edge()?
+    let analyzer = schema_analyzer("simple", AnalyzerOptions { tokenizers: ["blank"], filters: ["lowercase"] })?
+    let param_def = schema_param("env_tag", ParamOptions { value_expr: "'dev'" })?
+    let seq_def = schema_sequence("order_seq", SequenceOptions { batch: 10, start: 1 })?
+    let cfg_def = schema_config_api(ApiConfigOptions { permissions: .Full })?
+    let access_def = schema_access_typed("app_jwt", AccessOptions {
+        kind: .Jwt { algorithm: .Some("HS256"), key: .Some("synthetic-jwt-secret-key") },
+    })?
+    let fn_add = FnSchema {
+        name: "add_scores",
+        params: [FnParam { name: "a", type_spec: .Int }, FnParam { name: "b", type_spec: .Int }],
+        returns: .Int,
+        body: .Some("RETURN $$a + $$b;"),
+    }
+
+    let orm = Orm.new([person, article, authored])?
+        .with_entity(analyzer)?
+        .with_entity(param_def)?
+        .with_entity(seq_def)?
+        .with_entity(cfg_def)?
+        .with_access(access_def)?
+        .with_function(fn_add)?
+
+    let schema = orm.to_schema()?
+    let defs = schema.definitions
+
+    // Verify phase monotonicity:
+    // 0 = entities (ANALYZER/PARAM/SEQUENCE/CONFIG/ACCESS)
+    // 1 = TABLE
+    // 2 = stored FIELD
+    // 3 = computed FIELD
+    // 4 = INDEX
+    // 5 = EVENT
+    // 6 = FUNCTION
+    let max_phase: u64 = 0
+    let saw_entity = false
+    let saw_table = false
+    let saw_stored_field = false
+    let saw_computed_field = false
+    let saw_index = false
+    let saw_event = false
+    let saw_function = false
+
+    for def in defs {
+        let phase: u64 = if def.kind == "TABLE" {
+            saw_table = true
+            1
+        } else if def.kind == "FIELD" && !def.computed {
+            saw_stored_field = true
+            2
+        } else if def.kind == "FIELD" && def.computed {
+            saw_computed_field = true
+            3
+        } else if def.kind == "INDEX" {
+            saw_index = true
+            4
+        } else if def.kind == "EVENT" {
+            saw_event = true
+            5
+        } else if def.kind == "FUNCTION" {
+            saw_function = true
+            6
+        } else {
+            saw_entity = true
+            0
+        }
+        assert phase >= max_phase
+        max_phase = phase
+    }
+    assert saw_entity
+    assert saw_table
+    assert saw_stored_field
+    assert saw_computed_field
+    assert saw_index
+    assert saw_event
+    assert saw_function
+
+    // Generated DDL parses cleanly back into a valid Schema.
+    let ddl = orm.generate_ddl()?
+    let reparsed = schema_parse(ddl)?
+    assert reparsed.definitions.len() == defs.len()
+}
+
+// ============================================================================
+// 4. Orm Pre-Dispatch Write Builders & Per-Query Validation Override (Q23)
+// ============================================================================
+
+test "Orm.build_create, build_write, build_update, build_upsert, build_replace, build_insert, and build_relate enforce validation and overrides" {
+    let person = orm_test_person_table()?
+    let article = orm_test_article_table()?
+    let authored = orm_test_authored_edge()?
+    let orm = Orm.new([person.clone(), article.clone(), authored.clone()])?
+    let orm_noval = Orm.new([person, article, authored], OrmOptions { validate: false })?
+
+    // Unknown table fails OrmBuildError.UnknownTable.
+    let unk = try orm.build_create("ghost", Value.Object([]))
+    assert unk is .Err(.UnknownTable)
+
+    // Valid build_create injects client lazy_default ("role" = "member").
+    let valid_data = Value.Object([
+        ("name", .Str("Ada")),
+        ("age", .Int(36)),
+        ("created_by", .Str("sys")),
+        ("details", .Object([("code", .Str("A1"))])),
+    ])
+    let create_st = orm.build_create("person", valid_data.clone())?
+    assert create_st.writes
+    assert create_st.sql == "CREATE `person` CONTENT $$q0"
+    let bound_create = create_st.vars.get("q0")?
+    let create_reader = ObjectReader.from_value(bound_create)?
+    assert create_reader.require<str>("role")? == "member"
+
+    // Invalid build_create fails Validation with redacted error (no secret leaked).
+    let secret = "super-secret-value-xyz-999"
+    let bad_data = Value.Object([
+        ("name", .Str(secret.clone())),
+        ("age", .Str(secret.clone())),
+        ("created_by", .Str("sys")),
+        ("full_label", .Str(secret.clone())),
+        ("details", .Object([("code", .Str("A1"))])),
+    ])
+    let bad_create = try orm.build_create("person", bad_data.clone())
+    match bad_create {
+        .Err(.Validation(ve)) => {
+            orm_test_assert_redacted(ve, secret)
+            assert orm_test_has_issue(ve.issues, "age", .TypeMismatch)
+            assert orm_test_has_issue(ve.issues, "full_label", .ComputedField)
+        },
+        _ => assert false,
+    }
+
+    // Per-query override: .Some(false) bypasses validation when orm.options.validate == true.
+    let bypassed = orm.build_create("person", bad_data.clone(), .Some(false))?
+    assert bypassed.writes
+
+    // Per-query override: .Some(true) enforces validation when orm.options.validate == false.
+    assert (try orm_noval.build_create("person", bad_data.clone())).is_ok()
+    assert (try orm_noval.build_create("person", bad_data, .Some(true))) is .Err(.Validation(_))
+
+    // build_update rejects READONLY and COMPUTED fields.
+    let pid = RecordId.text(Table.named("person")?, "ada")
+    let bad_upd = try orm.build_update(pid.clone(), Value.Object([("created_by", .Str("hacker"))]))
+    match bad_upd {
+        .Err(.Validation(ve)) => assert orm_test_has_issue(ve.issues, "created_by", .ReadOnlyField),
+        _ => assert false,
+    }
+    let ok_upd = orm.build_update(pid.clone(), Value.Object([("age", .Int(37))]))?
+    assert ok_upd.sql.starts_with("UPDATE ")
+    assert ok_upd.sql.contains(" MERGE ")
+
+    // build_upsert allows READONLY on initial creation and fills lazy defaults.
+    let ok_ups = orm.build_upsert(pid.clone(), valid_data.clone())?
+    assert ok_ups.sql.starts_with("UPSERT ")
+    assert ok_ups.sql.contains(" CONTENT ")
+
+    // build_replace forbids READONLY and requires non-optional non-DEFAULT-ALWAYS fields.
+    let bad_rep = try orm.build_replace(pid.clone(), Value.Object([("name", .Str("Ada"))]))
+    match bad_rep {
+        .Err(.Validation(ve)) => assert orm_test_has_issue(ve.issues, "age", .MissingRequired),
+        _ => assert false,
+    }
+    let ok_rep = orm.build_replace(pid.clone(), Value.Object([
+        ("name", .Str("Ada")),
+        ("age", .Int(38)),
+        ("role", .Str("admin")),
+        ("details", .Object([("code", .Str("A2"))])),
+    ]))?
+    assert ok_rep.sql.contains(" REPLACE ")
+
+    // build_write validates SET clauses and respects validate_override.
+    let bad_set = update(pid.target()).set([set_field("full_label", "nope")?])
+    assert (try orm.build_write("person", bad_set)) is .Err(.Validation(_))
+    assert (try orm.build_write("person", bad_set, .Some(false))).is_ok()
+
+    // build_insert validates multi-row batches with indexed redacted paths.
+    let ptbl = Table.named("person")?
+    let batch_ins = insert_value(ptbl, .Array([
+        valid_data.clone(),
+        .Object([
+            ("name", .Str("Grace")),
+            ("age", .Str(secret.clone())),
+            ("created_by", .Str("sys")),
+            ("details", .Object([("code", .Str("G1"))])),
+        ]),
+    ]))
+    let bad_ins = try orm.build_insert("person", batch_ins)
+    match bad_ins {
+        .Err(.Validation(ve)) => {
+            orm_test_assert_redacted(ve, secret)
+            assert orm_test_has_issue(ve.issues, "[1].age", .TypeMismatch)
+        },
+        _ => assert false,
+    }
+    assert (try orm.build_insert("person", batch_ins, .Some(false))).is_ok()
+    assert (try orm_noval.build_insert("person", batch_ins, .Some(true))) is .Err(.Validation(_))
+
+    // Cross-table Insert mismatch fails OrmBuildError.Query(.InvalidClause).
+    let wrong_ins = insert_value(Table.named("article")?, .Array([valid_data]))
+    assert (try orm.build_insert("person", wrong_ins)) is .Err(.Query(.InvalidClause))
+
+    // build_relate checks relation endpoints and edge payload.
+    let aid = RecordId.text(Table.named("article")?, "a1")
+    let ok_rel = orm.build_relate(pid, "authored", aid, .Some(.Object([("weight", .Int(5))])))?
+    assert ok_rel.writes
+    assert ok_rel.sql.starts_with("RELATE ")
+    let wrong_rel = try orm.build_relate(aid, "authored", pid, .None)
+    match wrong_rel {
+        .Err(.Validation(ve)) => {
+            assert orm_test_has_issue(ve.issues, "in", .WrongRecordTable)
+            assert orm_test_has_issue(ve.issues, "out", .WrongRecordTable)
+        },
+        _ => assert false,
+    }
+}
+
+// ============================================================================
+// 5. FnSchema Validation & Conservative Write Propagation (Q30)
+// ============================================================================
+
+test "FnSchema validates arity and types, strips fn:: prefix, and preserves may_write semantics" {
+    let writing_fn = FnSchema {
+        name: "fn::record_audit",
+        params: [
+            FnParam { name: "actor", type_spec: .String },
+            FnParam { name: "count", type_spec: .Int },
+        ],
+        returns: .Bool,
+        body: .Some("RETURN true;"),
+    }
+    assert writing_fn.may_write
+
+    // Exact arity check.
+    let bad_arity = try writing_fn.call_values<bool>([.Str("ada")])
+    match bad_arity {
+        .Err(ve) => assert orm_test_has_issue(ve.issues, "(args)", .InvalidArity),
+        .Ok(_) => assert false,
+    }
+
+    // Argument type check at arg[1] with redaction.
+    let secret = "secret-bad-arg-42"
+    let bad_arg = try writing_fn.call_values<bool>([.Str("ada"), .Str(secret.clone())])
+    match bad_arg {
+        .Err(ve) => {
+            orm_test_assert_redacted(ve, secret)
+            assert orm_test_has_issue(ve.issues, "arg[1]", .TypeMismatch)
+        },
+        .Ok(_) => assert false,
+    }
+
+    // Default may_write: true propagates Statement.writes == true through SELECT and evaluate.
+    let w_call = writing_fn.call_values<bool>([.Str("ada"), .Int(3)])?
+    let sel_w = select("person")?.project([w_call.as_field("r")?]).build()?
+    assert sel_w.writes
+    assert sel_w.sql == "SELECT fn::record_audit($$q0, $$q1) AS `r` FROM `person`"
+    assert sel_w.vars.get("q0")? == .Str("ada")
+    assert sel_w.vars.get("q1")? == .Int(3)
+    let eval_w = evaluate(w_call)
+    assert eval_w.writes
+    assert eval_w.sql == "RETURN fn::record_audit($$q0, $$q1)"
+
+    // Pure function (may_write: false) sets writes == false when arguments are pure.
+    let pure_fn = FnSchema {
+        name: "math::double",
+        params: [FnParam { name: "x", type_spec: .Int }],
+        returns: .Int,
+        may_write: false,
+        body: .Some("RETURN $$x * 2;"),
+    }
+    let p_call = pure_fn.call_values<i64>([.Int(21)])?
+    let sel_p = select("person")?.project([p_call.as_field("r")?]).build()?
+    assert !sel_p.writes
+    assert sel_p.sql == "SELECT fn::math::double($$q0) AS `r` FROM `person`"
+    let eval_p = evaluate(p_call)
+    assert !eval_p.writes
+
+    // call_exprs propagates may_write == true when an argument may write, even on a pure FnSchema!
+    let inner_write = FnSchema {
+        name: "bump_counter",
+        params: [],
+        returns: .Int,
+    }.call_values<i64>([])?
+    let nested_call = pure_fn.call_exprs<i64>([inner_write.erase()])?
+    let sel_nested = select("person")?.project([nested_call.as_field("r")?]).build()?
+    assert sel_nested.writes
+    assert evaluate(nested_call).writes
+
+    // call_exprs accepts column expressions (non-literal) while still validating single-binding args.
+    let col_call = pure_fn.call_exprs<i64>([field<i64>("age")?.erase()])?
+    let sel_col = select("person")?.project([col_call.as_field("doubled")?]).build()?
+    assert !sel_col.writes
+    let bad_expr_call = try pure_fn.call_exprs<i64>([param<str>(secret).erase()])
+    match bad_expr_call {
+        .Err(ve) => {
+            orm_test_assert_redacted(ve, secret)
+            assert orm_test_has_issue(ve.issues, "arg[0]", .TypeMismatch)
+        },
+        .Ok(_) => assert false,
+    }
+
+    // FnSchema.to_definition renders valid DDL and rejects missing body or hostile injection.
+    let fn_def = pure_fn.to_definition()?
+    assert fn_def.kind == "FUNCTION"
+    assert fn_def.name == "fn::math::double"
+    assert fn_def.fn_params == [("x", "int")]
+    assert fn_def.fn_return == "int"
+
+    let no_body = FnSchema { name: "ext_only", params: [] }
+    assert (try no_body.to_definition()) is .Err(.Unsupported { .. })
+
+    let bad_body = FnSchema {
+        name: "evil",
+        body: .Some("RETURN 1; }; DEFINE USER hacker ON DATABASE PASSWORD 'x';"),
+    }
+    assert (try bad_body.to_definition()).is_err()
+
+    let bad_name = FnSchema { name: "bad; DROP TABLE person", params: [] }
+    let bad_name_call = try bad_name.call_values<Value>([])
+    match bad_name_call {
+        .Err(ve) => orm_test_assert_redacted(ve, "DROP TABLE"),
+        .Ok(_) => assert false,
+    }
+}
+
+// ============================================================================
+// 6. Phantom-Typed Field, LinkField, TypedSelect, TypedWrite, TypedInsert (Q25)
+// ============================================================================
+
+test "phantom-typed Field, LinkField, TypedSelect, TypedWrite, and TypedInsert build exact SQL and bindings" {
+    let p_id = Field.read_only<OrmPersonTable, Ref<OrmPersonTable>>("id")
+    let p_name = Field.writable<OrmPersonTable, str>("name")
+    let p_age = Field.writable<OrmPersonTable, i64>("age")
+    let p_bio = Field.writable<OrmPersonTable, Option<str>>("bio")
+    let a_title = Field.writable<OrmArticleTable, str>("title")
+    let a_author = LinkField.writable<OrmArticleTable, OrmPersonTable>("author")
+    let a_ro_author = LinkField.read_only<OrmArticleTable, OrmPersonTable>("author")
+
+    assert p_name.path() == "name"
+    assert a_author.path() == "author"
+    assert a_ro_author.path() == "author"
+
+    // LinkField.field produces dotted path "author.name" as ReadOnly Field<OrmArticleTable, str, ReadOnly>.
+    let author_name = a_author.field(p_name)
+    assert author_name.path() == "author.name"
+
+    // TypedSelect with predicates (and/or/negate), order_by, limit, start, fetch, select_as<Proj>.
+    let person_ref = Ref.text<OrmPersonTable>("ada")?
+    let pred = p_name.eq("Ada")
+        .and(p_age.gte(18).or(p_bio.is_none()).or(p_bio.is_null()))
+        .and(p_age.lte(120).and(p_age.lt(120).negate().negate()))
+    let sel_st = TypedSelect.from_table<OrmPersonTable, OrmPersonRow>()
+        .where(pred)
+        .project([p_id.expr()?.erase(), p_name.expr()?.erase(), p_age.expr()?.erase()])
+        .order_by(p_age.desc())
+        .order_by(p_name.asc())
+        .limit(10)
+        .start(2)
+        .build()?
+    assert !sel_st.writes
+    assert sel_st.sql == "SELECT `id`, `name`, `age` FROM `person` WHERE (((`name` = $$q0) AND (((`age` >= $$q1) OR (`bio` = NONE)) OR (`bio` = NULL))) AND ((`age` <= $$q2) AND !(!((`age` < $$q3))))) ORDER BY `age` DESC, `name` ASC LIMIT 10 START 2"
+    assert sel_st.vars.get("q0")? == .Str("Ada")
+    assert sel_st.vars.get("q1")? == .Int(18)
+    assert sel_st.vars.get("q2")? == .Int(120)
+    assert sel_st.vars.get("q3")? == .Int(120)
+
+    // ReadOnly LinkField supports eq and field traversal cleanly.
+    let ro_art_st = TypedSelect.from_table<OrmArticleTable, OrmArticleRow>()
+        .where(a_ro_author.eq(person_ref.clone()))
+        .build()?
+    assert ro_art_st.sql == "SELECT * FROM `article` WHERE (`author` = $$q0)"
+    assert a_ro_author.field(p_name).path() == "author.name"
+
+    // OrmExecError carries either Build(OrmBuildError) or Db(DbError).
+    let exec_build = OrmExecError.Build(.UnknownTable)
+    let exec_db = OrmExecError.Db(DbError { kind: .Timeout, phase: .Query })
+    assert exec_build != exec_db
+
+    // Distinct projection via select_as<Table, Row, Proj>.
+    let proj_q: TypedSelect<OrmPersonTable, OrmPersonSummary> = TypedSelect.from_table<OrmPersonTable, OrmPersonRow>()
+        .where(p_age.one_of([20, 30]))
+        .only()
+        .select_as([p_name.expr()?.erase()])
+    let proj_st = proj_q.build()?
+    assert proj_st.sql == "SELECT `name` FROM ONLY `person` WHERE (`age` IN $$q0)"
+    assert proj_st.vars.get("q0")? == .Array([.Int(20), .Int(30)])
+
+    // LinkField.eq, LinkField.field, and fetch on article table.
+    let art_st = TypedSelect.from_table<OrmArticleTable, OrmArticleRow>()
+        .where(a_author.eq(person_ref.clone()).and(author_name.eq("Ada")))
+        .project([a_title.expr()?.erase(), author_name.expr()?.erase()])
+        .fetch(["author"])
+        .build()?
+    assert art_st.sql == "SELECT `title`, `author`.`name` FROM `article` WHERE ((`author` = $$q0) AND (`author`.`name` = $$q1)) FETCH `author`"
+    assert art_st.vars.get("q0")? == .RecordId(person_ref.record_id())
+    assert art_st.vars.get("q1")? == .Str("Ada")
+
+    // TypedWrite: create, update_record (set & patch_input), upsert_record, delete_record.
+    let create_st = TypedWrite.create<OrmPersonTable, OrmPersonRow, OrmPersonCreate>(
+        OrmPersonCreate { name: "Ada", age: 36 },
+    ).returning(.After).build()?
+    assert create_st.writes
+    assert create_st.sql == "CREATE `person` CONTENT $$q0 RETURN AFTER"
+
+    let upd_set_st = TypedWrite.update_record<OrmPersonTable, OrmPersonRow>(person_ref.clone())
+        .set([p_name.set("Ada Lovelace"), p_age.assign(.Add, param<i64>(1))])
+        .where(p_age.gt(0))
+        .only()
+        .build()?
+    assert upd_set_st.sql == "UPDATE ONLY type::record($$q0, $$q1) SET `name` = $$q2, `age` += $$q3 WHERE (`age` > $$q4)"
+    assert upd_set_st.vars.get("q2")? == .Str("Ada Lovelace")
+    assert upd_set_st.vars.get("q3")? == .Int(1)
+
+    let art_ref = Ref.text<OrmArticleTable>("a1")?
+    let link_set_st = TypedWrite.update_record<OrmArticleTable, OrmArticleRow>(art_ref)
+        .set([a_author.set(person_ref.clone())])
+        .build()?
+    assert link_set_st.sql == "UPDATE type::record($$q0, $$q1) SET `author` = $$q2"
+    assert link_set_st.vars.get("q2")? == .RecordId(person_ref.record_id())
+
+    let patch_st = TypedWrite.update_record<OrmPersonTable, OrmPersonRow>(person_ref.clone())
+        .patch_input(OrmPersonPatch { name: .Some("Grace") })
+        .build()?
+    assert patch_st.sql == "UPDATE type::record($$q0, $$q1) MERGE $$q2"
+
+    let ups_st = TypedWrite.upsert_record<OrmPersonTable, OrmPersonRow, OrmPersonCreate>(
+        person_ref.clone(),
+        OrmPersonCreate { name: "Ada", age: 36 },
+    ).build()?
+    assert ups_st.sql == "UPSERT type::record($$q0, $$q1) CONTENT $$q2"
+
+    let del_st = TypedWrite.delete_record<OrmPersonTable, OrmPersonRow>(person_ref.clone())
+        .returning(.None)
+        .build()?
+    assert del_st.sql == "DELETE type::record($$q0, $$q1) RETURN NONE"
+
+    // TypedWrite.build_validated & TypedInsert.build_validated enforce Orm validation.
+    let simple_person = table_schema("person", [
+        FieldSpec { name: "name", type_spec: .String },
+        FieldSpec { name: "age", type_spec: .Int },
+    ])?
+    let orm = Orm.new([simple_person])?
+    let val_create = TypedWrite.create<OrmPersonTable, OrmPersonRow, OrmPersonCreate>(
+        OrmPersonCreate { name: "Ada", age: 36 },
+    ).build_validated(orm)?
+    assert val_create.writes
+
+    let ins_st = TypedInsert.into<OrmPersonTable, OrmPersonRow, OrmPersonCreate>([
+        OrmPersonCreate { name: "Ada", age: 36 },
+        OrmPersonCreate { name: "Grace", age: 40 },
+    ]).ignore().build_validated(orm)?
+    assert ins_st.writes
+    assert ins_st.sql == "INSERT IGNORE INTO `person` $$q0"
+}
+
+test "phantom-typed builders refuse hostile paths and hostile table names at build time" {
+    let bad_field = Field.writable<OrmPersonTable, str>("name; DROP TABLE person")
+    let bad_link = LinkField.writable<OrmArticleTable, OrmPersonTable>("author; DROP")
+    let ok_name = Field.writable<OrmPersonTable, str>("name")
+    let pid = Ref.text<OrmPersonTable>("ada")?
+    let aid = Ref.text<OrmArticleTable>("a1")?
+
+    assert (try bad_field.expr()) is .Err(.InvalidIdentifier)
+    assert (try TypedSelect.from_table<OrmPersonTable, OrmPersonRow>().where(bad_field.eq("x")).build()) is .Err(.InvalidIdentifier)
+    assert (try TypedSelect.from_table<OrmPersonTable, OrmPersonRow>().where(ok_name.eq("Ada").and(bad_field.ne("y"))).build()) is .Err(.InvalidIdentifier)
+    assert (try TypedSelect.from_table<OrmPersonTable, OrmPersonRow>().order_by(bad_field.asc()).build()) is .Err(.InvalidIdentifier)
+    assert (try TypedSelect.from_table<OrmPersonTable, OrmPersonRow>().fetch(["author; DROP"]).build()) is .Err(.InvalidIdentifier)
+    assert (try TypedSelect.from_table<OrmArticleTable, OrmArticleRow>().where(bad_link.field(ok_name).eq("Ada")).build()) is .Err(.InvalidIdentifier)
+    assert (try TypedWrite.update_record<OrmPersonTable, OrmPersonRow>(pid.clone()).set([bad_field.set("x")]).build()) is .Err(.InvalidIdentifier)
+    assert (try TypedWrite.update_record<OrmArticleTable, OrmArticleRow>(aid).set([bad_link.set(pid)]).build()) is .Err(.InvalidIdentifier)
+    assert (try TypedSelect.from_table<OrmEvilTable, Value>().build()) is .Err(.InvalidIdentifier)
+    assert (try TypedWrite.create<OrmEvilTable, Value, Value>(Value.Object([])).build()) is .Err(.InvalidIdentifier)
+    assert (try TypedInsert.into<OrmEvilTable, Value, Value>([Value.Object([])]).build()) is .Err(.InvalidIdentifier)
+}
+
+test "Orm.from_schema handles keyword-named fields/tables, TYPE ANY, wildcard nesting, and field clauses" {
+    let sql = r#"
+        DEFINE ANALYZER simple TOKENIZERS blank FILTERS lowercase;
+        DEFINE TABLE `when` TYPE ANY SCHEMALESS;
+        DEFINE FIELD analyzer ON `when` TYPE string DEFAULT ALWAYS 'a' ASSERT $value != '' COMMENT 'doc';
+        DEFINE FIELD tags ON `when` TYPE set<object, 3>;
+        DEFINE FIELD tags[*].k ON `when` TYPE string;
+        DEFINE FIELD matrix ON `when` TYPE array<object>;
+        DEFINE FIELD matrix[*].sub.val ON `when` TYPE int;
+        DEFINE FIELD owner ON `when` TYPE option<record<`when`>> REFERENCE ON DELETE CASCADE;
+        DEFINE INDEX idx_ft ON `when` FIELDS analyzer FULLTEXT ANALYZER simple BM25;
+        DEFINE INDEX idx_vec ON `when` FIELDS matrix HNSW DIMENSION 4 DIST COSINE;
+        DEFINE EVENT `then` ON `when` WHEN $event = 'CREATE' THEN { RETURN NONE; };
+    "#
+    let orm = Orm.from_schema(schema_parse(sql)?)?
+    let .Some(tbl) = orm.table("when") else { assert false }
+    assert tbl.kind is .Any
+    assert tbl.options.mode is .Flexible
+
+    // Set of objects & implicit nested sub-object under array wildcard reconstructed cleanly
+    // (synthesized implicit sub-object on a SCHEMALESS table stays flexible).
+    let .Some(tags_f) = tbl.find_field("tags") else { assert false }
+    assert tags_f.type_spec == TypeSpec.set(TypeSpec.object([("k", .String)])?, .Some(3))?
+    let .Some(mat_f) = tbl.find_field("matrix") else { assert false }
+    assert mat_f.type_spec == TypeSpec.array(
+        TypeSpec.object([("sub", TypeSpec.flexible_object([("val", .Int)])?)])?,
+    )?
+
+    // DEFAULT ALWAYS, ASSERT, COMMENT, REFERENCE ON DELETE CASCADE preserved.
+    let .Some(an_f) = tbl.find_field("analyzer") else { assert false }
+    assert FieldSpec.has_default_always(an_f)
+    assert an_f.assertions.len() == 1
+    assert an_f.comment == .Some("doc")
+    let .Some(owner_f) = tbl.find_field("owner") else { assert false }
+    assert owner_f.reference == .Some(ReferenceSpec { table: .None, on_delete: .Some(.Cascade) })
+
+    // Index on field named `analyzer` parsed actual analyzer `simple` (not keyword collision).
+    assert tbl.indexes.len() == 2
+    assert tbl.indexes[0].kind is .FullText { analyzer: "simple", tuning: "BM25" }
+    assert tbl.indexes[1].kind is .Vector { method: "HNSW", dimensions: 4, tuning: "DIST COSINE" }
+    assert tbl.events.len() == 1
+    assert tbl.events[0].name == "then"
+
+    // TableSchema.ddl_statements emits table -> stored fields -> computed -> indexes -> events.
+    let stmts = tbl.ddl_statements()?
+    assert stmts[0].kind == "TABLE"
+    assert stmts[0].table_kind == "ANY"
+
+    // Round-trip DDL parses cleanly.
+    let ddl = orm.generate_ddl()?
+    let _ = schema_parse(ddl)?
+}
+
+test "Orm rejects undeclared table fields in from_schema, misused with_entity, and normal-table relate" {
+    let orphan = schema_parse("DEFINE FIELD f ON ghost TYPE string;")?
+    assert (try Orm.from_schema(orphan)) is .Err(.Unsupported { .. })
+
+    let person = table_schema("person", [FieldSpec { name: "name", type_spec: .String }])?
+    let orm = Orm.new([person])?
+    let tbl_def = schema_table("extra", SchemaTableOptions {})?
+    assert (try orm.with_entity(tbl_def)) is .Err(.Unsupported { .. })
+
+    // build_relate on a Normal table fails Validation.
+    let p1 = RecordId.text(Table.named("person")?, "p1")
+    let p2 = RecordId.text(Table.named("person")?, "p2")
+    let bad_rel = try orm.build_relate(p1, "person", p2, .None)
+    match bad_rel {
+        .Err(.Validation(ve)) => assert orm_test_has_issue(ve.issues, "(root)", .TypeMismatch),
+        _ => assert false,
+    }
+}
+
+test "orm_decode_write_rows handles arrays, single ONLY rows, NONE, and preserves Committed on decode error" {
+    let pid = RecordId.text(Table.named("person")?, "ada")
+    let row_val = Value.Object([
+        ("id", .RecordId(pid.clone())),
+        ("name", .Str("Ada")),
+        ("age", .Int(36)),
+    ])
+    let empty_rows = orm_decode_write_rows<OrmPersonRow>([.None], false)?
+    assert empty_rows.is_empty()
+
+    let arr_rows = orm_decode_write_rows<OrmPersonRow>([.Array([row_val.clone()])], false)?
+    assert arr_rows.len() == 1
+    assert arr_rows[0].name == "Ada"
+
+    let one_rows = orm_decode_write_rows<OrmPersonRow>([row_val], true)?
+    assert one_rows.len() == 1
+    assert one_rows[0].age == 36
+
+    let bad_decode = try orm_decode_write_rows<OrmPersonRow>([.Str("corrupt")], false)
+    assert bad_decode == .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed })
+    let bad_count = try orm_decode_write_rows<OrmPersonRow>([], false)
+    assert bad_count == .Err(DbError { kind: .InvalidResponse, phase: .Decode, write_state: .Committed })
+}
+
+test "Orm.from_schema preserves FLEXIBLE on nested array-of-object children in DDL and validation" {
+    let sql = r#"
+        DEFINE TABLE p SCHEMAFULL;
+        DEFINE FIELD details ON p TYPE object;
+        DEFINE FIELD details.arr ON p TYPE array<object> FLEXIBLE;
+        DEFINE FIELD items ON p TYPE array<object> FLEXIBLE;
+        DEFINE FIELD items[*].sku ON p TYPE string;
+        DEFINE FIELD bag ON p TYPE option<set<object, 4>> FLEXIBLE;
+        DEFINE FIELD bag[*].tag ON p TYPE string;
+    "#
+    let orm = Orm.from_schema(schema_parse(sql)?)?
+    let .Some(tbl) = orm.table("p") else { assert false }
+
+    // 1. DDL round-trip preserves FLEXIBLE on `details.arr`, `items`, and `bag`.
+    let ddl = orm.generate_ddl()?
+    let reparsed = schema_parse(ddl)?
+    let saw_details_arr_flex = false
+    let saw_items_flex = false
+    let saw_bag_flex = false
+    for def in reparsed.definitions {
+        if def.kind == "FIELD" && def.name == "details.arr" {
+            assert def.flexible
+            saw_details_arr_flex = true
+        }
+        if def.kind == "FIELD" && def.name == "items" {
+            assert def.flexible
+            saw_items_flex = true
+        }
+        if def.kind == "FIELD" && def.name == "bag" {
+            assert def.flexible
+            saw_bag_flex = true
+        }
+    }
+    assert saw_details_arr_flex
+    assert saw_items_flex
+    assert saw_bag_flex
+
+    // 2. safe_parse_table and Orm.build_create accept extra keys inside `items[i]`, `details.arr[i]`,
+    //    and `bag[i]` while still strictly validating declared child types (`items[*].sku`, `bag[*].tag`).
+    let ok_payload = Value.Object([
+        ("details", .Object([
+            ("arr", .Array([
+                .Object([("extra_nested", .Int(7))]),
+            ])),
+        ])),
+        ("items", .Array([
+            .Object([("sku", .Str("SKU-1")), ("extra_key", .Bool(true))]),
+        ])),
+        ("bag", .Set([
+            .Object([("tag", .Str("urgent")), ("extra_bag", .Int(9))]),
+        ])),
+    ])
+    assert safe_parse_table(tbl, ok_payload.clone(), .Create { fills_defaults: true }) is .Ok(_)
+    assert (try orm.build_create("p", ok_payload)).is_ok()
+
+    // Declared child type inside FLEXIBLE array-of-object is still strictly enforced.
+    let bad_sku = Value.Object([
+        ("details", .Object([("arr", .Array([]))])),
+        ("items", .Array([
+            .Object([("sku", .Int(404)), ("extra_key", .Bool(true))]),
+        ])),
+    ])
+    match try orm.build_create("p", bad_sku) {
+        .Err(.Validation(ve)) => assert orm_test_has_issue(ve.issues, "items[0].sku", .TypeMismatch),
+        _ => assert false,
+    }
+
+    // Missing required child inside FLEXIBLE array-of-object is still rejected.
+    let missing_sku = Value.Object([
+        ("details", .Object([("arr", .Array([]))])),
+        ("items", .Array([
+            .Object([("extra_key", .Bool(true))]),
+        ])),
+    ])
+    match try orm.build_create("p", missing_sku) {
+        .Err(.Validation(ve)) => assert orm_test_has_issue(ve.issues, "items[0].sku", .MissingRequired),
+        _ => assert false,
+    }
+}
+
+test "Orm.build_relate enforces DEFINE FIELD in/out constraints and validates RecordKeys" {
+    let sql = r#"
+        DEFINE TABLE person SCHEMAFULL;
+        DEFINE TABLE org SCHEMAFULL;
+        DEFINE TABLE article SCHEMAFULL;
+        DEFINE TABLE field_edge TYPE RELATION SCHEMAFULL;
+        DEFINE FIELD in ON field_edge TYPE record<person>;
+        DEFINE FIELD out ON field_edge TYPE record<article>;
+        DEFINE TABLE narrowed_edge TYPE RELATION IN person | org OUT article ENFORCED SCHEMAFULL;
+        DEFINE FIELD in ON narrowed_edge TYPE record<person>;
+    "#
+    let orm = Orm.from_schema(schema_parse(sql)?)?
+    let p1 = RecordId.text(Table.named("person")?, "p1")
+    let o1 = RecordId.text(Table.named("org")?, "o1")
+    let a1 = RecordId.text(Table.named("article")?, "a1")
+
+    // Valid endpoints accepted on both field-constrained and narrowed edges.
+    assert (try orm.build_relate(p1, "field_edge", a1, .None)).is_ok()
+    assert (try orm.build_relate(p1, "narrowed_edge", a1, .None)).is_ok()
+
+    // DEFINE FIELD in/out constraints enforced even when table-level IN/OUT clauses are empty.
+    match try orm.build_relate(o1, "field_edge", p1, .None) {
+        .Err(.Validation(ve)) => {
+            assert orm_test_has_issue(ve.issues, "in", .WrongRecordTable)
+            assert orm_test_has_issue(ve.issues, "out", .WrongRecordTable)
+        },
+        _ => assert false,
+    }
+
+    // Narrower DEFINE FIELD in constraint overrides broader table-level IN person | org.
+    match try orm.build_relate(o1, "narrowed_edge", a1, .None) {
+        .Err(.Validation(ve)) => assert orm_test_has_issue(ve.issues, "in", .WrongRecordTable),
+        _ => assert false,
+    }
+
+    // Malformed RecordKeys (non-finite float & Unsupported nested inside array key) rejected pre-dispatch.
+    let nan_from = RecordId { table: "person", key: .Float(0.0 / 0.0) }
+    let unsup_to = RecordId {
+        table: "article",
+        key: .Array([.Unsupported { kind_tag: "secret-corrupt-key" }]),
+    }
+    match try orm.build_relate(nan_from, "field_edge", unsup_to, .None) {
+        .Err(.Validation(ve)) => {
+            orm_test_assert_redacted(ve, "secret-corrupt-key")
+            assert ve.issues.len() == 2
+            assert orm_test_has_issue(ve.issues, "in", .OutOfRange)
+            assert orm_test_has_issue(ve.issues, "out[0]", .UnsupportedValue)
+        },
+        _ => assert false,
+    }
+}
+
+test "Orm.from_schema preserves SCHEMALESS flexibility on synthesized implicit dotted roots" {
+    let sql = r#"
+        DEFINE TABLE events SCHEMALESS;
+        DEFINE FIELD meta.tag ON events TYPE string;
+        DEFINE TABLE strict_events SCHEMAFULL;
+        DEFINE FIELD meta.tag ON strict_events TYPE string;
+    "#
+    let orm = Orm.from_schema(schema_parse(sql)?)?
+    let .Some(events_tbl) = orm.table("events") else { assert false }
+    let .Some(strict_tbl) = orm.table("strict_events") else { assert false }
+
+    // Synthesized implicit root `meta` is flexible on SCHEMALESS and strict on SCHEMAFULL.
+    let .Some(ev_meta) = events_tbl.find_field("meta") else { assert false }
+    assert ev_meta.flexible
+    assert ev_meta.type_spec == TypeSpec.flexible_object([("tag", .String)])?
+    let .Some(st_meta) = strict_tbl.find_field("meta") else { assert false }
+    assert !st_meta.flexible
+    assert st_meta.type_spec == TypeSpec.object([("tag", .String)])?
+
+    // SCHEMALESS accepts extra sibling keys under implicit `meta`, while still enforcing `meta.tag`.
+    let with_extra = Value.Object([
+        ("meta", .Object([("tag", .Str("ok")), ("extra", .Int(1))])),
+    ])
+    assert safe_parse_table(events_tbl, with_extra, .Create { fills_defaults: true }) is .Ok(_)
+    assert (try orm.build_create("events", with_extra)).is_ok()
+
+    let bad_tag = Value.Object([
+        ("meta", .Object([("tag", .Int(42)), ("extra", .Int(1))])),
+    ])
+    match safe_parse_table(events_tbl, bad_tag, .Create { fills_defaults: true }) {
+        .Err(ve) => assert orm_test_has_issue(ve.issues, "meta.tag", .TypeMismatch),
+        .Ok(_) => assert false,
+    }
+    match try orm.build_create("events", bad_tag) {
+        .Err(.Validation(ve)) => assert orm_test_has_issue(ve.issues, "meta.tag", .TypeMismatch),
+        _ => assert false,
+    }
+
+    // SCHEMAFULL still rejects `meta.extra` with UnknownField while accepting `{ meta: { tag: "ok" } }`.
+    match safe_parse_table(strict_tbl, with_extra, .Create { fills_defaults: true }) {
+        .Err(ve) => assert orm_test_has_issue(ve.issues, "meta.extra", .UnknownField),
+        .Ok(_) => assert false,
+    }
+    match try orm.build_create("strict_events", with_extra) {
+        .Err(.Validation(ve)) => assert orm_test_has_issue(ve.issues, "meta.extra", .UnknownField),
+        _ => assert false,
+    }
+    let strict_ok = Value.Object([("meta", .Object([("tag", .Str("ok"))]))])
+    assert safe_parse_table(strict_tbl, strict_ok, .Create { fills_defaults: true }) is .Ok(_)
+    assert (try orm.build_create("strict_events", strict_ok)).is_ok()
+}

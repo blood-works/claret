@@ -1,0 +1,1839 @@
+namespace claret
+
+// ============================================================================
+// QueryExecutor Service & Linear ExecTx Client API (K44)
+// ============================================================================
+
+/// Transport-agnostic query execution service implemented by both live gRPC
+/// sessions (`QueryExecutor.LiveSession`) and deterministic in-memory fakes
+/// (`QueryExecutor.Fake`). Transactions cross the service boundary as opaque
+/// `u64` tokens wrapped on the caller side in `linear struct ExecTx`.
+pub shareable service QueryExecutor {
+    fn run_statement(statement: Statement, options: RequestOptions) -> ExecutionReport fails { DbError }
+    fn run_batch(statements: Vec<Statement>, options: RequestOptions) -> ExecutionReport fails { DbError }
+    fn begin_tx(options: RequestOptions) -> u64 fails { DbError }
+    fn tx_run_statement(tx_id: u64, statement: Statement, options: RequestOptions) -> ExecutionReport fails { DbError }
+    fn commit_tx(tx_id: u64, options: RequestOptions) fails { DbError }
+    fn cancel_tx(tx_id: u64, options: RequestOptions) fails { DbError }
+}
+
+/// Linear client-side transaction capability backed by `QueryExecutor`.
+/// Compile-time guarantee: cannot be copied or dropped without `exec_commit` or `exec_cancel`.
+pub linear struct ExecTx {
+    priv id: u64,
+}
+
+pub fn exec_begin(options: RequestOptions = RequestOptions {}) -> ExecTx
+    needs { QueryExecutor }
+    fails { DbError } {
+    let id = QueryExecutor.begin_tx(options)?
+    ExecTx { id }
+}
+
+pub fn exec_tx_run(
+    tx: ExecTx,
+    statement: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> ExecutionReport
+    needs { QueryExecutor }
+    fails { DbError } {
+    QueryExecutor.tx_run_statement(tx.id, statement, options)?
+}
+
+pub fn exec_tx_values(
+    tx: ExecTx,
+    statement: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { QueryExecutor }
+    fails { DbError } {
+    let report = exec_tx_run(tx, statement, options)?
+    report.into_values()?
+}
+
+pub fn exec_tx_fetch_value<T: FromValue>(
+    tx: ExecTx,
+    statement: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> T
+    needs { QueryExecutor }
+    fails { DbError } {
+    let writes = statement.writes
+    let rows = exec_tx_values(tx, statement, options)?
+    let ws: WriteState = if writes { .InOpenTransaction } else { .None }
+    decode_fetch_value_result<T>(rows, ws)?
+}
+
+pub fn exec_commit(
+    move tx: ExecTx,
+    options: RequestOptions = RequestOptions {},
+)
+    needs { QueryExecutor }
+    fails { DbError } {
+    let ExecTx { id } = move tx
+    QueryExecutor.commit_tx(id, options)?
+}
+
+pub fn exec_cancel(
+    move tx: ExecTx,
+    options: RequestOptions = RequestOptions {},
+)
+    needs { QueryExecutor }
+    fails { DbError } {
+    let ExecTx { id } = move tx
+    QueryExecutor.cancel_tx(id, options)?
+}
+
+/// Consumes `tx` via `exec_cancel` after a callback failure and adjusts `WriteState`
+/// (`InOpenTransaction` -> `None` when rollback succeeds). Exposed `pub` so `@inline`
+/// `exec_transaction` never triggers cross-package linear privacy violations.
+pub fn exec_finish_transaction_err(
+    move tx: ExecTx,
+    primary: DbError,
+    options: RequestOptions = RequestOptions {},
+) -> DbError
+    needs { QueryExecutor } {
+    let cancel_opts = RequestOptions { timeout_ms: options.timeout_ms, cancel: .None }
+    let cancel_ok = (try exec_cancel(move tx, cancel_opts)).is_ok()
+    tx_rollback_error(primary, cancel_ok)
+}
+
+@inline
+pub fn exec_transaction<T>(
+    options: RequestOptions,
+    body: (ExecTx) -> Result<T, DbError>,
+) -> T
+    needs { QueryExecutor }
+    fails { DbError } {
+    let tx = exec_begin(options)?
+    let res: Result<T, DbError> = body(tx)
+    match move res {
+        .Ok(val) => {
+            exec_commit(move tx, options)?
+            val
+        },
+        .Err(primary) => {
+            fail exec_finish_transaction_err(move tx, primary, options)
+        },
+    }
+}
+
+pub fn exec_query(
+    statement: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> ExecutionReport
+    needs { QueryExecutor }
+    fails { DbError } {
+    QueryExecutor.run_statement(statement, options)?
+}
+
+pub fn exec_values(
+    statement: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { QueryExecutor }
+    fails { DbError } {
+    let report = exec_query(statement, options)?
+    report.into_values()?
+}
+
+pub fn exec_fetch_value<T: FromValue>(
+    statement: Statement,
+    options: RequestOptions = RequestOptions {},
+) -> T
+    needs { QueryExecutor }
+    fails { DbError } {
+    let writes = statement.writes
+    let rows = exec_values(statement, options)?
+    let ws: WriteState = if writes { .Committed } else { .None }
+    decode_fetch_value_result<T>(rows, ws)?
+}
+
+pub fn exec_batch(
+    statements: Vec<Statement>,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<Value>
+    needs { QueryExecutor }
+    fails { DbError } {
+    let report = QueryExecutor.run_batch(statements, options)?
+    report.into_values()?
+}
+
+// ============================================================================
+// LiveSessionHandle & QueryExecutor.LiveSession Layer (Review Focus #3)
+// ============================================================================
+
+priv linear struct LiveActiveTx {
+    id: u64,
+    tx: Transaction,
+}
+
+pub linear struct LiveSessionState {
+    priv session: Option<Session>,
+    priv active_tx: Option<LiveActiveTx>,
+    priv next_tx_id: u64,
+}
+
+priv fn consume_unreachable_active_tx(move opt: Option<LiveActiveTx>) {
+    match move opt {
+        .Some(active) => {
+            let LiveActiveTx { tx, .. } = move active
+            let Transaction { .. } = move tx
+        },
+        .None => (),
+    }
+}
+
+priv fn consume_session_opt(move opt: Option<Session>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move opt {
+        .Some(s) => Session.close(move s),
+        .None => (),
+    }
+}
+
+priv fn restore_session(mut slot: Option<Session>, move s: Session)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    consume_session_opt(std.mem.replace(mut slot, .Some(move s)))
+}
+
+priv fn close_live_session_state(move st: LiveSessionState)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveSessionState { session, active_tx, .. } = move st
+    match (move session, move active_tx) {
+        (.Some(s), .Some(active)) => {
+            let LiveActiveTx { tx, .. } = move active
+            // Session.cancel uses defer-masked CancelTransaction RPC so an active
+            // uncommitted transaction is aborted promptly before Session.close.
+            if (try s.cancel(move tx)).is_ok() {
+                Session.close(move s)
+            } else {
+                Session.close(move s)
+            }
+        },
+        (.Some(s), .None) => Session.close(move s),
+        (.None, .Some(active)) => consume_unreachable_active_tx(.Some(move active)),
+        (.None, .None) => (),
+    }
+}
+
+/// Shared linear handle owning an attached `Session` and any active `Transaction`.
+/// Closing the final owner cancels any lingering uncommitted transaction and closes the session.
+pub linear struct LiveSessionHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<LiveSessionState>>,
+}
+
+pub fn LiveSessionHandle.new(move session: Session) -> LiveSessionHandle {
+    let st = LiveSessionState {
+        session: .Some(move session),
+        active_tx: .None,
+        next_tx_id: 1,
+    }
+    LiveSessionHandle {
+        state: std.sync.Shared.new_mutex(move st),
+    }
+}
+
+pub fn LiveSessionHandle.share(h: LiveSessionHandle) -> LiveSessionHandle {
+    LiveSessionHandle {
+        state: h.state.share(),
+    }
+}
+
+/// Returns a cloned shared mutex handle for wiring `QueryExecutor.LiveSession(h.handle())`.
+pub fn LiveSessionHandle.handle(h: LiveSessionHandle) -> std.sync.Shared<std.sync.Mutex<LiveSessionState>> {
+    h.state.share()
+}
+
+/// Transfers ownership of the underlying shared mutex handle into `QueryExecutor.LiveSession(...)`.
+pub fn LiveSessionHandle.into_handle(move h: LiveSessionHandle) -> std.sync.Shared<std.sync.Mutex<LiveSessionState>> {
+    let LiveSessionHandle { state } = move h
+    state
+}
+
+pub fn LiveSessionHandle.close(move h: LiveSessionHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveSessionHandle { state } = move h
+    close_live_session_shared(move state)
+}
+
+priv fn close_live_session_shared(move state: std.sync.Shared<std.sync.Mutex<LiveSessionState>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        close_live_session_state(move st)
+    }
+}
+
+pub layer QueryExecutor.LiveSession(
+    move handle: std.sync.Shared<std.sync.Mutex<LiveSessionState>>,
+): QueryExecutor
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    defer close_live_session_shared(move handle)
+
+    fn run_statement(statement: Statement, options: RequestOptions) -> ExecutionReport fails { DbError } {
+        let out: Result<ExecutionReport, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            let .Some(s) = std.mem.replace(mut st.session, .None) else {
+                return .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+            }
+            if st.active_tx.is_some() {
+                restore_session(mut st.session, move s)
+                return .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+            }
+            let res: Result<ExecutionReport, DbError> = try s.run(statement, options)
+            restore_session(mut st.session, move s)
+            res
+        }
+        out?
+    }
+
+    fn run_batch(statements: Vec<Statement>, options: RequestOptions) -> ExecutionReport fails { DbError } {
+        let out: Result<ExecutionReport, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            let .Some(s) = std.mem.replace(mut st.session, .None) else {
+                return .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+            }
+            if st.active_tx.is_some() {
+                restore_session(mut st.session, move s)
+                return .Err(DbError { kind: .InvalidInput, phase: .Begin, write_state: .None })
+            }
+            let res: Result<ExecutionReport, DbError> = try s.batch_run(statements, options)
+            restore_session(mut st.session, move s)
+            res
+        }
+        out?
+    }
+
+    fn begin_tx(options: RequestOptions) -> u64 fails { DbError } {
+        let out: Result<u64, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            let .Some(s) = std.mem.replace(mut st.session, .None) else {
+                return .Err(DbError { kind: .Unavailable, phase: .Begin, write_state: .None })
+            }
+            if st.active_tx.is_some() {
+                restore_session(mut st.session, move s)
+                return .Err(DbError { kind: .InvalidInput, phase: .Begin, write_state: .None })
+            }
+            let res: Result<Transaction, DbError> = try s.begin(options)
+            restore_session(mut st.session, move s)
+            match move res {
+                .Ok(tx) => {
+                    let id = st.next_tx_id
+                    st.next_tx_id += 1
+                    consume_unreachable_active_tx(
+                        std.mem.replace(mut st.active_tx, .Some(LiveActiveTx { id, tx: move tx })),
+                    )
+                    .Ok(id)
+                },
+                .Err(err) => .Err(err),
+            }
+        }
+        out?
+    }
+
+    fn tx_run_statement(tx_id: u64, statement: Statement, options: RequestOptions) -> ExecutionReport fails { DbError } {
+        let out: Result<ExecutionReport, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            let .Some(s) = std.mem.replace(mut st.session, .None) else {
+                return .Err(DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+            }
+            let active_opt = std.mem.replace(mut st.active_tx, .None)
+            match move active_opt {
+                .None => {
+                    restore_session(mut st.session, move s)
+                    .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+                },
+                .Some(active) => {
+                    if active.id != tx_id {
+                        consume_unreachable_active_tx(std.mem.replace(mut st.active_tx, .Some(move active)))
+                        restore_session(mut st.session, move s)
+                        return .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+                    }
+                    let res: Result<ExecutionReport, DbError> = try s.tx_run(active.tx, statement, options)
+                    consume_unreachable_active_tx(std.mem.replace(mut st.active_tx, .Some(move active)))
+                    restore_session(mut st.session, move s)
+                    res
+                },
+            }
+        }
+        out?
+    }
+
+    fn commit_tx(tx_id: u64, options: RequestOptions) fails { DbError } {
+        let out: Result<(), DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            let .Some(s) = std.mem.replace(mut st.session, .None) else {
+                return .Err(DbError { kind: .Unavailable, phase: .Commit, write_state: .None })
+            }
+            let active_opt = std.mem.replace(mut st.active_tx, .None)
+            match move active_opt {
+                .None => {
+                    restore_session(mut st.session, move s)
+                    .Err(DbError { kind: .InvalidInput, phase: .Commit, write_state: .None })
+                },
+                .Some(active) => {
+                    if active.id != tx_id {
+                        consume_unreachable_active_tx(std.mem.replace(mut st.active_tx, .Some(move active)))
+                        restore_session(mut st.session, move s)
+                        return .Err(DbError { kind: .InvalidInput, phase: .Commit, write_state: .None })
+                    }
+                    let LiveActiveTx { tx, .. } = move active
+                    let prev_timeout = s.timeout_ms
+                    if options.timeout_ms is .Some(ms) {
+                        s.timeout_ms = ms
+                    }
+                    let res: Result<(), DbError> = try s.commit(move tx)
+                    s.timeout_ms = prev_timeout
+                    restore_session(mut st.session, move s)
+                    res
+                },
+            }
+        }
+        out?
+    }
+
+    fn cancel_tx(tx_id: u64, options: RequestOptions) fails { DbError } {
+        let out: Result<(), DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            let .Some(s) = std.mem.replace(mut st.session, .None) else {
+                return .Err(DbError { kind: .Unavailable, phase: .Cancel, write_state: .None })
+            }
+            let active_opt = std.mem.replace(mut st.active_tx, .None)
+            match move active_opt {
+                .None => {
+                    restore_session(mut st.session, move s)
+                    .Err(DbError { kind: .InvalidInput, phase: .Cancel, write_state: .None })
+                },
+                .Some(active) => {
+                    if active.id != tx_id {
+                        consume_unreachable_active_tx(std.mem.replace(mut st.active_tx, .Some(move active)))
+                        restore_session(mut st.session, move s)
+                        return .Err(DbError { kind: .InvalidInput, phase: .Cancel, write_state: .None })
+                    }
+                    let LiveActiveTx { tx, .. } = move active
+                    let prev_timeout = s.timeout_ms
+                    if options.timeout_ms is .Some(ms) {
+                        s.timeout_ms = ms
+                    }
+                    let res: Result<(), DbError> = try s.cancel(move tx)
+                    s.timeout_ms = prev_timeout
+                    restore_session(mut st.session, move s)
+                    res
+                },
+            }
+        }
+        out?
+    }
+}
+
+// ============================================================================
+// FakeExecutor & QueryExecutor.Fake Layer (Zero-Socket Deterministic Testing)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum FakeCallKind {
+    Statement
+    Batch
+    TxBegin
+    TxStatement
+    TxCommit
+    TxCancel
+}
+
+@derive(Eq)
+pub struct FakeCall {
+    kind: FakeCallKind,
+    sql: str,
+    vars: Vec<(str, Value)>,
+    writes: bool,
+    tx_id: Option<u64> = .None,
+}
+
+pub fn FakeCall.var(call: FakeCall, name: str) -> Option<Value> {
+    for pair in call.vars {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+@derive(Eq)
+pub enum FakeReply {
+    Ok(Vec<Value>)
+    Report(ExecutionReport)
+    Conflict
+    Denied
+    AlreadyExists
+    Disconnect
+    Timeout
+    Cancelled
+    StatementFailed { statement_index: u64 = 0 }
+    Error(DbError)
+}
+
+priv struct FakeSqlRule {
+    needle: str,
+    reply: FakeReply,
+    once: bool,
+    consumed: bool = false,
+}
+
+pub struct FakeState {
+    priv calls: Vec<FakeCall> = [],
+    priv replies: Vec<FakeReply> = [],
+    priv replies_head: u64 = 0,
+    priv sql_rules: Vec<FakeSqlRule> = [],
+    priv begin_replies: Vec<FakeReply> = [],
+    priv begin_head: u64 = 0,
+    priv commit_replies: Vec<FakeReply> = [],
+    priv commit_head: u64 = 0,
+    priv cancel_replies: Vec<FakeReply> = [],
+    priv cancel_head: u64 = 0,
+    priv active_tx: Option<u64> = .None,
+    priv next_tx_id: u64 = 1,
+}
+
+/// Deterministic, zero-socket fake handle powering `QueryExecutor.Fake`.
+/// Runs real statement/batch preflight validation before consulting scripted replies.
+pub linear struct FakeExecutor {
+    priv state: std.sync.Shared<std.sync.Mutex<FakeState>>,
+}
+
+pub fn FakeExecutor.new() -> FakeExecutor {
+    FakeExecutor {
+        state: std.sync.Shared.new_mutex(FakeState {}),
+    }
+}
+
+pub fn FakeExecutor.share(f: FakeExecutor) -> FakeExecutor {
+    FakeExecutor {
+        state: f.state.share(),
+    }
+}
+
+/// Returns a cloned shared mutex handle for wiring `QueryExecutor.Fake(fake.handle())`.
+pub fn FakeExecutor.handle(f: FakeExecutor) -> std.sync.Shared<std.sync.Mutex<FakeState>> {
+    f.state.share()
+}
+
+/// Transfers ownership of the underlying shared mutex handle into `QueryExecutor.Fake(...)`.
+pub fn FakeExecutor.into_handle(move f: FakeExecutor) -> std.sync.Shared<std.sync.Mutex<FakeState>> {
+    let FakeExecutor { state } = move f
+    state
+}
+
+pub fn FakeExecutor.close(move f: FakeExecutor) {
+    let FakeExecutor { state } = move f
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn FakeExecutor.push_reply(f: FakeExecutor, reply: FakeReply) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.replies.push(reply.clone())
+    }
+}
+
+pub fn FakeExecutor.on_sql_contains(f: FakeExecutor, needle: str, reply: FakeReply, once: bool = false) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.sql_rules.push(FakeSqlRule {
+            needle: needle.clone(),
+            reply: reply.clone(),
+            once,
+        })
+    }
+}
+
+pub fn FakeExecutor.push_begin_reply(f: FakeExecutor, reply: FakeReply) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.begin_replies.push(reply.clone())
+    }
+}
+
+pub fn FakeExecutor.push_commit_reply(f: FakeExecutor, reply: FakeReply) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.commit_replies.push(reply.clone())
+    }
+}
+
+pub fn FakeExecutor.push_cancel_reply(f: FakeExecutor, reply: FakeReply) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.cancel_replies.push(reply.clone())
+    }
+}
+
+pub fn FakeExecutor.calls(f: FakeExecutor) -> Vec<FakeCall> {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.calls.clone()
+    }
+}
+
+pub fn FakeExecutor.call_count(f: FakeExecutor) -> u64 {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.calls.len()
+    }
+}
+
+pub fn FakeExecutor.clear_calls(f: FakeExecutor) {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        st.calls = []
+    }
+}
+
+pub fn FakeExecutor.pending_replies(f: FakeExecutor) -> u64 {
+    std.sync.Shared.with_mutex(f.state) { mut st =>
+        let stmt_rem = if st.replies.len() >= st.replies_head { st.replies.len() - st.replies_head } else { 0 }
+        let begin_rem = if st.begin_replies.len() >= st.begin_head { st.begin_replies.len() - st.begin_head } else { 0 }
+        let commit_rem = if st.commit_replies.len() >= st.commit_head { st.commit_replies.len() - st.commit_head } else { 0 }
+        let cancel_rem = if st.cancel_replies.len() >= st.cancel_head { st.cancel_replies.len() - st.cancel_head } else { 0 }
+        stmt_rem + begin_rem + commit_rem + cancel_rem
+    }
+}
+
+priv fn fake_statement_sorted_vars(st: Statement) -> Vec<(str, Value)> fails { DbError } {
+    let _ = statement_to_variables(st) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    let keys: Vec<str> = []
+    for k in st.vars.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort_by { a, b => std.text.cmp(a, b) }
+    let out: Vec<(str, Value)> = Vec.with_capacity(keys.len())
+    for k in keys {
+        if st.vars.get_view(k) is .Some(v) {
+            out.push((k.clone(), v.to_owned()))
+        }
+    }
+    out
+}
+
+priv fn fake_pop_queue(mut queue: Vec<FakeReply>, mut head: u64) -> Option<FakeReply> {
+    if head >= queue.len() {
+        return .None
+    }
+    let item = queue[head].clone()
+    head += 1
+    if head == queue.len() {
+        queue = []
+        head = 0
+    }
+    .Some(move item)
+}
+
+priv fn fake_take_statement_reply(mut st: FakeState, sql: str) -> Option<FakeReply> {
+    for i in 0..st.sql_rules.len() {
+        if !st.sql_rules[i].consumed && sql.contains(st.sql_rules[i].needle) {
+            let rep = st.sql_rules[i].reply.clone()
+            if st.sql_rules[i].once {
+                st.sql_rules[i].consumed = true
+            }
+            return .Some(move rep)
+        }
+    }
+    fake_pop_queue(mut st.replies, mut st.replies_head)
+}
+
+priv fn fake_apply_query_reply(
+    reply: FakeReply,
+    writes: bool,
+    in_transaction: bool,
+    closed_batch: bool,
+) -> ExecutionReport fails { DbError } {
+    let open_tx_write_ws: WriteState = if in_transaction && !closed_batch && writes {
+        .InOpenTransaction
+    } else {
+        .None
+    }
+    match reply {
+        .Ok(values) => {
+            let outcomes: Vec<StatementOutcome> = Vec.with_capacity(values.len())
+            for v in values {
+                outcomes.push(.Ok { value: v.clone() })
+            }
+            ExecutionReport {
+                outcomes: move outcomes,
+                in_transaction,
+                writes,
+                closed_batch,
+            }
+        },
+        .Report(rep) => rep.clone(),
+        .Conflict => fail DbError { kind: .Conflict, phase: .Query, write_state: .None },
+        .Denied => fail DbError { kind: .Denied, phase: .Query, write_state: .None },
+        .AlreadyExists => fail DbError { kind: .AlreadyExists, phase: .Query, write_state: .None },
+        .Disconnect => {
+            if writes && (!in_transaction || closed_batch) {
+                fail DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+            }
+            fail DbError { kind: .Unavailable, phase: .Query, write_state: open_tx_write_ws }
+        },
+        .Timeout => fail DbError { kind: .Timeout, phase: .Query, write_state: open_tx_write_ws },
+        .Cancelled => fail DbError { kind: .Cancelled, phase: .Query, write_state: open_tx_write_ws },
+        .StatementFailed { statement_index } => fail DbError {
+            kind: .StatementFailed,
+            phase: .Query,
+            write_state: .None,
+            statement_index: .Some(statement_index),
+        },
+        .Error(err) => fail err,
+    }
+}
+
+priv fn fake_apply_tx_lifecycle_reply(reply: FakeReply, phase: Phase) fails { DbError } {
+    match reply {
+        .Ok(_) | .Report(_) => (),
+        .Conflict => fail DbError { kind: .Conflict, phase, write_state: .None },
+        .Denied => fail DbError { kind: .Denied, phase, write_state: .None },
+        .AlreadyExists => fail DbError { kind: .AlreadyExists, phase, write_state: .None },
+        .Disconnect => {
+            if phase == .Commit {
+                fail DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+            }
+            fail DbError { kind: .Unavailable, phase, write_state: .None }
+        },
+        .Timeout => fail DbError { kind: .Timeout, phase, write_state: .None },
+        .Cancelled => fail DbError { kind: .Cancelled, phase, write_state: .None },
+        .StatementFailed { statement_index } => fail DbError {
+            kind: .StatementFailed,
+            phase,
+            write_state: .None,
+            statement_index: .Some(statement_index),
+        },
+        .Error(err) => fail err,
+    }
+}
+
+pub layer QueryExecutor.Fake(
+    move handle: std.sync.Shared<std.sync.Mutex<FakeState>>,
+): QueryExecutor {
+    fn run_statement(statement: Statement, _options: RequestOptions) -> ExecutionReport fails { DbError } {
+        if statement.sql.trim().is_empty() {
+            fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+        }
+        let vars = fake_statement_sorted_vars(statement)?
+        let reply_res: Result<FakeReply, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            if st.active_tx.is_some() {
+                return .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+            }
+            st.calls.push(FakeCall {
+                kind: .Statement,
+                sql: statement.sql.clone(),
+                vars: move vars,
+                writes: statement.writes,
+                tx_id: .None,
+            })
+            match fake_take_statement_reply(mut st, statement.sql) {
+                .Some(r) => .Ok(move r),
+                .None => .Err(DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }),
+            }
+        }
+        let reply = reply_res?
+        fake_apply_query_reply(reply, statement.writes, false, false)?
+    }
+
+    fn run_batch(statements: Vec<Statement>, _options: RequestOptions) -> ExecutionReport fails { DbError } {
+        if statements.is_empty() {
+            let active = std.sync.Shared.with_mutex(handle) { mut st => st.active_tx.is_some() }
+            if active {
+                fail DbError { kind: .InvalidInput, phase: .Begin, write_state: .None }
+            }
+            return ExecutionReport { outcomes: [], in_transaction: true, writes: false, closed_batch: true }
+        }
+        let combined = prepare_batch_statement(statements)?
+        let vars = fake_statement_sorted_vars(combined)?
+        let reply_res: Result<FakeReply, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            if st.active_tx.is_some() {
+                return .Err(DbError { kind: .InvalidInput, phase: .Begin, write_state: .None })
+            }
+            st.calls.push(FakeCall {
+                kind: .Batch,
+                sql: combined.sql.clone(),
+                vars: move vars,
+                writes: combined.writes,
+                tx_id: .None,
+            })
+            match fake_take_statement_reply(mut st, combined.sql) {
+                .Some(r) => .Ok(move r),
+                .None => .Err(DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }),
+            }
+        }
+        let reply = reply_res?
+        fake_apply_query_reply(reply, combined.writes, true, true)?
+    }
+
+    fn begin_tx(_options: RequestOptions) -> u64 fails { DbError } {
+        let out: Result<u64, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            if st.active_tx.is_some() {
+                return .Err(DbError { kind: .InvalidInput, phase: .Begin, write_state: .None })
+            }
+            st.calls.push(FakeCall {
+                kind: .TxBegin,
+                sql: "",
+                vars: [],
+                writes: false,
+                tx_id: .None,
+            })
+            if fake_pop_queue(mut st.begin_replies, mut st.begin_head) is .Some(reply) {
+                let applied: Result<(), DbError> = try fake_apply_tx_lifecycle_reply(reply, .Begin)
+                if applied is .Err(err) {
+                    return .Err(err)
+                }
+            }
+            let id = st.next_tx_id
+            st.next_tx_id += 1
+            st.active_tx = .Some(id)
+            .Ok(id)
+        }
+        out?
+    }
+
+    fn tx_run_statement(tx_id: u64, statement: Statement, _options: RequestOptions) -> ExecutionReport fails { DbError } {
+        if statement.sql.trim().is_empty() {
+            fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
+        }
+        tx_preflight_sql(statement.sql)?
+        let vars = fake_statement_sorted_vars(statement)?
+        let reply_res: Result<FakeReply, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            if st.active_tx != .Some(tx_id) {
+                return .Err(DbError { kind: .InvalidInput, phase: .Query, write_state: .None })
+            }
+            st.calls.push(FakeCall {
+                kind: .TxStatement,
+                sql: statement.sql.clone(),
+                vars: move vars,
+                writes: statement.writes,
+                tx_id: .Some(tx_id),
+            })
+            match fake_take_statement_reply(mut st, statement.sql) {
+                .Some(r) => .Ok(move r),
+                .None => .Err(DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }),
+            }
+        }
+        let reply = reply_res?
+        fake_apply_query_reply(reply, statement.writes, true, false)?
+    }
+
+    fn commit_tx(tx_id: u64, _options: RequestOptions) fails { DbError } {
+        let reply_res: Result<Option<FakeReply>, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            if st.active_tx != .Some(tx_id) {
+                return .Err(DbError { kind: .InvalidInput, phase: .Commit, write_state: .None })
+            }
+            st.active_tx = .None
+            st.calls.push(FakeCall {
+                kind: .TxCommit,
+                sql: "",
+                vars: [],
+                writes: true,
+                tx_id: .Some(tx_id),
+            })
+            .Ok(fake_pop_queue(mut st.commit_replies, mut st.commit_head))
+        }
+        let reply_opt = reply_res?
+        if reply_opt is .Some(reply) {
+            fake_apply_tx_lifecycle_reply(reply, .Commit)?
+        }
+    }
+
+    fn cancel_tx(tx_id: u64, _options: RequestOptions) fails { DbError } {
+        let reply_res: Result<Option<FakeReply>, DbError> = std.sync.Shared.with_mutex(handle) { mut st =>
+            if st.active_tx != .Some(tx_id) {
+                return .Err(DbError { kind: .InvalidInput, phase: .Cancel, write_state: .None })
+            }
+            st.active_tx = .None
+            st.calls.push(FakeCall {
+                kind: .TxCancel,
+                sql: "",
+                vars: [],
+                writes: false,
+                tx_id: .Some(tx_id),
+            })
+            .Ok(fake_pop_queue(mut st.cancel_replies, mut st.cancel_head))
+        }
+        let reply_opt = reply_res?
+        if reply_opt is .Some(reply) {
+            fake_apply_tx_lifecycle_reply(reply, .Cancel)?
+        }
+    }
+}
+
+// ============================================================================
+// Live Schema & Index Drift Verifier (K44, Review Focus #5)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum SchemaDriftKind {
+    MissingTable
+    TableKindMismatch
+    SchemaModeMismatch
+    RelationEnforcedMismatch
+    RelationEndpointsMismatch
+    MissingField
+    FieldTypeMismatch
+    FieldReadOnlyMismatch
+    MissingIndex
+    IndexKindMismatch
+    IndexFieldsMismatch
+}
+
+@derive(Eq)
+pub struct SchemaDrift {
+    kind: SchemaDriftKind,
+    table: str,
+    member: Option<str> = .None,
+    declared: str,
+    live: str,
+}
+
+priv struct LiveTableMeta {
+    name: str,
+    kind: str,
+    schemafull: bool,
+    enforced: bool,
+    in_tables: Vec<str>,
+    out_tables: Vec<str>,
+}
+
+priv struct LiveFieldMeta {
+    path_key: str,
+    kind: str,
+    readonly: bool,
+    has_computed: bool,
+}
+
+priv struct LiveIndexMeta {
+    name: str,
+    kind: str,
+    cols: Vec<str>,
+}
+
+priv fn drift_invalid_resp() -> DbError {
+    DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+}
+
+priv fn drift_unquote_ident(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("`") && trimmed.ends_with("`") && trimmed.len() >= 2 {
+        schema_unquote_name(trimmed)
+    } else if trimmed.starts_with("⟨") && trimmed.ends_with("⟩") && trimmed.len() >= 6 {
+        schema_unquote_name(trimmed)
+    } else {
+        trimmed
+    }
+}
+
+priv fn drift_table_or_str_name(v: Value) -> str fails { DbError } {
+    match v {
+        .Table(s) => drift_unquote_ident(s),
+        .Str(s) => drift_unquote_ident(s),
+        _ => fail drift_invalid_resp(),
+    }
+}
+
+priv fn drift_sort_dedup_names(names: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = Vec.with_capacity(names.len())
+    for n in names {
+        sorted.push(drift_unquote_ident(n))
+    }
+    sorted.sort_by { a, b => std.text.cmp(a, b) }
+    let out: Vec<str> = []
+    for s in sorted {
+        if out.is_empty() || out[out.len() - 1] != s {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn drift_read_table_list(r: ObjectReader, key: str) -> Vec<str> fails { DbError } {
+    let p = r.presence<Value>(key) catch { _ => fail drift_invalid_resp() }
+    match p {
+        .Absent | .None | .Null => [],
+        .Present(.Array(items)) => {
+            let names: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                names.push(drift_table_or_str_name(item)?)
+            }
+            drift_sort_dedup_names(names)
+        },
+        .Present(other) => {
+            let single = drift_table_or_str_name(other)?
+            [move single]
+        },
+    }
+}
+
+priv fn drift_normalize_table_kind(raw: str) -> str {
+    let upper = schema_upper(raw.trim())
+    if upper == "NORMAL" || upper == "RELATION" || upper == "ANY" {
+        upper
+    } else {
+        "<unrecognized>"
+    }
+}
+
+priv fn drift_parse_table_entry(fallback_name: Option<str>, entry_val: Value) -> LiveTableMeta fails { DbError } {
+    let r = ObjectReader.from_value(entry_val) catch { _ => fail drift_invalid_resp() }
+    let name = match r.presence<Value>("name") catch { _ => fail drift_invalid_resp() } {
+        .Present(v) => drift_table_or_str_name(v)?,
+        _ => match fallback_name {
+            .Some(n) => drift_unquote_ident(n),
+            .None => fail drift_invalid_resp(),
+        },
+    }
+    let schemafull = match r.presence<bool>("schemafull") catch { _ => fail drift_invalid_resp() } {
+        .Present(b) => b,
+        _ => match r.presence<bool>("full") catch { _ => fail drift_invalid_resp() } {
+            .Present(b) => b,
+            _ => false,
+        },
+    }
+    let kind_str = "ANY"
+    let enforced = false
+    let in_tables: Vec<str> = []
+    let out_tables: Vec<str> = []
+    match r.presence<Value>("kind") catch { _ => fail drift_invalid_resp() } {
+        .Absent | .None | .Null => (),
+        .Present(.Object(kpairs)) => {
+            let kr = ObjectReader.from_value(.Object(kpairs)) catch { _ => fail drift_invalid_resp() }
+            let kind_p = kr.presence<str>("kind") catch { _ => fail drift_invalid_resp() }
+            if kind_p is .Present(ks) {
+                kind_str = drift_normalize_table_kind(ks)
+            }
+            let enf_p = kr.presence<bool>("enforced") catch { _ => fail drift_invalid_resp() }
+            if enf_p is .Present(e) {
+                enforced = e
+            }
+            in_tables = drift_read_table_list(kr, "in")?
+            out_tables = drift_read_table_list(kr, "out")?
+        },
+        .Present(.Str(ks)) => {
+            kind_str = drift_normalize_table_kind(ks)
+            let enf_p = r.presence<bool>("enforced") catch { _ => fail drift_invalid_resp() }
+            if enf_p is .Present(e) {
+                enforced = e
+            }
+            in_tables = drift_read_table_list(r, "in")?
+            out_tables = drift_read_table_list(r, "out")?
+        },
+        _ => fail drift_invalid_resp(),
+    }
+    LiveTableMeta {
+        name: move name,
+        kind: move kind_str,
+        schemafull,
+        enforced,
+        in_tables: move in_tables,
+        out_tables: move out_tables,
+    }
+}
+
+priv fn drift_parse_db_info(val: Value) -> Vec<LiveTableMeta> fails { DbError } {
+    let r = ObjectReader.from_value(val) catch { _ => fail drift_invalid_resp() }
+    let tables_p = r.presence<Value>("tables") catch { _ => fail drift_invalid_resp() }
+    let out: Vec<LiveTableMeta> = []
+    match tables_p {
+        .Absent | .None | .Null => (),
+        .Present(.Array(items)) => {
+            for item in items {
+                out.push(drift_parse_table_entry(.None, item)?)
+            }
+        },
+        .Present(.Object(pairs)) => {
+            for pair in pairs {
+                out.push(drift_parse_table_entry(.Some(pair.0.clone()), pair.1)?)
+            }
+        },
+        _ => fail drift_invalid_resp(),
+    }
+    out
+}
+
+priv fn drift_segment_needs_quoting(seg: str) -> bool {
+    if seg.is_empty() || seg == "*" { return true }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b == 46 || b == 96 || b == 91 || b == 93 || b == 42 || b == 32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn drift_format_segment(seg: str) -> str {
+    if drift_segment_needs_quoting(seg) {
+        let escaped = seg.replace("\\", "\\\\").replace("`", "\\`")
+        "`$escaped`"
+    } else {
+        seg.clone()
+    }
+}
+
+priv fn drift_try_normalize_path(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let segs = match try schema_split_field_segments(trimmed) {
+        .Ok(xs) => xs,
+        .Err(_) => return .None,
+    }
+    let parts: Vec<str> = []
+    for seg in segs {
+        if seg.is_star {
+            parts.push("*")
+        } else {
+            parts.push(drift_format_segment(seg.name))
+            for _ in 0..seg.wildcards {
+                parts.push("*")
+            }
+        }
+    }
+    .Some(std.text.join(parts, "."))
+}
+
+priv fn drift_normalize_path(raw: str) -> str {
+    drift_try_normalize_path(raw) ?? raw.trim()
+}
+
+priv fn drift_normalize_live_path(raw: str) -> str {
+    drift_try_normalize_path(raw) ?? "<unrecognized>"
+}
+
+priv fn drift_classify_index_kind(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "STANDARD"
+    }
+    let upper = schema_upper(trimmed)
+    let words = upper.split(" ")
+    let head = if words.is_empty() { "" } else { words[0] }
+    if head == "STANDARD" { return "STANDARD" }
+    if head == "UNIQUE" { return "UNIQUE" }
+    if head == "COUNT" { return "COUNT" }
+    if head == "FULLTEXT" || head == "SEARCH" { return "FULLTEXT" }
+    if head == "HNSW" || head == "DISKANN" || head == "MTREE" || head == "BRUTEFORCE" { return head.clone() }
+    if head == "SPATIAL" { return "SPATIAL" }
+    "<unrecognized>"
+}
+
+priv fn drift_declared_index_kind(kind: SchemaIndexKind) -> str {
+    match kind {
+        .Standard => "STANDARD",
+        .Unique => "UNIQUE",
+        .Count => "COUNT",
+        .FullText { .. } => "FULLTEXT",
+        .Vector { method, .. } => schema_upper(method),
+        .Spatial => "SPATIAL",
+    }
+}
+
+priv fn drift_parse_field_entry(fallback_name: Option<str>, entry_val: Value) -> LiveFieldMeta fails { DbError } {
+    let r = ObjectReader.from_value(entry_val) catch { _ => fail drift_invalid_resp() }
+    let raw_name = match r.presence<str>("name") catch { _ => fail drift_invalid_resp() } {
+        .Present(s) => s,
+        _ => match fallback_name {
+            .Some(n) => n.clone(),
+            .None => fail drift_invalid_resp(),
+        },
+    }
+    let kind = match r.presence<str>("kind") catch { _ => fail drift_invalid_resp() } {
+        .Present(s) if !s.trim().is_empty() => s.trim(),
+        _ => "any",
+    }
+    let readonly = match r.presence<bool>("readonly") catch { _ => fail drift_invalid_resp() } {
+        .Present(b) => b,
+        _ => false,
+    }
+    let has_computed = match r.presence<str>("computed") catch { _ => fail drift_invalid_resp() } {
+        .Present(s) => !s.trim().is_empty(),
+        _ => false,
+    }
+    LiveFieldMeta {
+        path_key: drift_normalize_path(raw_name),
+        kind: move kind,
+        readonly,
+        has_computed,
+    }
+}
+
+priv fn drift_parse_index_entry(fallback_name: Option<str>, entry_val: Value) -> LiveIndexMeta fails { DbError } {
+    let r = ObjectReader.from_value(entry_val) catch { _ => fail drift_invalid_resp() }
+    let raw_name = match r.presence<str>("name") catch { _ => fail drift_invalid_resp() } {
+        .Present(s) => drift_unquote_ident(s),
+        _ => match fallback_name {
+            .Some(n) => drift_unquote_ident(n),
+            .None => fail drift_invalid_resp(),
+        },
+    }
+    let raw_idx = match r.presence<str>("index") catch { _ => fail drift_invalid_resp() } {
+        .Present(s) => s,
+        _ => "",
+    }
+    let cols: Vec<str> = []
+    match r.presence<Value>("cols") catch { _ => fail drift_invalid_resp() } {
+        .Absent | .None | .Null => (),
+        .Present(.Array(items)) => {
+            for item in items {
+                match item {
+                    .Str(col_s) => cols.push(drift_normalize_live_path(col_s)),
+                    _ => fail drift_invalid_resp(),
+                }
+            }
+        },
+        _ => fail drift_invalid_resp(),
+    }
+    LiveIndexMeta {
+        name: move raw_name,
+        kind: drift_classify_index_kind(raw_idx),
+        cols: move cols,
+    }
+}
+
+priv fn drift_parse_table_info(val: Value) -> (Vec<LiveFieldMeta>, Vec<LiveIndexMeta>) fails { DbError } {
+    let r = ObjectReader.from_value(val) catch { _ => fail drift_invalid_resp() }
+    let fields: Vec<LiveFieldMeta> = []
+    match r.presence<Value>("fields") catch { _ => fail drift_invalid_resp() } {
+        .Absent | .None | .Null => (),
+        .Present(.Array(items)) => {
+            for item in items {
+                fields.push(drift_parse_field_entry(.None, item)?)
+            }
+        },
+        .Present(.Object(pairs)) => {
+            for pair in pairs {
+                fields.push(drift_parse_field_entry(.Some(pair.0.clone()), pair.1)?)
+            }
+        },
+        _ => fail drift_invalid_resp(),
+    }
+    let indexes: Vec<LiveIndexMeta> = []
+    match r.presence<Value>("indexes") catch { _ => fail drift_invalid_resp() } {
+        .Absent | .None | .Null => (),
+        .Present(.Array(items)) => {
+            for item in items {
+                indexes.push(drift_parse_index_entry(.None, item)?)
+            }
+        },
+        .Present(.Object(pairs)) => {
+            for pair in pairs {
+                indexes.push(drift_parse_index_entry(.Some(pair.0.clone()), pair.1)?)
+            }
+        },
+        _ => fail drift_invalid_resp(),
+    }
+    (move fields, move indexes)
+}
+
+priv fn drift_collect_union_arms(ts: TypeSpec, mut out: Vec<TypeSpec>, depth: u64) {
+    if depth > MAX_TYPE_DEPTH {
+        out.push(ts.clone())
+        return
+    }
+    match ts {
+        .Option(inner) => {
+            out.push(.None)
+            drift_collect_union_arms(inner.view(), mut out, depth + 1)
+        },
+        .Union(arms) => {
+            for arm in arms {
+                drift_collect_union_arms(arm, mut out, depth + 1)
+            }
+        },
+        other => out.push(drift_normalize_typespec(other, depth + 1)),
+    }
+}
+
+priv fn drift_typespec_sort_key(ts: TypeSpec) -> str {
+    match try TypeSpec.to_surql(ts, true) {
+        .Ok(s) => s,
+        .Err(_) => TypeSpec.describe(ts),
+    }
+}
+
+priv fn drift_normalize_typespec(ts: TypeSpec, depth: u64) -> TypeSpec {
+    if depth > MAX_TYPE_DEPTH {
+        return ts.clone()
+    }
+    match ts {
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 => .Int,
+        .U64 => drift_normalize_typespec(.Union([.Int, .Decimal]), depth + 1),
+        .F16 | .F32 | .F64 => .Float,
+        .BigDecimal => .Decimal,
+        .Record(tables) => .Record(drift_sort_dedup_names(tables)),
+        .Array { item, max } => .Array {
+            item: Box.new(drift_normalize_typespec(item.view(), depth + 1)),
+            max,
+        },
+        .Set { item, max } => .Set {
+            item: Box.new(drift_normalize_typespec(item.view(), depth + 1)),
+            max,
+        },
+        .Tuple(items) => {
+            let norm: Vec<TypeSpec> = Vec.with_capacity(items.len())
+            for item in items {
+                norm.push(drift_normalize_typespec(item, depth + 1))
+            }
+            .Tuple(move norm)
+        },
+        .Object { fields, .. } => {
+            let norm: Vec<(str, TypeSpec)> = Vec.with_capacity(fields.len())
+            for pair in fields {
+                norm.push((pair.0.clone(), drift_normalize_typespec(pair.1, depth + 1)))
+            }
+            norm.sort_by { a, b => std.text.cmp(a.0, b.0) }
+            .Object { fields: move norm, flexible: false }
+        },
+        .Option(_) | .Union(_) => {
+            let raw_arms: Vec<TypeSpec> = []
+            drift_collect_union_arms(ts, mut raw_arms, depth)
+            let keyed: Vec<(str, TypeSpec)> = Vec.with_capacity(raw_arms.len())
+            for arm in raw_arms {
+                keyed.push((drift_typespec_sort_key(arm), arm.clone()))
+            }
+            keyed.sort_by { a, b => std.text.cmp(a.0, b.0) }
+            let deduped: Vec<TypeSpec> = []
+            let prev_key = ""
+            let has_prev = false
+            for pair in keyed {
+                if !has_prev || pair.0 != prev_key {
+                    prev_key = pair.0.clone()
+                    has_prev = true
+                    deduped.push(pair.1.clone())
+                }
+            }
+            if deduped.len() == 1 {
+                deduped[0].clone()
+            } else {
+                .Union(move deduped)
+            }
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn drift_try_canonical_type_str(raw_type: str) -> Option<str> {
+    let trimmed = raw_type.trim()
+    match try TypeSpec.parse(trimmed) {
+        .Ok(parsed) => {
+            let norm = drift_normalize_typespec(parsed, 0)
+            (try TypeSpec.to_surql(norm, true)).ok()
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn drift_canonical_type_str(raw_type: str) -> str {
+    drift_try_canonical_type_str(raw_type) ?? raw_type.trim()
+}
+
+priv fn drift_live_canonical_type_str(raw_type: str) -> str {
+    drift_try_canonical_type_str(raw_type) ?? "<unrecognized>"
+}
+
+priv fn drift_declared_table_kind(kind: TableKind) -> str {
+    match kind {
+        .Normal => "NORMAL",
+        .Relation => "RELATION",
+        .Any => "ANY",
+    }
+}
+
+priv fn drift_format_endpoints(in_t: Vec<str>, out_t: Vec<str>) -> str {
+    let in_s = std.text.join(drift_sort_dedup_names(in_t), ",")
+    let out_s = std.text.join(drift_sort_dedup_names(out_t), ",")
+    "in:[$in_s] out:[$out_s]"
+}
+
+priv fn drift_find_table(live_tables: Vec<LiveTableMeta>, name: str) -> Option<LiveTableMeta> {
+    for lt in live_tables {
+        if lt.name == name {
+            return .Some(lt.clone())
+        }
+    }
+    .None
+}
+
+priv fn drift_find_field(live_fields: Vec<LiveFieldMeta>, path_key: str) -> Option<LiveFieldMeta> {
+    for lf in live_fields {
+        if lf.path_key == path_key {
+            return .Some(lf.clone())
+        }
+    }
+    .None
+}
+
+priv fn drift_find_index(live_indexes: Vec<LiveIndexMeta>, name: str) -> Option<LiveIndexMeta> {
+    for li in live_indexes {
+        if li.name == name {
+            return .Some(li.clone())
+        }
+    }
+    .None
+}
+
+priv fn drift_compare_table_header(
+    decl: TableSchema,
+    live: LiveTableMeta,
+    mut out: Vec<SchemaDrift>,
+) {
+    let decl_kind = drift_declared_table_kind(decl.kind)
+    if decl_kind != live.kind {
+        out.push(SchemaDrift {
+            kind: .TableKindMismatch,
+            table: decl.name.clone(),
+            member: .None,
+            declared: decl_kind.clone(),
+            live: live.kind.clone(),
+        })
+    }
+    let decl_full = decl.options.mode is .Full
+    if decl_full != live.schemafull {
+        out.push(SchemaDrift {
+            kind: .SchemaModeMismatch,
+            table: decl.name.clone(),
+            member: .None,
+            declared: if decl_full { "SCHEMAFULL" } else { "SCHEMALESS" },
+            live: if live.schemafull { "SCHEMAFULL" } else { "SCHEMALESS" },
+        })
+    }
+    if decl.kind is .Relation && live.kind == "RELATION" {
+        if decl.enforced != live.enforced {
+            out.push(SchemaDrift {
+                kind: .RelationEnforcedMismatch,
+                table: decl.name.clone(),
+                member: .None,
+                declared: if decl.enforced { "true" } else { "false" },
+                live: if live.enforced { "true" } else { "false" },
+            })
+        }
+        let decl_ep = drift_format_endpoints(decl.in_tables, decl.out_tables)
+        let live_ep = drift_format_endpoints(live.in_tables, live.out_tables)
+        if decl_ep != live_ep {
+            out.push(SchemaDrift {
+                kind: .RelationEndpointsMismatch,
+                table: decl.name.clone(),
+                member: .None,
+                declared: move decl_ep,
+                live: move live_ep,
+            })
+        }
+    }
+}
+
+priv fn drift_compare_table_members(
+    decl: TableSchema,
+    table_info_val: Value,
+    mut out: Vec<SchemaDrift>,
+) fails { DbError } {
+    let (live_fields, live_indexes) = drift_parse_table_info(table_info_val)?
+    let flat_fields = flatten_fields(decl.fields) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    for ff in flat_fields {
+        let decl_key = drift_normalize_path(ff.path)
+        let decl_surql = TypeSpec.to_surql(ff.field.type_spec, false) catch {
+            _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+        }
+        let .Some(lf) = drift_find_field(live_fields, decl_key) else {
+            out.push(SchemaDrift {
+                kind: .MissingField,
+                table: decl.name.clone(),
+                member: .Some(ff.path.clone()),
+                declared: move decl_surql,
+                live: "missing",
+            })
+            continue
+        }
+        let decl_canon = drift_canonical_type_str(decl_surql)
+        let live_canon = drift_live_canonical_type_str(lf.kind)
+        if decl_canon != live_canon {
+            out.push(SchemaDrift {
+                kind: .FieldTypeMismatch,
+                table: decl.name.clone(),
+                member: .Some(ff.path.clone()),
+                declared: move decl_canon,
+                live: move live_canon,
+            })
+        }
+        let is_computed = FieldSpec.is_computed(ff.field)
+        if is_computed {
+            if !lf.has_computed {
+                out.push(SchemaDrift {
+                    kind: .FieldReadOnlyMismatch,
+                    table: decl.name.clone(),
+                    member: .Some(ff.path.clone()),
+                    declared: "computed",
+                    live: if lf.readonly { "readonly" } else { "writable" },
+                })
+            }
+        } else if lf.has_computed {
+            out.push(SchemaDrift {
+                kind: .FieldReadOnlyMismatch,
+                table: decl.name.clone(),
+                member: .Some(ff.path.clone()),
+                declared: if ff.field.read_only { "readonly" } else { "writable" },
+                live: "computed",
+            })
+        } else if ff.field.read_only != lf.readonly {
+            out.push(SchemaDrift {
+                kind: .FieldReadOnlyMismatch,
+                table: decl.name.clone(),
+                member: .Some(ff.path.clone()),
+                declared: if ff.field.read_only { "true" } else { "false" },
+                live: if lf.readonly { "true" } else { "false" },
+            })
+        }
+    }
+
+    for idx in decl.indexes {
+        let decl_kind = drift_declared_index_kind(idx.kind)
+        let .Some(li) = drift_find_index(live_indexes, idx.name) else {
+            out.push(SchemaDrift {
+                kind: .MissingIndex,
+                table: decl.name.clone(),
+                member: .Some(idx.name.clone()),
+                declared: move decl_kind,
+                live: "missing",
+            })
+            continue
+        }
+        if decl_kind != li.kind {
+            out.push(SchemaDrift {
+                kind: .IndexKindMismatch,
+                table: decl.name.clone(),
+                member: .Some(idx.name.clone()),
+                declared: move decl_kind,
+                live: li.kind.clone(),
+            })
+        }
+        let decl_cols: Vec<str> = Vec.with_capacity(idx.fields.len())
+        for col in idx.fields {
+            decl_cols.push(drift_normalize_path(col))
+        }
+        if decl_cols != li.cols {
+            out.push(SchemaDrift {
+                kind: .IndexFieldsMismatch,
+                table: decl.name.clone(),
+                member: .Some(idx.name.clone()),
+                declared: std.text.join(decl_cols, ", "),
+                live: std.text.join(li.cols, ", "),
+            })
+        }
+    }
+}
+
+priv fn drift_table_info_statement(table_name: str) -> Statement fails { DbError } {
+    let id_sql = schema_identifier(table_name) catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    Statement {
+        sql: "INFO FOR TABLE $id_sql STRUCTURE;",
+        writes: false,
+    }
+}
+
+/// Compares declared `orm` tables, fields, and indexes against live `INFO FOR DB/TABLE STRUCTURE;`
+/// results over an attached `Session`, ignoring unmanaged live tables, fields, and indexes.
+pub fn verify_drift(
+    mut session: Session,
+    orm: Orm,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<SchemaDrift>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let db_val = session.fetch_value<Value>(
+        Statement { sql: "INFO FOR DB STRUCTURE;", writes: false },
+        options,
+    )?
+    let live_tables = drift_parse_db_info(db_val)?
+    let out: Vec<SchemaDrift> = []
+    for tbl in orm.tables() {
+        let .Some(lt) = drift_find_table(live_tables, tbl.name) else {
+            out.push(SchemaDrift {
+                kind: .MissingTable,
+                table: tbl.name.clone(),
+                member: .None,
+                declared: drift_declared_table_kind(tbl.kind),
+                live: "missing",
+            })
+            continue
+        }
+        drift_compare_table_header(tbl, lt, mut out)
+        let tbl_st = drift_table_info_statement(tbl.name)?
+        let tbl_val = session.fetch_value<Value>(tbl_st, options)?
+        drift_compare_table_members(tbl, tbl_val, mut out)?
+    }
+    out
+}
+
+/// Compares declared `orm` tables, fields, and indexes against `INFO FOR DB/TABLE STRUCTURE;`
+/// via the ambient `QueryExecutor` service (works identically against `.LiveSession` or `.Fake`).
+pub fn verify_drift_exec(
+    orm: Orm,
+    options: RequestOptions = RequestOptions {},
+) -> Vec<SchemaDrift>
+    needs { QueryExecutor }
+    fails { DbError } {
+    let db_val = exec_fetch_value<Value>(
+        Statement { sql: "INFO FOR DB STRUCTURE;", writes: false },
+        options,
+    )?
+    let live_tables = drift_parse_db_info(db_val)?
+    let out: Vec<SchemaDrift> = []
+    for tbl in orm.tables() {
+        let .Some(lt) = drift_find_table(live_tables, tbl.name) else {
+            out.push(SchemaDrift {
+                kind: .MissingTable,
+                table: tbl.name.clone(),
+                member: .None,
+                declared: drift_declared_table_kind(tbl.kind),
+                live: "missing",
+            })
+            continue
+        }
+        drift_compare_table_header(tbl, lt, mut out)
+        let tbl_st = drift_table_info_statement(tbl.name)?
+        let tbl_val = exec_fetch_value<Value>(tbl_st, options)?
+        drift_compare_table_members(tbl, tbl_val, mut out)?
+    }
+    out
+}
+
+// ============================================================================
+// Offline & Live Statement Verification Reports (K44)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum StatementVerifyKind {
+    SchemaDiagnostic
+    SyntaxError
+    ServerRefused
+    Timeout
+}
+
+/// Strictly redacted statement verification diagnostic carrying only logical name,
+/// 1-based statement index, category, and static code (zero SQL or bound values).
+@derive(Eq)
+pub struct StatementVerifyIssue {
+    name: str,
+    statement: u64,
+    kind: StatementVerifyKind,
+    code: str,
+}
+
+@derive(Eq)
+pub struct StatementCheckReport {
+    checked: u64,
+    issues: Vec<StatementVerifyIssue> = [],
+    server_version: Option<str> = .None,
+}
+
+pub fn StatementCheckReport.is_ok(r: StatementCheckReport) -> bool {
+    r.issues.is_empty()
+}
+
+priv fn verify_check_sql_syntax(sql: str) -> Result<(), u64> {
+    let parts = schema_split(sql) catch {
+        _ => return .Err(1),
+    }
+    if parts.is_empty() {
+        return .Err(1)
+    }
+    for i in 0..parts.len() {
+        let tokens = schema_lex(parts[i]) catch {
+            _ => return .Err(i + 1),
+        }
+        if tokens.is_empty() {
+            return .Err(i + 1)
+        }
+        let stack: Vec<str> = []
+        for tok in tokens {
+            let balanced_ok = (try schema_balanced(mut stack, tok)).is_ok()
+            if !balanced_ok {
+                return .Err(i + 1)
+            }
+        }
+        if !stack.is_empty() {
+            return .Err(i + 1)
+        }
+    }
+    .Ok(())
+}
+
+priv fn verify_offline_into(
+    schema: Schema,
+    name: str,
+    sql: str,
+    mut issues: Vec<StatementVerifyIssue>,
+) {
+    if sql.trim().is_empty() {
+        issues.push(StatementVerifyIssue {
+            name: name.clone(),
+            statement: 1,
+            kind: .SyntaxError,
+            code: "empty-statement",
+        })
+        return
+    }
+    match verify_check_sql_syntax(sql) {
+        .Err(stmt_num) => {
+            issues.push(StatementVerifyIssue {
+                name: name.clone(),
+                statement: stmt_num,
+                kind: .SyntaxError,
+                code: "syntax",
+            })
+            return
+        },
+        .Ok(()) => (),
+    }
+    match try schema_check(schema, sql) {
+        .Ok(diags) => {
+            for d in diags {
+                issues.push(StatementVerifyIssue {
+                    name: name.clone(),
+                    statement: d.statement,
+                    kind: .SchemaDiagnostic,
+                    code: d.code.clone(),
+                })
+            }
+        },
+        .Err(_) => {
+            issues.push(StatementVerifyIssue {
+                name: name.clone(),
+                statement: 1,
+                kind: .SyntaxError,
+                code: "syntax",
+            })
+        },
+    }
+}
+
+/// Offline lexical/syntax and schema verification of named SurrealQL snippets against `orm`.
+/// Issues never include raw SQL or runtime values.
+pub fn verify_statements_offline(
+    orm: Orm,
+    named_sql: Vec<(str, str)>,
+) -> StatementCheckReport {
+    let schema = match try orm.to_schema() {
+        .Ok(s) => s,
+        .Err(_) => {
+            return StatementCheckReport {
+                checked: 0,
+                issues: [StatementVerifyIssue {
+                    name: "(schema)",
+                    statement: 0,
+                    kind: .SchemaDiagnostic,
+                    code: "invalid-schema",
+                }],
+                server_version: .None,
+            }
+        },
+    }
+    let issues: Vec<StatementVerifyIssue> = []
+    let checked: u64 = 0
+    for pair in named_sql {
+        checked += 1
+        verify_offline_into(schema, pair.0, pair.1, mut issues)
+    }
+    StatementCheckReport {
+        checked,
+        issues: move issues,
+        server_version: .None,
+    }
+}
+
+priv fn verify_error_kind_code(kind: ErrorKind) -> str {
+    match kind {
+        .InvalidInput => "invalid-input",
+        .InvalidResponse => "invalid-response",
+        .Denied => "denied",
+        .Cancelled => "cancelled",
+        .Timeout => "timeout",
+        .Unavailable => "unavailable",
+        .Conflict => "conflict",
+        .UnknownCommit => "unknown-commit",
+        .NotFound => "not-found",
+        .AlreadyExists => "already-exists",
+        .StatementFailed => "statement-failed",
+        .Failed => "failed",
+    }
+}
+
+/// Runs offline schema checks and then executes each named `Statement` (with any sample bindings)
+/// inside its own unconditionally rolled-back live transaction so zero side effects persist.
+/// Per-statement server refusals and timeouts are recorded in `StatementCheckReport.issues`;
+/// session-level failures propagate `DbError`.
+pub fn verify_statements_live(
+    mut session: Session,
+    orm: Orm,
+    named: Vec<(str, Statement)>,
+    options: RequestOptions = RequestOptions {},
+) -> StatementCheckReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let caps = session.capabilities(options)?
+    let schema = orm.to_schema() catch {
+        _ => fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    let issues: Vec<StatementVerifyIssue> = []
+    let checked: u64 = 0
+    for pair in named {
+        let name = pair.0
+        let st = pair.1
+        checked += 1
+        verify_offline_into(schema, name, st.sql, mut issues)
+
+        let tx = session.begin(options)?
+        let run_res: Result<Vec<Value>, DbError> = try {
+            let report = session.tx_run(tx, st, options)?
+            report.into_values()?
+        }
+        let cancel_res: Result<(), DbError> = try session.cancel(move tx)
+        if cancel_res is .Err(cerr) {
+            if run_res is .Err(rerr) {
+                if session.is_broken() || rerr.kind == .Unavailable || rerr.kind == .Cancelled {
+                    fail rerr
+                }
+            }
+            fail cerr
+        }
+        if run_res is .Err(err) {
+            if session.is_broken() || err.kind == .Unavailable || err.kind == .Cancelled {
+                fail err
+            }
+            let stmt_num = match err.statement_index {
+                .Some(idx) => idx + 1,
+                .None => 1,
+            }
+            if err.kind == .Timeout {
+                issues.push(StatementVerifyIssue {
+                    name: name.clone(),
+                    statement: stmt_num,
+                    kind: .Timeout,
+                    code: "timeout",
+                })
+            } else {
+                issues.push(StatementVerifyIssue {
+                    name: name.clone(),
+                    statement: stmt_num,
+                    kind: .ServerRefused,
+                    code: verify_error_kind_code(err.kind),
+                })
+            }
+        }
+    }
+    StatementCheckReport {
+        checked,
+        issues: move issues,
+        server_version: .Some(caps.server_version),
+    }
+}
+
+/// Convenience wrapper over `verify_statements_live` for bare (unparameterized) SurrealQL strings.
+pub fn verify_sql_live(
+    mut session: Session,
+    orm: Orm,
+    named_sql: Vec<(str, str)>,
+    options: RequestOptions = RequestOptions {},
+) -> StatementCheckReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { DbError } {
+    let named: Vec<(str, Statement)> = Vec.with_capacity(named_sql.len())
+    for pair in named_sql {
+        named.push((pair.0.clone(), Statement { sql: pair.1.clone(), writes: true }))
+    }
+    verify_statements_live(mut session, orm, named, options)?
+}

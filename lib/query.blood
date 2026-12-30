@@ -88,7 +88,11 @@ pub fn field<T>(path: str) -> Expr<T> fails { QueryError } {
     Expr { expression: Expression.syntax(query_path(path)?) }
 }
 
-pub fn param<T: std.Json>(value: T) -> Expr<T> {
+pub fn param<T: ToValue>(value: T) -> Expr<T> {
+    Expr { expression: Expression.binding(T.to_value(value)) }
+}
+
+pub fn param_json<T: std.Json>(value: T) -> Expr<T> {
     Expr { expression: Expression.binding(value_from_encodable(value)) }
 }
 
@@ -129,43 +133,43 @@ pub fn Expr.eq_expr<T>(left: Expr<T>, right: Expr<T>) -> Expr<bool> {
     query_binary(left.expression, "=", right.expression)
 }
 
-pub fn Expr.eq<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+pub fn Expr.eq<T: ToValue>(left: Expr<T>, value: T) -> Expr<bool> {
     left.eq_expr(param(value))
 }
 
-pub fn Expr.ne<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+pub fn Expr.ne<T: ToValue>(left: Expr<T>, value: T) -> Expr<bool> {
     query_binary(left.expression, "!=", param(value).expression)
 }
 
-pub fn Expr.gt<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+pub fn Expr.gt<T: ToValue>(left: Expr<T>, value: T) -> Expr<bool> {
     query_binary(left.expression, ">", param(value).expression)
 }
 
-pub fn Expr.gte<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+pub fn Expr.gte<T: ToValue>(left: Expr<T>, value: T) -> Expr<bool> {
     query_binary(left.expression, ">=", param(value).expression)
 }
 
-pub fn Expr.lt<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+pub fn Expr.lt<T: ToValue>(left: Expr<T>, value: T) -> Expr<bool> {
     query_binary(left.expression, "<", param(value).expression)
 }
 
-pub fn Expr.lte<T: std.Json>(left: Expr<T>, value: T) -> Expr<bool> {
+pub fn Expr.lte<T: ToValue>(left: Expr<T>, value: T) -> Expr<bool> {
     query_binary(left.expression, "<=", param(value).expression)
 }
 
-pub fn Expr.one_of<T: std.Json>(left: Expr<T>, values: Vec<T>) -> Expr<bool> {
+pub fn Expr.one_of<T: ToValue>(left: Expr<T>, values: Vec<T>) -> Expr<bool> {
     query_binary(left.expression, "IN", param(values).expression)
 }
 
-pub fn Expr.contains_item<T: std.Json>(array: Expr<Vec<T>>, value: T) -> Expr<bool> {
+pub fn Expr.contains_item<T: ToValue>(array: Expr<Vec<T>>, value: T) -> Expr<bool> {
     query_binary(array.expression, "CONTAINS", param(value).expression)
 }
 
-pub fn Expr.contains_all<T: std.Json>(array: Expr<Vec<T>>, values: Vec<T>) -> Expr<bool> {
+pub fn Expr.contains_all<T: ToValue>(array: Expr<Vec<T>>, values: Vec<T>) -> Expr<bool> {
     query_binary(array.expression, "CONTAINSALL", param(values).expression)
 }
 
-pub fn Expr.contains_any<T: std.Json>(array: Expr<Vec<T>>, values: Vec<T>) -> Expr<bool> {
+pub fn Expr.contains_any<T: ToValue>(array: Expr<Vec<T>>, values: Vec<T>) -> Expr<bool> {
     query_binary(array.expression, "CONTAINSANY", param(values).expression)
 }
 
@@ -192,7 +196,7 @@ pub fn negate(predicate: Expr<bool>) -> Expr<bool> {
     Expr { expression }
 }
 
-pub fn Expr.between<T: std.Json>(expr: Expr<T>, low: T, high: T) -> Expr<bool> {
+pub fn Expr.between<T: ToValue>(expr: Expr<T>, low: T, high: T) -> Expr<bool> {
     and(expr.gte(low), expr.lte(high))
 }
 
@@ -205,7 +209,7 @@ pub fn Expr.matches(expr: Expr<str>, reference: u16, terms: str) -> Expr<bool> {
     query_binary(expr.expression, "@$reference@", param(terms).expression)
 }
 
-pub fn Expr.knn<T: std.Json>(expr: Expr<Vec<T>>, neighbors: u32, ef: Option<u32>, vector: Vec<T>) -> Expr<bool> fails { QueryError } {
+pub fn Expr.knn<T: ToValue>(expr: Expr<Vec<T>>, neighbors: u32, ef: Option<u32>, vector: Vec<T>) -> Expr<bool> fails { QueryError } {
     if neighbors == 0 { fail .InvalidClause }
     let op = "<|$neighbors"
     if ef is .Some(ef_value) {
@@ -361,6 +365,10 @@ priv fn RecordId.expression(id: RecordId) -> Expression {
     expression
 }
 
+priv fn query_record_id_expr<T>(id: RecordId) -> Expr<T> {
+    Expr { expression: id.expression() }
+}
+
 pub fn RecordId.value(id: RecordId) -> Expr<RecordId> {
     Expr { expression: id.expression() }
 }
@@ -402,7 +410,7 @@ pub fn Target.records(ids: Vec<RecordId>) -> Target fails { QueryError } {
     Target { expression }
 }
 
-/// Model associates a table with a Blood type derived with std.Json.
+/// Model associates a table with a Blood row type using lossless `ToValue`/`FromValue` codecs.
 pub struct Model<Row> {
     priv table: Table,
 }
@@ -419,23 +427,38 @@ pub fn Model.record<Row>(model: Model<Row>, key: str) -> Target {
     RecordId.text(model.table, key).target()
 }
 
-pub fn Model.decode<Row: std.Json>(_model: Model<Row>, json: str) -> Row fails { std.json.Bad } {
-    std.json.decode<Row>(json)?
-}
-
 pub fn Model.select<Row>(model: Model<Row>) -> Select {
     select_from(model.target())
 }
 
-pub fn Model.create<Row: std.Json>(model: Model<Row>, row: Row) -> Write {
+pub fn Model.create<Row: ToValue>(model: Model<Row>, row: Row) -> Write {
     create(model.target()).content(row)
 }
 
-pub fn Model.insert<Row: std.Json>(model: Model<Row>, rows: Vec<Row>) -> Insert {
+pub fn Model.insert<Row: ToValue>(model: Model<Row>, rows: Vec<Row>) -> Insert {
     insert(model.table, rows)
 }
 
-pub fn Model.decode_rows<Row: std.Json>(_model: Model<Row>, json: str) -> Vec<Row> fails { std.json.Bad } {
+pub fn Model.decode_value<Row: FromValue>(_model: Model<Row>, v: Value) -> Row fails { DecodeError } {
+    Row.from_value(v)?
+}
+
+pub fn Model.decode_rows_value<Row: FromValue>(_model: Model<Row>, rows: Vec<Value>) -> Vec<Row> fails { DecodeError } {
+    let out: Vec<Row> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let row = Row.from_value(rows[i]) catch {
+            err => fail err.at_index(i),
+        }
+        out.push(move row)
+    }
+    out
+}
+
+pub fn Model.decode_json<Row: std.Json>(_model: Model<Row>, json: str) -> Row fails { std.json.Bad } {
+    std.json.decode<Row>(json)?
+}
+
+pub fn Model.decode_rows_json<Row: std.Json>(_model: Model<Row>, json: str) -> Vec<Row> fails { std.json.Bad } {
     std.json.decode<Vec<Row>>(json)?
 }
 
@@ -720,7 +743,7 @@ priv fn query_push_return(mut expression: Expression, output: Option<QueryReturn
     }
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum AssignmentOp {
     Set
     Add
@@ -730,6 +753,8 @@ pub enum AssignmentOp {
 
 pub struct Assignment {
     priv path: str,
+    priv op: AssignmentOp,
+    priv rhs: Expression,
     priv expression: Expression,
 }
 
@@ -742,11 +767,48 @@ pub fn assign<T>(name: str, op: AssignmentOp, value: Expr<T>) -> Assignment fail
         .Extend => " +?= ",
     })
     expression.append(value.expression)
-    Assignment { path: name.clone(), expression }
+    Assignment { path: name.clone(), op, rhs: value.expression.clone(), expression }
 }
 
-pub fn set_field<T: std.Json>(name: str, value: T) -> Assignment fails { QueryError } {
+pub fn set_field<T: ToValue>(name: str, value: T) -> Assignment fails { QueryError } {
     assign(name, .Set, param(value))?
+}
+
+/// Structured JSON Patch operation for `Write.patch(...)`, encoded losslessly as `Value.Object`.
+@derive(Eq)
+pub struct PatchOp {
+    op: str,
+    path: str,
+    value: Option<Value> = .None,
+}
+
+pub fn PatchOp.add(path: str, value: Value) -> PatchOp {
+    PatchOp { op: "add", path: path.clone(), value: .Some(value.clone()) }
+}
+
+pub fn PatchOp.replace(path: str, value: Value) -> PatchOp {
+    PatchOp { op: "replace", path: path.clone(), value: .Some(value.clone()) }
+}
+
+pub fn PatchOp.remove(path: str) -> PatchOp {
+    PatchOp { op: "remove", path: path.clone(), value: .None }
+}
+
+pub fn PatchOp.change(path: str, diff: str) -> PatchOp {
+    PatchOp { op: "change", path: path.clone(), value: .Some(.Str(diff.clone())) }
+}
+
+impl ToValue for PatchOp {
+    fn to_value(x: PatchOp) -> Value {
+        let pairs: Vec<(str, Value)> = [
+            ("op", .Str(x.op.clone())),
+            ("path", .Str(x.path.clone())),
+        ]
+        if x.value is .Some(v) {
+            pairs.push(("value", v.clone()))
+        }
+        .Object(move pairs)
+    }
 }
 
 priv fn query_push_assignments(mut expression: Expression, assignments: Vec<Assignment>) {
@@ -756,7 +818,7 @@ priv fn query_push_assignments(mut expression: Expression, assignments: Vec<Assi
     }
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv enum WriteKind {
     Create
     Update
@@ -837,24 +899,36 @@ priv fn Write.with_single_data(q: Write, move next: WriteData) -> Write {
     Write { data: .Some(move next), mode_conflict: conflict, ..q.clone() }
 }
 
-pub fn Write.content<T: std.Json>(q: Write, value: T) -> Write {
+pub fn Write.content<T: ToValue>(q: Write, value: T) -> Write {
     q.with_single_data(move WriteData.Content { value: param(value).erase() })
+}
+
+pub fn Write.content_value(q: Write, value: Value) -> Write {
+    q.with_single_data(move WriteData.Content { value: Expression.binding(value) })
 }
 
 pub fn Write.content_expr<T>(q: Write, value: Expr<T>) -> Write {
     q.with_single_data(move WriteData.Content { value: value.erase() })
 }
 
-pub fn Write.merge<T: std.Json>(q: Write, value: T) -> Write {
+pub fn Write.merge<T: ToValue>(q: Write, value: T) -> Write {
     q.with_single_data(move WriteData.Merge { value: param(value).erase() })
 }
 
-pub fn Write.patch<T: std.Json>(q: Write, patches: Vec<T>) -> Write {
+pub fn Write.merge_value(q: Write, value: Value) -> Write {
+    q.with_single_data(move WriteData.Merge { value: Expression.binding(value) })
+}
+
+pub fn Write.patch<T: ToValue>(q: Write, patches: Vec<T>) -> Write {
     q.with_single_data(move WriteData.Patch { value: param(patches).erase() })
 }
 
-pub fn Write.replace<T: std.Json>(q: Write, value: T) -> Write {
+pub fn Write.replace<T: ToValue>(q: Write, value: T) -> Write {
     q.with_single_data(move WriteData.Replace { value: param(value).erase() })
+}
+
+pub fn Write.replace_value(q: Write, value: Value) -> Write {
+    q.with_single_data(move WriteData.Replace { value: Expression.binding(value) })
 }
 
 pub fn Write.set(q: Write, assignments: Vec<Assignment>) -> Write {
@@ -1077,8 +1151,12 @@ pub struct Insert {
     priv timeout: Option<u64> = .None,
 }
 
-pub fn insert<T: std.Json>(table: Table, value: T) -> Insert {
+pub fn insert<T: ToValue>(table: Table, value: T) -> Insert {
     Insert { table: table.clone(), value: param(value).erase() }
+}
+
+pub fn insert_value(table: Table, value: Value) -> Insert {
+    Insert { table: table.clone(), value: Expression.binding(value) }
 }
 
 pub fn insert_expr<T>(table: Table, value: Expr<T>) -> Insert {
@@ -1215,7 +1293,7 @@ pub fn Expr.at<T>(expr: Expr<Vec<T>>, index: i64) -> Expr<Option<T>> {
     query_call("array::at", [expr.erase(), param(index).erase()])
 }
 
-pub fn Expr.coalesce<T: std.Json>(expr: Expr<Option<T>>, fallback: T) -> Expr<T> {
+pub fn Expr.coalesce<T: ToValue>(expr: Expr<Option<T>>, fallback: T) -> Expr<T> {
     query_binary(expr.expression, "??", param(fallback).expression)
 }
 
@@ -1223,15 +1301,15 @@ pub fn Expr.unwrap<T>(expr: Expr<Option<T>>) -> Expr<T> {
     Expr { expression: expr.erase() }
 }
 
-pub fn Expr.add<T: std.Json>(expr: Expr<T>, by: T) -> Expr<T> {
+pub fn Expr.add<T: ToValue>(expr: Expr<T>, by: T) -> Expr<T> {
     query_binary(expr.expression, "+", param(by).expression)
 }
 
-pub fn Expr.subtract<T: std.Json>(expr: Expr<T>, by: T) -> Expr<T> {
+pub fn Expr.subtract<T: ToValue>(expr: Expr<T>, by: T) -> Expr<T> {
     query_binary(expr.expression, "-", param(by).expression)
 }
 
-pub fn Expr.multiply<T: std.Json>(expr: Expr<T>, by: T) -> Expr<T> {
+pub fn Expr.multiply<T: ToValue>(expr: Expr<T>, by: T) -> Expr<T> {
     query_binary(expr.expression, "*", param(by).expression)
 }
 
@@ -1313,4 +1391,135 @@ pub fn shortest(steps: Traversal, to: RecordId, inclusive: bool = false) -> Expr
 
     if inclusive { suffix.push_sql("+inclusive") }
     query_recursive(Expression.syntax("`id`"), "..", suffix, steps)?
+}
+
+// ---------------------------------------------------------------------------
+// Package-Internal Clause Inspectors & Updaters (used by lib/validate.blood)
+// ---------------------------------------------------------------------------
+
+priv fn query_write_kind(w: Write) -> WriteKind {
+    w.kind
+}
+
+priv fn query_write_data(w: Write) -> Option<WriteData> {
+    w.data.clone()
+}
+
+priv fn query_write_replace_data(w: Write, move data: WriteData) -> Write {
+    Write { data: .Some(move data), ..w.clone() }
+}
+
+priv fn query_assignment_path(a: Assignment) -> str {
+    a.path.clone()
+}
+
+priv fn query_assignment_op(a: Assignment) -> AssignmentOp {
+    a.op
+}
+
+priv fn query_assignment_rhs(a: Assignment) -> Expression {
+    a.rhs.clone()
+}
+
+priv fn query_unset_path(u: UnsetField) -> str {
+    u.path.clone()
+}
+
+priv fn query_insert_value(q: Insert) -> Expression {
+    q.value.clone()
+}
+
+priv fn query_insert_replace_value(q: Insert, move value: Expression) -> Insert {
+    Insert { value: move value, ..q.clone() }
+}
+
+priv fn query_insert_duplicate(q: Insert) -> Vec<Assignment> {
+    q.duplicate.clone()
+}
+
+priv fn query_expr_binding(value: Value) -> Expression {
+    Expression.binding(value)
+}
+
+priv fn query_fn_call_expr<R>(name: str, args: Vec<Expression>, may_write: bool) -> Expr<R> fails { QueryError } {
+    for part in name.split("::") {
+        let _ = query_identifier(part)?
+    }
+    let result = query_call<R>(name, args)
+    if may_write {
+        let expression = result.expression
+        expression.may_write = true
+        return Expr { expression }
+    }
+    result
+}
+
+priv fn query_insert_table_name(q: Insert) -> str {
+    q.table.name.clone()
+}
+
+priv fn query_select_order_by_expr(q: Select, expr: Expression, sort: Sort) -> Select {
+    let item = expr.clone()
+    item.push_sql(if sort is .Desc { " DESC" } else { " ASC" })
+    let sorts = q.sort.clone()
+    sorts.push(item)
+    Select { sort: sorts, ..q.clone() }
+}
+
+priv fn query_write_is_single(w: Write) -> bool {
+    w.single
+}
+
+priv fn query_record_key_from_value(v: Value) -> Option<RecordKey> {
+    match v {
+        .Int(n) => .Some(.Int(n)),
+        .Str(s) => .Some(.Str(s.clone())),
+        .Uuid(bs) => match try Uuid.from_bytes(bs) {
+            .Ok(u) => .Some(.Uuid(move u)),
+            .Err(_) => .None,
+        },
+        .Array(xs) => .Some(.Array(xs.clone())),
+        .Object(pairs) => .Some(.Object(pairs.clone())),
+        .Float(x) => .Some(.Float(x)),
+        .Decimal(d) => .Some(.Decimal(d)),
+        _ => .None,
+    }
+}
+
+priv fn query_expr_single_binding(expr: Expression) -> Option<Value> {
+    if expr.may_write {
+        return .None
+    }
+    if expr.parts.len() == 1 {
+        let p0 = expr.parts[0]
+        if p0.value is .Some(v) {
+            return .Some(v.clone())
+        }
+        if p0.syntax == "NONE" {
+            return .Some(.None)
+        }
+        return .None
+    }
+    // Recognize `RecordId.expression` (`type::record($table, $key)`).
+    if expr.parts.len() == 5 {
+        let p0 = expr.parts[0]
+        let p1 = expr.parts[1]
+        let p2 = expr.parts[2]
+        let p3 = expr.parts[3]
+        let p4 = expr.parts[4]
+        if p0.value.is_none() && p0.syntax == "type::record("
+            && p2.value.is_none() && p2.syntax == ", "
+            && p4.value.is_none() && p4.syntax == ")" {
+            if p1.value is .Some(.Str(tbl)) {
+                if p3.value is .Some(key_val) {
+                    if query_record_key_from_value(key_val) is .Some(rk) {
+                        if (try RecordId.new(tbl, rk)) is .Ok(rid) {
+                            return .Some(.RecordId(move rid))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
 }

@@ -1,0 +1,561 @@
+namespace scripts_verify_typegen
+
+priv struct VerifyError {
+    message: str,
+}
+
+priv struct NegativeCase {
+    name: str,
+    source: str,
+    expected_any: Vec<str>,
+    expected_all: Vec<str>,
+}
+
+priv fn copy_lib_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for entry in std.sys.Fs.list(src)? {
+        let from_path = std.path.join(src, entry.name)
+        let to_path = std.path.join(dst, entry.name)
+        match entry.kind {
+            .Dir => copy_lib_tree(from_path, to_path)?,
+            .File => {
+                if entry.name.ends_with("_tests.blood") {
+                    continue
+                }
+                let _ = std.sys.Fs.copy_file(from_path, to_path)?
+            },
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn run_cmd(program: str, args: Vec<str>, cwd: str) -> std.sys.Output
+    needs { std.sys.Process }
+    fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn combined_output(out: std.sys.Output) -> str {
+    let text = out.stdout.clone()
+    if !out.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with("\n") {
+            text.push("\n")
+        }
+        text.push(out.stderr)
+    }
+    text
+}
+
+priv fn comprehensive_fixture_schema() -> str {
+    r#"DEFINE TABLE person SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD first_name ON TABLE person TYPE string;
+DEFINE FIELD last_name ON TABLE person TYPE string;
+DEFINE FIELD score ON TABLE person TYPE int;
+DEFINE FIELD balance ON TABLE person TYPE decimal;
+DEFINE FIELD bio ON TABLE person TYPE option<string>;
+DEFINE FIELD nickname ON TABLE person TYPE string | null;
+DEFINE FIELD role ON TABLE person TYPE string DEFAULT 'member';
+DEFINE FIELD created_by ON TABLE person TYPE string DEFAULT 'system' READONLY;
+DEFINE FIELD full_name ON TABLE person TYPE string COMPUTED string::concat($this.first_name, ' ', $this.last_name);
+DEFINE FIELD parent ON TABLE person TYPE option<record<person>>;
+DEFINE FIELD `in` ON TABLE person TYPE option<string>;
+DEFINE FIELD `type` ON TABLE person TYPE option<string>;
+DEFINE FIELD `match` ON TABLE person TYPE option<int>;
+DEFINE FIELD `region` ON TABLE person TYPE option<string>;
+DEFINE FIELD `recur` ON TABLE person TYPE option<bool>;
+DEFINE FIELD `foo-bar` ON TABLE person TYPE option<string>;
+DEFINE FIELD `foo_bar` ON TABLE person TYPE option<int>;
+DEFINE FIELD `copy` ON TABLE person TYPE option<string>;
+DEFINE FIELD `schema` ON TABLE person TYPE option<string>;
+DEFINE FIELD pair ON TABLE person TYPE option<[string, int]>;
+DEFINE FIELD quint ON TABLE person TYPE option<[string, int, bool, float, string]>;
+DEFINE FIELD mixed ON TABLE person TYPE option<string | int>;
+DEFINE FIELD payload ON TABLE person TYPE option<any>;
+DEFINE FIELD choice ON TABLE person TYPE option<[string, int, bool, float, string] | array<int>>;
+DEFINE FIELD many_quints ON TABLE person TYPE option<array<[string, int, bool, float, string]>>;
+DEFINE INDEX person_name_uniq ON TABLE person FIELDS first_name, last_name UNIQUE;
+
+DEFINE TABLE token SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD uid ON TABLE token TYPE uuid;
+DEFINE FIELD meta ON TABLE token TYPE object;
+DEFINE FIELD meta.uid ON TABLE token TYPE uuid;
+DEFINE FIELD alt ON TABLE token TYPE uuid | int;
+
+DEFINE TABLE option SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD label ON TABLE option TYPE option<string>;
+
+DEFINE TABLE set SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD tags ON TABLE set TYPE set<string>;
+
+DEFINE TABLE doc SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD meta ON TABLE doc TYPE object;
+DEFINE FIELD meta.version ON TABLE doc TYPE int READONLY;
+DEFINE FIELD items ON TABLE doc TYPE array<object>;
+DEFINE FIELD items[*].sku ON TABLE doc TYPE string READONLY;
+DEFINE FIELD items[*].qty ON TABLE doc TYPE int;
+
+DEFINE TABLE article SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD title ON TABLE article TYPE string;
+DEFINE FIELD author ON TABLE article TYPE record<person>;
+DEFINE FIELD stage ON TABLE article TYPE 'draft' | 'live';
+DEFINE FIELD price ON TABLE article TYPE decimal;
+DEFINE FIELD details ON TABLE article TYPE object;
+DEFINE FIELD details.code ON TABLE article TYPE string;
+DEFINE FIELD suppliers ON TABLE article TYPE array<record<vendor | person>, 10>;
+DEFINE INDEX article_title_uniq ON TABLE article FIELDS title UNIQUE;
+
+DEFINE TABLE authored TYPE RELATION IN person OUT article ENFORCED SCHEMAFULL PERMISSIONS NONE;
+DEFINE FIELD weight ON TABLE authored TYPE int DEFAULT 1;
+
+DEFINE FUNCTION fn::greet($who: string) -> string { RETURN string::concat('Hello, ', $who); };
+"#
+}
+
+priv fn positive_consumer_source() -> str {
+    r#"namespace typegen_fixture
+
+pub fn exercise_positive(
+    ada_ref: claret.Ref<typegen_models.PersonTable>,
+    art_ref: claret.Ref<typegen_models.ArticleTable>,
+    vendor_ref: claret.Ref<typegen_models.VendorTable>,
+    bal: decimal.Decimal,
+    price: decimal.Decimal,
+) -> Vec<claret.Statement> fails { claret.SchemaError, claret.QueryError, claret.OrmBuildError, claret.ValidationError } {
+    let orm = typegen_models.orm()?
+    let _ddl = orm.generate_ddl()?
+
+    let create_person = typegen_models.PersonCreate {
+        id: .Some(ada_ref.clone()),
+        first_name: "Ada",
+        last_name: "Lovelace",
+        score: 42,
+        balance: bal,
+        bio: .Some("mathematician"),
+        nickname: .Null,
+        role: .Absent,
+        created_by: .Present("seed"),
+        parent: .Some(ada_ref.clone()),
+        r#in: .Some("in-val"),
+        r#type: .Some("human"),
+        r#match: .Some(1),
+        r#region: .Some("eu"),
+        r#recur: .Some(true),
+        foo_bar: .Some("dash"),
+        foo_bar_2: .Some(2),
+        copy: .Some("c"),
+        schema: .Some("s"),
+        pair: .Some(("k", 1)),
+        quint: .Some(typegen_models.Person_quint { items: [.Str("a"), .Int(1), .Bool(true), .Float(1.5), .Str("z")] }),
+        mixed: .Some(.Int(7)),
+        payload: .Null,
+        choice: .Some(.Array([1, 2, 3])),
+        many_quints: .Some([typegen_models.Person_many_quints_item { items: [.Str("x"), .Int(2), .Bool(false), .Float(2.5), .Str("y")] }]),
+    }
+    let patch_person = typegen_models.PersonPatch {
+        score: .Some(99),
+        bio: .None,
+        nickname: .Present("Countess"),
+        r#type: .Present("pioneer"),
+        r#region: .Present("uk"),
+        r#recur: .Present(false),
+        payload: .Present(.Str("any-val")),
+    }
+
+    let uid = claret.Uuid.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) catch {
+        _ => fail claret.QueryError.InvalidClause,
+    }
+    let _token_create = typegen_models.TokenCreate {
+        uid: uid.clone(),
+        meta: typegen_models.Token_meta { uid: uid.clone() },
+        alt: .Uuid(uid.clone()),
+    }
+    let _token_patch = typegen_models.TokenPatch {
+        uid: .Some(uid.clone()),
+        alt: .Some(.Int(7)),
+    }
+    let _opt_create = typegen_models.Option2Create { label: .Some("ok") }
+    let _set_create = typegen_models.Set2Create { tags: claret.ValueSet { items: ["a"] } }
+    let _doc_create = typegen_models.DocCreate {
+        meta: typegen_models.Doc_meta { version: 1 },
+        items: [typegen_models.Doc_items_item { sku: "SKU-1", qty: 2 }],
+    }
+
+    let create_art = typegen_models.ArticleCreate {
+        id: .Some(art_ref.clone()),
+        title: "Analytical Engine",
+        author: ada_ref.clone(),
+        stage: .Live,
+        price,
+        details: typegen_models.Article_details { code: "AE-1" },
+        suppliers: [.Vendor(vendor_ref.clone()), .Person(ada_ref.clone())],
+    }
+
+    let _create_edge = typegen_models.AuthoredCreate {
+        r#in: .Some(ada_ref.clone()),
+        out: .Some(art_ref.clone()),
+        weight: .Present(5),
+    }
+    let _patch_edge = typegen_models.AuthoredPatch {
+        weight: .Some(6),
+    }
+
+    let author_name = typegen_models.ArticleTable.author().field(typegen_models.PersonTable.first_name())
+    let select_people = claret.TypedSelect.from_table<typegen_models.PersonTable, typegen_models.Person>()
+        .where(
+            typegen_models.PersonTable.score().gte(10)
+                .and(typegen_models.PersonTable.r#type().eq(.Some("human")))
+                .and(typegen_models.PersonTable.r#region().eq(.Some("eu")))
+                .and(typegen_models.PersonTable.r#recur().eq(.Some(true)))
+                .and(typegen_models.PersonTable.copy_2().eq(.Some("c")))
+                .and(typegen_models.PersonTable.schema_2().eq(.Some("s"))),
+        )
+        .build()?
+
+    let select_articles = claret.TypedSelect.from_table<typegen_models.ArticleTable, typegen_models.Article>()
+        .where(
+            typegen_models.ArticleTable.stage().eq(.Live)
+                .and(typegen_models.ArticleTable.details_code().eq("AE-1"))
+                .and(typegen_models.ArticleTable.author().eq(ada_ref.clone()))
+                .and(author_name.eq("Ada")),
+        )
+        .build()?
+
+    let update_art = claret.TypedWrite.update_record<typegen_models.ArticleTable, typegen_models.Article>(art_ref)
+        .set([
+            typegen_models.ArticleTable.title().set("Revised"),
+            typegen_models.ArticleTable.author().set(ada_ref.clone()),
+            typegen_models.ArticleTable.details_code().set("AE-2"),
+        ])
+        .build()?
+
+    let greet = claret.evaluate(typegen_models.fn_greet("Ada")?)
+
+    [
+        orm.build_create("person", create_person)?,
+        orm.build_update(ada_ref.record_id(), patch_person)?,
+        orm.build_create("article", create_art)?,
+        select_people,
+        select_articles,
+        update_art,
+        greet,
+    ]
+}
+"#
+}
+
+priv fn negative_cases() -> Vec<NegativeCase> {
+    [
+        NegativeCase {
+            name: "neg_unknown_field.blood",
+            source: r#"namespace typegen_fixture
+
+pub fn bad_unknown_field() -> claret.Field<typegen_models.PersonTable, str, claret.Writable> {
+    typegen_models.PersonTable.does_not_exist()
+}
+"#,
+            expected_any: ["unbound_name", "not bound", "unknown_field", "no trait impl providing"],
+            expected_all: ["does_not_exist"],
+        },
+        NegativeCase {
+            name: "neg_operand_type.blood",
+            source: r#"namespace typegen_fixture
+
+pub fn bad_operand_type() -> claret.TablePredicate<typegen_models.PersonTable> {
+    typegen_models.PersonTable.score().eq("twenty")
+}
+"#,
+            expected_any: ["type_mismatch"],
+            expected_all: ["i64", "str"],
+        },
+        NegativeCase {
+            name: "neg_readonly_write.blood",
+            source: r#"namespace typegen_fixture
+
+pub fn bad_computed_write() -> claret.TableAssignment<typegen_models.PersonTable> {
+    typegen_models.PersonTable.full_name().set("x")
+}
+
+pub fn bad_id_write(id_ref: claret.Ref<typegen_models.PersonTable>) -> claret.TableAssignment<typegen_models.PersonTable> {
+    typegen_models.PersonTable.id().set(id_ref)
+}
+"#,
+            expected_any: ["type_mismatch"],
+            expected_all: ["ReadOnly", "bad_computed_write", "bad_id_write"],
+        },
+        NegativeCase {
+            name: "neg_wrong_link.blood",
+            source: r#"namespace typegen_fixture
+
+pub fn bad_wrong_link(art_ref: claret.Ref<typegen_models.ArticleTable>) -> claret.TableAssignment<typegen_models.ArticleTable> {
+    typegen_models.ArticleTable.author().set(art_ref)
+}
+"#,
+            expected_any: ["type_mismatch"],
+            expected_all: ["PersonTable", "ArticleTable"],
+        },
+        NegativeCase {
+            name: "neg_wrong_table_field.blood",
+            source: r#"namespace typegen_fixture
+
+pub fn bad_wrong_table_field() -> claret.TypedSelect<typegen_models.PersonTable, typegen_models.Person> {
+    claret.TypedSelect.from_table<typegen_models.PersonTable, typegen_models.Person>()
+        .where(typegen_models.ArticleTable.title().eq("x"))
+}
+"#,
+            expected_any: ["type_mismatch"],
+            expected_all: ["PersonTable", "ArticleTable"],
+        },
+    ]
+}
+
+priv fn run_verify()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { VerifyError, std.sys.IoError } {
+    if !std.sys.Fs.exists("lib/package.blood")? || !std.sys.Fs.exists("package.lock")? {
+        fail VerifyError { message: "run verify_typegen.blood from the repository root" }
+    }
+
+    let td = std.r#test.TempDir.with_prefix("claret_typegen_")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let root = td.path()
+    let store_dir = td.join("store")?
+    let lib_dst = td.join("lib")?
+    let fixture_dir = td.join("fixture")?
+    let schema_path = td.join("schema.surql")?
+
+    std.sys.Fs.make_dir_all(fixture_dir)?
+    let _ = std.sys.Fs.copy_file("package.lock", td.join("package.lock")?)?
+    if std.sys.Fs.exists("blood-lint.json")? {
+        let _ = std.sys.Fs.copy_file("blood-lint.json", td.join("blood-lint.json")?)?
+    }
+    copy_lib_tree("lib", lib_dst)?
+
+    std.sys.write_text(
+        td.join("workspace.blood")?,
+        r#"Workspace {
+    members: ["lib", "fixture"]
+    toolchain: "0.0.25"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+"#,
+    )?
+    std.sys.write_text(
+        std.path.join(fixture_dir, "package.blood"),
+        r#"Package {
+    name: "typegen_fixture"
+    deps: [
+        Dep { name: "claret", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "decimal", source: .Blood }
+    ]
+}
+"#,
+    )?
+    std.sys.write_text(schema_path, comprehensive_fixture_schema())?
+
+    // 1. Generate fresh Blood models using current workspace claret_cli.main.
+    let gen_out = run_cmd(
+        "blood",
+        ["--frozen", "run", "claret_cli.main", "--", "typegen", schema_path.clone(), "blood", "--namespace", "typegen_models"],
+        "",
+    )?
+    if gen_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "claret typegen failed: ${combined_output(gen_out)}" }
+    }
+    if gen_out.stdout.contains("std.Json") || gen_out.stdout.contains("std.json.Value") {
+        fail VerifyError { message: "generated Blood models unexpectedly referenced std.Json" }
+    }
+    let models_path = std.path.join(fixture_dir, "models.blood")
+    let positive_path = std.path.join(fixture_dir, "positive.blood")
+    std.sys.write_text(models_path, gen_out.stdout)?
+    std.sys.write_text(positive_path, positive_consumer_source())?
+
+    // 2. Positive compile check & zero-warning lint on freshly generated models + positive consumer.
+    let pos_check = run_cmd(
+        "blood",
+        ["--db", store_dir.clone(), "--frozen", "check", "fixture"],
+        root,
+    )?
+    if pos_check.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "positive compile failed:\n${combined_output(pos_check)}" }
+    }
+    std.sys.Stdio.write_out("  PASS: positive compile (generated models + consumer)\n")?
+
+    let pos_lint = run_cmd(
+        "blood",
+        ["--db", store_dir.clone(), "--frozen", "lint", "fixture/models.blood"],
+        root,
+    )?
+    let lint_text = combined_output(pos_lint).trim()
+    if pos_lint.status != (std.sys.Exit.Code { code: 0 }) || (lint_text != "" && lint_text != "ok: 0 lint findings") {
+        fail VerifyError { message: "generated models produced lint findings:\n$lint_text" }
+    }
+    std.sys.Stdio.write_out("  PASS: zero lint findings on generated Blood models\n")?
+
+    // 2b. Runtime decode/round-trip tests on freshly generated models (Round 1 behavioral checks).
+    let runtime_tests_path = std.path.join(fixture_dir, "runtime_tests.blood")
+    std.sys.write_text(
+        runtime_tests_path,
+        r#"namespace typegen_fixture
+
+test "Round 1 runtime: Uuid non-Copy, prelude tables, option<any> Null, 5-tuple in unions/arrays, and unfolded [*]" {
+    // 1. Token with non-Copy Uuid in row, nested meta, union, and patch.
+    let tok_ref = claret.Ref.text<typegen_models.TokenTable>("t1")?
+    let uid = claret.Uuid.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])?
+    let tok = typegen_models.Token {
+        id: tok_ref,
+        uid: uid.clone(),
+        meta: typegen_models.Token_meta { uid: uid.clone() },
+        alt: .Uuid(uid),
+    }
+    assert claret.Value.decode_value<typegen_models.Token>(claret.ToValue.to_value(tok))? == tok
+
+    // 2. Prelude-avoiding Option2 and Set2 tables.
+    let opt_ref = claret.Ref.text<typegen_models.Option2Table>("o1")?
+    let opt_row = typegen_models.Option2 { id: opt_ref, label: .Some("hello") }
+    assert claret.Value.decode_value<typegen_models.Option2>(claret.ToValue.to_value(opt_row))? == opt_row
+    let set_ref = claret.Ref.text<typegen_models.Set2Table>("s1")?
+    let set_row = typegen_models.Set2 { id: set_ref, tags: claret.ValueSet { items: ["a", "b"] } }
+    assert claret.Value.decode_value<typegen_models.Set2>(claret.ToValue.to_value(set_row))? == set_row
+
+    // 3. option<any> accepts Absent, None, Null, and Present without UnexpectedNull.
+    let p_ref = claret.Ref.text<typegen_models.PersonTable>("p1")?
+    let bal = decimal.Decimal.parse("1.25")?
+    let base_pairs: Vec<(str, claret.Value)> = [
+        ("id", claret.ToValue.to_value(p_ref)),
+        ("first_name", .Str("Ada")),
+        ("last_name", .Str("Lovelace")),
+        ("score", .Int(10)),
+        ("balance", .Decimal(bal)),
+        ("nickname", .Null),
+        ("role", .Str("member")),
+        ("created_by", .Str("sys")),
+        ("full_name", .Str("Ada Lovelace")),
+    ]
+    let p_absent = claret.Value.decode_value<typegen_models.Person>(.Object(base_pairs.clone()))?
+    assert p_absent.payload == .None
+
+    let null_pairs = base_pairs.clone()
+    null_pairs.push(("payload", .Null))
+    let p_null = claret.Value.decode_value<typegen_models.Person>(.Object(move null_pairs))?
+    assert p_null.payload == .Null
+
+    // 4. 5-tuple inside heterogeneous union enforces exact length & element types (does not swallow array<int>!).
+    let arr_choice_pairs = base_pairs.clone()
+    arr_choice_pairs.push(("choice", .Array([.Int(1), .Int(2), .Int(3)])))
+    let p_arr = claret.Value.decode_value<typegen_models.Person>(.Object(move arr_choice_pairs))?
+    assert p_arr.choice == .Some(.Array([1, 2, 3]))
+
+    let five_ints_pairs = base_pairs.clone()
+    five_ints_pairs.push(("choice", .Array([.Int(1), .Int(2), .Int(3), .Int(4), .Int(5)])))
+    let p_five_ints = claret.Value.decode_value<typegen_models.Person>(.Object(move five_ints_pairs))?
+    assert p_five_ints.choice == .Some(.Array([1, 2, 3, 4, 5]))
+
+    let valid_tup: Vec<claret.Value> = [.Str("a"), .Int(1), .Bool(true), .Float(1.5), .Str("z")]
+    let tup_pairs = base_pairs.clone()
+    tup_pairs.push(("choice", .Array(valid_tup.clone())))
+    let p_tup = claret.Value.decode_value<typegen_models.Person>(.Object(move tup_pairs))?
+    assert p_tup.choice == .Some(.Tuple(typegen_models.Person_choice_tuple { items: valid_tup }))
+
+    // 5-tuple inside array<...> rejects wrong cardinality and wrong element type!
+    let bad_many_pairs = base_pairs.clone()
+    bad_many_pairs.push(("many_quints", .Array([.Array([.Str("only-one")])])))
+    assert (try claret.Value.decode_value<typegen_models.Person>(.Object(move bad_many_pairs))) is .Err
+
+    let bad_elem_pairs = base_pairs.clone()
+    bad_elem_pairs.push(("many_quints", .Array([.Array([.Int(999), .Int(1), .Bool(true), .Float(1.5), .Str("z")])])))
+    assert (try claret.Value.decode_value<typegen_models.Person>(.Object(move bad_elem_pairs))) is .Err
+
+    // 5. Unfolded [*] READONLY fields produce structured Doc_items_item & Doc_meta.
+    let doc_ref = claret.Ref.text<typegen_models.DocTable>("d1")?
+    let doc = typegen_models.Doc {
+        id: doc_ref,
+        meta: typegen_models.Doc_meta { version: 3 },
+        items: [typegen_models.Doc_items_item { sku: "ABC", qty: 4 }],
+    }
+    assert claret.Value.decode_value<typegen_models.Doc>(claret.ToValue.to_value(doc))? == doc
+}
+"#,
+    )?
+    let rt_test = run_cmd(
+        "blood",
+        ["--db", store_dir.clone(), "--frozen", "test", "fixture"],
+        root,
+    )?
+    if rt_test.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "generated models runtime tests failed:\n${combined_output(rt_test)}" }
+    }
+    std.sys.Fs.remove(runtime_tests_path)?
+    std.sys.Stdio.write_out("  PASS: runtime decode tests on generated Blood models\n")?
+
+    // 3. Negative compile-fail fixtures (Q25): each must fail check with an expected diagnostic.
+    let failures: Vec<str> = []
+    for neg in negative_cases() {
+        let neg_path = std.path.join(fixture_dir, neg.name)
+        std.sys.write_text(neg_path, neg.source)?
+        let res = run_cmd(
+            "blood",
+            ["--db", store_dir.clone(), "--frozen", "check", "fixture"],
+            root,
+        )?
+        std.sys.Fs.remove(neg_path)?
+
+        let diag = combined_output(res)
+        let matched_any = false
+        for needle in neg.expected_any {
+            if diag.contains(needle) {
+                matched_any = true
+                break
+            }
+        }
+        let matched_all = true
+        for req in neg.expected_all {
+            if !diag.contains(req) {
+                matched_all = false
+                break
+            }
+        }
+        if res.status == (std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.eprintln("  FAIL: ${neg.name} unexpectedly compiled with exit 0")
+            failures.push("${neg.name}: unexpectedly compiled")
+        } else if !matched_any || !matched_all {
+            std.sys.Stdio.eprintln("  FAIL: ${neg.name} failed without expected diagnostic (any: ${std.text.join(neg.expected_any, " | ")}; all: ${std.text.join(neg.expected_all, ", ")}):\n$diag")
+            failures.push("${neg.name}: missing expected diagnostic")
+        } else {
+            let first_line = diag.lines().get_cloned(0) ?? diag.trim()
+            std.sys.Stdio.write_out("  PASS: ${neg.name} rejected -> $first_line\n")?
+        }
+    }
+
+    if !failures.is_empty() {
+        fail VerifyError { message: "${failures.len()} negative compile-fail fixture(s) failed" }
+    }
+    std.sys.Stdio.write_out("ok: compiled Blood typegen positive + 5 negative fixtures verified\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_verify()?
+            0
+        } catch {
+            VerifyError { message } => {
+                std.sys.Stdio.eprintln("verify_typegen failed: $message")
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("verify_typegen I/O error on $path")
+                1
+            },
+        }
+    }
+}

@@ -1,21 +1,63 @@
 namespace claret
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 priv struct QueryFixturePerson {
     name: str,
     score: i64,
 }
 
-@derive(std.Json)
+impl ToValue for QueryFixturePerson {
+    fn to_value(x: QueryFixturePerson) -> Value {
+        .Object([
+            ("name", .Str(x.name.clone())),
+            ("score", .Int(x.score)),
+        ])
+    }
+}
+
+impl FromValue for QueryFixturePerson {
+    fn from_value(v: Value) -> QueryFixturePerson fails { DecodeError } {
+        let r = ObjectReader.from_value(v)?
+        QueryFixturePerson {
+            name: r.require<str>("name")?,
+            score: r.require<i64>("score")?,
+        }
+    }
+}
+
+@derive(std.Json, Eq)
 priv struct QueryFixturePatch {
     op: str,
     path: str,
     value: str,
 }
 
-@derive(std.Json)
+impl ToValue for QueryFixturePatch {
+    fn to_value(x: QueryFixturePatch) -> Value {
+        .Object([
+            ("op", .Str(x.op.clone())),
+            ("path", .Str(x.path.clone())),
+            ("value", .Str(x.value.clone())),
+        ])
+    }
+}
+
+@derive(std.Json, Eq)
 priv struct QueryFixtureMeta {
     tag: str,
+}
+
+impl ToValue for QueryFixtureMeta {
+    fn to_value(x: QueryFixtureMeta) -> Value {
+        .Object([("tag", .Str(x.tag.clone()))])
+    }
+}
+
+@derive(Copy)
+priv struct QueryPersonMarker {}
+
+impl TableMarker for QueryPersonMarker {
+    fn table_name() -> str { "people" }
 }
 
 test "select builds an immutable scope with all predicates bound" {
@@ -58,11 +100,21 @@ test "model writes and decodes using the same Blood row type" {
     assert stmt.writes
     assert stmt.sql == "CREATE `people` CONTENT $$insert_one_q0"
     let payload = stmt.vars.get("insert_one_q0")?
-    let decoded = model.decode(Value.to_json(payload).encode())?
-    assert decoded.name == "Ada"
-    assert decoded.score == 7
-    let invalid = try model.decode("{\"name\":false,\"score\":7}")
-    assert invalid.is_err()
+    let decoded = model.decode_value(payload.clone())?
+    assert decoded == row
+    let decoded_rows = model.decode_rows_value([payload.clone()])?
+    assert decoded_rows == [row.clone()]
+    let decoded_json = model.decode_json(Value.to_json(payload).encode())?
+    assert decoded_json == row
+    let invalid_val = try model.decode_value(.Object([("name", .Bool(false)), ("score", .Int(7))]))
+    assert invalid_val == .Err(DecodeError { kind: .TypeMismatch, path: "name" })
+    let invalid_rows = try model.decode_rows_value([
+        payload.clone(),
+        .Object([("name", .Str("Grace")), ("score", .Str("bad"))]),
+    ])
+    assert invalid_rows == .Err(DecodeError { kind: .TypeMismatch, path: "[1].score" })
+    let invalid_json = try model.decode_json("{\"name\":false,\"score\":7}")
+    assert invalid_json.is_err()
 }
 
 test "record lookup keeps compound IDs, SQL and values separate" {
@@ -657,7 +709,7 @@ test "full public builder inventory covers positive and negative construction" {
     let model_ins = model.insert([row]).build()?
     assert model_ins.writes
     assert model_ins.sql == "INSERT INTO `people` $$q0"
-    let decoded_rows = model.decode_rows("[{\"name\":\"Ada\",\"score\":1}]")?
+    let decoded_rows = model.decode_rows_json("[{\"name\":\"Ada\",\"score\":1}]")?
     assert decoded_rows.len() == 1 && decoded_rows[0].name == "Ada"
 
     let score = field<i64>("score")?
@@ -772,4 +824,72 @@ test "write builders enforce UNSET overlap, CREATE/RELATE SET+UNSET refusal, edg
     assert branch_a.vars.len() == 4
     assert branch_b.vars.len() == 3
     assert base_built.vars.len() == 3
+}
+
+test "lossless param, PatchOp, and *_value write helpers avoid JSON round-trips" {
+    let u = Uuid.parse("01234567-89ab-cdef-fedc-ba9876543210")?
+    let dt = Datetime.new(1_700_000_000, 123_456_789)?
+    let dec = decimal.Decimal.parse_exact("12.50")?
+    let pt = Point.new(12.5, 41.9)?
+    let buf = ByteBuf { bytes: [0x00, 0x7f, 0xff] }
+    let vset: ValueSet<str> = ValueSet { items: ["alpha", "beta"] }
+    let pref = Ref.text<QueryPersonMarker>("ada")?
+
+    assert evaluate(param(u.clone())).vars.get("q0")? == .Uuid(u.as_bytes().to_vec())
+    assert evaluate(param(dt)).vars.get("q0")? == .Datetime { seconds: dt.seconds, nanos: dt.nanos }
+    assert evaluate(param(dec)).vars.get("q0")? == .Decimal(dec)
+    assert evaluate(param(pt)).vars.get("q0")? == .Geometry(.Point(pt))
+    assert evaluate(param(buf.clone())).vars.get("q0")? == .Bytes(buf.bytes.clone())
+    assert evaluate(param(vset)).vars.get("q0")? == .Set([.Str("alpha"), .Str("beta")])
+    assert evaluate(param(pref.clone())).vars.get("q0")? == .RecordId(pref.record_id())
+
+    // Explicit param_json still works for JSON interop
+    let json_stmt = evaluate(param_json(QueryFixturePerson { name: "Ada", score: 7 }))
+    assert json_stmt.vars.get("q0")? == .Object([("name", .Str("Ada")), ("score", .Int(7))])
+
+    // Expr comparisons and set_field accept rich ToValue types directly
+    let ref_sel = select("posts")?
+        .where(field<Ref<QueryPersonMarker>>("author")?.eq(pref.clone()))
+        .build()?
+    assert ref_sel.vars.get("q0")? == .RecordId(pref.record_id())
+
+    let set_rich = update(record("items", "one")?)
+        .set([
+            set_field("price", dec)?,
+            set_field("created_at", dt)?,
+            set_field("owner", pref.clone())?,
+        ])
+        .build()?
+    assert set_rich.vars.get("q2")? == .Decimal(dec)
+    assert set_rich.vars.get("q3")? == .Datetime { seconds: dt.seconds, nanos: dt.nanos }
+    assert set_rich.vars.get("q4")? == .RecordId(pref.record_id())
+
+    // PatchOp emits exact Value.Array of Value.Object ops
+    let patch_ops: Vec<PatchOp> = [
+        PatchOp.add("/tag", .Str("new")),
+        PatchOp.replace("/score", .Int(99)),
+        PatchOp.remove("/old"),
+        PatchOp.change("/note", "@@ -1 +1 @@\n-a\n+b\n"),
+    ]
+    let patch_stmt = update(record("people", "ada")?)
+        .patch(patch_ops)
+        .build()?
+    assert patch_stmt.sql == "UPDATE type::record($$q0, $$q1) PATCH $$q2"
+    assert patch_stmt.vars.get("q2")? == .Array([
+        .Object([("op", .Str("add")), ("path", .Str("/tag")), ("value", .Str("new"))]),
+        .Object([("op", .Str("replace")), ("path", .Str("/score")), ("value", .Int(99))]),
+        .Object([("op", .Str("remove")), ("path", .Str("/old"))]),
+        .Object([("op", .Str("change")), ("path", .Str("/note")), ("value", .Str("@@ -1 +1 @@\n-a\n+b\n"))]),
+    ])
+
+    // Write.*_value and insert_value bind exact Value directly
+    let payload = Value.Object([("price", .Decimal(dec)), ("owner", .RecordId(pref.record_id()))])
+    let cw = create(record("items", "v1")?).content_value(payload).build()?
+    assert cw.vars.get("q2")? == payload
+    let mw = update(record("items", "v1")?).merge_value(payload).build()?
+    assert mw.vars.get("q2")? == payload
+    let rw = update(record("items", "v1")?).replace_value(payload).build()?
+    assert rw.vars.get("q2")? == payload
+    let ins = insert_value(Table.named("items")?, .Array([payload.clone()])).build()?
+    assert ins.vars.get("q0")? == .Array([payload])
 }

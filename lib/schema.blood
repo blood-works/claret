@@ -1,6 +1,6 @@
 namespace claret
 
-@derive(std.Json, Eq)
+@derive(Eq)
 pub struct SchemaDefinition {
     kind: str,
     name: str,
@@ -11,8 +11,142 @@ pub struct SchemaDefinition {
     schemafull: bool = false,
     relation: bool = false,
     read_only: bool = false,
+    flexible: bool = false,
+    has_default: bool = false,
+    default_always: bool = false,
+    computed: bool = false,
+    computed_expr: str = "",
+    enforced: bool = false,
+    in_tables: Vec<str> = [],
+    out_tables: Vec<str> = [],
+    table_kind: str = "",
+    index_kind: str = "",
+    index_fields: Vec<str> = [],
+    fn_params: Vec<(str, str)> = [],
+    fn_return: str = "",
     statement: str,
     name_start: u64,
+}
+
+@derive(std.Json)
+priv struct SchemaFnParamJson {
+    name: str,
+    type_name: str,
+}
+
+@derive(std.Json)
+priv struct SchemaDefinitionJson {
+    kind: str,
+    name: str,
+    name_sql: str,
+    scope: str = "",
+    scope_sql: str = "",
+    type_name: str = "",
+    schemafull: bool = false,
+    relation: bool = false,
+    read_only: bool = false,
+    flexible: bool = false,
+    has_default: bool = false,
+    default_always: bool = false,
+    computed: bool = false,
+    computed_expr: str = "",
+    enforced: bool = false,
+    in_tables: Vec<str> = [],
+    out_tables: Vec<str> = [],
+    table_kind: str = "",
+    index_kind: str = "",
+    index_fields: Vec<str> = [],
+    fn_params: Vec<SchemaFnParamJson> = [],
+    fn_return: str = "",
+    statement: str,
+    name_start: u64,
+}
+
+priv fn schema_def_to_json_wire(d: SchemaDefinition) -> SchemaDefinitionJson {
+    let params: Vec<SchemaFnParamJson> = Vec.with_capacity(d.fn_params.len())
+    for p in d.fn_params {
+        params.push(SchemaFnParamJson { name: p.0.clone(), type_name: p.1.clone() })
+    }
+    SchemaDefinitionJson {
+        kind: d.kind.clone(),
+        name: d.name.clone(),
+        name_sql: d.name_sql.clone(),
+        scope: d.scope.clone(),
+        scope_sql: d.scope_sql.clone(),
+        type_name: d.type_name.clone(),
+        schemafull: d.schemafull,
+        relation: d.relation,
+        read_only: d.read_only,
+        flexible: d.flexible,
+        has_default: d.has_default,
+        default_always: d.default_always,
+        computed: d.computed,
+        computed_expr: d.computed_expr.clone(),
+        enforced: d.enforced,
+        in_tables: d.in_tables.clone(),
+        out_tables: d.out_tables.clone(),
+        table_kind: d.table_kind.clone(),
+        index_kind: d.index_kind.clone(),
+        index_fields: d.index_fields.clone(),
+        fn_params: move params,
+        fn_return: d.fn_return.clone(),
+        statement: d.statement.clone(),
+        name_start: d.name_start,
+    }
+}
+
+priv fn schema_def_from_json_wire(w: SchemaDefinitionJson) -> SchemaDefinition {
+    let params: Vec<(str, str)> = Vec.with_capacity(w.fn_params.len())
+    for p in w.fn_params {
+        params.push((p.name.clone(), p.type_name.clone()))
+    }
+    SchemaDefinition {
+        kind: w.kind.clone(),
+        name: w.name.clone(),
+        name_sql: w.name_sql.clone(),
+        scope: w.scope.clone(),
+        scope_sql: w.scope_sql.clone(),
+        type_name: w.type_name.clone(),
+        schemafull: w.schemafull,
+        relation: w.relation,
+        read_only: w.read_only,
+        flexible: w.flexible,
+        has_default: w.has_default,
+        default_always: w.default_always,
+        computed: w.computed,
+        computed_expr: w.computed_expr.clone(),
+        enforced: w.enforced,
+        in_tables: w.in_tables.clone(),
+        out_tables: w.out_tables.clone(),
+        table_kind: w.table_kind.clone(),
+        index_kind: w.index_kind.clone(),
+        index_fields: w.index_fields.clone(),
+        fn_params: move params,
+        fn_return: w.fn_return.clone(),
+        statement: w.statement.clone(),
+        name_start: w.name_start,
+    }
+}
+
+impl std.Json for SchemaDefinition {
+    fn to_json(x: SchemaDefinition, mut out: [u8], mut at: u64) {
+        let wire = schema_def_to_json_wire(x)
+        std.Json.to_json(wire, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> SchemaDefinition fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SchemaDefinition fails { std.json.Bad } {
+        let wire: SchemaDefinitionJson = std.Json.from_json_at(bytes, mut at, depth)?
+        schema_def_from_json_wire(wire)
+    }
+
+    fn absent() -> SchemaDefinition fails { std.json.Bad } {
+        let wire: SchemaDefinitionJson = std.Json.absent()?
+        schema_def_from_json_wire(wire)
+    }
 }
 
 @derive(std.Json, Eq)
@@ -254,6 +388,17 @@ priv struct SchemaName {
     next: u64,
 }
 
+priv fn schema_consume_wildcards(tokens: Vec<SchemaToken>, mut i: u64, mut canonical: str, mut rendered: str) {
+    while i + 2 < tokens.len() &&
+        tokens[i].kind == .Symbol && tokens[i].text == "[" &&
+        tokens[i + 1].kind == .Symbol && tokens[i + 1].text == "*" &&
+        tokens[i + 2].kind == .Symbol && tokens[i + 2].text == "]" {
+        canonical.push("[*]")
+        rendered.push("[*]")
+        i += 3
+    }
+}
+
 priv fn schema_parse_name(tokens: Vec<SchemaToken>, start: u64, path: bool, qualified: bool, param: bool) -> SchemaName fails { SchemaError } {
     let i = start
     if param {
@@ -276,6 +421,9 @@ priv fn schema_parse_name(tokens: Vec<SchemaToken>, start: u64, path: bool, qual
     if param { rendered.push("$") }
     rendered.push(token.text)
     i += 1
+    if path {
+        schema_consume_wildcards(tokens, mut i, mut canonical, mut rendered)
+    }
     while i + 1 < tokens.len() {
         let separator = tokens[i].text
         if !((path || qualified) && separator == "." || qualified && separator == "::") { break }
@@ -288,6 +436,9 @@ priv fn schema_parse_name(tokens: Vec<SchemaToken>, start: u64, path: bool, qual
         rendered.push(separator)
         rendered.push(piece.text)
         i += 2
+        if path && piece.text != "*" {
+            schema_consume_wildcards(tokens, mut i, mut canonical, mut rendered)
+        }
     }
     SchemaName { canonical, text: rendered, next: i }
 }
@@ -305,13 +456,28 @@ priv fn schema_scope_kind(kind: str) -> bool {
 }
 
 priv fn schema_field_clause(tokens: Vec<SchemaToken>, i: u64) -> bool {
+    if tokens[i].kind != .Word { return false }
     let word = schema_upper(tokens[i].text)
     word == "ASSERT" || word == "VALUE" || word == "DEFAULT" || word == "PERMISSIONS" || word == "COMMENT" ||
         word == "READONLY" || word == "REFERENCE" || word == "FLEXIBLE" || word == "COMPUTED" || word == "GRAPHQL" ||
         word == "INLINE" || word == "MIGRATE" || word == "SQL"
 }
 
-priv fn schema_field_type(statement: str, tokens: Vec<SchemaToken>, start: u64) -> str fails { SchemaError } {
+priv fn schema_field_clause_boundary(tokens: Vec<SchemaToken>, i: u64, start: u64) -> bool {
+    if !schema_field_clause(tokens, i) { return false }
+    if i > start {
+        let prev = tokens[i - 1]
+        if prev.kind == .Symbol && (prev.text == "." || prev.text == "::" || prev.text == "$") {
+            return false
+        }
+    }
+    if i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol && tokens[i + 1].text == "::" {
+        return false
+    }
+    true
+}
+
+priv fn schema_field_type_end(statement: str, tokens: Vec<SchemaToken>, start: u64) -> (str, u64) fails { SchemaError } {
     if start == tokens.len() {
         fail .Syntax { offset: statement.len(), message: "missing TYPE expression" }
     }
@@ -320,9 +486,9 @@ priv fn schema_field_type(statement: str, tokens: Vec<SchemaToken>, start: u64) 
     let end = start
     while end < tokens.len() {
         let token = tokens[end]
-        if stack.is_empty() && angles == 0 && schema_field_clause(tokens, end) { break }
+        if stack.is_empty() && angles == 0 && schema_field_clause_boundary(tokens, end, start) { break }
         if token.kind == .Symbol {
-            if token.text == "<" { angles += 1 }
+            if token.text == "<" || token.text == "<-" { angles += 1 }
             if token.text == ">" {
                 if angles == 0 {
                     fail .Syntax { offset: token.start, message: "unexpected TYPE delimiter" }
@@ -336,7 +502,132 @@ priv fn schema_field_type(statement: str, tokens: Vec<SchemaToken>, start: u64) 
     if angles != 0 || !stack.is_empty() || end == start {
         fail .Syntax { offset: tokens[start].start, message: "invalid TYPE expression" }
     }
-    statement[tokens[start].start..tokens[end - 1].end].clone()
+    (statement[tokens[start].start..tokens[end - 1].end].clone(), end)
+}
+
+priv fn schema_field_expr_end(tokens: Vec<SchemaToken>, start: u64) -> u64 fails { SchemaError } {
+    let stack: Vec<str> = []
+    let end = start
+    while end < tokens.len() {
+        let token = tokens[end]
+        if stack.is_empty() && schema_field_clause_boundary(tokens, end, start) { break }
+        schema_balanced(mut stack, token)?
+        end += 1
+    }
+    if !stack.is_empty() {
+        fail .Syntax { offset: tokens[start].start, message: "unterminated delimiter" }
+    }
+    end
+}
+
+priv fn schema_parse_table_list(tokens: Vec<SchemaToken>, start: u64, mut out: Vec<str>) -> u64 fails { SchemaError } {
+    let first = schema_parse_name(tokens, start, false, false, false)?
+    out.push(first.canonical)
+    let i = first.next
+    while i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == "|" {
+        i += 1
+        let next_tbl = schema_parse_name(tokens, i, false, false, false)?
+        out.push(next_tbl.canonical)
+        i = next_tbl.next
+    }
+    i
+}
+
+priv fn schema_parse_function_sig(statement: str, tokens: Vec<SchemaToken>, start: u64) -> (Vec<(str, str)>, str, u64) fails { SchemaError } {
+    let params: Vec<(str, str)> = []
+    let ret = ""
+    let i = start
+    if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == "(" {
+        i += 1
+        if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == ")" {
+            i += 1
+        } else {
+            while true {
+                if i >= tokens.len() {
+                    fail .Syntax { offset: statement.len(), message: "unterminated function parameter list" }
+                }
+                if tokens[i].kind == .Symbol && tokens[i].text == "$" {
+                    i += 1
+                }
+                if i >= tokens.len() || !schema_name_token(tokens[i]) {
+                    fail .Syntax { offset: if i < tokens.len() { tokens[i].start } else { statement.len() }, message: "expected function parameter name" }
+                }
+                let pname = schema_unquote_name(tokens[i].text)
+                i += 1
+                let ptype = ""
+                if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == ":" {
+                    i += 1
+                    let tstart = i
+                    let pstack: Vec<str> = []
+                    let angles: u64 = 0
+                    while i < tokens.len() {
+                        let tok = tokens[i]
+                        if pstack.is_empty() && angles == 0 && tok.kind == .Symbol && (tok.text == "," || tok.text == ")") {
+                            break
+                        }
+                        if tok.kind == .Symbol {
+                            if tok.text == "<" || tok.text == "<-" { angles += 1 }
+                            if tok.text == ">" {
+                                if angles == 0 {
+                                    fail .Syntax { offset: tok.start, message: "unexpected delimiter in parameter type" }
+                                }
+                                angles -= 1
+                            }
+                        }
+                        schema_balanced(mut pstack, tok)?
+                        i += 1
+                    }
+                    if i == tstart || angles != 0 || !pstack.is_empty() {
+                        fail .Syntax { offset: if tstart < tokens.len() { tokens[tstart].start } else { statement.len() }, message: "invalid function parameter type" }
+                    }
+                    ptype = statement[tokens[tstart].start..tokens[i - 1].end].clone()
+                }
+                params.push((move pname, move ptype))
+                if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == "," {
+                    i += 1
+                    if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == ")" {
+                        i += 1
+                        break
+                    }
+                    continue
+                }
+                if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == ")" {
+                    i += 1
+                    break
+                }
+                fail .Syntax { offset: if i < tokens.len() { tokens[i].start } else { statement.len() }, message: "expected ',' or ')' in function parameters" }
+            }
+        }
+    }
+    if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == "->" {
+        i += 1
+        let rstart = i
+        let rstack: Vec<str> = []
+        let angles: u64 = 0
+        while i < tokens.len() {
+            let tok = tokens[i]
+            if rstack.is_empty() && angles == 0 && tok.kind == .Symbol && tok.text == "{" && i > rstart &&
+                !(tokens[i - 1].kind == .Symbol && tokens[i - 1].text == "|") {
+                break
+            }
+            if tok.kind == .Symbol {
+                if tok.text == "<" || tok.text == "<-" { angles += 1 }
+                if tok.text == ">" {
+                    if angles == 0 {
+                        fail .Syntax { offset: tok.start, message: "unexpected delimiter in return type" }
+                    }
+                    angles -= 1
+                }
+            }
+            schema_balanced(mut rstack, tok)?
+            i += 1
+        }
+        if i == rstart || angles != 0 || !rstack.is_empty() {
+            fail .Syntax { offset: if rstart < tokens.len() { tokens[rstart].start } else { statement.len() }, message: "invalid function return type" }
+        }
+        ret = statement[tokens[rstart].start..tokens[i - 1].end].clone()
+    }
+    (params, ret, i)
 }
 
 priv fn schema_definition(statement: str) -> SchemaDefinition fails { SchemaError } {
@@ -396,23 +687,204 @@ priv fn schema_definition(statement: str) -> SchemaDefinition fails { SchemaErro
     let schemafull = false
     let relation = false
     let read_only = false
+    let flexible = false
+    let has_default = false
+    let default_always = false
+    let computed = false
+    let computed_expr = ""
+    let enforced = false
+    let in_tables: Vec<str> = []
+    let out_tables: Vec<str> = []
+    let table_kind = ""
+    let index_kind = ""
+    let index_fields: Vec<str> = []
+    let fn_params: Vec<(str, str)> = []
+    let fn_return = ""
+    if kind == "FUNCTION" {
+        let sig = schema_parse_function_sig(statement, tokens, i)?
+        fn_params = sig.0
+        fn_return = sig.1
+        i = sig.2
+    }
     let type_name = ""
     let stack: Vec<str> = []
+    let in_table_tail = false
+    let in_index_where = false
     while i < tokens.len() {
         if stack.is_empty() {
-            if kind == "TABLE" && schema_kw(tokens, i, "SCHEMAFULL") { schemafull = true }
-            if kind == "TABLE" && schema_kw(tokens, i, "TYPE") && schema_kw(tokens, i + 1, "RELATION") { relation = true }
-            if kind == "FIELD" && schema_kw(tokens, i, "READONLY") { read_only = true }
-            if kind == "FIELD" && schema_kw(tokens, i, "TYPE") && type_name.is_empty() {
-                type_name = schema_field_type(statement, tokens, i + 1)?
+            if kind == "TABLE" && !in_table_tail {
+                if schema_kw(tokens, i, "AS") || schema_kw(tokens, i, "PERMISSIONS") || schema_kw(tokens, i, "COMMENT") {
+                    in_table_tail = true
+                    i += 1
+                    continue
+                }
+                if schema_kw(tokens, i, "SCHEMAFULL") {
+                    schemafull = true
+                    i += 1
+                    continue
+                }
+                if schema_kw(tokens, i, "ENFORCED") {
+                    enforced = true
+                    i += 1
+                    continue
+                }
+                if schema_kw(tokens, i, "TYPE") && table_kind.is_empty() {
+                    if schema_kw(tokens, i + 1, "NORMAL") {
+                        table_kind = "NORMAL"
+                        i += 2
+                        continue
+                    }
+                    if schema_kw(tokens, i + 1, "ANY") {
+                        table_kind = "ANY"
+                        i += 2
+                        continue
+                    }
+                    if schema_kw(tokens, i + 1, "RELATION") {
+                        relation = true
+                        table_kind = "RELATION"
+                        i += 2
+                        while i < tokens.len() {
+                            if schema_kw(tokens, i, "IN") || schema_kw(tokens, i, "FROM") {
+                                i = schema_parse_table_list(tokens, i + 1, mut in_tables)?
+                            } else if schema_kw(tokens, i, "OUT") || schema_kw(tokens, i, "TO") {
+                                i = schema_parse_table_list(tokens, i + 1, mut out_tables)?
+                            } else if schema_kw(tokens, i, "ENFORCED") {
+                                enforced = true
+                                i += 1
+                            } else {
+                                break
+                            }
+                        }
+                        continue
+                    }
+                }
+            }
+            if kind == "FIELD" {
+                if schema_kw(tokens, i, "FLEXIBLE") {
+                    flexible = true
+                    i += 1
+                    continue
+                }
+                if schema_kw(tokens, i, "READONLY") {
+                    read_only = true
+                    i += 1
+                    continue
+                }
+                if schema_kw(tokens, i, "TYPE") && type_name.is_empty() {
+                    let parsed_type = schema_field_type_end(statement, tokens, i + 1)?
+                    type_name = parsed_type.0
+                    i = parsed_type.1
+                    continue
+                }
+                if schema_kw(tokens, i, "DEFAULT") && !has_default {
+                    has_default = true
+                    let expr_start = i + 1
+                    if schema_kw(tokens, expr_start, "ALWAYS") {
+                        default_always = true
+                        expr_start += 1
+                    }
+                    if expr_start >= tokens.len() {
+                        fail .Syntax { offset: statement.len(), message: "missing DEFAULT expression" }
+                    }
+                    let expr_end = schema_field_expr_end(tokens, expr_start)?
+                    if expr_end == expr_start {
+                        fail .Syntax { offset: tokens[expr_start].start, message: "missing DEFAULT expression" }
+                    }
+                    i = expr_end
+                    continue
+                }
+                if schema_kw(tokens, i, "COMPUTED") && !computed {
+                    computed = true
+                    let expr_start = i + 1
+                    if expr_start >= tokens.len() {
+                        fail .Syntax { offset: statement.len(), message: "missing COMPUTED expression" }
+                    }
+                    let expr_end = schema_field_expr_end(tokens, expr_start)?
+                    if expr_end == expr_start {
+                        fail .Syntax { offset: tokens[expr_start].start, message: "missing COMPUTED expression" }
+                    }
+                    computed_expr = statement[tokens[expr_start].start..tokens[expr_end - 1].end].clone()
+                    i = expr_end
+                    continue
+                }
+                if schema_kw(tokens, i, "VALUE") || schema_kw(tokens, i, "ASSERT") {
+                    let expr_start = i + 1
+                    if expr_start < tokens.len() {
+                        i = schema_field_expr_end(tokens, expr_start)?
+                        continue
+                    }
+                }
+                if schema_kw(tokens, i, "PERMISSIONS") {
+                    if schema_kw(tokens, i + 1, "NONE") || schema_kw(tokens, i + 1, "FULL") {
+                        i += 2
+                        continue
+                    }
+                    if schema_kw(tokens, i + 1, "FOR") || schema_kw(tokens, i + 1, "WHERE") {
+                        i += 1
+                        while i < tokens.len() {
+                            if stack.is_empty() && schema_kw(tokens, i, "COMMENT") { break }
+                            schema_balanced(mut stack, tokens[i])?
+                            i += 1
+                        }
+                        continue
+                    }
+                }
+            }
+            if kind == "INDEX" && !in_index_where {
+                if schema_kw(tokens, i, "WHERE") || schema_kw(tokens, i, "COMMENT") {
+                    in_index_where = true
+                    i += 1
+                    continue
+                }
+                if schema_kw(tokens, i, "FIELDS") || schema_kw(tokens, i, "COLUMNS") {
+                    i += 1
+                    while i < tokens.len() {
+                        let col = schema_parse_name(tokens, i, true, false, false)?
+                        index_fields.push(col.canonical)
+                        i = col.next
+                        if i < tokens.len() && tokens[i].kind == .Symbol && tokens[i].text == "," {
+                            i += 1
+                            continue
+                        }
+                        break
+                    }
+                    continue
+                }
+                if index_kind.is_empty() {
+                    if schema_kw(tokens, i, "UNIQUE") {
+                        index_kind = "UNIQUE"
+                    } else if schema_kw(tokens, i, "COUNT") {
+                        index_kind = "COUNT"
+                    } else if schema_kw(tokens, i, "FULLTEXT") || schema_kw(tokens, i, "SEARCH") {
+                        index_kind = "FULLTEXT"
+                    } else if schema_kw(tokens, i, "HNSW") {
+                        index_kind = "HNSW"
+                    } else if schema_kw(tokens, i, "DISKANN") {
+                        index_kind = "DISKANN"
+                    } else if schema_kw(tokens, i, "MTREE") {
+                        index_kind = "MTREE"
+                    } else if schema_kw(tokens, i, "BRUTEFORCE") {
+                        index_kind = "BRUTEFORCE"
+                    } else if schema_kw(tokens, i, "SPATIAL") {
+                        index_kind = "SPATIAL"
+                    }
+                }
             }
         }
         schema_balanced(mut stack, tokens[i])?
         i += 1
     }
+    if !stack.is_empty() {
+        fail .Syntax { offset: statement.len(), message: "unterminated delimiter" }
+    }
+    if kind == "INDEX" && index_kind.is_empty() {
+        index_kind = "STANDARD"
+    }
     SchemaDefinition {
         kind, name: name.canonical.clone(), name_sql: name.text.clone(), scope, scope_sql, type_name,
-        schemafull, relation, read_only, statement: statement.clone(), name_start: tokens[name_at].start,
+        schemafull, relation, read_only, flexible, has_default, default_always, computed, computed_expr,
+        enforced, in_tables, out_tables, table_kind, index_kind, index_fields, fn_params, fn_return,
+        statement: statement.clone(), name_start: tokens[name_at].start,
     }
 }
 

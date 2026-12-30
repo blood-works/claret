@@ -6,6 +6,15 @@ priv struct DemoRow {
     score: i64,
 }
 
+impl claret.ToValue for DemoRow {
+    fn to_value(x: DemoRow) -> claret.Value {
+        .Object([
+            ("name", .Str(x.name.clone())),
+            ("score", .Int(x.score)),
+        ])
+    }
+}
+
 @derive(Copy, std.Json, Eq)
 priv struct IncompatibleRow {
     required_count: i64,
@@ -23,17 +32,20 @@ priv struct MarkerHitsRow {
 }
 
 @derive(std.Json, Eq)
-priv struct PatchStrOp {
-    op: str,
-    path: str,
-    value: str,
-}
-
-@derive(std.Json, Eq)
 priv struct InvRow {
     sku: str,
     qty: i64,
     label: str,
+}
+
+impl claret.ToValue for InvRow {
+    fn to_value(x: InvRow) -> claret.Value {
+        .Object([
+            ("label", .Str(x.label.clone())),
+            ("qty", .Int(x.qty)),
+            ("sku", .Str(x.sku.clone())),
+        ])
+    }
 }
 
 @derive(std.Json, Eq)
@@ -46,6 +58,12 @@ priv struct DiffPatchOp {
 @derive(std.Json, Eq)
 priv struct PersonNameRow {
     name: str,
+}
+
+impl claret.ToValue for PersonNameRow {
+    fn to_value(x: PersonNameRow) -> claret.Value {
+        .Object([("name", .Str(x.name.clone()))])
+    }
 }
 
 @derive(std.Json, Eq)
@@ -848,9 +866,9 @@ test "Q02 Q03 Q04 Q05 Q06 Q07 Q08 Q10 Q11 stored row writes and return shapes" {
         assert value_obj_field(obs_m1[0], "name") == .Some(claret.Value.Str("Merged"))
         assert value_obj_field(obs_m1[0], "score") == .Some(claret.Value.Int(1))
 
-        let patches: Vec<PatchStrOp> = [
-            PatchStrOp { op: "add", path: "/name", value: "Patched" },
-            PatchStrOp { op: "add", path: "/tag", value: "v1" },
+        let patches: Vec<claret.PatchOp> = [
+            claret.PatchOp.add("/name", .Str("Patched")),
+            claret.PatchOp.add("/tag", .Str("v1")),
         ]
         let _ = f.actor.execute(claret.create(item_p1).patch(patches).build()?)?
         let obs_p1 = f.observer.execute(claret.select_from(item_p1).only().build()?)?
@@ -2477,3 +2495,885 @@ test "C10 C11 full lossless value fidelity, precision limits, and ObjectReader p
         )) == .Err(claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
     }
 }
+
+@derive(Eq)
+priv struct ArticleSummaryProj {
+    title: str,
+    code: str,
+}
+
+impl claret.FromValue for ArticleSummaryProj {
+    fn from_value(v: claret.Value) -> ArticleSummaryProj fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        r.reject_unknown(["title", "code"])?
+        ArticleSummaryProj {
+            title: r.require<str>("title")?,
+            code: r.require<str>("code")?,
+        }
+    }
+}
+
+priv fn m2b_lazy_trace_id() -> claret.Value {
+    .Str("lazy-trace-001")
+}
+
+test "live SurrealDB Q20 Q25 generated models, FieldPresence, Ref links, LinkField predicates, and projection decode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2b_gen_models")? else { return }
+        defer live_fixture_close(move f)
+
+        let orm = claret_cli_models.orm()?
+        let ddl = orm.generate_ddl()?
+        let _ = f.actor.execute(claret.Statement { sql: move ddl, writes: true })?
+
+        let bal_ada = decimal.Decimal.parse("125.50")?
+        let bal_grace = decimal.Decimal.parse("250.00")?
+        let art_price = decimal.Decimal.parse("49.99")?
+
+        // Create Ada with FieldPresence.Null on nickname and .Absent on defaulted role & created_by.
+        let ada_in = claret_cli_models.PersonCreate {
+            first_name: "Ada",
+            last_name: "Lovelace",
+            score: 100,
+            balance: bal_ada,
+            bio: .None,
+            nickname: .Null,
+            role: .Absent,
+            created_by: .Absent,
+            parent: .None,
+        }
+        let ada_rows = claret.TypedWrite.create<claret_cli_models.PersonTable, claret_cli_models.Person, claret_cli_models.PersonCreate>(ada_in)
+            .run_validated(orm, mut f.actor)?
+        assert ada_rows.len() == 1
+        let ada = ada_rows[0].clone()
+        assert ada.first_name == "Ada"
+        assert ada.last_name == "Lovelace"
+        assert ada.score == 100
+        assert ada.balance == bal_ada
+        assert ada.bio == .None
+        assert ada.nickname == .None
+        assert ada.role == "member"
+        assert ada.created_by == "system"
+        assert ada.full_name == "Ada Lovelace"
+        assert ada.parent == .None
+
+        // Verify explicit NULL persisted on observer via ObjectReader.presence.
+        let ada_raw = f.observer.fetch_value<claret.Value>(
+            claret.select_from(ada.id.target()).only().build()?,
+        )?
+        let ada_reader = claret.ObjectReader.from_value(ada_raw)?
+        assert ada_reader.presence<str>("nickname")? == .Null
+        assert ada_reader.presence<str>("bio")? == .Absent
+
+        // Create Grace referencing Ada via phantom-typed Ref<PersonTable>.
+        let grace_in = claret_cli_models.PersonCreate {
+            first_name: "Grace",
+            last_name: "Hopper",
+            score: 200,
+            balance: bal_grace,
+            bio: .Some("compiler pioneer"),
+            nickname: .Present("Amazing Grace"),
+            role: .Present("admin"),
+            created_by: .Present("manual"),
+            parent: .Some(ada.id.clone()),
+        }
+        let grace_rows = claret.TypedWrite.create<claret_cli_models.PersonTable, claret_cli_models.Person, claret_cli_models.PersonCreate>(grace_in)
+            .run_validated(orm, mut f.actor)?
+        assert grace_rows.len() == 1
+        let grace = grace_rows[0].clone()
+        assert grace.role == "admin"
+        assert grace.created_by == "manual"
+        assert grace.nickname == .Some("Amazing Grace")
+        assert grace.bio == .Some("compiler pioneer")
+        assert grace.parent == .Some(ada.id.clone())
+        assert grace.full_name == "Grace Hopper"
+
+        // Patch Ada via generated PersonPatch; computed full_name recomputes, readonly created_by stays intact.
+        let patch = claret_cli_models.PersonPatch {
+            first_name: .Some("Augusta"),
+            bio: .Present("analyst"),
+            nickname: .Present("Countess"),
+        }
+        let patched_rows = claret.TypedWrite.update_record<claret_cli_models.PersonTable, claret_cli_models.Person>(ada.id.clone())
+            .patch_input(patch)
+            .run_validated(orm, mut f.actor)?
+        assert patched_rows.len() == 1
+        assert patched_rows[0].full_name == "Augusta Lovelace"
+        assert patched_rows[0].bio == .Some("analyst")
+        assert patched_rows[0].nickname == .Some("Countess")
+        assert patched_rows[0].created_by == "system"
+
+        // Create an Article linked to Ada and an enforced Authored edge.
+        let art_in = claret_cli_models.ArticleCreate {
+            title: "Analytical Engine Notes",
+            author: ada.id.clone(),
+            stage: .Live,
+            price: art_price,
+            details: claret_cli_models.Article_details { code: "ART-01" },
+        }
+        let art_rows = claret.TypedWrite.create<claret_cli_models.ArticleTable, claret_cli_models.Article, claret_cli_models.ArticleCreate>(art_in)
+            .run_validated(orm, mut f.actor)?
+        assert art_rows.len() == 1
+        let art = art_rows[0].clone()
+        assert art.author == ada.id
+        assert art.stage == .Live
+        assert art.price == art_price
+        assert art.details.code == "ART-01"
+
+        let rel_st = orm.build_relate(ada.id.record_id(), "authored", art.id.record_id())?
+        let rel_vals = f.actor.execute(rel_st)?
+        let rel_rows = claret.Value.decode_value<Vec<claret_cli_models.Authored>>(rel_vals[0])?
+        assert rel_rows.len() == 1
+        assert rel_rows[0].r#in == ada.id
+        assert rel_rows[0].out == art.id
+        assert rel_rows[0].weight == 1
+
+        // Query via TypedSelect + LinkField dotted predicate on observer session (`fetch_all` + `fetch_one`).
+        let linked_q = claret.TypedSelect.from_table<claret_cli_models.ArticleTable, claret_cli_models.Article>()
+            .where(
+                claret_cli_models.ArticleTable.author()
+                    .field(claret_cli_models.PersonTable.last_name())
+                    .eq("Lovelace"),
+            )
+        let linked_articles = linked_q.fetch_all(mut f.observer)?
+        assert linked_articles == [art.clone()]
+        assert linked_q.fetch_one(mut f.observer)? == .Some(art.clone())
+
+        // TypedWrite.run_validated_detailed & TypedInsert.run_validated / run_validated_detailed live.
+        let art2_in = claret_cli_models.ArticleCreate {
+            title: "Notes Part II",
+            author: ada.id.clone(),
+            stage: .Draft,
+            price: art_price,
+            details: claret_cli_models.Article_details { code: "ART-02" },
+        }
+        let art2_rows = claret.TypedWrite.create<claret_cli_models.ArticleTable, claret_cli_models.Article, claret_cli_models.ArticleCreate>(art2_in)
+            .run_validated_detailed(orm, mut f.actor)?
+        assert art2_rows.len() == 1
+        assert art2_rows[0].details.code == "ART-02"
+
+        let ins_person = claret_cli_models.PersonCreate {
+            first_name: "Alan",
+            last_name: "Turing",
+            score: 300,
+            balance: bal_ada,
+            bio: .Some("mathematician"),
+            nickname: .Null,
+            role: .Absent,
+            created_by: .Absent,
+            parent: .None,
+        }
+        let ins_rows = claret.TypedInsert.into<claret_cli_models.PersonTable, claret_cli_models.Person, claret_cli_models.PersonCreate>([ins_person])
+            .run_validated(orm, mut f.actor)?
+        assert ins_rows.len() == 1
+        assert ins_rows[0].full_name == "Alan Turing"
+
+        let bad_ins_val: Vec<claret.Value> = [
+            .Object([
+                ("first_name", .Str("Bad")),
+                ("last_name", .Str("Row")),
+                ("score", .Str("wrong")),
+                ("balance", .Decimal(bal_ada)),
+                ("nickname", .Null),
+            ]),
+        ]
+        match try claret.TypedInsert.into<claret_cli_models.PersonTable, claret_cli_models.Person, claret.Value>(bad_ins_val)
+            .run_validated_detailed(orm, mut f.actor) {
+            .Err(.Build(.Validation(ve))) => {
+                assert ve.issues.len() == 1
+                assert ve.issues[0].path == "[0].score"
+            },
+            _ => assert false,
+        }
+
+        // Decode into a distinct custom FromValue projection struct via TypedSelect.select_as.
+        let proj_q: claret.TypedSelect<claret_cli_models.ArticleTable, ArticleSummaryProj> =
+            claret.TypedSelect.from_table<claret_cli_models.ArticleTable, claret_cli_models.Article>()
+                .where(claret_cli_models.ArticleTable.details_code().eq("ART-01"))
+                .select_as([
+                    claret_cli_models.ArticleTable.title().expr()?.erase(),
+                    claret_cli_models.ArticleTable.details_code().expr()?.as_field("code")?,
+                ])
+        let summaries = proj_q.fetch_all(mut f.observer)?
+        assert summaries == [ArticleSummaryProj { title: "Analytical Engine Notes", code: "ART-01" }]
+
+        // Wrong-table Ref<ArticleTable> decode rejection (both offline and over live session).
+        assert (try claret.Value.decode_value<claret.Ref<claret_cli_models.ArticleTable>>(.RecordId(ada.id.record_id()))) ==
+            .Err(claret.DecodeError { kind: .TypeMismatch })
+        assert (try f.observer.fetch_value<claret.Ref<claret_cli_models.ArticleTable>>(
+            claret.Statement { sql: "RETURN $$rid;", writes: false }.bind_typed("rid", ada.id.clone()),
+        )) == .Err(claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None })
+
+        // Generated DEFINE FUNCTION helper executes live.
+        let greet_st = claret.evaluate(claret_cli_models.fn_greet("Ada")?)
+        assert greet_st.writes
+        assert f.actor.fetch_value<str>(greet_st)? == "Hello, Ada"
+    }
+}
+
+test "live SurrealDB Q21 Q22 Q23 scalar/composite round-trips, pre-dispatch batch refusal, and validate_override" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2b_types_validate")? else { return }
+        defer live_fixture_close(move f)
+
+        let meta_spec = claret.TypeSpec.object([("tag", .String), ("rank", .I32)])?
+        let stage_spec = claret.TypeSpec.union([.Literal(.Str("alpha")), .Literal(.Str("beta"))])?
+        let type_box = claret.table_schema(
+            "type_box",
+            [
+                claret.FieldSpec { name: "u64_max", type_spec: .U64 },
+                claret.FieldSpec { name: "f16_v", type_spec: .F16 },
+                claret.FieldSpec { name: "dec_v", type_spec: .Decimal },
+                claret.FieldSpec { name: "dur_v", type_spec: .Duration },
+                claret.FieldSpec { name: "dt_v", type_spec: .Datetime },
+                claret.FieldSpec { name: "uuid_v", type_spec: .Uuid },
+                claret.FieldSpec { name: "bytes_v", type_spec: .Bytes },
+                claret.FieldSpec { name: "pt_v", type_spec: claret.TypeSpec.point() },
+                claret.FieldSpec { name: "geom_v", type_spec: claret.TypeSpec.geometry() },
+                claret.FieldSpec { name: "rng_v", type_spec: .Range },
+                claret.FieldSpec { name: "ref_v", type_spec: claret.TypeSpec.option(claret.TypeSpec.record_one("type_box")?) },
+                claret.FieldSpec { name: "meta", type_spec: move meta_spec },
+                claret.FieldSpec { name: "arr_bounded", type_spec: claret.TypeSpec.array(.String, .Some(3))? },
+                claret.FieldSpec { name: "set_bounded", type_spec: claret.TypeSpec.set(.Int, .Some(3))? },
+                claret.FieldSpec { name: "tup", type_spec: claret.TypeSpec.tuple([.String, .Int, .Bool])? },
+                claret.FieldSpec { name: "stage", type_spec: move stage_spec },
+            ],
+            claret.SchemaTableOptions { mode: .Full, permissions: .None },
+        )?
+        let batch_item = claret.table_schema(
+            "batch_item",
+            [
+                claret.FieldSpec { name: "sku", type_spec: .String },
+                claret.FieldSpec { name: "qty", type_spec: .Int },
+            ],
+            claret.SchemaTableOptions { mode: .Full, permissions: .None },
+        )?
+        let orm = claret.Orm.new([type_box.clone(), batch_item])?
+        let _ = f.actor.execute(claret.Statement { sql: orm.generate_ddl()?, writes: true })?
+
+        // Construct rich lossless values covering every SurrealDB 4.1.5-supported scalar & composite type.
+        let f16_val = claret.Float16.from_f32_exact(1.5f32)?
+        let dec_val = decimal.Decimal.parse("98765.4321")?
+        let dur_val = claret.Duration.new(90, 250_000_000)?
+        let dt_val = claret.Datetime.new(1_735_689_600, 123_456_000)?
+        let uuid_val = claret.Uuid.from_bytes([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])?
+        let bytes_val = claret.ByteBuf { bytes: [0xDEu8, 0xAD, 0xBE, 0xEF] }
+        let p0 = claret.Point.new(1.25, 2.5)?
+        let p1 = claret.Point.new(3.0, 4.0)?
+        let geom_val = claret.Geometry.Line([p0, p1])
+        let rng_val = claret.ValueRange {
+            start: Box.new(.Inclusive(.Int(10))),
+            end: Box.new(.Exclusive(.Int(20))),
+        }
+        let self_rid = claret.RecordId.new("type_box", .Str("one"))?
+        let arr_val: Vec<str> = ["x", "y", "z"]
+        let set_items: Vec<i64> = [10i64, 20i64, 30i64]
+        let set_val = claret.ValueSet { items: move set_items }
+        let tup_val: (str, i64, bool) = ("k", 7, true)
+
+        let payload = claret.ValueObject.new()
+            .with_typed("id", self_rid.clone())
+            .with_typed("u64_max", std.u64.MAX)
+            .with_typed("f16_v", f16_val)
+            .with_typed("dec_v", dec_val)
+            .with_typed("dur_v", dur_val)
+            .with_typed("dt_v", dt_val)
+            .with_typed("uuid_v", uuid_val)
+            .with_typed("bytes_v", bytes_val.clone())
+            .with_typed("pt_v", p0)
+            .with_typed("geom_v", geom_val.clone())
+            .with_typed("rng_v", rng_val.clone())
+            .with_typed("ref_v", self_rid.clone())
+            .with("meta", .Object([("rank", .Int(42)), ("tag", .Str("core"))]))
+            .with_typed("arr_bounded", arr_val.clone())
+            .with_typed("set_bounded", set_val.clone())
+            .with_typed("tup", tup_val.clone())
+            .with("stage", .Str("beta"))
+
+        let create_st = orm.build_create("type_box", payload)?
+        let _ = f.actor.execute(create_st)?
+
+        let obs_row = f.observer.fetch_value<claret.Value>(
+            claret.select_from(self_rid.target()).only().build()?,
+        )?
+        // Runtime safe_parse_table(.Row) accepts the live row (including u64.MAX widened to Decimal and F16 widened to Float).
+        assert claret.safe_parse_table(type_box, obs_row, .Row).is_ok()
+
+        let r = claret.ObjectReader.from_value(obs_row)?
+        assert r.require<u64>("u64_max")? == std.u64.MAX
+        assert r.require<claret.Float16>("f16_v")? == f16_val
+        assert r.require<decimal.Decimal>("dec_v")? == dec_val
+        assert r.require<claret.Duration>("dur_v")? == dur_val
+        assert r.require<claret.Datetime>("dt_v")? == dt_val
+        assert r.require<claret.Uuid>("uuid_v")? == uuid_val
+        assert r.require<claret.ByteBuf>("bytes_v")? == bytes_val
+        assert r.require<claret.Point>("pt_v")? == p0
+        assert r.require<claret.Geometry>("geom_v")? == geom_val
+        assert r.require<claret.ValueRange>("rng_v")? == rng_val
+        assert r.require<Option<claret.RecordId>>("ref_v")? == .Some(self_rid)
+        let meta_r = claret.ObjectReader.from_value(r.require<claret.Value>("meta")?)?
+        assert meta_r.require<str>("tag")? == "core"
+        assert meta_r.require<i32>("rank")? == 42i32
+        assert r.require<Vec<str>>("arr_bounded")? == arr_val
+        assert r.require<claret.ValueSet<i64>>("set_bounded")? == set_val
+        assert r.require<(str, i64, bool)>("tup")? == tup_val
+        assert r.require<str>("stage")? == "beta"
+
+        // Q23: Invalid 2nd row in a 2-row INSERT batch fails pre-dispatch; 0 rows observed on observer session.
+        let batch_rows: Vec<claret.Value> = [
+            .Object([("sku", .Str("GOOD-1")), ("qty", .Int(5))]),
+            .Object([("sku", .Str("BAD-2")), ("qty", .Str("NOT_AN_INT_SECRET"))]),
+        ]
+        let bad_ins = claret.insert(claret.Table.named("batch_item")?, batch_rows)
+        match try orm.build_insert("batch_item", bad_ins) {
+            .Err(.Validation(ve)) => {
+                assert ve.issues.len() == 1
+                assert ve.issues[0].path == "[1].qty"
+                assert ve.issues[0].kind == .TypeMismatch
+                assert !ve.issues[0].expected.contains("NOT_AN_INT_SECRET")
+            },
+            _ => assert false,
+        }
+        assert count_table_rows(mut f.observer, "batch_item")? == 0
+
+        // Per-query validate_override: .Some(false) bypasses client validation and reaches SurrealDB 4.1.5,
+        // which rejects the bad field type server-side.
+        let bypassed_st = orm.build_create(
+            "batch_item",
+            claret.Value.Object([("sku", .Str("BAD-SERVER")), ("qty", .Str("wrong"))]),
+            .Some(false),
+        )?
+        let srv_res = try f.actor.execute(bypassed_st)
+        match srv_res {
+            .Err(err) => {
+                assert err.phase == .Query
+                assert err.write_state == .None
+            },
+            .Ok(_) => assert false,
+        }
+        assert count_table_rows(mut f.observer, "batch_item")? == 0
+    }
+}
+
+test "live SurrealDB Q24 defaults, DEFAULT ALWAYS, lazy defaults, READONLY, and COMPUTED fields" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2b_defaults_computed")? else { return }
+        defer live_fixture_close(move f)
+
+        let doc_tbl = claret.table_schema(
+            "doc",
+            [
+                claret.FieldSpec { name: "title", type_spec: .String },
+                claret.FieldSpec { name: "status", type_spec: .String, default_spec: .Some(.Server { expr: "'draft'", always: false }) },
+                claret.FieldSpec { name: "revision", type_spec: .Int, default_spec: .Some(.Server { expr: "1", always: true }) },
+                claret.FieldSpec { name: "note", type_spec: claret.TypeSpec.union([.String, .Null])?, default_spec: .Some(.ServerValue { value: .Str("auto-note"), always: false }) },
+                claret.FieldSpec { name: "trace_id", type_spec: .String, lazy_default: .Some(m2b_lazy_trace_id) },
+                claret.FieldSpec { name: "origin", type_spec: .String, read_only: true, default_spec: .Some(.Server { expr: "'api'", always: false }) },
+            ],
+            claret.SchemaTableOptions { mode: .Full, permissions: .None },
+        )?
+        doc_tbl = doc_tbl.with_computed("summary", .String, r"string::concat($this.title, ':', $this.status)")?
+        let doc_rep_tbl = claret.table_schema(
+            "doc_rep",
+            [
+                claret.FieldSpec { name: "title", type_spec: .String },
+                claret.FieldSpec { name: "revision", type_spec: .Int, default_spec: .Some(.Server { expr: "1", always: true }) },
+            ],
+            claret.SchemaTableOptions { mode: .Full, permissions: .None },
+        )?
+        let orm = claret.Orm.new([doc_tbl, doc_rep_tbl])?
+        let _ = f.actor.execute(claret.Statement { sql: orm.generate_ddl()?, writes: true })?
+
+        // 1. Create with omitted defaults + lazy default -> server fills status/revision/note/origin, client fills trace_id.
+        let d1_id = claret.RecordId.new("doc", .Str("d1"))?
+        let _ = f.actor.execute(orm.build_create(
+            "doc",
+            claret.Value.Object([("id", .RecordId(d1_id.clone())), ("title", .Str("Doc1"))]),
+        )?)?
+        let d1_r = claret.ObjectReader.from_value(
+            f.observer.fetch_value<claret.Value>(claret.select_from(d1_id.target()).only().build()?)?,
+        )?
+        assert d1_r.require<str>("status")? == "draft"
+        assert d1_r.require<i64>("revision")? == 1
+        assert d1_r.require<str>("note")? == "auto-note"
+        assert d1_r.require<str>("trace_id")? == "lazy-trace-001"
+        assert d1_r.require<str>("origin")? == "api"
+        assert d1_r.require<str>("summary")? == "Doc1:draft"
+
+        // 2. Create with explicit NULL on nullable defaulted field + supplied READONLY origin.
+        let d2_id = claret.RecordId.new("doc", .Str("d2"))?
+        let _ = f.actor.execute(orm.build_create(
+            "doc",
+            claret.Value.Object([
+                ("id", .RecordId(d2_id.clone())),
+                ("title", .Str("Doc2")),
+                ("status", .Str("published")),
+                ("note", .Null),
+                ("origin", .Str("cli")),
+            ]),
+        )?)?
+        let d2_r = claret.ObjectReader.from_value(
+            f.observer.fetch_value<claret.Value>(claret.select_from(d2_id.target()).only().build()?)?,
+        )?
+        assert d2_r.presence<str>("note")? == .Null
+        assert d2_r.require<str>("status")? == "published"
+        assert d2_r.require<str>("origin")? == "cli"
+        assert d2_r.require<str>("summary")? == "Doc2:published"
+
+        // 3. Update status and verify COMPUTED summary recomputes live on observer.
+        let _ = f.actor.execute(orm.build_update(
+            d1_id.clone(),
+            claret.Value.Object([("status", .Str("archived"))]),
+        )?)?
+        let d1_after = claret.ObjectReader.from_value(
+            f.observer.fetch_value<claret.Value>(claret.select_from(d1_id.target()).only().build()?)?,
+        )?
+        assert d1_after.require<str>("summary")? == "Doc1:archived"
+
+        // 4. REPLACE omitting DEFAULT ALWAYS `revision` is accepted by validator and filled server-side.
+        let dr_id = claret.RecordId.new("doc_rep", .Str("r1"))?
+        let _ = f.actor.execute(orm.build_create(
+            "doc_rep",
+            claret.Value.Object([("id", .RecordId(dr_id.clone())), ("title", .Str("V1")), ("revision", .Int(9))]),
+        )?)?
+        let _ = f.actor.execute(orm.build_replace(
+            dr_id.clone(),
+            claret.Value.Object([("title", .Str("V2"))]),
+        )?)?
+        let dr_rep = claret.ObjectReader.from_value(
+            f.observer.fetch_value<claret.Value>(claret.select_from(dr_id.target()).only().build()?)?,
+        )?
+        assert dr_rep.require<str>("title")? == "V2"
+        assert dr_rep.require<i64>("revision")? == 1
+
+        // 5. Pre-dispatch refusal of COMPUTED writes (CREATE & UPDATE) and READONLY writes (UPDATE & REPLACE).
+        match try orm.build_create("doc", claret.Value.Object([("title", .Str("Bad")), ("summary", .Str("forged"))])) {
+            .Err(.Validation(ve)) => {
+                assert ve.issues.len() == 1
+                assert ve.issues[0].path == "summary"
+                assert ve.issues[0].kind == .ComputedField
+            },
+            _ => assert false,
+        }
+        match try orm.build_update(d1_id.clone(), claret.Value.Object([("summary", .Str("forged"))])) {
+            .Err(.Validation(ve)) => {
+                assert ve.issues.len() == 1
+                assert ve.issues[0].path == "summary"
+                assert ve.issues[0].kind == .ComputedField
+            },
+            _ => assert false,
+        }
+        match try orm.build_update(d1_id.clone(), claret.Value.Object([("origin", .Str("tampered"))])) {
+            .Err(.Validation(ve)) => {
+                assert ve.issues.len() == 1
+                assert ve.issues[0].path == "origin"
+                assert ve.issues[0].kind == .ReadOnlyField
+            },
+            _ => assert false,
+        }
+        match try orm.build_replace(
+            d1_id,
+            claret.Value.Object([
+                ("title", .Str("Doc1v3")),
+                ("status", .Str("live")),
+                ("note", .Str("x")),
+                ("trace_id", .Str("t")),
+                ("origin", .Str("tampered")),
+            ]),
+        ) {
+            .Err(.Validation(ve)) => {
+                assert ve.issues.len() == 1
+                assert ve.issues[0].path == "origin"
+                assert ve.issues[0].kind == .ReadOnlyField
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "live SurrealDB Q26 Q27 Q29 flattened DDL, unique/fulltext/vector indexes, events, and database entities" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2b_ddl_entities")? else { return }
+        defer live_fixture_close(move f)
+
+        let secret_jwt_key = "SYNTHETIC_M2B_JWT_KEY_0123456789ABCDEF"
+        let specs_obj = claret.TypeSpec.object([("weight", .Int)])?
+        let details_obj = claret.TypeSpec.object([("vendor", .String), ("specs", move specs_obj)])?
+        let item_obj = claret.TypeSpec.object([("part", .String)])?
+
+        let product = claret.table_schema(
+            "product",
+            [
+                claret.FieldSpec { name: "sku", type_spec: .String },
+                claret.FieldSpec { name: "title", type_spec: .String },
+                claret.FieldSpec { name: "embedding", type_spec: claret.TypeSpec.array(.Float)? },
+                claret.FieldSpec { name: "details", type_spec: move details_obj },
+                claret.FieldSpec { name: "items", type_spec: claret.TypeSpec.array(item_obj)? },
+            ],
+            claret.SchemaTableOptions { mode: .Full, permissions: .None },
+        )?
+        product = product.with_index(claret.IndexSpec { name: "prod_sku_uniq", fields: ["sku"], kind: .Unique })?
+        product = product.with_index(claret.IndexSpec {
+            name: "prod_title_ft",
+            fields: ["title"],
+            kind: .FullText { analyzer: "simple_az" },
+        })?
+        product = product.with_index(claret.IndexSpec {
+            name: "prod_emb_hnsw",
+            fields: ["embedding"],
+            kind: .Vector { method: "HNSW", dimensions: 3 },
+        })?
+        product = product.with_event(claret.EventSpec {
+            name: "on_product_create",
+            when: r"$event == 'CREATE'",
+            body: r"CREATE audit_log SET ref_sku = $after.sku;",
+        })?
+        product = product.with_event(claret.EventSpec {
+            name: "guard_bad_sku",
+            when: r"$event == 'CREATE' AND $after.sku == 'FORBIDDEN'",
+            body: "THROW 'forbidden sku';",
+        })?
+
+        let audit_log = claret.table_schema(
+            "audit_log",
+            [claret.FieldSpec { name: "ref_sku", type_spec: .String }],
+            claret.SchemaTableOptions { mode: .Full, permissions: .None },
+        )?
+
+        let acc = claret.schema_access_typed(
+            "app_jwt",
+            claret.AccessOptions {
+                kind: .Jwt {
+                    algorithm: .Some("HS256"),
+                    key: .Some(secret_jwt_key.clone()),
+                },
+                duration: claret.AccessDuration { token: .Some("1h") },
+            },
+        )?
+        assert acc.opaque
+
+        let orm = claret.Orm.new([product, audit_log])?
+        orm = orm.with_entity(claret.schema_analyzer("simple_az", claret.AnalyzerOptions {
+            tokenizers: ["class"],
+            filters: ["lowercase"],
+        })?)?
+        orm = orm.with_entity(claret.schema_param("app_tag", claret.ParamOptions { value_expr: "'claret-m2b'" })?)?
+        orm = orm.with_entity(claret.schema_sequence("order_seq", claret.SequenceOptions { batch: 5, start: 100 })?)?
+        orm = orm.with_entity(claret.schema_config_graphql(claret.GraphqlConfigOptions {
+            tables: .Auto,
+            functions: .Auto,
+        })?)?
+        orm = orm.with_entity(claret.schema_config_api(claret.ApiConfigOptions { permissions: .Full })?)?
+        orm = orm.with_access(acc)?
+
+        let ddl = orm.generate_ddl()?
+
+        // Security invariant: schema_review_snapshot MUST refuse sensitive ACCESS DDL with zero secret leak.
+        match try claret.schema_review_snapshot(ddl) {
+            .Err(err) => {
+                let msg = claret.schema_error(err)
+                assert !msg.contains(secret_jwt_key)
+            },
+            .Ok(_) => assert false,
+        }
+
+        // Apply full DDL live to SurrealDB 4.1.5.
+        let _ = f.actor.execute(claret.Statement { sql: move ddl, writes: true })?
+
+        // Verify live PARAM & SEQUENCE entities.
+        assert f.actor.fetch_value<str>(claret.Statement { sql: r"RETURN $app_tag;", writes: false })? == "claret-m2b"
+        assert f.actor.fetch_value<i64>(claret.Statement { sql: "RETURN sequence::nextval('order_seq');", writes: true })? == 100
+        assert f.actor.fetch_value<i64>(claret.Statement { sql: "RETURN sequence::nextval('order_seq');", writes: true })? == 101
+
+        // Create a valid product -> verify nested fields persisted AND event side-effect fired.
+        let prod_payload = claret.Value.Object([
+            ("sku", .Str("SKU-1")),
+            ("title", .Str("Widget Alpha")),
+            ("embedding", .Array([.Float(1.0), .Float(0.0), .Float(0.0)])),
+            ("details", .Object([("specs", .Object([("weight", .Int(250))])), ("vendor", .Str("Acme"))])),
+            ("items", .Array([.Object([("part", .Str("bolt"))])])),
+        ])
+        let _ = f.actor.execute(orm.build_create("product", prod_payload.clone())?)?
+        assert count_table_rows(mut f.observer, "product")? == 1
+        assert count_table_rows(mut f.observer, "audit_log")? == 1
+
+        // Unique index rejects duplicate SKU; counts remain unchanged.
+        let dup_res = try f.actor.execute(orm.build_create("product", prod_payload)?)
+        assert dup_res.is_err()
+        assert count_table_rows(mut f.observer, "product")? == 1
+        assert count_table_rows(mut f.observer, "audit_log")? == 1
+
+        // Failing event (`guard_bad_sku`) rolls back the CREATE and leaves counts unchanged.
+        let bad_prod = claret.Value.Object([
+            ("sku", .Str("FORBIDDEN")),
+            ("title", .Str("Banned")),
+            ("embedding", .Array([.Float(0.0), .Float(1.0), .Float(0.0)])),
+            ("details", .Object([("specs", .Object([("weight", .Int(1))])), ("vendor", .Str("None"))])),
+            ("items", .Array([])),
+        ])
+        let ev_res = try f.actor.execute(orm.build_create("product", bad_prod)?)
+        assert ev_res.is_err()
+        assert count_table_rows(mut f.observer, "product")? == 1
+        assert count_table_rows(mut f.observer, "audit_log")? == 1
+
+        // Fulltext and HNSW vector indexes both answer live queries.
+        let ft_rows = f.observer.fetch_value<Vec<claret.Value>>(
+            claret.Statement { sql: "SELECT sku FROM product WHERE title @1@ 'widget';", writes: false },
+        )?
+        assert ft_rows.len() == 1
+        let knn_rows = f.observer.fetch_value<Vec<claret.Value>>(
+            claret.Statement { sql: "SELECT sku FROM product WHERE embedding <|1,EUCLIDEAN|> [1.0, 0.0, 0.0];", writes: false },
+        )?
+        assert knn_rows.len() == 1
+    }
+}
+
+test "live SurrealDB Q30 typed DEFINE FUNCTION pure vs writing, pre-dispatch validation, and Disconnect safety" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2b_functions")? else { return }
+        defer live_fixture_close(move f)
+
+        let counter_log = claret.table_schema(
+            "counter_log",
+            [
+                claret.FieldSpec { name: "label", type_spec: .String },
+                claret.FieldSpec { name: "n", type_spec: .Int },
+            ],
+            claret.SchemaTableOptions { mode: .Full, permissions: .None },
+        )?
+        let pure_fn = claret.FnSchema {
+            name: "double_num",
+            params: [claret.FnParam { name: "n", type_spec: .Int }],
+            returns: .Int,
+            may_write: false,
+            body: .Some(r"RETURN $n * 2;"),
+        }
+        let write_fn = claret.FnSchema {
+            name: "record_hit",
+            params: [
+                claret.FnParam { name: "label", type_spec: .String },
+                claret.FnParam { name: "n", type_spec: .Int },
+            ],
+            returns: .Int,
+            // Default may_write: true!
+            body: .Some(r"CREATE counter_log SET label = $label, n = $n; RETURN $n;"),
+        }
+
+        let orm = claret.Orm.new([counter_log])?
+        orm = orm.with_function(pure_fn)?
+        orm = orm.with_function(write_fn)?
+        let _ = f.actor.execute(claret.Statement { sql: orm.generate_ddl()?, writes: true })?
+
+        // Pre-dispatch arity & type refusal before any RPC.
+        match try pure_fn.call_values<i64>([]) {
+            .Err(ve) => assert ve.issues[0].kind == .InvalidArity,
+            .Ok(_) => assert false,
+        }
+        match try pure_fn.call_values<i64>([.Str("not-int")]) {
+            .Err(ve) => assert ve.issues[0].kind == .TypeMismatch,
+            .Ok(_) => assert false,
+        }
+
+        // Pure function executes live with writes == false.
+        let pure_st = claret.evaluate(pure_fn.call_values<i64>([.Int(21)])?)
+        assert !pure_st.writes
+        assert f.actor.fetch_value<i64>(pure_st.clone())? == 42
+
+        // Writing function executes live via evaluate AND SELECT with writes == true.
+        let eval_write_st = claret.evaluate(write_fn.call_values<i64>([.Str("eval_hit"), .Int(7)])?)
+        assert eval_write_st.writes
+        assert f.actor.fetch_value<i64>(eval_write_st)? == 7
+        assert count_table_rows(mut f.observer, "counter_log")? == 1
+
+        let sel_write_st = claret.select("counter_log")?
+            .project([write_fn.call_values<i64>([.Str("select_hit"), .Int(9)])?.as_field("hit")?])
+            .build()?
+        assert sel_write_st.writes
+        let sel_vals = f.actor.execute(sel_write_st)?
+        assert sel_vals.len() == 1
+        assert count_table_rows(mut f.observer, "counter_log")? == 2
+
+        // Confirm QueryExecutor.Fake classifies Disconnect on SELECT fn::record_hit as UnknownCommit
+        // and on pure fn::double_num as Unavailable + WriteState.None.
+        let fake = claret.FakeExecutor.new()
+        defer claret.FakeExecutor.close(move fake)
+        provide { claret.QueryExecutor.Fake(fake.handle()) } {
+            fake.push_reply(.Disconnect)
+            assert (try claret.exec_values(sel_write_st)) ==
+                .Err(claret.DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown })
+            fake.push_reply(.Disconnect)
+            assert (try claret.exec_values(pure_st)) ==
+                .Err(claret.DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+        }
+    }
+}
+
+test "live SurrealDB K44 verify_drift, verify_statements_live, and QueryExecutor.LiveSession teardown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("m2b_k44_live")? else { return }
+        defer live_fixture_close(move f)
+
+        let details_spec = claret.TypeSpec.object([("code", .String)])?
+        let item_obj = claret.TypeSpec.object([("sku", .String)])?
+        let person = claret.table_schema(
+            "person",
+            [
+                claret.FieldSpec { name: "name", type_spec: .String },
+                claret.FieldSpec { name: "age", type_spec: .I32 },
+                claret.FieldSpec { name: "big_u", type_spec: .U64 },
+                claret.FieldSpec { name: "ratio", type_spec: .F32 },
+                claret.FieldSpec { name: "bio", type_spec: claret.TypeSpec.option(.String) },
+                claret.FieldSpec { name: "nick", type_spec: claret.TypeSpec.union([.String, .Null])? },
+                claret.FieldSpec { name: "creator", type_spec: .String, read_only: true, default_spec: .Some(.Server { expr: "'sys'", always: false }) },
+                claret.FieldSpec { name: "details", type_spec: move details_spec },
+                claret.FieldSpec { name: "tags", type_spec: claret.TypeSpec.array(.String)? },
+                claret.FieldSpec { name: "items", type_spec: claret.TypeSpec.array(item_obj)? },
+                claret.FieldSpec { name: "vec", type_spec: claret.TypeSpec.array(.Float)? },
+                claret.FieldSpec { name: "`odd.name`", type_spec: .String },
+                claret.FieldSpec { name: "parent", type_spec: claret.TypeSpec.option(claret.TypeSpec.record_one("person")?) },
+            ],
+            claret.SchemaTableOptions { mode: .Full, permissions: .None },
+        )?
+        person = person.with_computed("full_label", .String, r"string::concat($this.name, '!')")?
+        person = person.with_index(claret.IndexSpec { name: "idx_name", fields: ["name"], kind: .Unique })?
+        person = person.with_index(claret.IndexSpec { name: "idx_std", fields: ["age"], kind: .Standard })?
+        person = person.with_index(claret.IndexSpec { name: "idx_cnt", fields: [], kind: .Count })?
+        person = person.with_index(claret.IndexSpec { name: "idx_ft", fields: ["name"], kind: .FullText { analyzer: "simple_az" } })?
+        person = person.with_index(claret.IndexSpec { name: "idx_vec", fields: ["vec"], kind: .Vector { method: "HNSW", dimensions: 3 } })?
+        person = person.with_index(claret.IndexSpec { name: "idx_tags", fields: ["tags.*", "`odd.name`", "items[*].sku"], kind: .Standard })?
+
+        let loose = claret.TableSchema {
+            name: "loose",
+            kind: .Any,
+            options: claret.SchemaTableOptions { mode: .Flexible, permissions: .None },
+        }
+        let authored = claret.edge_schema(
+            "authored",
+            ["person"],
+            ["loose"],
+            true,
+            [claret.FieldSpec { name: "weight", type_spec: .Int, default_spec: .Some(.Server { expr: "1", always: false }) }],
+            claret.SchemaTableOptions { mode: .Full, permissions: .None },
+        )?
+
+        let orm = claret.Orm.new([person, loose, authored])?
+        orm = orm.with_entity(claret.schema_analyzer("simple_az", claret.AnalyzerOptions {
+            tokenizers: ["class"],
+            filters: ["lowercase"],
+        })?)?
+        let _ = f.actor.execute(claret.Statement { sql: orm.generate_ddl()?, writes: true })?
+
+        // Add unmanaged live table, field, and index to confirm verify_drift ignores them.
+        let _ = f.actor.execute(claret.Statement {
+            sql: "DEFINE TABLE unmanaged_extra SCHEMALESS; DEFINE FIELD extra_col ON TABLE person TYPE string; DEFINE INDEX extra_idx ON TABLE person FIELDS extra_col;",
+            writes: true,
+        })?
+
+        // 1. Live verify_drift against matching SurrealDB 4.1.5 schema returns [].
+        let clean_drifts = claret.verify_drift(mut f.observer, orm)?
+        assert clean_drifts.is_empty()
+
+        // 2. Live verify_statements_live & verify_sql_live: valid passes, invalid flags ServerRefused,
+        //    and rolled-back transactions leave ZERO persisted rows on observer.
+        let param_create = claret.Statement { sql: "CREATE loose SET label = $$lbl;", writes: true }
+            .bind_typed("lbl", "rolled-back-row")
+        let live_report = claret.verify_statements_live(
+            mut f.actor,
+            orm,
+            [
+                ("valid_select", claret.Statement { sql: "SELECT name, age FROM person;", writes: false }),
+                ("valid_param_write", param_create),
+                ("bad_server_fn", claret.Statement { sql: "RETURN fn::no_such_fn(1);", writes: true }),
+                ("bad_unknown_table", claret.Statement { sql: "SELECT name FROM ghost_table;", writes: false }),
+            ],
+        )?
+        assert live_report.server_version == .Some("surrealdb-4.1.5")
+        assert live_report.checked == 4
+        let saw_srv_refused = false
+        let saw_schema_diag = false
+        for iss in live_report.issues {
+            assert iss.name != "valid_select"
+            assert iss.name != "valid_param_write"
+            if iss.name == "bad_server_fn" && iss.kind == .ServerRefused {
+                saw_srv_refused = true
+            }
+            if iss.name == "bad_unknown_table" && iss.kind == .SchemaDiagnostic && iss.code == "unknown-table" {
+                saw_schema_diag = true
+            }
+        }
+        assert saw_srv_refused
+        assert saw_schema_diag
+        assert count_table_rows(mut f.observer, "loose")? == 0
+
+        let sql_report = claret.verify_sql_live(
+            mut f.actor,
+            orm,
+            [("ok_bare", "SELECT name FROM person;")],
+        )?
+        assert sql_report.is_ok()
+        assert sql_report.server_version == .Some("surrealdb-4.1.5")
+
+        // 3. Inject live drift (drop index, remove ENFORCED on relation, mismatch index kind & cols, change field type)
+        //    and assert exact SchemaDrift entries.
+        let _ = f.actor.execute(claret.Statement {
+            sql: "REMOVE INDEX idx_std ON TABLE person; DEFINE TABLE OVERWRITE authored TYPE RELATION IN person OUT loose SCHEMAFULL; DEFINE INDEX OVERWRITE idx_name ON TABLE person FIELDS age; DEFINE FIELD OVERWRITE age ON TABLE person TYPE string;",
+            writes: true,
+        })?
+        let drifts = claret.verify_drift(mut f.observer, orm)?
+        let found_missing_idx = false
+        let found_enforced = false
+        let found_idx_kind = false
+        let found_idx_fields = false
+        let found_field_type = false
+        for d in drifts {
+            match d.kind {
+                .MissingIndex => if d.table == "person" && d.member == .Some("idx_std") { found_missing_idx = true },
+                .RelationEnforcedMismatch => if d.table == "authored" { found_enforced = true },
+                .IndexKindMismatch => if d.table == "person" && d.member == .Some("idx_name") { found_idx_kind = true },
+                .IndexFieldsMismatch => if d.table == "person" && d.member == .Some("idx_name") { found_idx_fields = true },
+                .FieldTypeMismatch => if d.table == "person" && d.member == .Some("age") { found_field_type = true },
+                _ => (),
+            }
+        }
+        assert found_missing_idx
+        assert found_enforced
+        assert found_idx_kind
+        assert found_idx_fields
+        assert found_field_type
+
+        // 4. QueryExecutor.LiveSession committed tx + LiveSessionHandle.close with active uncommitted tx (Review Focus #3).
+        let exec_session = live_fixture_fresh_observer(f)?
+        let live_handle = claret.LiveSessionHandle.new(move exec_session)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move live_handle)) } {
+            let committed_rows = claret.exec_transaction(claret.RequestOptions {}) { tx =>
+                try claret.exec_tx_values(
+                    tx,
+                    claret.Statement { sql: "CREATE loose:committed SET label = 'kept';", writes: true },
+                )
+            }?
+            assert committed_rows.len() == 1
+
+            // Open an uncommitted write tx and exit `provide` WITHOUT committing or cancelling!
+            // `LiveSessionHandle.close` (via layer defer) MUST cancel it and detach cleanly.
+            let open_tx_id = claret.QueryExecutor.begin_tx(claret.RequestOptions {})?
+            let _ = claret.QueryExecutor.tx_run_statement(
+                open_tx_id,
+                claret.Statement { sql: "CREATE loose:abandoned SET label = 'must-rollback';", writes: true },
+                claret.RequestOptions {},
+            )?
+        }
+
+        // Observer sees `loose:committed`, does NOT see `loose:abandoned`, and a synchronous DEFINE INDEX
+        // succeeds immediately (proving no leaked open write transaction exists on SurrealDB 4.1.5!).
+        assert count_table_rows(mut f.observer, "loose")? == 1
+        let kept_val = f.observer.fetch_value<claret.Value>(
+            claret.Statement { sql: "SELECT * FROM ONLY loose:committed;", writes: false },
+        )?
+        assert claret.ObjectReader.from_value(kept_val)?.require<str>("label")? == "kept"
+        let _ = f.observer.execute(
+            claret.Statement { sql: "DEFINE INDEX verify_clean_tx_teardown ON TABLE loose FIELDS label;", writes: true },
+            claret.RequestOptions { timeout_ms: .Some(5_000) },
+        )?
+    }
+}
+
