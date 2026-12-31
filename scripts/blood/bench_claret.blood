@@ -1,0 +1,2721 @@
+namespace scripts_bench_claret
+
+// Latest stable SurrealDB (v4.1.5, pinned to exact SHA-256 digest matching scripts/blood/live_smoke.blood).
+priv const SURREALDB_IMAGE: str = "surrealdb/surrealdb@sha256:e6be8b4861a993cf2a6214723540c090716efb95c205e8be10904d56327467dc"
+priv const EXPECTED_SURREALDB_VERSION: str = "surrealdb-4.1.5"
+
+priv struct BenchError {
+    message: str,
+}
+
+@derive(Copy, Eq)
+priv struct PercentileStats {
+    n: u64,
+    cold_ns: u64,
+    min_ns: u64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    max_ns: u64,
+}
+
+@derive(std.Json, Eq)
+priv struct BenchScenarioResult {
+    group: str,
+    name: str,
+    n: u64,
+    iters_per_sample: u64,
+    rows_per_op: u64,
+    cold_ns: u64,
+    min_ns: u64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    max_ns: u64,
+    ops_per_sec: f64,
+    peak_ops_per_sec: f64,
+    rows_per_sec: f64,
+    sink: u64,
+}
+
+@derive(std.Json, Eq)
+priv struct BenchRunOutput {
+    scenarios: Vec<BenchScenarioResult>,
+}
+
+priv struct SurqlizeScenario {
+    name: str,
+    min_us: f64,
+    median_us: f64,
+    ops_per_sec: f64,
+}
+
+priv struct SurqlizeReport {
+    status: str,
+    reason: str,
+    commit: str,
+    bun_version: str,
+    exit_code: Option<i64> = .None,
+    scenarios: Vec<SurqlizeScenario>,
+}
+
+priv enum SurqlizeRunOutcome {
+    MissingRepo
+    MissingBun
+    IoSetupFailed(str)
+    InstallFailed(Option<i64>)
+    BenchSpawnFailed
+    BenchNonZero(i64)
+    JsonReadFailed
+    JsonParseFailed
+    EmptyScenarios
+    Succeeded(Vec<SurqlizeScenario>)
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => -1i64,
+    }
+}
+
+priv fn classify_surqlize_outcome(
+    move outcome: SurqlizeRunOutcome,
+    commit: str,
+    bun_version: str,
+) -> SurqlizeReport {
+    match move outcome {
+        .MissingRepo => SurqlizeReport {
+            status: "skipped",
+            reason: "references/surqlize/benchmarks/bench.ts not found",
+            commit: commit.clone(),
+            bun_version: "",
+            exit_code: .None,
+            scenarios: [],
+        },
+        .MissingBun => SurqlizeReport {
+            status: "skipped",
+            reason: "bun executable not found in PATH",
+            commit: commit.clone(),
+            bun_version: "",
+            exit_code: .None,
+            scenarios: [],
+        },
+        .IoSetupFailed(detail) => SurqlizeReport {
+            status: "failed",
+            reason: move detail,
+            commit: commit.clone(),
+            bun_version: bun_version.clone(),
+            exit_code: .None,
+            scenarios: [],
+        },
+        .InstallFailed(code_opt) => {
+            let reason = match code_opt {
+                .Some(code) => "bun install --frozen-lockfile --offline unavailable (cold offline cache; exit $code)",
+                .None => "failed to invoke bun install --frozen-lockfile --offline",
+            }
+            SurqlizeReport {
+                status: "skipped",
+                reason,
+                commit: commit.clone(),
+                bun_version: bun_version.clone(),
+                exit_code: code_opt,
+                scenarios: [],
+            }
+        },
+        .BenchSpawnFailed => SurqlizeReport {
+            status: "failed",
+            reason: "failed to invoke bun benchmarks/bench.ts",
+            commit: commit.clone(),
+            bun_version: bun_version.clone(),
+            exit_code: .None,
+            scenarios: [],
+        },
+        .BenchNonZero(code) => SurqlizeReport {
+            status: "failed",
+            reason: "bun benchmarks/bench.ts exited with code $code",
+            commit: commit.clone(),
+            bun_version: bun_version.clone(),
+            exit_code: .Some(code),
+            scenarios: [],
+        },
+        .JsonReadFailed => SurqlizeReport {
+            status: "failed",
+            reason: "bun benchmarks/bench.ts exited with code 0 but failed to read JSON output",
+            commit: commit.clone(),
+            bun_version: bun_version.clone(),
+            exit_code: .Some(0),
+            scenarios: [],
+        },
+        .JsonParseFailed => SurqlizeReport {
+            status: "failed",
+            reason: "bun benchmarks/bench.ts exited with code 0 but failed to parse JSON output",
+            commit: commit.clone(),
+            bun_version: bun_version.clone(),
+            exit_code: .Some(0),
+            scenarios: [],
+        },
+        .EmptyScenarios => SurqlizeReport {
+            status: "failed",
+            reason: "bun benchmarks/bench.ts exited with code 0 but produced zero scenarios",
+            commit: commit.clone(),
+            bun_version: bun_version.clone(),
+            exit_code: .Some(0),
+            scenarios: [],
+        },
+        .Succeeded(scenarios) => SurqlizeReport {
+            status: "ok",
+            reason: "",
+            commit: commit.clone(),
+            bun_version: bun_version.clone(),
+            exit_code: .Some(0),
+            scenarios: move scenarios,
+        },
+    }
+}
+
+priv struct CliConfig {
+    check_only: bool = false,
+    offline: bool = false,
+    with_surqlize: bool = false,
+    json_out: Option<str> = .None,
+}
+
+// ============================================================================
+// Pure Percentile, Formatting, JSON Escaping, & Lockfile Filter Helpers
+// ============================================================================
+
+priv fn nearest_rank(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.is_empty() {
+        return 0
+    }
+    let n = sorted.len()
+    let rank = (pct * n + 99) / 100
+    let clamped = std.num.clamp(rank, 1, n)
+    sorted[clamped - 1]
+}
+
+priv fn compute_stats(cold_ns: u64, samples: Vec<u64>) -> PercentileStats {
+    if samples.is_empty() {
+        return PercentileStats {
+            n: 0,
+            cold_ns,
+            min_ns: 0,
+            p50_ns: 0,
+            p95_ns: 0,
+            p99_ns: 0,
+            max_ns: 0,
+        }
+    }
+    let sorted = samples.clone()
+    sorted.sort()
+    PercentileStats {
+        n: sorted.len(),
+        cold_ns,
+        min_ns: sorted[0],
+        p50_ns: nearest_rank(sorted, 50),
+        p95_ns: nearest_rank(sorted, 95),
+        p99_ns: nearest_rank(sorted, 99),
+        max_ns: sorted[sorted.len() - 1],
+    }
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+priv fn pad3(v: u64) -> str {
+    if v < 10 {
+        "00$v"
+    } else if v < 100 {
+        "0$v"
+    } else {
+        "$v"
+    }
+}
+
+priv fn format_commas_u64(n: u64) -> str {
+    let raw = "$n"
+    let len = raw.len()
+    if len <= 3 {
+        return raw
+    }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3)
+    let first = len % 3
+    let i: u64 = 0
+    while i < len {
+        if i > 0 && ((i >= first) && ((i - first) % 3 == 0)) {
+            out.push_byte(',')
+        }
+        out.push_byte(raw.byte(i))
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => raw,
+    }
+}
+
+priv fn format_duration_ns(ns: u64) -> str {
+    if ns >= 1_000_000_000 {
+        let secs = ns / 1_000_000_000
+        let ms = (ns % 1_000_000_000) / 1_000_000
+        "${secs}.${pad3(ms)} s"
+    } else if ns >= 1_000_000 {
+        let ms = ns / 1_000_000
+        let us = (ns % 1_000_000) / 1_000
+        "${ms}.${pad3(us)} ms"
+    } else if ns >= 1_000 {
+        let us = ns / 1_000
+        let rem = (ns % 1_000) / 10
+        "${us}.${pad2(rem)} us"
+    } else {
+        "$ns ns"
+    }
+}
+
+priv fn format_us_f64(us: f64) -> str {
+    if us < 0.0 {
+        return "0.00 us"
+    }
+    if us >= 1_000.0 {
+        let scaled = (us + 0.5).to_u64()
+        let ms = scaled / 1_000
+        let rem = scaled % 1_000
+        "${ms}.${pad3(rem)} ms"
+    } else {
+        let hundredths = (us * 100.0 + 0.5).to_u64()
+        let whole = hundredths / 100
+        let frac = hundredths % 100
+        "${whole}.${pad2(frac)} us"
+    }
+}
+
+priv fn format_ops_per_sec_f64(ops: f64) -> str {
+    if ops <= 0.0 {
+        return "0.00"
+    }
+    if ops >= 100.0 {
+        let rounded = (ops + 0.5).to_u64()
+        format_commas_u64(rounded)
+    } else if ops >= 10.0 {
+        let tenths = (ops * 10.0 + 0.5).to_u64()
+        "${tenths / 10}.${tenths % 10}"
+    } else {
+        let hundredths = (ops * 100.0 + 0.5).to_u64()
+        "${hundredths / 100}.${pad2(hundredths % 100)}"
+    }
+}
+
+priv fn format_ops_per_sec_from_ns(ns_per_op: u64, multiplier: u64 = 1) -> str {
+    if ns_per_op == 0 {
+        return "inf"
+    }
+    let ops = (1_000_000_000.0 * multiplier.to_f64()) / ns_per_op.to_f64()
+    format_ops_per_sec_f64(ops)
+}
+
+priv fn format_json_f64(v: f64) -> str {
+    if v != v || v < 0.0 {
+        return "0.00"
+    }
+    if v >= 1_000_000_000_000.0 {
+        let whole = (v + 0.5).to_u64()
+        "$whole.00"
+    } else {
+        let hundredths = (v * 100.0 + 0.5).to_u64()
+        let whole = hundredths / 100
+        let frac = hundredths % 100
+        "${whole}.${pad2(frac)}"
+    }
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    let digits = "0123456789abcdef"
+    digits.byte((v & 0x0fu8).to_u64())
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_nibble(b >> 4))
+            out.push_byte(hex_nibble(b & 0x0fu8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn json_quote(s: str) -> str {
+    "\"${escape_json_str(s)}\""
+}
+
+priv fn filter_lib_only_lockfile_text(raw: str) -> str {
+    let lines = raw.lines()
+    let kept: Vec<str> = Vec.with_capacity(lines.len())
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if lines[i].trim() == "LockedDep {" {
+            let block: Vec<str> = [lines[i].clone()]
+            let drop_block = false
+            i += 1
+            while i < lines.len() {
+                let line = lines[i]
+                block.push(line.clone())
+                let trimmed = line.trim()
+                if trimmed == "name: \"watch\""
+                    || trimmed == "name: \"walk\""
+                    || trimmed == "name: \"mcp\""
+                    || trimmed == "name: \"mcp.stdio\""
+                    || trimmed == "name: \"jsonrpc\"" {
+                    drop_block = true
+                }
+                i += 1
+                if trimmed == "}" {
+                    break
+                }
+            }
+            if !drop_block {
+                kept.append_move(move block)
+            }
+        } else {
+            kept.push(lines[i].clone())
+            i += 1
+        }
+    }
+    "${std.text.join(kept, "\n")}\n"
+}
+
+priv fn copy_lib_only_lockfile(src: str, dst: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_text(src)?
+    let filtered = filter_lib_only_lockfile_text(raw)
+    std.sys.write_text(dst, filtered)?
+}
+
+priv fn parse_loopback_port(mapping: str) -> str fails { BenchError } {
+    let lines = mapping.lines()
+    if lines.is_empty() {
+        fail BenchError { message: "empty docker port mapping" }
+    }
+    let line = lines[0]
+    if !line.starts_with("127.0.0.1:") {
+        fail BenchError { message: "container port is not bound to loopback 127.0.0.1" }
+    }
+    let parts = line.split(":")
+    if parts.len() != 2 || parts[1].is_empty() {
+        fail BenchError { message: "unexpected docker port mapping" }
+    }
+    parts[1].clone()
+}
+
+// ============================================================================
+// Offline Self-Checks (--check)
+// ============================================================================
+
+priv fn assert_check(cond: bool, msg: str) fails { BenchError } {
+    if !cond {
+        fail BenchError { message: "self-check failed: $msg" }
+    }
+}
+
+priv fn run_self_checks()
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { BenchError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    // 1. Nearest-rank percentile math: n=1, n=2, n=20 sorted & unsorted, cold separation.
+    let s1 = compute_stats(999, [42])
+    assert_check(s1.n == 1 && s1.cold_ns == 999, "n=1 count/cold")?
+    assert_check(s1.min_ns == 42 && s1.p50_ns == 42 && s1.p95_ns == 42 && s1.p99_ns == 42 && s1.max_ns == 42, "n=1 percentiles")?
+
+    let s2 = compute_stats(500, [100, 10])
+    assert_check(s2.n == 2 && s2.min_ns == 10 && s2.p50_ns == 10 && s2.p95_ns == 100 && s2.p99_ns == 100 && s2.max_ns == 100, "n=2 unsorted percentiles")?
+
+    let sorted20: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    let p_sorted = compute_stats(250, sorted20)
+    assert_check(
+        p_sorted.n == 20
+            && p_sorted.cold_ns == 250
+            && p_sorted.min_ns == 1
+            && p_sorted.p50_ns == 10
+            && p_sorted.p95_ns == 19
+            && p_sorted.p99_ns == 20
+            && p_sorted.max_ns == 20,
+        "n=20 sorted nearest-rank percentiles",
+    )?
+
+    let unsorted20: Vec<u64> = [17, 3, 20, 1, 14, 8, 19, 2, 11, 6, 15, 4, 18, 9, 12, 5, 16, 7, 13, 10]
+    let p_unsorted = compute_stats(250, unsorted20)
+    assert_check(p_unsorted == p_sorted, "n=20 unsorted matches sorted exactly")?
+    assert_check(
+        p_unsorted.min_ns <= p_unsorted.p50_ns
+            && p_unsorted.p50_ns <= p_unsorted.p95_ns
+            && p_unsorted.p95_ns <= p_unsorted.p99_ns
+            && p_unsorted.p99_ns <= p_unsorted.max_ns,
+        "monotonic percentile invariant",
+    )?
+    std.sys.Stdio.write_out("  PASS: nearest-rank percentile math (n=1, n=2, n=20, unsorted, cold separation)\n")?
+
+    // 2. ops_per_sec formatting, duration formatting, and JSON string escaping.
+    assert_check(format_ops_per_sec_from_ns(1_000, 1) == "1,000,000", "ops/s 1us")?
+    assert_check(format_ops_per_sec_from_ns(1_000_000, 1) == "1,000", "ops/s 1ms")?
+    assert_check(format_ops_per_sec_from_ns(250_000_000, 1) == "4.00", "ops/s 250ms")?
+    assert_check(format_ops_per_sec_from_ns(20_000_000, 1) == "50.0", "ops/s 20ms")?
+    assert_check(format_ops_per_sec_from_ns(10_000_000, 1_000) == "100,000", "rows/s multiplier")?
+    assert_check(format_ops_per_sec_from_ns(0, 1) == "inf", "ops/s div-by-zero guard")?
+    assert_check(format_duration_ns(450) == "450 ns", "ns duration format")?
+    assert_check(format_duration_ns(12_340) == "12.34 us", "us duration format")?
+    assert_check(format_duration_ns(5_678_000) == "5.678 ms", "ms duration format")?
+    assert_check(format_duration_ns(2_050_000_000) == "2.050 s", "s duration format")?
+
+    let tricky_bytes = std.bytes.Bytes.new()
+    tricky_bytes.push_str("a\"b\\c\nd\re\tf")
+    tricky_bytes.push_byte(0x07u8)
+    let tricky = tricky_bytes.to_str()?
+    let escaped = escape_json_str(tricky)
+    assert_check(escaped == "a\\\"b\\\\c\\nd\\re\\tf\\u0007", "JSON control/quote escaping")?
+    let json_doc = "{\"k\":${json_quote(tricky)}}"
+    let doc_bytes = std.bytes.of_str(json_doc)
+    let cur = std.json.Cursor.new(doc_bytes)
+    assert_check(cur.field("k")?.as_str()? == tricky, "JSON escape cursor round-trip")?
+    std.sys.Stdio.write_out("  PASS: ops/s formatting, duration formatting, and JSON string escaping\n")?
+
+    // 3. Temp lib-only lockfile filter strips watch/walk/mcp/mcp.stdio/jsonrpc cleanly.
+    let sample_lock = """
+Lock {
+  deps: [
+    LockedDep {
+      name: "decimal"
+      path: "pkg/decimal"
+    }
+    LockedDep {
+      name: "grpc"
+      path: "pkg/grpc"
+    }
+    LockedDep {
+      name: "jsonrpc"
+      path: "pkg/jsonrpc"
+    }
+    LockedDep {
+      name: "mcp"
+      path: "pkg/mcp"
+    }
+    LockedDep {
+      name: "mcp.stdio"
+      path: "pkg/mcp/stdio"
+    }
+    LockedDep {
+      name: "proto"
+      path: "pkg/proto"
+    }
+    LockedDep {
+      name: "walk"
+      path: "pkg/walk"
+    }
+    LockedDep {
+      name: "watch"
+      path: "pkg/watch"
+    }
+  ]
+}
+"""
+    let filtered_sample = filter_lib_only_lockfile_text(sample_lock)
+    assert_check(filtered_sample.contains("name: \"decimal\""), "sample retains decimal")?
+    assert_check(filtered_sample.contains("name: \"grpc\""), "sample retains grpc")?
+    assert_check(filtered_sample.contains("name: \"proto\""), "sample retains proto")?
+    assert_check(!filtered_sample.contains("name: \"watch\""), "sample strips watch")?
+    assert_check(!filtered_sample.contains("name: \"walk\""), "sample strips walk")?
+    assert_check(!filtered_sample.contains("name: \"mcp\""), "sample strips mcp")?
+    assert_check(!filtered_sample.contains("name: \"mcp.stdio\""), "sample strips mcp.stdio")?
+    assert_check(!filtered_sample.contains("name: \"jsonrpc\""), "sample strips jsonrpc")?
+
+    if std.sys.Fs.exists("package.lock")? {
+        let real_lock = std.sys.Fs.read_text("package.lock")?
+        let filtered_real = filter_lib_only_lockfile_text(real_lock)
+        assert_check(filtered_real.contains("name: \"decimal\""), "real lock retains decimal")?
+        assert_check(filtered_real.contains("name: \"grpc\""), "real lock retains grpc")?
+        assert_check(filtered_real.contains("name: \"http\""), "real lock retains http")?
+        assert_check(filtered_real.contains("name: \"pool\""), "real lock retains pool")?
+        assert_check(filtered_real.contains("name: \"proto\""), "real lock retains proto")?
+        assert_check(filtered_real.contains("name: \"regex\""), "real lock retains regex")?
+        assert_check(filtered_real.contains("name: \"toml\""), "real lock retains toml")?
+        assert_check(!filtered_real.contains("name: \"watch\""), "real lock strips watch")?
+        assert_check(!filtered_real.contains("name: \"walk\""), "real lock strips walk")?
+        assert_check(!filtered_real.contains("name: \"mcp\""), "real lock strips mcp")?
+        assert_check(!filtered_real.contains("name: \"mcp.stdio\""), "real lock strips mcp.stdio")?
+        assert_check(!filtered_real.contains("name: \"jsonrpc\""), "real lock strips jsonrpc")?
+    }
+    std.sys.Stdio.write_out("  PASS: temp lib-only lockfile filter strips watch/walk/mcp/mcp.stdio/jsonrpc\n")?
+
+    // 4. Loopback port parser safeguard.
+    assert_check(parse_loopback_port("127.0.0.1:54321\n")? == "54321", "accepts loopback mapping")?
+    assert_check((try parse_loopback_port("0.0.0.0:54321\n")).is_err(), "rejects non-loopback mapping")?
+    std.sys.Stdio.write_out("  PASS: loopback port mapping parser\n")?
+
+    // 5. Surqlize reference benchmark status classification (skipped vs failed + exit code).
+    assert_check(exit_code_of(std.sys.Exit.Code { code: 2 }) == 2, "exit_code_of Code")?
+    assert_check(exit_code_of(std.sys.Exit.Signal { number: 9 }) == 137, "exit_code_of Signal")?
+    assert_check(exit_code_of(std.sys.Exit.Unknown) == -1, "exit_code_of Unknown")?
+
+    let r_no_repo = classify_surqlize_outcome(.MissingRepo, "", "")
+    assert_check(r_no_repo.status == "skipped" && r_no_repo.exit_code.is_none(), "missing repo is skipped")?
+
+    let r_no_bun = classify_surqlize_outcome(.MissingBun, "fd11d7b", "")
+    assert_check(r_no_bun.status == "skipped" && r_no_bun.exit_code.is_none(), "missing bun is skipped")?
+
+    let r_cold_cache = classify_surqlize_outcome(.InstallFailed(.Some(1)), "fd11d7b", "1.5.0")
+    assert_check(r_cold_cache.status == "skipped" && r_cold_cache.exit_code == .Some(1), "failed offline install is skipped")?
+
+    let r_install_spawn = classify_surqlize_outcome(.InstallFailed(.None), "fd11d7b", "1.5.0")
+    assert_check(r_install_spawn.status == "skipped" && r_install_spawn.exit_code.is_none(), "uninvocable offline install is skipped")?
+
+    let r_bench_nz = classify_surqlize_outcome(.BenchNonZero(2), "fd11d7b", "1.5.0")
+    assert_check(
+        r_bench_nz.status == "failed" && r_bench_nz.exit_code == .Some(2) && r_bench_nz.reason.contains("2"),
+        "non-zero bench.ts exit is failed with exit code",
+    )?
+
+    let r_bench_sig = classify_surqlize_outcome(.BenchNonZero(exit_code_of(std.sys.Exit.Signal { number: 9 })), "fd11d7b", "1.5.0")
+    assert_check(
+        r_bench_sig.status == "failed" && r_bench_sig.exit_code == .Some(137) && r_bench_sig.reason.contains("137"),
+        "signalled bench.ts exit is failed with 128+sig exit code",
+    )?
+
+    let r_read_err = classify_surqlize_outcome(.JsonReadFailed, "fd11d7b", "1.5.0")
+    assert_check(r_read_err.status == "failed" && r_read_err.exit_code == .Some(0), "unreadable JSON after exit 0 is failed")?
+
+    let r_parse_err = classify_surqlize_outcome(.JsonParseFailed, "fd11d7b", "1.5.0")
+    assert_check(r_parse_err.status == "failed" && r_parse_err.exit_code == .Some(0), "unparseable JSON after exit 0 is failed")?
+
+    let r_empty = classify_surqlize_outcome(.EmptyScenarios, "fd11d7b", "1.5.0")
+    assert_check(r_empty.status == "failed" && r_empty.exit_code == .Some(0), "empty scenarios after exit 0 is failed")?
+
+    let r_ok = classify_surqlize_outcome(
+        .Succeeded([SurqlizeScenario { name: "select", min_us: 1.0, median_us: 1.5, ops_per_sec: 1000.0 }]),
+        "fd11d7b",
+        "1.5.0",
+    )
+    assert_check(r_ok.status == "ok" && r_ok.exit_code == .Some(0) && r_ok.scenarios.len() == 1, "succeeded bench.ts is ok with exit code 0")?
+
+    let failed_json = render_report_json("offline", "Darwin arm64", "blood 0.0.25", "", [], r_bench_nz)?
+    let failed_json_bytes = std.bytes.of_str(failed_json)
+    let failed_cur = std.json.Cursor.new(failed_json_bytes)
+    let sq_cur = failed_cur.field("surqlize")?
+    assert_check(sq_cur.field("status")?.as_str()? == "failed", "failed surqlize report serializes status=failed")?
+    assert_check(sq_cur.field("exit_code")?.as_i64()? == 2, "failed surqlize report serializes numeric exit_code")?
+    std.sys.Stdio.write_out("  PASS: Surqlize reference benchmark status classification (skipped vs failed + exit code)\n")?
+
+    std.sys.Stdio.write_out("ok: bench_claret.blood offline self-checks passed\n")?
+}
+
+// ============================================================================
+// Process, Environment, File Copy, & Docker/Colima Helpers
+// ============================================================================
+
+priv fn build_env(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let key = pair.0
+        let replaced = false
+        for ov in overrides {
+            if ov.0 == key {
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            entries.push("$key=${pair.1}")
+        }
+    }
+    for ov in overrides {
+        entries.push("${ov.0}=${ov.1}")
+    }
+    entries
+}
+
+priv fn run_status_cmd(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    overrides: Vec<(str, str)>,
+) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if !cwd.is_empty() {
+        cmd.cwd = cwd.clone()
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if !overrides.is_empty() {
+        cmd.env = .Some(build_env(overrides))
+    }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn run_capture(
+    program: str,
+    args: Vec<str>,
+    overrides: Vec<(str, str)>,
+) -> str
+    needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if !overrides.is_empty() {
+        cmd.env = .Some(build_env(overrides))
+    }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout.trim()
+}
+
+priv fn try_capture(program: str, args: Vec<str>) -> Option<str>
+    needs { std.sys.Env, std.sys.Process } {
+    try run_capture(program, args, [])
+}
+
+priv fn combined_output(out: std.sys.Output) -> str {
+    let text = out.stdout.clone()
+    if !out.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with("\n") {
+            text.push("\n")
+        }
+        text.push(out.stderr)
+    }
+    text
+}
+
+priv fn copy_lib_tree(src: str, dst: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for entry in std.sys.Fs.list(src)? {
+        let from_path = std.path.join(src, entry.name)
+        let to_path = std.path.join(dst, entry.name)
+        match entry.kind {
+            .Dir => copy_lib_tree(from_path, to_path)?,
+            .File => {
+                if entry.name.ends_with("_tests.blood") {
+                    continue
+                }
+                let _ = std.sys.Fs.copy_file(from_path, to_path)?
+            },
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn copy_tree_skip_vcs(src: str, dst: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for entry in std.sys.Fs.list(src)? {
+        if entry.name == ".git" || entry.name == "node_modules" {
+            continue
+        }
+        let from_path = std.path.join(src, entry.name)
+        let to_path = std.path.join(dst, entry.name)
+        match entry.kind {
+            .Dir => copy_tree_skip_vcs(from_path, to_path)?,
+            .File => {
+                let _ = std.sys.Fs.copy_file(from_path, to_path)?
+            },
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn probe_version(port: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    try run_capture(
+        "curl",
+        ["-fsS", "--max-time", "2", "http://127.0.0.1:$port/version"],
+        [],
+    )
+}
+
+priv fn wait_version(port: str, attempts: u64) -> Option<str>
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    for _ in 0..attempts {
+        if probe_version(port) is .Some(v) {
+            return .Some(v)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000 })
+    }
+    .None
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(n)?
+    std.enc.hex_str(bytes)
+}
+
+// ============================================================================
+// Embedded Native Blood Benchmark Runner Source (Compiled in TempDir)
+// ============================================================================
+
+priv fn temp_lib_proto_hook_source() -> str {
+    r#"namespace claret
+
+/// Temp-workspace benchmark hook exposing Claret's exact internal Value <-> proto wire round-trip.
+pub fn bench_proto_roundtrip_wire(v: Value) -> (u64, Value) fails { ValueError, proto.Error } {
+    let pv = value_to_proto(v)?
+    let wire = surrealdb.protocol.v1.Value.encode(pv)
+    let wire_len = wire.len()
+    let decoded_pv = surrealdb.protocol.v1.Value.decode(wire.view_of(), proto.Options {})?
+    let roundtripped = value_from_proto(decoded_pv)?
+    (wire_len, move roundtripped)
+}
+"#
+}
+
+priv fn runner_source_part1() -> str {
+    r#"namespace bench_runner
+
+priv struct RunnerError {
+    message: str,
+}
+
+@derive(std.Json, Eq)
+priv struct BenchScenarioResult {
+    group: str,
+    name: str,
+    n: u64,
+    iters_per_sample: u64,
+    rows_per_op: u64,
+    cold_ns: u64,
+    min_ns: u64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    max_ns: u64,
+    ops_per_sec: f64,
+    peak_ops_per_sec: f64,
+    rows_per_sec: f64,
+    sink: u64,
+}
+
+@derive(std.Json, Eq)
+priv struct BenchRunOutput {
+    scenarios: Vec<BenchScenarioResult>,
+}
+
+priv fn nearest_rank(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.is_empty() {
+        return 0
+    }
+    let n = sorted.len()
+    let rank = (pct * n + 99) / 100
+    let clamped = std.num.clamp(rank, 1, n)
+    sorted[clamped - 1]
+}
+
+priv fn summarize_samples(
+    group: str,
+    name: str,
+    iters_per_sample: u64,
+    rows_per_op: u64,
+    cold_ns: u64,
+    samples: Vec<u64>,
+    sink: u64,
+) -> BenchScenarioResult {
+    let sorted = samples.clone()
+    sorted.sort()
+    let n = sorted.len()
+    let min_ns = if n > 0 { sorted[0] } else { 0 }
+    let p50_ns = nearest_rank(sorted, 50)
+    let p95_ns = nearest_rank(sorted, 95)
+    let p99_ns = nearest_rank(sorted, 99)
+    let max_ns = if n > 0 { sorted[n - 1] } else { 0 }
+    let ops_per_sec = if p50_ns > 0 { 1_000_000_000.0 / p50_ns.to_f64() } else { 0.0 }
+    let peak_ops_per_sec = if min_ns > 0 { 1_000_000_000.0 / min_ns.to_f64() } else { 0.0 }
+    let rows_per_sec = ops_per_sec * rows_per_op.to_f64()
+    BenchScenarioResult {
+        group: group.clone(),
+        name: name.clone(),
+        n,
+        iters_per_sample,
+        rows_per_op,
+        cold_ns,
+        min_ns,
+        p50_ns,
+        p95_ns,
+        p99_ns,
+        max_ns,
+        ops_per_sec,
+        peak_ops_per_sec,
+        rows_per_sec,
+        sink,
+    }
+}
+
+priv fn measure_micro(
+    group: str,
+    name: str,
+    rows_per_op: u64,
+    warmup_iters: u64,
+    target_ms: u64,
+    sample_count: u64,
+    op: () -> Result<u64, RunnerError>,
+) -> BenchScenarioResult
+    needs { std.sys.Clock }
+    fails { RunnerError } {
+    let sink: u64 = 0
+
+    // Cold first-shot measurement (unwarmed).
+    let c0 = std.sys.Clock.now()
+    let cold_val = op()?
+    let c1 = std.sys.Clock.now()
+    let cold_ns = if c1 >= c0 { c1 - c0 } else { 0 }
+    sink = sink + (cold_val & 0xffff_ffffu64) + 1
+
+    // Warmup.
+    for i in 0..warmup_iters {
+        let v = op()?
+        sink = sink + ((v + i) & 0xffff_ffffu64) + 1
+    }
+
+    // Calibrate iterations per batch to fill ~target_ms.
+    let target_ns = target_ms * 1_000_000
+    let half_target_ns = target_ns / 2
+    let iters: u64 = 1
+    loop {
+        let t0 = std.sys.Clock.now()
+        for i in 0..iters {
+            let v = op()?
+            sink = sink + ((v + i) & 0xffff_ffffu64) + 1
+        }
+        let t1 = std.sys.Clock.now()
+        let elapsed = if t1 >= t0 { t1 - t0 } else { 1 }
+        if elapsed >= half_target_ns || iters >= 65_536 {
+            let est = if elapsed > 0 { (iters * target_ns) / elapsed } else { iters }
+            iters = std.num.clamp(est, 1, 65_536)
+            break
+        }
+        iters = iters * 2
+    }
+
+    // Timed steady-state batches.
+    let samples: Vec<u64> = Vec.with_capacity(sample_count)
+    for _ in 0..sample_count {
+        let t0 = std.sys.Clock.now()
+        for i in 0..iters {
+            let v = op()?
+            sink = sink + ((v + i) & 0xffff_ffffu64) + 1
+        }
+        let t1 = std.sys.Clock.now()
+        let elapsed = if t1 >= t0 { t1 - t0 } else { 0 }
+        let per_op_ns = if iters > 0 { elapsed / iters } else { elapsed }
+        samples.push(per_op_ns)
+    }
+
+    summarize_samples(group, name, iters, rows_per_op, cold_ns, samples, sink)
+}
+
+priv fn measure_shots(
+    group: str,
+    name: str,
+    rows_per_op: u64,
+    warmup_shots: u64,
+    sample_count: u64,
+    op: (u64) -> Result<u64, RunnerError>,
+) -> BenchScenarioResult
+    needs { std.sys.Clock }
+    fails { RunnerError } {
+    let sink: u64 = 0
+    let seq: u64 = 0
+
+    let c0 = std.sys.Clock.now()
+    let cold_val = op(seq)?
+    let c1 = std.sys.Clock.now()
+    let cold_ns = if c1 >= c0 { c1 - c0 } else { 0 }
+    sink = sink + (cold_val & 0xffff_ffffu64) + 1
+    seq += 1
+
+    for _ in 0..warmup_shots {
+        let v = op(seq)?
+        sink = sink + ((v + seq) & 0xffff_ffffu64) + 1
+        seq += 1
+    }
+
+    let samples: Vec<u64> = Vec.with_capacity(sample_count)
+    for _ in 0..sample_count {
+        let t0 = std.sys.Clock.now()
+        let v = op(seq)?
+        let t1 = std.sys.Clock.now()
+        let elapsed = if t1 >= t0 { t1 - t0 } else { 0 }
+        samples.push(elapsed)
+        sink = sink + ((v + seq) & 0xffff_ffffu64) + 1
+        seq += 1
+    }
+
+    summarize_samples(group, name, 1, rows_per_op, cold_ns, samples, sink)
+}
+
+// ============================================================================
+// Benchmark Row Models (matching references/surqlize/benchmarks/bench.ts)
+// ============================================================================
+
+@derive(Eq)
+priv struct BenchUserCreate {
+    first: str,
+    last: str,
+    age: i64,
+    email: str,
+    active: bool,
+    tags: Vec<str>,
+    created: claret.Datetime,
+}
+
+impl claret.ToValue for BenchUserCreate {
+    fn to_value(x: BenchUserCreate) -> claret.Value {
+        let tag_vals: Vec<claret.Value> = Vec.with_capacity(x.tags.len())
+        for t in x.tags {
+            tag_vals.push(.Str(t.clone()))
+        }
+        .Object([
+            ("name", .Object([("first", .Str(x.first.clone())), ("last", .Str(x.last.clone()))])),
+            ("age", .Int(x.age)),
+            ("email", .Str(x.email.clone())),
+            ("active", .Bool(x.active)),
+            ("tags", .Array(move tag_vals)),
+            ("created", .Datetime { seconds: x.created.seconds, nanos: x.created.nanos }),
+        ])
+    }
+}
+
+@derive(Eq)
+priv struct BenchPostInsert {
+    title: str,
+    body: str,
+    author: claret.RecordId,
+    views: i64,
+}
+
+impl claret.ToValue for BenchPostInsert {
+    fn to_value(x: BenchPostInsert) -> claret.Value {
+        .Object([
+            ("title", .Str(x.title.clone())),
+            ("body", .Str(x.body.clone())),
+            ("author", .RecordId(x.author.clone())),
+            ("views", .Int(x.views)),
+        ])
+    }
+}
+
+@derive(Eq)
+priv struct BenchAddress {
+    city: str,
+    zip: str,
+}
+
+impl claret.FromValue for BenchAddress {
+    fn from_value(v: claret.Value) -> BenchAddress fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        BenchAddress {
+            city: r.require<str>("city")?,
+            zip: r.require<str>("zip")?,
+        }
+    }
+}
+
+@derive(Eq)
+priv struct BenchProfile {
+    bio: str,
+    address: BenchAddress,
+}
+
+impl claret.FromValue for BenchProfile {
+    fn from_value(v: claret.Value) -> BenchProfile fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        BenchProfile {
+            bio: r.require<str>("bio")?,
+            address: r.require<BenchAddress>("address")?,
+        }
+    }
+}
+
+@derive(Eq)
+priv struct BenchRow {
+    id: claret.RecordId,
+    name: str,
+    age: i64,
+    email: str,
+    active: bool,
+    tags: Vec<str>,
+    created: claret.Datetime,
+    profile: BenchProfile,
+    author: claret.RecordId,
+    scores: Vec<i64>,
+    nick: Option<str>,
+}
+
+impl claret.FromValue for BenchRow {
+    fn from_value(v: claret.Value) -> BenchRow fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        BenchRow {
+            id: r.require<claret.RecordId>("id")?,
+            name: r.require<str>("name")?,
+            age: r.require<i64>("age")?,
+            email: r.require<str>("email")?,
+            active: r.require<bool>("active")?,
+            tags: r.require<Vec<str>>("tags")?,
+            created: r.require<claret.Datetime>("created")?,
+            profile: r.require<BenchProfile>("profile")?,
+            author: r.require<claret.RecordId>("author")?,
+            scores: r.require<Vec<i64>>("scores")?,
+            nick: r.optional<str>("nick")?,
+        }
+    }
+}
+
+@derive(Eq)
+priv struct BenchItemRow {
+    label: str,
+    score: i64,
+    active: bool,
+}
+
+impl claret.ToValue for BenchItemRow {
+    fn to_value(x: BenchItemRow) -> claret.Value {
+        .Object([
+            ("label", .Str(x.label.clone())),
+            ("score", .Int(x.score)),
+            ("active", .Bool(x.active)),
+        ])
+    }
+}
+
+impl claret.FromValue for BenchItemRow {
+    fn from_value(v: claret.Value) -> BenchItemRow fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        BenchItemRow {
+            label: r.require<str>("label")?,
+            score: r.require<i64>("score")?,
+            active: r.require<bool>("active")?,
+        }
+    }
+}
+
+@derive(Eq)
+priv struct BenchLiveRow {
+    seq: i64,
+    tag: str,
+}
+
+impl claret.FromValue for BenchLiveRow {
+    fn from_value(v: claret.Value) -> BenchLiveRow fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        BenchLiveRow {
+            seq: r.require<i64>("seq")?,
+            tag: r.require<str>("tag")?,
+        }
+    }
+}
+"#
+}
+
+priv fn runner_source_part2() -> str {
+    r#"
+priv fn make_bench_row_value(i: i64, row_tbl: claret.Table, user_tbl: claret.Table) -> claret.Value {
+    let pairs: Vec<(str, claret.Value)> = [
+        ("active", .Bool(i % 2 == 0)),
+        ("age", .Int(i % 90)),
+        ("author", .RecordId(claret.RecordId.integer(user_tbl, i))),
+        ("created", .Datetime { seconds: 1_700_000_000 + i, nanos: 0 }),
+        ("email", .Str("user${i}@example.com")),
+        ("id", .RecordId(claret.RecordId.integer(row_tbl, i))),
+        ("name", .Str("name $i")),
+    ]
+    if i % 3 != 0 {
+        pairs.push(("nick", .Str("nick$i")))
+    }
+    pairs.push(("profile", .Object([
+        ("address", .Object([("city", .Str("Paris")), ("zip", .Str("75001"))])),
+        ("bio", .Str("lorem ipsum")),
+    ])))
+    pairs.push(("scores", .Array([.Int(1), .Int(2), .Int(3), .Int(4), .Int(5)])))
+    pairs.push(("tags", .Array([.Str("a"), .Str("b"), .Str("c")])))
+    .Object(move pairs)
+}
+
+priv fn generate_scale_v1_sql(table_count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(table_count * 260)
+    for i in 0..table_count {
+        out.push_str("DEFINE TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" TYPE NORMAL SCHEMAFULL;\n")
+        out.push_str("DEFINE FIELD title ON TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" TYPE string;\n")
+        out.push_str("DEFINE FIELD score ON TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" TYPE int;\n")
+        out.push_str("DEFINE FIELD legacy_tag ON TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" TYPE option<string>;\n")
+        out.push_str("DEFINE INDEX scale_t")
+        out.push_u64(i)
+        out.push_str("_title_idx ON TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" FIELDS title;\n")
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn generate_scale_v2_sql(table_count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(table_count * 320)
+    for i in 0..table_count {
+        out.push_str("DEFINE TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" TYPE NORMAL SCHEMAFULL;\n")
+        out.push_str("DEFINE FIELD title ON TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" TYPE string;\n")
+        out.push_str("DEFINE FIELD score ON TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" TYPE int;\n")
+        out.push_str("DEFINE FIELD note ON TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" TYPE option<string>;\n")
+        out.push_str("DEFINE INDEX scale_t")
+        out.push_u64(i)
+        out.push_str("_title_idx ON TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" FIELDS title;\n")
+        out.push_str("DEFINE INDEX scale_t")
+        out.push_u64(i)
+        out.push_str("_note_idx ON TABLE scale_t")
+        out.push_u64(i)
+        out.push_str(" FIELDS note;\n")
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// ============================================================================
+// Group 1 (Construction, 8 scenarios), Group 2 (Codec, 3 scenarios),
+// & Group 4a (Offline Rollout Scale: 10, 50, 100 tables)
+// ============================================================================
+
+priv fn run_offline_groups(mut out: Vec<BenchScenarioResult>)
+    needs { std.sys.Clock }
+    fails { RunnerError } {
+    let wide_target = claret.table_target("wide") catch { _ => fail RunnerError { message: "wide target" } }
+    let user_target = claret.table_target("user") catch { _ => fail RunnerError { message: "user target" } }
+    let post_table = claret.Table.named("post") catch { _ => fail RunnerError { message: "post table" } }
+    let user_table = claret.Table.named("user") catch { _ => fail RunnerError { message: "user table" } }
+    let row_table = claret.Table.named("row") catch { _ => fail RunnerError { message: "row table" } }
+
+    let wide_fields: Vec<(str, str)> = Vec.with_capacity(40)
+    for i in 0..40 {
+        wide_fields.push(("field$i", "value $i"))
+    }
+
+    let insert_rows: Vec<BenchPostInsert> = Vec.with_capacity(100)
+    for i in 0..100 {
+        insert_rows.push(BenchPostInsert {
+            title: "title $i",
+            body: "lorem ipsum dolor sit amet",
+            author: claret.RecordId.integer(user_table, i.to_i64()),
+            views: i.to_i64(),
+        })
+    }
+
+    let epoch_dt = claret.Datetime.new(0, 0) catch { _ => fail RunnerError { message: "datetime epoch" } }
+
+    // Group 1.1: select: simple (build + render)
+    out.push(measure_micro("construction", "select: simple (build + render)", 1, 50, 30, 15) {
+        let st = claret.select("user") catch { _ => return .Err(RunnerError { message: "select user" }) }
+        let f = claret.field<i64>("age") catch { _ => return .Err(RunnerError { message: "field age" }) }
+        let built = st.where(f.gt(18)).build() catch { _ => return .Err(RunnerError { message: "build simple" }) }
+        .Ok(built.sql.len() + built.vars.len())
+    }?)
+
+    // Group 1.2: select: where/orderBy/fetch/return (build + render)
+    out.push(measure_micro("construction", "select: where/orderBy/fetch/return (build + render)", 1, 50, 30, 15) {
+        let sel = claret.select("post") catch { _ => return .Err(RunnerError { message: "select post" }) }
+        let f_title = claret.field<str>("title") catch { _ => return .Err(RunnerError { message: "title" }) }
+        let f_author = claret.field<claret.RecordId>("author") catch { _ => return .Err(RunnerError { message: "author" }) }
+        let f_views = claret.field<i64>("views") catch { _ => return .Err(RunnerError { message: "views" }) }
+        let q = sel
+            .project([f_title.erase(), f_author.erase(), f_views.erase()])
+            .where(claret.and(f_views.gt(10), claret.or(f_title.eq("a"), f_title.eq("b"))))
+            .order_by(f_views, .Desc)
+            .order_by(f_title, .Asc)
+            .limit(20)
+            .start(40)
+            .fetch(["author"]) catch { _ => return .Err(RunnerError { message: "fetch author" }) }
+        let built = q.build() catch { _ => return .Err(RunnerError { message: "build complex" }) }
+        .Ok(built.sql.len() + built.vars.len())
+    }?)
+
+    // Group 1.3: select: object filter + orderBy (build + render)
+    out.push(measure_micro("construction", "select: object filter + orderBy (build + render)", 1, 50, 30, 15) {
+        let sel = claret.select("user") catch { _ => return .Err(RunnerError { message: "select user" }) }
+        let f_age = claret.field<i64>("age") catch { _ => return .Err(RunnerError { message: "age" }) }
+        let f_last = claret.field<str>("name.last") catch { _ => return .Err(RunnerError { message: "name.last" }) }
+        let q = sel.where_object(claret.ObjectFilter.and_all([
+            claret.ObjectFilter.eq("active", true),
+            claret.ObjectFilter.gt("age", 18i64),
+            claret.ObjectFilter.eq("name.first", "Ada"),
+        ])) catch { _ => return .Err(RunnerError { message: "where_object" }) }
+        let built = q.order_by(f_age, .Desc).order_by(f_last, .Asc).build() catch {
+            _ => return .Err(RunnerError { message: "build obj filter" }),
+        }
+        .Ok(built.sql.len() + built.vars.len())
+    }?)
+
+    // Group 1.4: create: 40 fields via set (build + render)
+    out.push(measure_micro("construction", "create: 40 fields via set (build + render)", 1, 30, 30, 15) {
+        let assigns: Vec<claret.Assignment> = Vec.with_capacity(wide_fields.len())
+        for pair in wide_fields {
+            let a = claret.set_field(pair.0, pair.1) catch { _ => return .Err(RunnerError { message: "set_field" }) }
+            assigns.push(move a)
+        }
+        let built = claret.create(wide_target).set(assigns).build() catch {
+            _ => return .Err(RunnerError { message: "build create 40" }),
+        }
+        .Ok(built.sql.len() + built.vars.len())
+    }?)
+
+    // Group 1.5: create: content + return (build + render)
+    out.push(measure_micro("construction", "create: content + return (build + render)", 1, 50, 30, 15) {
+        let payload = BenchUserCreate {
+            first: "Ada",
+            last: "Lovelace",
+            age: 36,
+            email: "ada@example.com",
+            active: true,
+            tags: ["a", "b"],
+            created: epoch_dt,
+        }
+        let built = claret.create(user_target).content(payload).returning(.After).build() catch {
+            _ => return .Err(RunnerError { message: "build create content" }),
+        }
+        .Ok(built.sql.len() + built.vars.len())
+    }?)
+
+    // Group 1.6: insert: 100 rows x 4 fields (build + render)
+    out.push(measure_micro("construction", "insert: 100 rows x 4 fields (build + render)", 100, 20, 30, 15) {
+        let built = claret.insert(post_table, insert_rows).build() catch {
+            _ => return .Err(RunnerError { message: "build insert 100" }),
+        }
+        .Ok(built.sql.len() + built.vars.len())
+    }?)
+
+    // Group 1.7: deep schema: nested where + return (build + render)
+    out.push(measure_micro("construction", "deep schema: nested where + return (build + render)", 1, 50, 30, 15) {
+        let sel = claret.select("deep") catch { _ => return .Err(RunnerError { message: "select deep" }) }
+        let f_leaf = claret.field<str>("root.a.b.c.d.e.leaf") catch { _ => return .Err(RunnerError { message: "leaf" }) }
+        let f_n = claret.field<i64>("root.a.b.c.d.e.n") catch { _ => return .Err(RunnerError { message: "n" }) }
+        let f_label = claret.field<str>("label") catch { _ => return .Err(RunnerError { message: "label" }) }
+        let p_leaf = f_leaf.as_field("leaf") catch { _ => return .Err(RunnerError { message: "alias leaf" }) }
+        let p_n = f_n.as_field("n") catch { _ => return .Err(RunnerError { message: "alias n" }) }
+        let built = sel
+            .project([p_leaf, p_n, f_label.erase()])
+            .where(f_leaf.eq("x"))
+            .order_by(f_n, .Asc)
+            .build() catch { _ => return .Err(RunnerError { message: "build deep" }) }
+        .Ok(built.sql.len() + built.vars.len())
+    }?)
+
+    // Group 1.8: graph: multi-hop traversal in return (build + render)
+    out.push(measure_micro("construction", "graph: multi-hop traversal in return (build + render)", 1, 50, 30, 15) {
+        let sel = claret.select("user") catch { _ => return .Err(RunnerError { message: "select user" }) }
+        let t_posts = claret.Traversal.begin().then(.Outgoing, "authored", "post") catch {
+            _ => return .Err(RunnerError { message: "trav posts" }),
+        }
+        let e_posts = t_posts.expression() catch { _ => return .Err(RunnerError { message: "expr posts" }) }
+        let p_posts = e_posts.as_field("posts") catch { _ => return .Err(RunnerError { message: "alias posts" }) }
+
+        let t_tags = t_posts.then(.Outgoing, "tagged", "tag") catch {
+            _ => return .Err(RunnerError { message: "trav tags" }),
+        }
+        let e_tags = t_tags.expression() catch { _ => return .Err(RunnerError { message: "expr tags" }) }
+        let p_tags = e_tags.as_field("tags") catch { _ => return .Err(RunnerError { message: "alias tags" }) }
+
+        let built = sel.project([p_posts, p_tags]).build() catch {
+            _ => return .Err(RunnerError { message: "build graph" }),
+        }
+        .Ok(built.sql.len() + built.vars.len())
+    }?)
+
+    // ========================================================================
+    // Group 2: Lossless Codec Throughput (3 scenarios)
+    // ========================================================================
+    let rows_vec: Vec<claret.Value> = Vec.with_capacity(1_000)
+    for i in 0..1_000 {
+        rows_vec.push(make_bench_row_value(i.to_i64(), row_table, user_table))
+    }
+    let row0_val = rows_vec[0].clone()
+    let rows1k_val = claret.Value.Array(move rows_vec)
+
+    // Pre-verify lossless round-trip and typed decode correctness before timing.
+    let (check_wire_len, check_rt) = claret.bench_proto_roundtrip_wire(rows1k_val) catch {
+        _ => fail RunnerError { message: "proto round-trip sanity check failed" },
+    }
+    if check_wire_len == 0 || check_rt != rows1k_val {
+        fail RunnerError { message: "proto round-trip value mismatch" }
+    }
+    let check_decoded = claret.Value.decode_value<Vec<BenchRow>>(rows1k_val) catch {
+        _ => fail RunnerError { message: "typed FromValue 1k sanity check failed" },
+    }
+    if check_decoded.len() != 1_000
+        || check_decoded[0].name != "name 0"
+        || check_decoded[0].nick.is_some()
+        || check_decoded[1].nick != .Some("nick1")
+        || check_decoded[999].profile.address.city != "Paris" {
+        fail RunnerError { message: "typed FromValue 1k decoded field mismatch" }
+    }
+
+    // Group 2.1: proto round-trip 1,000 x 11-field rows
+    out.push(measure_micro("codec", "codec: proto round-trip (1,000 rows x 11 fields)", 1_000, 3, 60, 15) {
+        let (wire_len, rt) = claret.bench_proto_roundtrip_wire(rows1k_val) catch {
+            _ => return .Err(RunnerError { message: "proto round-trip failed" }),
+        }
+        let cnt = if rt is .Array(xs) { xs.len() } else { 0 }
+        .Ok(wire_len + cnt)
+    }?)
+
+    // Group 2.2: typed FromValue 1,000 x 11-field rows
+    out.push(measure_micro("codec", "codec: typed FromValue (1,000 rows x 11 fields)", 1_000, 3, 60, 15) {
+        let rows = claret.Value.decode_value<Vec<BenchRow>>(rows1k_val) catch {
+            _ => return .Err(RunnerError { message: "decode 1k failed" }),
+        }
+        .Ok(rows.len() + rows[0].scores.len() + rows[999].tags.len())
+    }?)
+
+    // Group 2.3: single-row FromValue (1 row x 11 fields)
+    out.push(measure_micro("codec", "codec: single row FromValue (1 row x 11 fields)", 1, 50, 30, 15) {
+        let row = claret.Value.decode_value<BenchRow>(row0_val) catch {
+            _ => return .Err(RunnerError { message: "decode single row failed" }),
+        }
+        .Ok(row.name.len() + row.scores.len() + row.tags.len())
+    }?)
+
+    // ========================================================================
+    // Group 4a: Offline Rollout Diff/Compile Scale (10, 50, 100 tables)
+    // ========================================================================
+    let scales: Vec<u64> = [10, 50, 100]
+    for tbl_count in scales {
+        let v1_sql = generate_scale_v1_sql(tbl_count)
+        let v2_sql = generate_scale_v2_sql(tbl_count)
+        let label = "rollout offline: $tbl_count tables (${tbl_count * 5}->${tbl_count * 6} entities: parse+diff+plan+manifest)"
+        out.push(measure_shots("rollout_offline", label, tbl_count, 2, 20) { _seq =>
+            let c1 = claret.schema_snapshot(v1_sql) catch {
+                _ => return .Err(RunnerError { message: "schema_snapshot v1" }),
+            }
+            let c2 = claret.schema_snapshot(v2_sql) catch {
+                _ => return .Err(RunnerError { message: "schema_snapshot v2" }),
+            }
+            let diff = claret.diff_catalogs(
+                c1,
+                c2,
+                claret.DiffOptions { remove_missing: true, allow_modified: true },
+            ) catch { _ => return .Err(RunnerError { message: "diff_catalogs" }) }
+            let plan = claret.plan_rollout("scale_rollout_$tbl_count", c1, c2, true) catch {
+                _ => return .Err(RunnerError { message: "plan_rollout" }),
+            }
+            let preview = claret.preview_rollout(plan) catch {
+                _ => return .Err(RunnerError { message: "preview_rollout" }),
+            }
+            let manifest = claret.build_durable_manifest(plan) catch {
+                _ => return .Err(RunnerError { message: "build_durable_manifest" }),
+            }
+            .Ok(diff.steps.len() + preview.expand.len() + preview.contract.len() + manifest.manifest_sha256.len())
+        }?)
+    }
+}
+"#
+}
+
+priv fn runner_source_part3() -> str {
+    r#"
+// ============================================================================
+// Group 3 (Live SurrealDB 4.1.5 Latency) & Group 4b (Live Rollout Scale)
+// ============================================================================
+
+priv struct LiveCfg {
+    port: u16,
+    ns: str,
+    user: str,
+    password: str,
+}
+
+priv fn rand_suffix() -> str needs { std.sys.Random } fails { RunnerError } {
+    let bs = std.sys.Random.bytes(4) catch {
+        _ => fail RunnerError { message: "random bytes failed" },
+    }
+    std.enc.hex_str(bs)
+}
+
+priv fn connect_case(cfg: LiveCfg, slug: str) -> claret.Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { RunnerError } {
+    let sfx = rand_suffix()?
+    let db = "dev_claret_smoke_${slug}_${sfx}"
+    claret.connect_local(.{
+        port: cfg.port,
+        ns: cfg.ns.clone(),
+        db: move db,
+        user: cfg.user.clone(),
+        password: cfg.password.clone(),
+    }) catch { _ => fail RunnerError { message: "connect_local failed for $slug" } }
+}
+
+priv fn extract_first_row(vals: Vec<claret.Value>) -> claret.Value fails { RunnerError } {
+    if vals.is_empty() {
+        fail RunnerError { message: "empty query result" }
+    }
+    match vals[0] {
+        .Array(xs) => {
+            if xs.is_empty() {
+                fail RunnerError { message: "empty row array" }
+            }
+            xs[0].clone()
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn run_live_latency_group(cfg: LiveCfg, mut out: Vec<BenchScenarioResult>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { RunnerError } {
+    // 3.1 Single bound SELECT (1 row + FromValue decode)
+    {
+        let s = connect_case(cfg, "live_sel")?
+        defer claret.Session.close(move s)
+
+        let setup_sql = """
+            DEFINE TABLE bench_item TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD label ON TABLE bench_item TYPE string;
+            DEFINE FIELD score ON TABLE bench_item TYPE int;
+            DEFINE FIELD active ON TABLE bench_item TYPE bool;
+            DEFINE INDEX bench_item_score_idx ON TABLE bench_item FIELDS score UNIQUE;
+        """
+        let _ = s.execute(claret.Statement { sql: setup_sql, writes: true }) catch {
+            _ => fail RunnerError { message: "select table setup failed" },
+        }
+        let target = claret.table_target("bench_item") catch { _ => fail RunnerError { message: "target" } }
+        for i in 0..10 {
+            let st = claret.create(target)
+                .content(BenchItemRow { label: "item_$i", score: i.to_i64(), active: true })
+                .returning(.None)
+                .build() catch { _ => fail RunnerError { message: "seed build" } }
+            let _ = s.execute(st) catch { _ => fail RunnerError { message: "seed exec" } }
+        }
+
+        let sel_stmt = (claret.select("bench_item") catch { _ => fail RunnerError { message: "sel" } })
+            .where((claret.field<i64>("score") catch { _ => fail RunnerError { message: "f" } }).eq(7))
+            .limit(1)
+            .build() catch { _ => fail RunnerError { message: "sel build" } }
+
+        out.push(measure_shots("live_latency", "live: single bound SELECT (1 row + FromValue)", 1, 5, 30) { _seq =>
+            let vals = s.execute(sel_stmt) catch {
+                _ => return .Err(RunnerError { message: "live select exec failed" }),
+            }
+            let row_val = extract_first_row(vals) catch { err => return .Err(err) }
+            let decoded = claret.Value.decode_value<BenchItemRow>(row_val) catch {
+                _ => return .Err(RunnerError { message: "live select decode failed" }),
+            }
+            if decoded.score != 7 {
+                return .Err(RunnerError { message: "live select score mismatch" })
+            }
+            .Ok(decoded.label.len() + decoded.score.to_u64())
+        }?)
+    }
+
+    // 3.2 Single bound CREATE + FromValue decode
+    {
+        let s = connect_case(cfg, "live_crt")?
+        defer claret.Session.close(move s)
+
+        let setup_sql = """
+            DEFINE TABLE bench_create_row TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD label ON TABLE bench_create_row TYPE string;
+            DEFINE FIELD score ON TABLE bench_create_row TYPE int;
+            DEFINE FIELD active ON TABLE bench_create_row TYPE bool;
+        """
+        let _ = s.execute(claret.Statement { sql: setup_sql, writes: true }) catch {
+            _ => fail RunnerError { message: "create table setup failed" },
+        }
+        let target = claret.table_target("bench_create_row") catch { _ => fail RunnerError { message: "target" } }
+
+        out.push(measure_shots("live_latency", "live: single bound CREATE + FromValue decode", 1, 5, 30) { seq =>
+            let st = claret.create(target)
+                .content(BenchItemRow { label: "created_$seq", score: seq.to_i64(), active: seq % 2 == 0 })
+                .returning(.After)
+                .build() catch { _ => return .Err(RunnerError { message: "create build failed" }) }
+            let vals = s.execute(st) catch {
+                _ => return .Err(RunnerError { message: "live create exec failed" }),
+            }
+            let row_val = extract_first_row(vals) catch { err => return .Err(err) }
+            let decoded = claret.Value.decode_value<BenchItemRow>(row_val) catch {
+                _ => return .Err(RunnerError { message: "live create decode failed" }),
+            }
+            if decoded.score != seq.to_i64() {
+                return .Err(RunnerError { message: "live create score mismatch" })
+            }
+            .Ok(decoded.label.len() + seq + 1)
+        }?)
+    }
+
+    // 3.3 execute_pipeline (10 bound statements)
+    {
+        let s = connect_case(cfg, "live_pipe")?
+        let setup_sql = """
+            DEFINE TABLE bench_pipe_row TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD label ON TABLE bench_pipe_row TYPE string;
+            DEFINE FIELD score ON TABLE bench_pipe_row TYPE int;
+            DEFINE FIELD active ON TABLE bench_pipe_row TYPE bool;
+        """
+        let setup_res: Result<Vec<claret.Value>, claret.DbError> = try s.execute(claret.Statement { sql: setup_sql, writes: true })
+        if setup_res.is_err() {
+            claret.Session.close(move s)
+            fail RunnerError { message: "pipeline setup failed" }
+        }
+        let target = claret.table_target("bench_pipe_row") catch {
+            _ => {
+                claret.Session.close(move s)
+                fail RunnerError { message: "pipe target" }
+            },
+        }
+        let pipe_stmts: Vec<claret.Statement> = Vec.with_capacity(10)
+        for j in 0..10 {
+            let st = claret.create(target)
+                .content(BenchItemRow { label: "pipe_$j", score: j.to_i64(), active: true })
+                .returning(.None)
+                .build() catch {
+                    _ => {
+                        claret.Session.close(move s)
+                        fail RunnerError { message: "pipe build" }
+                    },
+                }
+            pipe_stmts.push(move st)
+        }
+
+        let h = claret.LiveSessionHandle.new(move s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h)) } {
+            out.push(measure_shots("live_latency", "live: execute_pipeline (10 bound statements)", 10, 2, 20) { _seq =>
+                let rep = claret.execute_pipeline(
+                    pipe_stmts,
+                    claret.PipelineOptions { wrap_each_in_tx: false, stop_on_error: true },
+                )
+                if rep.executed_count != 10 || rep.failed_count != 0 {
+                    return .Err(RunnerError { message: "pipeline had failures" })
+                }
+                .Ok(rep.executed_count)
+            }?)
+        }
+    }
+
+    // 3.4 execute_bulk (500 rows, chunk_size=100, atomic)
+    {
+        let s = connect_case(cfg, "live_bulk")?
+        let setup_sql = """
+            DEFINE TABLE bench_bulk_row TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD label ON TABLE bench_bulk_row TYPE string;
+            DEFINE FIELD score ON TABLE bench_bulk_row TYPE int;
+            DEFINE FIELD active ON TABLE bench_bulk_row TYPE bool;
+        """
+        let setup_res: Result<Vec<claret.Value>, claret.DbError> = try s.execute(claret.Statement { sql: setup_sql, writes: true })
+        if setup_res.is_err() {
+            claret.Session.close(move s)
+            fail RunnerError { message: "bulk setup failed" }
+        }
+        let target = claret.table_target("bench_bulk_row") catch {
+            _ => {
+                claret.Session.close(move s)
+                fail RunnerError { message: "bulk target" }
+            },
+        }
+        let bulk_stmts: Vec<claret.Statement> = Vec.with_capacity(500)
+        for j in 0..500 {
+            let st = claret.create(target)
+                .content(BenchItemRow { label: "bulk_$j", score: j.to_i64(), active: j % 2 == 0 })
+                .returning(.None)
+                .build() catch {
+                    _ => {
+                        claret.Session.close(move s)
+                        fail RunnerError { message: "bulk build" }
+                    },
+                }
+            bulk_stmts.push(move st)
+        }
+        let clear_stmt = claret.Statement { sql: "DELETE bench_bulk_row;", writes: true }
+
+        let h = claret.LiveSessionHandle.new(move s)
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h)) } {
+            let sink: u64 = 0
+            let bulk_opts = claret.BulkOptions {
+                chunk_size: 100,
+                atomic_chunks: true,
+                retry_conflicts_only: true,
+                max_retries: 2,
+            }
+            let req_opts = claret.RequestOptions { timeout_ms: .Some(30_000) }
+
+            let c0 = std.sys.Clock.now()
+            let rep_cold = claret.execute_bulk(bulk_stmts, bulk_opts, req_opts)
+            let c1 = std.sys.Clock.now()
+            if rep_cold.failed_chunk.is_some() || rep_cold.completed_chunks != 5 || rep_cold.total_items != 500 {
+                fail RunnerError { message: "execute_bulk cold failed" }
+            }
+            let cold_ns = if c1 >= c0 { c1 - c0 } else { 0 }
+            sink = sink + rep_cold.completed_chunks + rep_cold.total_items + 1
+            let _ = claret.exec_values(clear_stmt, req_opts) catch { _ => fail RunnerError { message: "bulk clear" } }
+
+            for _ in 0..2 {
+                let rep = claret.execute_bulk(bulk_stmts, bulk_opts, req_opts)
+                if rep.failed_chunk.is_some() || rep.completed_chunks != 5 {
+                    fail RunnerError { message: "execute_bulk warmup failed" }
+                }
+                sink = sink + rep.total_items + 1
+                let _ = claret.exec_values(clear_stmt, req_opts) catch { _ => fail RunnerError { message: "bulk clear" } }
+            }
+
+            let samples: Vec<u64> = Vec.with_capacity(20)
+            for k in 0..20 {
+                let t0 = std.sys.Clock.now()
+                let rep = claret.execute_bulk(bulk_stmts, bulk_opts, req_opts)
+                let t1 = std.sys.Clock.now()
+                if rep.failed_chunk.is_some() || rep.completed_chunks != 5 {
+                    fail RunnerError { message: "execute_bulk sample failed" }
+                }
+                samples.push(if t1 >= t0 { t1 - t0 } else { 0 })
+                sink = sink + rep.total_items + k + 1
+                let _ = claret.exec_values(clear_stmt, req_opts) catch { _ => fail RunnerError { message: "bulk clear" } }
+            }
+
+            out.push(summarize_samples(
+                "live_latency",
+                "live: execute_bulk (500 rows, chunk=100, atomic)",
+                1,
+                500,
+                cold_ns,
+                samples,
+                sink,
+            ))
+        }
+    }
+
+    // 3.5 & 3.6 Atomic batch (5 writes) vs interactive Transaction (5 writes)
+    {
+        let s = connect_case(cfg, "live_batch_tx")?
+        defer claret.Session.close(move s)
+
+        let setup_sql = """
+            DEFINE TABLE bench_batch_row TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD label ON TABLE bench_batch_row TYPE string;
+            DEFINE FIELD score ON TABLE bench_batch_row TYPE int;
+            DEFINE FIELD active ON TABLE bench_batch_row TYPE bool;
+            DEFINE TABLE bench_tx_row TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD label ON TABLE bench_tx_row TYPE string;
+            DEFINE FIELD score ON TABLE bench_tx_row TYPE int;
+            DEFINE FIELD active ON TABLE bench_tx_row TYPE bool;
+        """
+        let _ = s.execute(claret.Statement { sql: setup_sql, writes: true }) catch {
+            _ => fail RunnerError { message: "batch/tx setup failed" },
+        }
+        let batch_target = claret.table_target("bench_batch_row") catch { _ => fail RunnerError { message: "batch target" } }
+        let tx_target = claret.table_target("bench_tx_row") catch { _ => fail RunnerError { message: "tx target" } }
+
+        let batch_stmts: Vec<claret.Statement> = Vec.with_capacity(5)
+        let tx_stmts: Vec<claret.Statement> = Vec.with_capacity(5)
+        for j in 0..5 {
+            batch_stmts.push(
+                claret.create(batch_target)
+                    .content(BenchItemRow { label: "b_$j", score: j.to_i64(), active: true })
+                    .returning(.None)
+                    .build() catch { _ => fail RunnerError { message: "batch build" } },
+            )
+            tx_stmts.push(
+                claret.create(tx_target)
+                    .content(BenchItemRow { label: "t_$j", score: j.to_i64(), active: true })
+                    .returning(.None)
+                    .build() catch { _ => fail RunnerError { message: "tx build" } },
+            )
+        }
+
+        out.push(measure_shots("live_latency", "live: atomic batch (5 bound writes)", 5, 3, 25) { _seq =>
+            let vals = s.batch(batch_stmts) catch {
+                _ => return .Err(RunnerError { message: "atomic batch exec failed" }),
+            }
+            .Ok(vals.len() + 1)
+        }?)
+
+        out.push(measure_shots("live_latency", "live: interactive Transaction (5 bound writes)", 5, 3, 25) { _seq =>
+            let count = s.transaction(claret.RequestOptions {}) { mut sess, sc =>
+                try {
+                    let done: u64 = 0
+                    for st in tx_stmts {
+                        let _ = sess.scope_execute(sc, st)?
+                        done += 1
+                    }
+                    done
+                }
+            } catch { _ => return .Err(RunnerError { message: "interactive transaction failed" }) }
+            if count != 5 {
+                return .Err(RunnerError { message: "interactive tx count mismatch" })
+            }
+            .Ok(count)
+        }?)
+    }
+
+    // 3.7 LiveSubscription write -> notification latency
+    {
+        let sfx = rand_suffix()?
+        let live_db = "dev_claret_smoke_live_sub_${sfx}"
+        let ctrl = claret.connect_local(.{
+            port: cfg.port,
+            ns: cfg.ns.clone(),
+            db: live_db.clone(),
+            user: cfg.user.clone(),
+            password: cfg.password.clone(),
+        }) catch { _ => fail RunnerError { message: "live sub ctrl connect failed" } }
+        defer claret.Session.close(move ctrl)
+
+        let writer = claret.connect_local(.{
+            port: cfg.port,
+            ns: cfg.ns.clone(),
+            db: live_db,
+            user: cfg.user.clone(),
+            password: cfg.password.clone(),
+        }) catch { _ => fail RunnerError { message: "live sub writer connect failed" } }
+        defer claret.Session.close(move writer)
+
+        let setup_sql = """
+            DEFINE TABLE bench_live_row TYPE NORMAL SCHEMAFULL;
+            DEFINE FIELD seq ON TABLE bench_live_row TYPE int;
+            DEFINE FIELD tag ON TABLE bench_live_row TYPE string;
+        """
+        let _ = writer.execute(claret.Statement { sql: setup_sql, writes: true }) catch {
+            _ => fail RunnerError { message: "live sub setup failed" },
+        }
+        let target = claret.table_target("bench_live_row") catch { _ => fail RunnerError { message: "live target" } }
+
+        let sub = claret.LiveSubscription.subscribe(
+            mut ctrl,
+            claret.LiveQuery.table("bench_live_row"),
+            claret.LiveQueueConfig { capacity: 1_024, auto_reconnect: false, max_reconnect_attempts: 0 },
+        ) catch { _ => fail RunnerError { message: "LiveSubscription.subscribe failed" } }
+
+        let sub_res: Result<BenchScenarioResult, RunnerError> = try measure_shots(
+            "live_latency",
+            "live: LiveSubscription write->notification",
+            1,
+            3,
+            25,
+        ) { seq =>
+            let a_seq = claret.set_field("seq", seq.to_i64()) catch {
+                _ => return .Err(RunnerError { message: "set seq" }),
+            }
+            let a_tag = claret.set_field("tag", "evt_$seq") catch {
+                _ => return .Err(RunnerError { message: "set tag" }),
+            }
+            let st = claret.create(target).set([move a_seq, move a_tag]).returning(.None).build() catch {
+                _ => return .Err(RunnerError { message: "live write build" }),
+            }
+            let _ = writer.execute(st) catch {
+                _ => return .Err(RunnerError { message: "live write exec" }),
+            }
+            let ev = sub.next_typed<BenchLiveRow>() catch {
+                _ => return .Err(RunnerError { message: "live next_typed failed" }),
+            }
+            match ev {
+                .Some(.Message(m)) => {
+                    if m.action != .Created {
+                        return .Err(RunnerError { message: "unexpected live action" })
+                    }
+                    let .Some(rec) = m.record else {
+                        return .Err(RunnerError { message: "missing live record payload" })
+                    }
+                    if rec.seq != seq.to_i64() {
+                        return .Err(RunnerError { message: "live notification seq mismatch" })
+                    }
+                    .Ok(rec.tag.len() + seq + 1)
+                },
+                _ => .Err(RunnerError { message: "unexpected live event variant" }),
+            }
+        }
+
+        match move sub_res {
+            .Ok(metric) => {
+                claret.LiveSubscription.kill(move sub, mut ctrl) catch {
+                    _ => fail RunnerError { message: "LiveSubscription.kill failed" },
+                }
+                out.push(move metric)
+            },
+            .Err(err) => {
+                claret.LiveSubscription.close(move sub)
+                fail err
+            },
+        }
+    }
+}
+
+priv fn run_live_rollout_scale_group(cfg: LiveCfg, mut out: Vec<BenchScenarioResult>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { RunnerError } {
+    // (table_count, warm_samples)
+    let configs: Vec<(u64, u64)> = [(10, 10), (50, 5), (100, 5)]
+    let req_opts = claret.RequestOptions { timeout_ms: .Some(60_000) }
+    let sync_opts = claret.SyncOptions { prune: false, allow_empty: false, allow_modified: false }
+
+    for pair in configs {
+        let tbl_count = pair.0
+        let warm_n = pair.1
+        let v1_sql = generate_scale_v1_sql(tbl_count)
+        let v2_sql = generate_scale_v2_sql(tbl_count)
+        let v1_cat = claret.schema_snapshot(v1_sql) catch {
+            _ => fail RunnerError { message: "live rollout v1 snapshot failed" },
+        }
+        let v2_cat = claret.schema_snapshot(v2_sql) catch {
+            _ => fail RunnerError { message: "live rollout v2 snapshot failed" },
+        }
+        let rollout_id = "roll_scale_${tbl_count}"
+        let plan = claret.plan_rollout(rollout_id, v1_cat, v2_cat, true) catch {
+            _ => fail RunnerError { message: "live rollout plan failed" },
+        }
+        let manifest = claret.build_durable_manifest(plan) catch {
+            _ => fail RunnerError { message: "live rollout manifest failed" },
+        }
+
+        let cold_total: u64 = 0
+        let cold_sync: u64 = 0
+        let cold_intro: u64 = 0
+        let cold_start: u64 = 0
+        let cold_comp: u64 = 0
+
+        let total_samples: Vec<u64> = Vec.with_capacity(warm_n)
+        let sync_samples: Vec<u64> = Vec.with_capacity(warm_n)
+        let intro_samples: Vec<u64> = Vec.with_capacity(warm_n)
+        let start_samples: Vec<u64> = Vec.with_capacity(warm_n)
+        let comp_samples: Vec<u64> = Vec.with_capacity(warm_n)
+        let sink: u64 = 0
+
+        let total_runs = 1 + warm_n
+        for run_idx in 0..total_runs {
+            let s = connect_case(cfg, "roll_${tbl_count}_${run_idx}")?
+            let h = claret.LiveSessionHandle.new(move s)
+            provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h)) } {
+                let _ = claret.migrate_setup("default", req_opts) catch {
+                    _ => fail RunnerError { message: "migrate_setup failed at $tbl_count tables" },
+                }
+
+                let t_all_0 = std.sys.Clock.now()
+
+                let t_sync_0 = std.sys.Clock.now()
+                let (sync_rev, sync_applied) = claret.migrate_sync("default", v1_cat, sync_opts, false, req_opts) catch {
+                    _ => fail RunnerError { message: "migrate_sync failed at $tbl_count tables" },
+                }
+                let t_sync_1 = std.sys.Clock.now()
+
+                let t_intro_0 = std.sys.Clock.now()
+                let obs = claret.introspect_database(claret.IntrospectOptions {}, req_opts) catch {
+                    _ => fail RunnerError { message: "introspect_database failed at $tbl_count tables" },
+                }
+                let t_intro_1 = std.sys.Clock.now()
+
+                let t_start_0 = std.sys.Clock.now()
+                let (start_rev, started) = claret.migrate_start("default", manifest, req_opts) catch {
+                    _ => fail RunnerError { message: "migrate_start failed at $tbl_count tables" },
+                }
+                let t_start_1 = std.sys.Clock.now()
+
+                let t_comp_0 = std.sys.Clock.now()
+                let (comp_rev, completed) = claret.migrate_complete("default", rollout_id, true, req_opts) catch {
+                    _ => fail RunnerError { message: "migrate_complete failed at $tbl_count tables" },
+                }
+                let t_comp_1 = std.sys.Clock.now()
+
+                let t_all_1 = std.sys.Clock.now()
+
+                if sync_rev != 1 || sync_applied < tbl_count * 5
+                    || obs.entities.len() < tbl_count * 5
+                    || !started || start_rev != 2
+                    || !completed || comp_rev != 3 {
+                    fail RunnerError { message: "live rollout invariant mismatch at $tbl_count tables" }
+                }
+
+                let d_total = if t_all_1 >= t_all_0 { t_all_1 - t_all_0 } else { 0 }
+                let d_sync = if t_sync_1 >= t_sync_0 { t_sync_1 - t_sync_0 } else { 0 }
+                let d_intro = if t_intro_1 >= t_intro_0 { t_intro_1 - t_intro_0 } else { 0 }
+                let d_start = if t_start_1 >= t_start_0 { t_start_1 - t_start_0 } else { 0 }
+                let d_comp = if t_comp_1 >= t_comp_0 { t_comp_1 - t_comp_0 } else { 0 }
+
+                sink = sink + sync_applied + obs.entities.len() + start_rev + comp_rev + run_idx + 1
+                if run_idx == 0 {
+                    cold_total = d_total
+                    cold_sync = d_sync
+                    cold_intro = d_intro
+                    cold_start = d_start
+                    cold_comp = d_comp
+                } else {
+                    total_samples.push(d_total)
+                    sync_samples.push(d_sync)
+                    intro_samples.push(d_intro)
+                    start_samples.push(d_start)
+                    comp_samples.push(d_comp)
+                }
+            }
+        }
+
+        out.push(summarize_samples(
+            "rollout_live",
+            "rollout live: $tbl_count tables (sync+introspect+start+complete)",
+            1,
+            tbl_count,
+            cold_total,
+            total_samples,
+            sink,
+        ))
+        out.push(summarize_samples(
+            "rollout_live_phases",
+            "rollout live ($tbl_count tables): migrate_sync",
+            1,
+            tbl_count,
+            cold_sync,
+            sync_samples,
+            sink,
+        ))
+        out.push(summarize_samples(
+            "rollout_live_phases",
+            "rollout live ($tbl_count tables): introspect",
+            1,
+            tbl_count,
+            cold_intro,
+            intro_samples,
+            sink,
+        ))
+        out.push(summarize_samples(
+            "rollout_live_phases",
+            "rollout live ($tbl_count tables): migrate_start",
+            1,
+            tbl_count,
+            cold_start,
+            start_samples,
+            sink,
+        ))
+        out.push(summarize_samples(
+            "rollout_live_phases",
+            "rollout live ($tbl_count tables): migrate_complete",
+            1,
+            tbl_count,
+            cold_comp,
+            comp_samples,
+            sink,
+        ))
+    }
+}
+
+priv fn run_bench_runner()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { RunnerError, std.sys.IoError } {
+    let args = std.os.args()
+    let mode = "offline"
+    let out_path = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--mode" && i + 1 < args.len() {
+            mode = args[i + 1].clone()
+            i += 2
+        } else if a == "--out" && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else {
+            fail RunnerError { message: "unknown runner argument: $a" }
+        }
+    }
+    if out_path.is_empty() {
+        fail RunnerError { message: "missing --out path" }
+    }
+
+    let results: Vec<BenchScenarioResult> = []
+    run_offline_groups(mut results)?
+
+    if mode == "live" {
+        let port_str = std.sys.Env.var("SURREALDB_PORT") ?? ""
+        let ns = std.sys.Env.var("SURREALDB_NAMESPACE") ?? ""
+        let user = std.sys.Env.var("SURREALDB_USER") ?? ""
+        let password = std.sys.Env.var("SURREALDB_PASSWORD") ?? ""
+        let port_u64 = std.num.parse_u64(port_str) catch {
+            _ => fail RunnerError { message: "invalid SURREALDB_PORT" },
+        }
+        if port_u64 == 0 || port_u64 > 65535 || ns.is_empty() || user.is_empty() || password.is_empty() {
+            fail RunnerError { message: "incomplete live SurrealDB environment variables" }
+        }
+        let cfg = LiveCfg {
+            port: port_u64.to_u16(),
+            ns,
+            user,
+            password,
+        }
+        run_live_latency_group(cfg, mut results)?
+        run_live_rollout_scale_group(cfg, mut results)?
+    }
+
+    let encoded = std.json.encode(BenchRunOutput { scenarios: move results })
+    std.sys.write_text(out_path, encoded)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run_bench_runner()?
+            0
+        } catch {
+            RunnerError { message } => {
+                std.sys.Stdio.eprintln("bench_runner failed: $message")
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("bench_runner I/O error on $path")
+                1
+            },
+        }
+    }
+}
+"#
+}
+
+// ============================================================================
+// Surqlize Optional Runner (--with-surqlize)
+// ============================================================================
+
+priv fn resolve_surqlize_dir() -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.exists("references/surqlize/benchmarks/bench.ts")) == .Ok(true) {
+        return .Some("references/surqlize")
+    }
+    if try_capture("git", ["rev-parse", "--git-common-dir"]) is .Some(common_git) {
+        if !common_git.is_empty() {
+            if (try std.path.parent(common_git)) is .Ok(main_root) {
+                let candidate = std.path.join(main_root, "references/surqlize")
+                let bench_file = std.path.join(candidate, "benchmarks/bench.ts")
+                if (try std.sys.Fs.exists(bench_file)) == .Ok(true) {
+                    return .Some(move candidate)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_surqlize_json(raw: str) -> Vec<SurqlizeScenario> fails { std.json.Bad } {
+    let raw_bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(raw_bytes)
+    let out: Vec<SurqlizeScenario> = []
+    loop {
+        let .Some(field) = cur.next_field()? else { break }
+        let name = field.key_str()?
+        let val = field.value
+        let min_us = val.field("us")?.as_f64()?
+        let median_us = val.field("median")?.as_f64()?
+        let ops_per_sec = val.field("opsPerSec")?.as_f64()?
+        out.push(SurqlizeScenario {
+            name: move name,
+            min_us,
+            median_us,
+            ops_per_sec,
+        })
+    }
+    out
+}
+
+priv fn run_surqlize_bench() -> SurqlizeReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(src_dir) = resolve_surqlize_dir() else {
+        return classify_surqlize_outcome(.MissingRepo, "", "")
+    }
+
+    let commit = try_capture("git", ["-C", src_dir.clone(), "rev-parse", "--short", "HEAD"]) ?? "unknown"
+    let .Some(bun_version) = try_capture("bun", ["--version"]) else {
+        return classify_surqlize_outcome(.MissingBun, commit, "")
+    }
+
+    let td_res: Result<std.r#test.TempDir, std.sys.IoError> = try std.r#test.TempDir.with_prefix("claret_surqlize_bench_")
+    let td = match move td_res {
+        .Ok(d) => move d,
+        .Err(_) => return classify_surqlize_outcome(
+            .IoSetupFailed("failed to create temporary directory for Surqlize benchmark"),
+            commit,
+            bun_version,
+        ),
+    }
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let dst_dir = td.join("surqlize") catch {
+        _ => return classify_surqlize_outcome(
+            .IoSetupFailed("failed to resolve temp Surqlize path"),
+            commit,
+            bun_version,
+        ),
+    }
+    let json_path = td.join("surqlize-bench.json") catch {
+        _ => return classify_surqlize_outcome(
+            .IoSetupFailed("failed to resolve temp Surqlize JSON path"),
+            commit,
+            bun_version,
+        ),
+    }
+
+    let _ = try std.sys.Stdio.write_out("==> copy references/surqlize to TempDir and run bun benchmark\n")
+    if (try copy_tree_skip_vcs(src_dir, dst_dir)).is_err() {
+        return classify_surqlize_outcome(
+            .IoSetupFailed("failed to copy references/surqlize into TempDir"),
+            commit,
+            bun_version,
+        )
+    }
+
+    let install_res = run_status_cmd(
+        "bun",
+        ["install", "--frozen-lockfile", "--offline"],
+        dst_dir,
+        [],
+    ) catch {
+        _ => return classify_surqlize_outcome(.InstallFailed(.None), commit, bun_version),
+    }
+    if install_res.status != (std.sys.Exit.Code { code: 0 }) {
+        return classify_surqlize_outcome(.InstallFailed(.Some(exit_code_of(install_res.status))), commit, bun_version)
+    }
+
+    let bench_res = run_status_cmd(
+        "bun",
+        ["benchmarks/bench.ts", "--json", json_path.clone()],
+        dst_dir,
+        [],
+    ) catch {
+        _ => return classify_surqlize_outcome(.BenchSpawnFailed, commit, bun_version),
+    }
+    if bench_res.status != (std.sys.Exit.Code { code: 0 }) {
+        return classify_surqlize_outcome(.BenchNonZero(exit_code_of(bench_res.status)), commit, bun_version)
+    }
+
+    let raw_json = std.sys.Fs.read_text(json_path) catch {
+        _ => return classify_surqlize_outcome(.JsonReadFailed, commit, bun_version),
+    }
+    let scenarios = parse_surqlize_json(raw_json) catch {
+        _ => return classify_surqlize_outcome(.JsonParseFailed, commit, bun_version),
+    }
+    if scenarios.is_empty() {
+        return classify_surqlize_outcome(.EmptyScenarios, commit, bun_version)
+    }
+
+    classify_surqlize_outcome(.Succeeded(move scenarios), commit, bun_version)
+}
+
+// ============================================================================
+// Markdown & JSON Report Formatting
+// ============================================================================
+
+priv fn write_claret_group_table(
+    title: str,
+    group_key: str,
+    scenarios: Vec<BenchScenarioResult>,
+    include_rows_col: bool,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let matching: Vec<BenchScenarioResult> = []
+    for s in scenarios {
+        if s.group == group_key {
+            matching.push(s.clone())
+        }
+    }
+    if matching.is_empty() {
+        return
+    }
+    std.sys.Stdio.write_out("\n### $title\n\n")?
+    if include_rows_col {
+        std.sys.Stdio.write_out("| Scenario | n | cold | min | p50 | p95 | p99 | max | ops/s (p50) | rows/s (p50) |\n")?
+        std.sys.Stdio.write_out("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")?
+        for s in matching {
+            let ops_str = format_ops_per_sec_f64(s.ops_per_sec)
+            let rows_str = if s.rows_per_op > 1 { format_ops_per_sec_f64(s.rows_per_sec) } else { "-" }
+            std.sys.Stdio.write_out(
+                "| ${s.name} | ${s.n} | ${format_duration_ns(s.cold_ns)} | ${format_duration_ns(s.min_ns)} | ${format_duration_ns(s.p50_ns)} | ${format_duration_ns(s.p95_ns)} | ${format_duration_ns(s.p99_ns)} | ${format_duration_ns(s.max_ns)} | $ops_str | $rows_str |\n",
+            )?
+        }
+    } else {
+        std.sys.Stdio.write_out("| Scenario | n | cold | min | p50 | p95 | p99 | max | ops/s (p50) |\n")?
+        std.sys.Stdio.write_out("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")?
+        for s in matching {
+            let ops_str = format_ops_per_sec_f64(s.ops_per_sec)
+            std.sys.Stdio.write_out(
+                "| ${s.name} | ${s.n} | ${format_duration_ns(s.cold_ns)} | ${format_duration_ns(s.min_ns)} | ${format_duration_ns(s.p50_ns)} | ${format_duration_ns(s.p95_ns)} | ${format_duration_ns(s.p99_ns)} | ${format_duration_ns(s.max_ns)} | $ops_str |\n",
+            )?
+        }
+    }
+}
+
+priv fn write_surqlize_table(rep: SurqlizeReport)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if rep.status == "disabled" {
+        return
+    }
+    std.sys.Stdio.write_out("\n### Reference: Surqlize Effect (`references/surqlize/benchmarks/bench.ts`)\n\n")?
+    if rep.status == "failed" {
+        let exit_suffix = match rep.exit_code {
+            .Some(code) => " (exit code `$code`)",
+            .None => "",
+        }
+        std.sys.Stdio.write_out("- Status: **Failed**$exit_suffix (${rep.reason})\n")?
+        return
+    }
+    if rep.status != "ok" {
+        std.sys.Stdio.write_out("- Status: **Skipped** (${rep.reason})\n")?
+        return
+    }
+    std.sys.Stdio.write_out("- Status: **OK** (commit `${rep.commit}`, Bun `${rep.bun_version}`, `${rep.scenarios.len()}` scenarios)\n\n")?
+    std.sys.Stdio.write_out("| Scenario | best/op (min) | median/op (p50) | ops/s (min) |\n")?
+    std.sys.Stdio.write_out("| --- | ---: | ---: | ---: |\n")?
+    for s in rep.scenarios {
+        std.sys.Stdio.write_out(
+            "| ${s.name} | ${format_us_f64(s.min_us)} | ${format_us_f64(s.median_us)} | ${format_ops_per_sec_f64(s.ops_per_sec)} |\n",
+        )?
+    }
+}
+
+priv fn render_report_json(
+    mode: str,
+    host_uname: str,
+    blood_version: str,
+    surrealdb_version: str,
+    scenarios: Vec<BenchScenarioResult>,
+    surqlize: SurqlizeReport,
+) -> str fails { std.json.Bad } {
+    let b = std.bytes.Bytes.with_capacity(8_192)
+    b.push_str("{")
+    b.push_str("\"mode\":")
+    b.push_str(json_quote(mode))
+    b.push_str(",\"host\":")
+    b.push_str(json_quote(host_uname))
+    b.push_str(",\"blood_version\":")
+    b.push_str(json_quote(blood_version))
+    b.push_str(",\"surrealdb_version\":")
+    b.push_str(json_quote(surrealdb_version))
+    b.push_str(",\"surrealdb_image\":")
+    b.push_str(json_quote(if surrealdb_version.is_empty() { "" } else { SURREALDB_IMAGE }))
+    b.push_str(",\"claret\":[")
+    for i in 0..scenarios.len() {
+        let s = scenarios[i]
+        if i > 0 { b.push_str(",") }
+        b.push_str("{")
+        b.push_str("\"group\":")
+        b.push_str(json_quote(s.group))
+        b.push_str(",\"name\":")
+        b.push_str(json_quote(s.name))
+        b.push_str(",\"n\":")
+        b.push_u64(s.n)
+        b.push_str(",\"iters_per_sample\":")
+        b.push_u64(s.iters_per_sample)
+        b.push_str(",\"rows_per_op\":")
+        b.push_u64(s.rows_per_op)
+        b.push_str(",\"cold_ns\":")
+        b.push_u64(s.cold_ns)
+        b.push_str(",\"min_ns\":")
+        b.push_u64(s.min_ns)
+        b.push_str(",\"p50_ns\":")
+        b.push_u64(s.p50_ns)
+        b.push_str(",\"p95_ns\":")
+        b.push_u64(s.p95_ns)
+        b.push_str(",\"p99_ns\":")
+        b.push_u64(s.p99_ns)
+        b.push_str(",\"max_ns\":")
+        b.push_u64(s.max_ns)
+        b.push_str(",\"ops_per_sec\":")
+        b.push_str(format_json_f64(s.ops_per_sec))
+        b.push_str(",\"peak_ops_per_sec\":")
+        b.push_str(format_json_f64(s.peak_ops_per_sec))
+        b.push_str(",\"rows_per_sec\":")
+        b.push_str(format_json_f64(s.rows_per_sec))
+        b.push_str(",\"sink\":")
+        b.push_u64(s.sink)
+        b.push_str("}")
+    }
+    b.push_str("],\"surqlize\":{")
+    b.push_str("\"status\":")
+    b.push_str(json_quote(surqlize.status))
+    b.push_str(",\"exit_code\":")
+    match surqlize.exit_code {
+        .Some(code) => b.push_i64(code),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\"reason\":")
+    b.push_str(json_quote(surqlize.reason))
+    b.push_str(",\"commit\":")
+    b.push_str(json_quote(surqlize.commit))
+    b.push_str(",\"bun_version\":")
+    b.push_str(json_quote(surqlize.bun_version))
+    b.push_str(",\"scenarios\":[")
+    for i in 0..surqlize.scenarios.len() {
+        let s = surqlize.scenarios[i]
+        if i > 0 { b.push_str(",") }
+        b.push_str("{")
+        b.push_str("\"name\":")
+        b.push_str(json_quote(s.name))
+        b.push_str(",\"min_us\":")
+        b.push_str(format_json_f64(s.min_us))
+        b.push_str(",\"median_us\":")
+        b.push_str(format_json_f64(s.median_us))
+        b.push_str(",\"ops_per_sec\":")
+        b.push_str(format_json_f64(s.ops_per_sec))
+        b.push_str("}")
+    }
+    b.push_str("]}}")
+    let raw = b.to_str() catch { std.Malformed { .. } => "{}" }
+    "${std.json.format_pretty(raw)?}\n"
+}
+
+// ============================================================================
+// CLI Argument Parsing & Main Orchestration
+// ============================================================================
+
+priv fn parse_cli_args(args: Vec<str>) -> CliConfig fails { BenchError } {
+    let cfg = CliConfig {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--check" {
+            cfg.check_only = true
+            i += 1
+        } else if a == "--offline" {
+            cfg.offline = true
+            i += 1
+        } else if a == "--with-surqlize" {
+            cfg.with_surqlize = true
+            i += 1
+        } else if a == "--json" {
+            if i + 1 >= args.len() || args[i + 1].is_empty() {
+                fail BenchError { message: "--json requires an output file path" }
+            }
+            cfg.json_out = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail BenchError { message: "unknown flag '$a' (expected --check, --offline, --with-surqlize, or --json <path>)" }
+        }
+    }
+    cfg
+}
+
+priv fn validate_scenario_invariants(scenarios: Vec<BenchScenarioResult>) fails { BenchError } {
+    if scenarios.is_empty() {
+        fail BenchError { message: "benchmark runner produced zero scenarios" }
+    }
+    for s in scenarios {
+        if s.n == 0 {
+            fail BenchError { message: "scenario '${s.name}' recorded n=0 samples" }
+        }
+        if !(s.min_ns <= s.p50_ns && s.p50_ns <= s.p95_ns && s.p95_ns <= s.p99_ns && s.p99_ns <= s.max_ns) {
+            fail BenchError { message: "scenario '${s.name}' violated monotonic percentile invariant" }
+        }
+        if s.max_ns == 0 {
+            fail BenchError { message: "scenario '${s.name}' recorded zero duration" }
+        }
+        if s.sink == 0 {
+            fail BenchError { message: "scenario '${s.name}' recorded zero sink (possible DCE)" }
+        }
+    }
+}
+
+priv fn run_suite(cfg: CliConfig)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock }
+    fails { BenchError, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.os.Errno, std.json.Bad } {
+    if cfg.check_only {
+        run_self_checks()?
+        return
+    }
+
+    if !std.sys.Fs.exists("lib/package.blood")? || !std.sys.Fs.exists("package.lock")? {
+        fail BenchError { message: "run bench_claret.blood from the Claret repository root" }
+    }
+
+    let host_uname = try_capture("uname", ["-sm"]) ?? "unknown"
+    let blood_version = try_capture("blood", ["--version"]) ?? "blood 0.0.25"
+
+    // 1. Build native optimized benchmark runner in a TempDir BEFORE timing any scenario.
+    let td = std.r#test.TempDir.with_prefix("claret_bench_")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let root = td.path()
+    let store_dir = td.join("store")?
+    let lib_dst = td.join("lib")?
+    let runner_dir = td.join("bench_runner")?
+    let runner_bin = td.join("bench_runner_bin")?
+    let claret_json_path = td.join("claret-results.json")?
+
+    std.sys.Fs.make_dir_all(runner_dir)?
+    copy_lib_only_lockfile("package.lock", td.join("package.lock")?)?
+    copy_lib_tree("lib", lib_dst)?
+    std.sys.write_text(std.path.join(lib_dst, "bench_proto_hook.blood"), temp_lib_proto_hook_source())?
+
+    std.sys.write_text(
+        td.join("workspace.blood")?,
+        r#"Workspace {
+    members: ["lib", "bench_runner"]
+    toolchain: "0.0.25"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+"#,
+    )?
+    std.sys.write_text(
+        std.path.join(runner_dir, "package.blood"),
+        r#"Package {
+    name: "bench_runner"
+    deps: [
+        Dep { name: "claret", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "decimal", source: .Blood }
+        Dep { name: "proto", source: .Blood }
+    ]
+}
+"#,
+    )?
+
+    let runner_src = runner_source_part1()
+    runner_src.push(runner_source_part2())
+    runner_src.push(runner_source_part3())
+    std.sys.write_text(std.path.join(runner_dir, "main.blood"), runner_src)?
+
+    std.sys.Stdio.write_out("==> compile native release benchmark runner (outside timed window)\n")?
+    let build_out = run_status_cmd(
+        "blood",
+        ["--db", store_dir, "--frozen", "build", "--release", "bench_runner.main", "-o", runner_bin.clone()],
+        root,
+        [],
+    )?
+    if build_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail BenchError { message: "failed to compile native benchmark runner:\n${combined_output(build_out)}" }
+    }
+
+    // 2. Execute runner (offline or live against disposable SurrealDB 4.1.5 container).
+    let mode = if cfg.offline { "offline" } else { "live" }
+    let surrealdb_version = ""
+
+    if cfg.offline {
+        std.sys.Stdio.write_out("==> run offline Claret benchmarks (construction, codec, rollout scale)\n")?
+        let run_out = run_status_cmd(
+            runner_bin,
+            ["--mode", "offline", "--out", claret_json_path.clone()],
+            "",
+            [],
+        )?
+        if run_out.status != (std.sys.Exit.Code { code: 0 }) {
+            fail BenchError { message: "offline benchmark runner failed:\n${combined_output(run_out)}" }
+        }
+    } else {
+        let password = random_hex(24)?
+        let suffix = random_hex(6)?
+        let db_name = "dev_claret_smoke_$suffix"
+        let ns_name = "claret_local"
+
+        std.sys.Stdio.write_out("==> start disposable SurrealDB 4.1.5 container (memory, --deny-net)\n")?
+        let container_id = run_capture(
+            "docker",
+            [
+                "run", "--rm", "--detach", "--memory", "512m",
+                "--publish", "127.0.0.1::8000",
+                "--env", "SURREAL_USER",
+                "--env", "SURREAL_PASS",
+                SURREALDB_IMAGE,
+                "start", "--bind", "0.0.0.0:8000",
+                "--no-banner", "--log", "error",
+                "memory", "--deny-net",
+            ],
+            [("SURREAL_USER", "root"), ("SURREAL_PASS", password.clone())],
+        )?
+        if container_id.is_empty() {
+            fail BenchError { message: "docker run returned empty container id" }
+        }
+        defer {
+            let stopped: Option<str> = try run_capture("docker", ["stop", container_id.clone()], [])
+            if stopped.is_none() {
+                let _: Option<str> = try run_capture("docker", ["rm", "-f", container_id.clone()], [])
+            }
+        }
+
+        let port_map = run_capture("docker", ["port", container_id.clone(), "8000/tcp"], [])?
+        let port = parse_loopback_port(port_map)?
+
+        let colima_forward = false
+        let home = std.sys.Env.var("HOME") ?? ""
+        let ssh_cfg = "$home/.colima/_lima/colima/ssh.config"
+        let ssh_sock = "$home/.colima/_lima/colima/ssh.sock"
+        defer {
+            if colima_forward {
+                let _: Option<str> = try run_capture(
+                    "ssh",
+                    [
+                        "-F", ssh_cfg.clone(),
+                        "-S", ssh_sock.clone(),
+                        "-O", "cancel",
+                        "-L", "127.0.0.1:$port:127.0.0.1:$port",
+                        "lima-colima",
+                    ],
+                    [],
+                )
+            }
+        }
+
+        let version = wait_version(port, 4)
+        if version.is_none() && !home.is_empty() && std.sys.Fs.exists(ssh_cfg)? && std.sys.Fs.exists(ssh_sock)? {
+            std.sys.Stdio.write_out("==> open temporary Colima loopback forward on 127.0.0.1:$port\n")?
+            let _ = run_capture(
+                "ssh",
+                [
+                    "-F", ssh_cfg.clone(),
+                    "-S", ssh_sock.clone(),
+                    "-O", "forward",
+                    "-L", "127.0.0.1:$port:127.0.0.1:$port",
+                    "lima-colima",
+                ],
+                [],
+            )?
+            colima_forward = true
+            version = wait_version(port, 12)
+        }
+
+        let .Some(actual_version) = version else {
+            fail BenchError { message: "SurrealDB /version probe failed on 127.0.0.1:$port" }
+        }
+        if actual_version != EXPECTED_SURREALDB_VERSION {
+            fail BenchError { message: "unexpected SurrealDB version: $actual_version (expected $EXPECTED_SURREALDB_VERSION)" }
+        }
+        surrealdb_version = actual_version
+        std.sys.Stdio.write_out("==> server verified: $surrealdb_version on 127.0.0.1:$port\n")?
+
+        let db_env: Vec<(str, str)> = [
+            ("SURREALDB_PORT", port.clone()),
+            ("SURREALDB_USER", "root"),
+            ("SURREALDB_PASSWORD", password.clone()),
+            ("SURREALDB_NAMESPACE", ns_name),
+            ("SURREALDB_NAME", db_name),
+        ]
+        std.sys.Stdio.write_out("==> run full Claret benchmarks (offline + live 4.1.5 latency + rollout scale)\n")?
+        let run_out = run_status_cmd(
+            runner_bin,
+            ["--mode", "live", "--out", claret_json_path.clone()],
+            "",
+            db_env,
+        )?
+        if run_out.status != (std.sys.Exit.Code { code: 0 }) {
+            fail BenchError { message: "live benchmark runner failed:\n${combined_output(run_out)}" }
+        }
+    }
+
+    let raw_claret = std.sys.Fs.read_text(claret_json_path)?
+    let parsed = std.json.decode<BenchRunOutput>(raw_claret)?
+    validate_scenario_invariants(parsed.scenarios)?
+
+    // 3. Optional Surqlize reference benchmark (read-only copy into TempDir).
+    let surqlize_rep = if cfg.with_surqlize {
+        run_surqlize_bench()
+    } else {
+        SurqlizeReport {
+            status: "disabled",
+            reason: "",
+            commit: "",
+            bun_version: "",
+            scenarios: [],
+        }
+    }
+
+    // 4. Print structured Markdown benchmark tables to stdout.
+    std.sys.Stdio.write_out("\n## Claret Pinned Benchmark Results\n\n")?
+    std.sys.Stdio.write_out("- Mode: `$mode`\n")?
+    std.sys.Stdio.write_out("- Host: `$host_uname`\n")?
+    std.sys.Stdio.write_out("- Toolchain: `$blood_version`\n")?
+    if !surrealdb_version.is_empty() {
+        std.sys.Stdio.write_out("- SurrealDB: `$surrealdb_version` (disposable memory container, `--deny-net`)\n")?
+    }
+
+    write_claret_group_table("Group 1: In-Process Query Construction & Rendering (8 scenarios)", "construction", parsed.scenarios, true)?
+    write_claret_group_table("Group 2: Lossless Codec Throughput (3 scenarios)", "codec", parsed.scenarios, true)?
+    write_claret_group_table("Group 3: Live SurrealDB 4.1.5 Request Latency (7 scenarios)", "live_latency", parsed.scenarios, true)?
+    write_claret_group_table("Group 4a: Offline Rollout Diff/Compile Scale (10 / 50 / 100 tables)", "rollout_offline", parsed.scenarios, false)?
+    write_claret_group_table("Group 4b: Live SurrealDB 4.1.5 Rollout Scale (10 / 50 / 100 tables)", "rollout_live", parsed.scenarios, false)?
+    write_claret_group_table("Group 4b Detail: Live Rollout Per-Phase Breakdown", "rollout_live_phases", parsed.scenarios, false)?
+    write_surqlize_table(surqlize_rep)?
+
+    // 5. Optional structured JSON export.
+    if cfg.json_out is .Some(out_file) {
+        let json_body = render_report_json(
+            mode,
+            host_uname,
+            blood_version,
+            surrealdb_version,
+            parsed.scenarios,
+            surqlize_rep,
+        )?
+        std.sys.write_text(out_file, json_body)?
+        std.sys.Stdio.write_out("\n==> wrote JSON report to $out_file\n")?
+    }
+
+    if surqlize_rep.status == "failed" {
+        fail BenchError { message: "Surqlize reference benchmark failed: ${surqlize_rep.reason}" }
+    }
+
+    std.sys.Stdio.write_out("\nok: bench_claret.blood completed ($mode, ${parsed.scenarios.len()} Claret scenarios)\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let cfg = parse_cli_args(std.os.args())?
+            run_suite(cfg)?
+            0
+        } catch {
+            BenchError { message } => {
+                std.sys.Stdio.eprintln("bench_claret error: $message")
+                1
+            },
+            std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("bench_claret subprocess exited non-zero")
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("bench_claret I/O error on $path")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bench_claret invalid UTF-8 input")
+                1
+            },
+            std.os.Errno { .. } => {
+                std.sys.Stdio.eprintln("bench_claret OS error")
+                1
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("bench_claret JSON decode/encode error")
+                1
+            },
+        }
+    }
+}

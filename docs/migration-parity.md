@@ -1,6 +1,9 @@
 # Surqlize migrations and CLI
 
-The [fork](../references/README.md) at `fd11d7bcb14d` exposes a separate migrator (`src/migrator/index.ts`) and a CLI (`src/cli/index.ts`). These have different history and rollback rules from [SurrealKit](kit-parity.md). Use Blood 0.0.25 and SurrealDB 4.1.5. All M cases are proposed and open.
+> [!NOTE]
+> **Milestone 6 verified status (31 December 2026):** See [docs/comparison-report.md](comparison-report.md) (Section 4.3) for the authoritative per-group verdicts, Blood test mappings, and live `D13–D14` differential evidence across `M01–M10` (**10 groups**: **`4` `Match`** [`M02`, `M03`, `M05`, `M10`], **`5` `DocumentedDivergence`** [`M01`, `M04`, `M06`, `M07`, `M08` — secret-refusal review snapshots & `PASSSCRAM` redaction, SurrealDB `4.1.5` `MIGRATE EXISTING ROWS` safe renames, atomic single-transaction revision-CAS migrations, read-only `status`, and terminal audit history], **`0` `NativeVerified (Ref Skipped)`**, **`1` `Partial (External Host Open)`** [`M09` — native `.surql`/TOML/JSON `init`/`validate` verified; executable `.ts` schema host loading remains open outside `workspace.blood`], and **`0` `External Host Open`**). The table below preserves the original Milestone 0 acceptance definitions and starting points verbatim.
+
+The [fork](../references/README.md) at `fd11d7bcb14d` exposes [a separate migrator](../references/surqlize/src/migrator/index.ts) and [a CLI](../references/surqlize/src/cli/index.ts). These have different history and rollback rules from [SurrealKit](kit-parity.md). Use Blood 0.0.25 and SurrealDB 4.1.5. The table below preserves the original 28 December 2026 acceptance definitions and Milestone 0 starting points verbatim; see [docs/comparison-report.md](comparison-report.md) for current verified Milestone 6 verdicts.
 
 Reference tests are under `references/surqlize/tests/`. Expand U to `unit` and I to `integration`, then add `.test.ts`. Blood anchors refer to [schema tests](../lib/schema_tests.blood), [rollout tests](../lib/rollout_tests.blood) and the [current CLI](../cli/main.blood). Record CLI exit, stdout, redacted stderr, catalog, history and retained data. Use fresh fictional fixtures for each implementation.
 
@@ -19,4 +22,4 @@ Reference tests are under `references/surqlize/tests/`. Expand U to `unit` and I
 
 ## Rules for comparing history
 
-The fork's implementation (`src/migrator/migrate.ts`) submits schema SQL and records history in separate calls. Its rollback deletes the latest entry. Its history reader can create a metadata table. Compare these side effects on isolated reference databases. In Blood, keep status read-only and retain an audit trail. Import legacy history for inspection only until the format, target and observed definitions agree. Do not infer authority to reverse SQL from a checksum.
+The [fork's implementation](../references/surqlize/src/migrator/migrate.ts) submits schema SQL and records history in separate calls. Its rollback deletes the latest entry. Its history reader can create a metadata table. Compare these side effects on isolated reference databases. In Blood, keep status read-only and retain an audit trail. Import legacy history for inspection only until the format, target and observed definitions agree. Do not infer authority to reverse SQL from a checksum.

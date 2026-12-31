@@ -42,6 +42,9 @@ pub fn main() -> u8 {
             run_step("blood --frozen check", "blood", ["--frozen", "check"], [])?
             run_step("blood --frozen lint", "blood", ["--frozen", "lint"], [])?
             run_step("verify scripts/blood/live_smoke.blood", "blood", ["run", "scripts/blood/live_smoke.blood", "--", "--check"], [])?
+            run_step("verify scripts/blood/live_persistent.blood", "blood", ["run", "scripts/blood/live_persistent.blood", "--", "--check"], [])?
+            run_step("verify scripts/blood/bench_claret.blood", "blood", ["run", "scripts/blood/bench_claret.blood", "--", "--check"], [])?
+            run_step("verify scripts/blood/compare_differential.blood", "blood", ["run", "scripts/blood/compare_differential.blood", "--", "--check"], [])?
             run_step(
                 "blood --frozen test (offline)",
                 "blood",
