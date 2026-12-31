@@ -5,7 +5,7 @@ Claret brings a native Blood ORM, a SurrealDB client and schema management into 
 ## Decisions and boundaries
 
 - **Claret** is the native SurrealDB toolkit for Blood. The [library](lib/) exports the `claret` namespace. The [CLI](cli/) builds `claret_cli.main` as the `claret` executable.
-- Target the installed Blood 0.0.25 and SurrealDB 4.1.5 first. The first-party HTTP dependency supplies native WebSocket framing. The workspace lock pins dependencies.
+- Target the installed Blood 0.0.28 and SurrealDB 4.1.5 first. The first-party HTTP dependency supplies native WebSocket framing. The workspace lock pins dependencies.
 - Library operations belong in Blood. Keep the command line a thin adapter over the public library. No Node, Bun, Rust, subprocess or external SurrealKit runtime should be needed for the library. Reference programs can be used in isolated comparison tests. A running SurrealDB server is a separate dependency.
 - The initial implementation is local development only. Use fictional records, loopback, isolated databases named with a dev_ prefix and disposable credentials. Blood is pre-alpha and its TLS and crypto implementation is unaudited. Use only disposable development databases.
 - Use immutable statements, separately bound values, explicit service requirements and typed failures. Never print credentials, raw server errors, query parameters or records in diagnostics. Query results requested explicitly by the CLI are data output. Avoid silent retries of writes.
@@ -54,7 +54,7 @@ This table describes the target. See the README for evidence of what runs today.
 
 ## Verification
 
-From this directory run the following. A clean computer needs Git, Blood 0.0.25, Clang 16 or newer and network access for the first dependency fetch. The locked packages are from the official Blood repository.
+From this directory run the following. A clean computer needs Git, Blood 0.0.28, Clang 16 or newer and network access for the first dependency fetch. The locked packages are from the official Blood repository.
 
 ```sh
 blood --version

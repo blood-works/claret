@@ -1,22 +1,23 @@
-# Milestone 5 External Host Adapter Contracts (`C23–C26`, `K41–K42`, `K45`)
+# Milestone 5 External Host Adapter Contracts (`C22–C26`, `M09`, `K41–K42`, `K45`)
 
-This document defines Claret's canonical wire, state-machine, and CLI integration contracts for host-specific adapters that live **outside** the native Blood `0.0.25` workspace (`workspace.blood`).
+This document defines Claret's canonical wire, state-machine, and CLI integration contracts for host-specific adapters that live **outside** the native Blood `0.0.28` workspace (`workspace.blood`).
 
 > [!IMPORTANT]
-> **Workspace boundary & honest status:** `workspace.blood` contains **zero** Node, Bun, TypeScript, React, Solid, Vue, Svelte, Vite, browser, or Rust dependencies. All pure-Blood core primitives (`lib/live.blood`, `lib/store.blood`, `lib/families.blood`, `cli/watch.blood`, `cli/mcp_server.blood`) are implemented and verified natively against Blood `0.0.25` and SurrealDB `4.1.5`. Every external non-Blood host adapter row below remains explicitly **OPEN** until implemented and independently verified in its own host repository.
+> **Workspace boundary & verified status:** `workspace.blood` contains **zero** Node, Bun, TypeScript, React, Solid, Vue, Svelte, Vite, browser, or Rust dependencies. All pure-Blood core primitives (`lib/live.blood`, `lib/store.blood`, `lib/families.blood`, `lib/statements.blood`, `cli/watch.blood`, `cli/mcp_server.blood`) are implemented and verified natively against Blood `0.0.28` and SurrealDB `4.1.5` (`ok: 0 lint findings`, `492/492` workspace tests). All non-Blood JS/TS and Rust proc-macro host adapters below are **implemented and independently verified** strictly outside `workspace.blood` under [`adapters/ts/`](../adapters/ts/README.md) (`54/54` tests, `426` assertions, `0` `tsc` errors) and [`adapters/rust/`](../adapters/rust/README.md) (`12/12` tests + `22` compile-fail checks, `0` warnings, zero external crates). Only the embedded in-process Rust SurrealDB `4.0.0` `mem://` engine (`K31`/`K41`) remains explicitly **OPEN** as a non-goal.
 
 ## 1. Status Matrix
 
-| Parity ID | Host surface | Pure-Blood core shipped in Claret | External host boundary (OPEN) |
+| Parity ID | Host surface | Pure-Blood core shipped in Claret | External host adapter (outside `workspace.blood`) |
 | --- | --- | --- | --- |
-| `C22` (browser) | Browser `indexedDbStorage` | `Outbox`, `OutboxStorageMem`, `OutboxStorageFile`, versioned JSON v1 envelope (`lib/store.blood`) | Browser IndexedDB `IDBDatabase` storage adapter (`indexedDbStorage`) |
-| `C23` | React (`useQuery`, `usePending`, `StoreProvider`, `useStore`) | `StoreKey`, `StoreRegistry`, `QueryStore<T>`, `StoreSnapshot<T>`, `TableWriter`, `Outbox` | React 18+ `useSyncExternalStore` + Context wrapper package |
-| `C24` | Solid (`createQuery`, `createPending`, `StoreProvider`, `useStore`) | Same native snapshot & outbox contract (`lib/store.blood`) | SolidJS `createSignal`/`createEffect`/`onCleanup` wrapper + SSR guard |
-| `C25` | Vue (`useQuery`, `usePending`, `provideStore`, `useStore`, `storeKey`) | Same native snapshot & outbox contract (`lib/store.blood`) | Vue 3 `shallowRef`/`watch`/`provide`/`inject` composable package + SSR mount guard |
-| `C26` | Svelte (`queryStore`, `pendingStore`) | Same native snapshot & outbox contract (`lib/store.blood`) | Svelte `Readable<T>` store adapter package |
-| `K41` | Embedded schema/seed & embedded engine | `normalize_embedded_tracking_key(raw_path, folder)` (`lib/families.blood`), disk `sync`/`seed` (`lib/migrate.blood`, `cli/main.blood`) | Rust `surrealkit-macros` (`embed_schema!`, `embed_seed!`) proc-macros & embedded Rust SurrealDB `4.0.0` `mem://` engine |
-| `K42` | Vite dev/build plugin (`vite-plugin-surrealkit`) | Native `claret sync --watch` with `WatchLoopOptions.ignored_dirs`, `watch_path_is_ignored`, `>= 250 ms` debounce, `SIGINT`/`SIGTERM` teardown (`cli/watch.blood`, `cli/main.blood`) | Node/Vite `Plugin` hooks (`configureServer`, `buildStart`, `handleHotUpdate` HMR suppression for `generatedDirs`, full-reload, `.surql` transform hook) |
-| `K45` | TypeScript/Bun/Node `.surql` content mapper & loaders | Native `claret statements check\|pin`, `analyze_authored_statement`, `render_pinned_statements`, `verify_pinned_statements` (`lib/statements.blood`, `cli/main.blood`) | TypeScript 7.1 content mapper (`renderSurqlModule`, `configurationDrift`), `surqlBunPlugin`, Node `--import`/loader hooks |
+| `C22` (browser) | Browser `indexedDbStorage` | `Outbox`, `OutboxStorageMem`, `OutboxStorageFile`, versioned JSON v1 envelope (`lib/store.blood`) | **Verified** — [`adapters/ts/src/indexeddb.ts`](../adapters/ts/src/indexeddb.ts) (`createIndexedDbOutboxStorage`, `indexeddb.test.ts`) |
+| `C23` | React (`useQuery`, `usePending`, `StoreProvider`, `useStore`) | `StoreKey`, `StoreRegistry`, `QueryStore<T>`, `StoreSnapshot<T>`, `TableWriter`, `Outbox` | **Verified** — [`adapters/ts/src/react.ts`](../adapters/ts/src/react.ts) (`react.test.ts`) |
+| `C24` | Solid (`createQuery`, `createPending`, `StoreProvider`, `useStore`) | Same native snapshot & outbox contract (`lib/store.blood`) | **Verified** — [`adapters/ts/src/solid.ts`](../adapters/ts/src/solid.ts) (`solid.test.ts`) |
+| `C25` | Vue (`useQuery`, `usePending`, `provideStore`, `useStore`, `storeKey`) | Same native snapshot & outbox contract (`lib/store.blood`) | **Verified** — [`adapters/ts/src/vue.ts`](../adapters/ts/src/vue.ts) (`vue.test.ts`) |
+| `C26` | Svelte (`queryStore`, `pendingStore`) | Same native snapshot & outbox contract (`lib/store.blood`) | **Verified** — [`adapters/ts/src/svelte.ts`](../adapters/ts/src/svelte.ts) (`svelte.test.ts`) |
+| `M09` (`.ts` host) | TypeScript Surqlize schema module host | Native `claret surqlize init`/`validate` for `.surql`/TOML/JSON (`lib/scaffold.blood`, `cli/main.blood`) | **Verified** — [`adapters/ts/src/ts-schema-host.ts`](../adapters/ts/src/ts-schema-host.ts) (`loadTsSchemaModule`, `exportSchemaDdl`, `runClaretSurqlizeWithTsSchema`, `ts-schema-host.test.ts`) |
+| `K41` | Embedded schema/seed & embedded engine | `normalize_embedded_tracking_key(raw_path, folder)` (`lib/families.blood`), disk `sync`/`seed` (`lib/migrate.blood`, `cli/main.blood`) | **Proc-macros Verified** — [`adapters/rust/`](../adapters/rust/README.md) (`claret-embed-core` + `claret-macros`: `embed_schema!`, `embed_seed!`); embedded Rust SurrealDB `4.0.0` `mem://` engine remains **OPEN** |
+| `K42` | Vite dev/build plugin (`vite-plugin-surrealkit`) | Native `claret sync --watch` with `WatchLoopOptions.ignored_dirs`, `watch_path_is_ignored`, `>= 250 ms` debounce, `SIGINT`/`SIGTERM` teardown (`cli/watch.blood`, `cli/main.blood`) | **Verified** — [`adapters/ts/src/vite-plugin.ts`](../adapters/ts/src/vite-plugin.ts) (`claretVitePlugin`, `vite-plugin.test.ts`) |
+| `K45` | TypeScript/Bun/Node `.surql` content mapper & loaders | Native `claret statements check\|pin`, `analyze_authored_statement`, `render_pinned_statements`, `verify_pinned_statements` (`lib/statements.blood`, `cli/main.blood`) | **Verified** — [`adapters/ts/src/surql-loader.ts`](../adapters/ts/src/surql-loader.ts) (`renderSurqlModule`, `validateConfigurationDrift`, `surqlBunPlugin`, `createNodeSurqlLoader`, `surql-loader.test.ts`) |
 
 ---
 
@@ -68,7 +69,7 @@ External JS/TS hosts bridging to Claret (via IPC, local RPC, or FFI/WASM host br
 4. **Idle unsubscribe & disposal race safety:** Dropping the last subscriber sets `should_idle_unsubscribe() == true` so the host can detach the live subscription after its idle window; calling `dispose()` while registration is in flight forces `complete_registration()` to return `false` and immediately cancel/kill the late server subscription.
 5. **Skipped input:** Passing `null` or `undefined` as the query handle yields `{ "status": "skipped" }` without opening a live subscription.
 
-### 2.2 Per-Framework Adapter Contracts (OPEN)
+### 2.2 Per-Framework Adapter Contracts (Implemented in `adapters/ts/`)
 
 - **`C23` React (`useQuery`, `usePending`, `StoreProvider`, `useStore`):**
   - `useQuery(query | null | undefined)` binds via `useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)`. Server/hydration snapshot is `{ status: "loading" }` for a non-null query and `{ status: "skipped" }` for `null`/`undefined`.
@@ -93,7 +94,7 @@ External JS/TS hosts bridging to Claret (via IPC, local RPC, or FFI/WASM host br
   - Returns a Svelte `Readable<StoreSnapshot<T> | SkippedSnapshot>` (`pendingStore`: `Readable<readonly PendingWrite[]>`).
   - `subscribe(run)` synchronously calls `run(currentSnapshot)` immediately upon subscription (or `run({ status: "skipped" })` / `run([])` for null/undefined input) and returns an unsubscribe function that detaches on last unsubscribe.
 
-### 2.3 Browser `indexedDbStorage` & Outbox JSON Wire Contract (`C22`, OPEN)
+### 2.3 Browser `indexedDbStorage` & Outbox JSON Wire Contract (`C22`, Implemented in `adapters/ts/src/indexeddb.ts`)
 
 Browser hosts implementing `indexedDbStorage` MUST persist the exact versioned JSON envelope produced by `lib/store.blood` (`STORE_OUTBOX_SCHEMA_VERSION = 1`):
 
@@ -144,10 +145,10 @@ Claret ships `claret.normalize_embedded_tracking_key(raw_path: str, folder: str 
 | `schema/a.surql` | `database` | `schema/a.surql` |
 | `../escape.surql`, `/abs/a.surql`, `a\b.surql`, `database/`, `""` | any | **Refused** (`ProjectErrorKind.InvalidPath`) |
 
-### 3.2 External Rust Boundary (OPEN)
+### 3.2 External Rust Boundary (`adapters/rust/` Verified; Embedded `4.0.0` Engine OPEN)
 
-- **Rust proc-macros (`embed_schema!`, `embed_seed!`):** Compile-time file inclusion (`include_str!`) via Rust `proc_macro::TokenStream` belongs in a Rust host crate; Blood does not depend on Cargo or Rust proc-macros.
-- **Embedded SurrealDB `4.0.0` engine (`mem://` / `kv-mem`):** SurrealKit's pinned `Cargo.lock` embeds Rust SurrealDB `4.0.0`. Claret targets remote/loopback **SurrealDB `4.1.5`** over native Blood gRPC (`surrealdb-protocol` `v0.15.0`) and static pure-Blood DDL compilation (`compile_schema_doc_v2_static`, verified live to match `4.1.5` `INFO` `semanticDigest`). Embedded in-process database execution remains an explicit non-goal / open external boundary until a native embeddable engine exists.
+- **Rust proc-macros (`embed_schema!`, `embed_seed!`) — Verified in [`adapters/rust/`](../adapters/rust/README.md):** Implemented as a zero-dependency pure-`std` + `proc_macro` Cargo workspace (`claret-embed-core` + `claret-macros`, `#![forbid(unsafe_code)]`) strictly outside `workspace.blood` (`12/12` tests + `22` compile-fail checks in offline `rust:1.100-slim-bookworm`).
+- **Embedded SurrealDB `4.0.0` engine (`mem://` / `kv-mem`) — OPEN:** SurrealKit's pinned `Cargo.lock` embeds Rust SurrealDB `4.0.0`. Claret targets remote/loopback **SurrealDB `4.1.5`** over native Blood gRPC (`surrealdb-protocol` `v0.15.0`) and static pure-Blood DDL compilation (`compile_schema_doc_v2_static`, verified live to match `4.1.5` `INFO` `semanticDigest`). Embedded in-process database execution remains an explicit non-goal / open external boundary until a native embeddable engine exists.
 
 ---
 
@@ -161,7 +162,7 @@ Claret ships `claret.normalize_embedded_tracking_key(raw_path: str, folder: str 
 - Automatically computes `ignored_dirs` from configured `[typegen]` outputs (`json_out`, `ts_out`, external emitter `out` directories) plus `.surrealkit-emit.json`, canonicalizing OS symlink aliases (e.g. macOS `/var` vs `/private/var`) and enforcing strict path-segment boundaries (`/proj/generated` ignores `/proj/generated/types.ts` but NOT `/proj/generated_extra/schema.surql`).
 - Suppresses write-triggered feedback loops when events fall solely inside `ignored_dirs`, rescans on kernel `Overflow`, and exits cleanly on `SIGINT`/`SIGTERM` with `defer` cleanup of linear `watch.Watch` and `SignalWatcher` handles.
 
-### 4.2 External Vite Plugin Contract (`vite-plugin-surrealkit`, OPEN)
+### 4.2 External Vite Plugin Contract (`adapters/ts/src/vite-plugin.ts`, Verified)
 
 A Node/Vite host plugin wrapping the compiled `claret` binary MUST enforce:
 
@@ -184,7 +185,7 @@ Claret ships pure-Blood authored `.surql` analysis and statement pinning in `lib
 - `claret statements pin` renders and verifies byte-exact pinned statement modules (`render_pinned_statements`, `verify_pinned_statements`) and fails on configuration or query drift.
 - `claret typegen --from <SCHEMA_DOC_V2> --format ts` emits deterministic TypeScript model declarations matching the same Schema Document v2 IR.
 
-### 5.2 External TS / Bun / Node Loader Boundary (OPEN)
+### 5.2 External TS / Bun / Node Loader Boundary (`adapters/ts/src/surql-loader.ts`, Verified)
 
 Integrating `.surql` direct imports into TypeScript 7.1 (`contentMappers`), Bun (`surqlBunPlugin`), Node (`module.register` / `--import` loader), or Vite (`surql: true`) remains an external JS/TS host package boundary with the following contract:
 

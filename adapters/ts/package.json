@@ -1,0 +1,57 @@
+{
+  "name": "@claret/adapters",
+  "version": "0.1.0",
+  "private": true,
+  "description": "External TypeScript/JS host adapters for Claret (C22-C26, M09, K42, K45)",
+  "type": "module",
+  "license": "Apache-2.0 OR MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./indexeddb": "./src/indexeddb.ts",
+    "./react": "./src/react.ts",
+    "./solid": "./src/solid.ts",
+    "./vue": "./src/vue.ts",
+    "./svelte": "./src/svelte.ts",
+    "./vite": "./src/vite-plugin.ts",
+    "./surql-loader": "./src/surql-loader.ts",
+    "./ts-schema-host": "./src/ts-schema-host.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "type-check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "picomatch": "4.0.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.5.0",
+    "@types/picomatch": "4.0.3",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@types/react-test-renderer": "19.3.0",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "react-test-renderer": "19.3.0",
+    "solid-js": "1.9.17",
+    "svelte": "5.57.2",
+    "typescript": "5.9.3",
+    "vite": "8.4.6",
+    "vue": "3.5.43"
+  },
+  "peerDependencies": {
+    "react": "^18.0.0 || ^19.0.0",
+    "react-dom": "^18.0.0 || ^19.0.0",
+    "solid-js": "^1.8.0",
+    "svelte": "^5.0.0",
+    "vite": "^8.0.0",
+    "vue": "^3.4.0"
+  },
+  "peerDependenciesMeta": {
+    "react": { "optional": true },
+    "react-dom": { "optional": true },
+    "solid-js": { "optional": true },
+    "svelte": { "optional": true },
+    "vite": { "optional": true },
+    "vue": { "optional": true }
+  }
+}

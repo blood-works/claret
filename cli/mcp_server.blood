@@ -99,14 +99,25 @@ pub fn format_mcp_confirmation_refusal(input: McpConfirmRefusal) -> str {
 // Server State & Lock Ordering (`rollout_lock` BEFORE `folder_lock`)
 // ============================================================================
 
+pub const MCP_MAX_FOLDER_LOCKS: u64 = 256u64
+
 priv linear struct FolderLockEntry {
     folder: str,
     lock: std.sync.Shared<std.sync.Mutex<()>>,
+    active_refs: u64,
+    last_used_seq: u64,
 }
 
 priv linear struct McpLockRegistry {
     rollout_lock: std.sync.Shared<std.sync.Mutex<()>>,
     entries: Vec<FolderLockEntry>,
+    next_seq: u64 = 0u64,
+}
+
+priv linear struct FolderLockHandle {
+    folder: str,
+    lock: std.sync.Shared<std.sync.Mutex<()>>,
+    locks: std.sync.Shared<std.sync.Mutex<McpLockRegistry>>,
 }
 
 /// Immutable project root and startup environment snapshot plus thread-safe concurrency
@@ -182,11 +193,42 @@ priv fn acquire_rollout_lock_handle(
     }
 }
 
+priv fn evict_idle_folder_locks_locked(mut reg: McpLockRegistry, max_entries: u64) {
+    if reg.entries.len() <= max_entries {
+        return
+    }
+    let idle_seqs: Vec<u64> = []
+    for i in 0..reg.entries.len() {
+        if reg.entries[i].active_refs == 0u64 {
+            idle_seqs.push(reg.entries[i].last_used_seq)
+        }
+    }
+    if idle_seqs.is_empty() {
+        return
+    }
+    idle_seqs.sort()
+    let excess = reg.entries.len() - max_entries
+    let evict_count = if excess < idle_seqs.len() { excess } else { idle_seqs.len() }
+    let cutoff_seq = idle_seqs[evict_count - 1u64]
+
+    let prev = std.mem.replace(mut reg.entries, Vec.new_linear<FolderLockEntry>())
+    Vec.drain_with(move prev) { move entry =>
+        if entry.active_refs == 0u64 && entry.last_used_seq <= cutoff_seq {
+            let FolderLockEntry { lock, .. } = move entry
+            std.sync.Shared.release_mutex(move lock)
+        } else {
+            reg.entries.push_linear(move entry)
+        }
+    }
+}
+
 priv fn acquire_folder_lock_handle(
     state: McpServerState,
     folder: str,
-) -> std.sync.Shared<std.sync.Mutex<()>> {
-    std.sync.Shared.with_mutex(state.locks) { mut reg =>
+) -> FolderLockHandle {
+    let lock = std.sync.Shared.with_mutex(state.locks) { mut reg =>
+        reg.next_seq += 1u64
+        let seq = reg.next_seq
         let found_idx: Option<u64> = .None
         for i in 0..reg.entries.len() {
             if reg.entries[i].folder == folder {
@@ -195,17 +237,54 @@ priv fn acquire_folder_lock_handle(
             }
         }
         match found_idx {
-            .Some(idx) => reg.entries[idx].lock.share(),
+            .Some(idx) => {
+                reg.entries[idx].active_refs += 1u64
+                reg.entries[idx].last_used_seq = seq
+                reg.entries[idx].lock.share()
+            },
             .None => {
+                if reg.entries.len() >= MCP_MAX_FOLDER_LOCKS {
+                    evict_idle_folder_locks_locked(mut reg, MCP_MAX_FOLDER_LOCKS - 1u64)
+                }
                 let fresh = std.sync.Shared.new_mutex(())
                 let dup = fresh.share()
                 reg.entries.push_linear(FolderLockEntry {
                     folder: folder.clone(),
                     lock: move fresh,
+                    active_refs: 1u64,
+                    last_used_seq: seq,
                 })
                 dup
             },
         }
+    }
+    FolderLockHandle {
+        folder: folder.clone(),
+        lock: move lock,
+        locks: state.locks.share(),
+    }
+}
+
+priv fn release_folder_lock_handle(move h: FolderLockHandle) {
+    let FolderLockHandle { folder, lock, locks } = move h
+    std.sync.Shared.release_mutex(move lock)
+    std.sync.Shared.with_mutex(locks) { mut reg =>
+        for i in 0..reg.entries.len() {
+            if reg.entries[i].folder == folder {
+                if reg.entries[i].active_refs > 0u64 {
+                    reg.entries[i].active_refs -= 1u64
+                }
+                break
+            }
+        }
+        evict_idle_folder_locks_locked(mut reg, MCP_MAX_FOLDER_LOCKS)
+    }
+    release_mcp_locks_handle(move locks)
+}
+
+priv fn mcp_folder_lock_entry_count(state: McpServerState) -> u64 {
+    std.sync.Shared.with_mutex(state.locks) { mut reg =>
+        reg.entries.len()
     }
 }
 
@@ -244,15 +323,7 @@ priv fn split_secret_key_words(raw: str) -> Vec<str> {
 }
 
 priv fn is_mcp_secret_key(raw_key: str) -> bool {
-    let trimmed = raw_key.trim()
-    let unquoted = if trimmed.len() >= 2 &&
-        ((trimmed.starts_with("\"") && trimmed.ends_with("\"")) ||
-         (trimmed.starts_with("'") && trimmed.ends_with("'"))) {
-        let inner: view str = trimmed[1..(trimmed.len() - 1u64)]
-        inner.to_owned()
-    } else {
-        trimmed
-    }
+    let unquoted = toml_unquote_key_segment(raw_key)
     let cleaned = unquoted.trim()
     let key = std.text.ascii_lower_str(cleaned)
     if key.is_empty() {
@@ -337,8 +408,7 @@ priv fn is_mcp_secret_key(raw_key: str) -> bool {
     false
 }
 
-priv fn toml_dotted_key_is_secret(raw_key: str) -> bool {
-    // Split dotted key segments outside quotes and inspect the final segment (e.g. `a.b.password`).
+priv fn toml_split_dotted_key_segments(raw_key: str) -> Vec<str> {
     let segs: Vec<str> = []
     let cur = std.bytes.Bytes.new()
     let in_double = false
@@ -374,6 +444,24 @@ priv fn toml_dotted_key_is_secret(raw_key: str) -> bool {
         }
     }
     segs.push(cur.to_str() ?? "")
+    segs
+}
+
+priv fn toml_unquote_key_segment(raw_seg: str) -> str {
+    let trimmed = raw_seg.trim()
+    if trimmed.len() >= 2u64 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        let inner: view str = trimmed[1..(trimmed.len() - 1u64)]
+        return toml_decode_basic_string_for_url(inner.to_owned(), false)
+    }
+    if trimmed.len() >= 2u64 && trimmed.starts_with("'") && trimmed.ends_with("'") {
+        let inner: view str = trimmed[1..(trimmed.len() - 1u64)]
+        return inner.to_owned()
+    }
+    trimmed
+}
+
+priv fn toml_dotted_key_is_secret(raw_key: str) -> bool {
+    let segs = toml_split_dotted_key_segments(raw_key)
     if segs.is_empty() {
         return false
     }
@@ -424,39 +512,243 @@ pub fn strip_url_userinfo(raw: str) -> str {
     }
 }
 
+priv fn toml_hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn toml_push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn toml_decode_basic_string_for_url(raw: str, is_multiline: bool) -> str {
+    let n = raw.len()
+    let i: u64 = 0u64
+    if is_multiline {
+        if i + 1u64 < n && raw.byte(i) == '\r' && raw.byte(i + 1u64) == '\n' {
+            i += 2u64
+        } else if i < n && raw.byte(i) == '\n' {
+            i += 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    while i < n {
+        let b = raw.byte(i)
+        if b != '\\' || i + 1u64 >= n {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        let next = raw.byte(i + 1u64)
+        if is_multiline && (next == ' ' || next == '\t' || next == '\r' || next == '\n') {
+            // TOML line-ending backslash trims trailing horizontal whitespace + newline + leading whitespace
+            let j = i + 1u64
+            while j < n && (raw.byte(j) == ' ' || raw.byte(j) == '\t') {
+                j += 1u64
+            }
+            if j < n && (raw.byte(j) == '\n' || raw.byte(j) == '\r') {
+                while j < n && (raw.byte(j) == ' ' || raw.byte(j) == '\t' || raw.byte(j) == '\n' || raw.byte(j) == '\r') {
+                    j += 1u64
+                }
+                i = j
+                continue
+            }
+        }
+        match next {
+            '"' => { out.push_byte('"'); i += 2u64 },
+            '\\' => { out.push_byte('\\'); i += 2u64 },
+            'n' => { out.push_byte('\n'); i += 2u64 },
+            'r' => { out.push_byte('\r'); i += 2u64 },
+            't' => { out.push_byte('\t'); i += 2u64 },
+            'b' => { out.push_byte(8u8); i += 2u64 },
+            'f' => { out.push_byte(12u8); i += 2u64 },
+            'u' | 'U' => {
+                let digits: u64 = if next == 'u' { 4u64 } else { 8u64 }
+                if i + 2u64 + digits <= n {
+                    let cp: u32 = 0u32
+                    let ok = for d in 0u64..digits {
+                        if toml_hex_nibble(raw.byte(i + 2u64 + d)) is .Some(nib) {
+                            cp = (cp << 4) | nib
+                        } else {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if ok {
+                        toml_push_utf8_scalar(mut out, cp)
+                        i += 2u64 + digits
+                        continue
+                    }
+                }
+                out.push_byte(b)
+                i += 1u64
+            },
+            _ => {
+                out.push_byte(b)
+                i += 1u64
+            },
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
 priv fn toml_dotted_key_is_host_or_url(raw_key: str) -> bool {
-    let parts = raw_key.split(".")
-    if parts.is_empty() {
+    let segs = toml_split_dotted_key_segments(raw_key)
+    if segs.is_empty() {
         return false
     }
-    let leaf = parts[parts.len() - 1u64].trim()
-    let unquoted = if leaf.len() >= 2u64 &&
-        ((leaf.starts_with("\"") && leaf.ends_with("\"")) ||
-         (leaf.starts_with("'") && leaf.ends_with("'"))) {
-        let inner: view str = leaf[1..(leaf.len() - 1u64)]
-        inner.to_owned()
-    } else {
-        leaf
-    }
+    let unquoted = toml_unquote_key_segment(segs[segs.len() - 1u64])
     let lower = std.text.ascii_lower_str(unquoted.trim())
-    lower == "host" || lower == "url" || lower == "endpoint"
+    if lower.is_empty() || lower.ends_with("_env") || lower.ends_with("-env") {
+        return false
+    }
+    lower == "host"
+        || lower == "hosts"
+        || lower == "url"
+        || lower == "urls"
+        || lower == "endpoint"
+        || lower == "endpoints"
+        || lower.ends_with(".host")
+        || lower.ends_with("_host")
+        || lower.ends_with("-host")
+        || lower.ends_with(".hosts")
+        || lower.ends_with("_hosts")
+        || lower.ends_with("-hosts")
+        || lower.ends_with(".url")
+        || lower.ends_with("_url")
+        || lower.ends_with("-url")
+        || lower.ends_with(".urls")
+        || lower.ends_with("_urls")
+        || lower.ends_with("-urls")
+        || lower.ends_with(".endpoint")
+        || lower.ends_with("_endpoint")
+        || lower.ends_with("-endpoint")
+        || lower.ends_with(".endpoints")
+        || lower.ends_with("_endpoints")
+        || lower.ends_with("-endpoints")
+}
+
+priv fn redact_toml_host_array(src: str, start: u64, end: u64, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    let i = start + 1u64
+    let has_close = end > start + 1u64 && src.byte(end - 1u64) == ']'
+    let limit = if has_close { end - 1u64 } else { end }
+    while i < limit {
+        let b = src.byte(i)
+        if b == '"' || b == '\'' {
+            let s_end = toml_scan_string_end(src, i)
+            if s_end > limit { s_end = limit }
+            redact_toml_host_value(src, i, s_end, mut out)
+            i = s_end
+        } else if b == '#' {
+            let c_start = i
+            while i < limit && src.byte(i) != '\n' {
+                i += 1u64
+            }
+            toml_push_range(mut out, src, c_start, i)
+        } else if b == '[' {
+            let c_end = toml_scan_balanced_end(src, i, '[', ']')
+            if c_end > limit { c_end = limit }
+            redact_toml_host_array(src, i, c_end, mut out)
+            i = c_end
+        } else if b == '{' {
+            let c_end = toml_scan_balanced_end(src, i, '{', '}')
+            if c_end > limit { c_end = limit }
+            redact_toml_inline_value(src, i, c_end, mut out)
+            i = c_end
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    if has_close {
+        out.push_byte(']')
+    }
 }
 
 priv fn redact_toml_host_value(src: str, start: u64, end: u64, mut out: std.bytes.Bytes) {
-    if end >= start + 2u64 {
-        let first = src.byte(start)
-        let last = src.byte(end - 1u64)
-        let is_triple = end >= start + 6u64 && src.byte(start + 1u64) == first && src.byte(start + 2u64) == first
-        if !is_triple && (first == '"' || first == '\'') && last == first {
-            let inner_buf = std.bytes.Bytes.new()
-            toml_push_range(mut inner_buf, src, start + 1u64, end - 1u64)
-            let inner_str = inner_buf.to_str() ?? ""
-            let stripped = strip_url_userinfo(inner_str)
-            if stripped != inner_str {
-                out.push_str(std.json.encode(stripped))
-                return
-            }
+    if start >= end || end > src.len() {
+        return
+    }
+    let first = src.byte(start)
+    if first == '[' {
+        redact_toml_host_array(src, start, end, mut out)
+        return
+    }
+    if first == '{' {
+        redact_toml_inline_value(src, start, end, mut out)
+        return
+    }
+    if first == '"' || first == '\'' {
+        let starts_triple = end >= start + 3u64
+            && src.byte(start + 1u64) == first
+            && src.byte(start + 2u64) == first
+        let is_triple = starts_triple
+            && end >= start + 6u64
+            && src.byte(end - 1u64) == first
+            && src.byte(end - 2u64) == first
+            && src.byte(end - 3u64) == first
+        let is_single = !starts_triple
+            && end >= start + 2u64
+            && src.byte(end - 1u64) == first
+        if !is_triple && !is_single {
+            // Fail closed on malformed or unterminated host/url/endpoint strings.
+            out.push_str("\"<redacted>\"")
+            return
         }
+        let delim_len: u64 = if is_triple { 3u64 } else { 1u64 }
+        let inner_buf = std.bytes.Bytes.new()
+        toml_push_range(mut inner_buf, src, start + delim_len, end - delim_len)
+        let inner_raw = inner_buf.to_str() ?? ""
+        let decoded = if first == '"' {
+            toml_decode_basic_string_for_url(inner_raw, is_triple)
+        } else if is_triple && inner_raw.starts_with("\r\n") {
+            let tail: view str = inner_raw[2..inner_raw.len()]
+            tail.to_owned()
+        } else if is_triple && inner_raw.starts_with("\n") {
+            let tail: view str = inner_raw[1..inner_raw.len()]
+            tail.to_owned()
+        } else {
+            inner_raw
+        }
+        let trimmed = decoded.trim()
+        let stripped = strip_url_userinfo(trimmed)
+        if stripped != trimmed {
+            out.push_str(std.json.encode(stripped))
+        } else {
+            toml_push_range(mut out, src, start, end)
+        }
+        return
+    }
+    // Fail closed on malformed unquoted values containing `@` (possible userinfo).
+    let raw_buf = std.bytes.Bytes.new()
+    toml_push_range(mut raw_buf, src, start, end)
+    let raw_str = raw_buf.to_str() ?? ""
+    if raw_str.contains("@") {
+        out.push_str("\"<redacted>\"")
+        return
     }
     redact_toml_inline_value(src, start, end, mut out)
 }
@@ -1032,7 +1324,7 @@ priv fn build_claret_mcp_tools() -> Vec<mcp.Tool> fails { McpServerError } {
         McpToolSpec {
             name: "sync",
             title: "Sync schema",
-            description: "Reconcile the target database to .surql files under <folder>/schema. Refuses without confirm: true unless dry_run is set or both no_prune is true and allow_all_statements is false (allow_all_statements: true requires confirm: true unless dry_run is set; allow_shared_prune: true is not yet supported and is refused).",
+            description: "Reconcile the target database to .surql files under <folder>/schema. Refuses without confirm: true unless dry_run is set or both no_prune is true and allow_all_statements is false (allow_all_statements: true and allow_shared_prune: true require confirm: true unless dry_run is set; allow_shared_prune: true also prunes unmanaged/shared database objects while preserving internal metadata tables and other modules' tracked objects, and cannot be combined with no_prune: true or allow_all_statements: true).",
             extra_props_json: r#""dry_run":{"type":"boolean"},"fail_fast":{"type":"boolean","default":true},"no_prune":{"type":"boolean"},"allow_shared_prune":{"type":"boolean"},"allow_empty_prune":{"type":"boolean"},"allow_all_statements":{"type":"boolean"},"confirm":{"type":"boolean"}"#,
             required_json: "",
             read_only: false,
@@ -1834,7 +2126,16 @@ priv fn handle_mcp_read_resource(
 ) needs { std.sys.Fs } {
     match try read_mcp_resource_inner(state, req.uri) {
         .Ok(contents) => {
-            let _ = session.reply_resource_contents(req.id, [move contents])
+            try {
+                let _ = session.reply_resource_contents(req.id, [move contents])?
+            } catch {
+                mcp.Error { .. } => {
+                    let _ = session.reply_error(
+                        req.id,
+                        jsonrpc.RpcError.internal_error("failed to reply with resource contents"),
+                    )
+                },
+            }
         },
         .Err(_) => {
             let _ = session.reply_error(req.id, mcp.resource_not_found(req.uri))
@@ -2091,7 +2392,10 @@ priv fn mcp_tool_ok(summary: str, structured_json: str) -> mcp.Tool.Result {
     let pretty = std.json.format_pretty(structured_json) catch {
         std.json.Bad { .. } => structured_json.clone(),
     }
-    let structured_opt: Option<mcp.JsonObject> = (try mcp.JsonObject.parse(structured_json)).ok()
+    let structured_opt: Option<mcp.JsonValue> = match (try mcp.JsonObject.parse(structured_json)).ok() {
+        .Some(obj) => .Some(obj.into_value()),
+        .None => .None,
+    }
     mcp.Tool.Result {
         content: [.Text { text: summary.clone() }, .Text { text: pretty }],
         structured: move structured_opt,
@@ -2340,8 +2644,8 @@ priv fn tool_setup(
     let ctx = resolve_mcp_call_context(state, work)?
     let (target_name, _) = select_mcp_single_target_pairs(ctx)?
     let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-    defer std.sync.Shared.release_mutex(move fl)
-    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
+    defer release_folder_lock_handle(move fl)
+    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
         try {
             let conn = resolve_live_conn_from_env(ctx.global_flags, find_target_config(ctx.cfg, target_name), state.env_vars, true)?
             defer wipe_live_conn(mut conn)
@@ -2450,6 +2754,43 @@ priv fn resolve_mcp_rollout_module(
     (move mod_name, move layout)
 }
 
+priv fn execute_mcp_sync_locked(
+    state: McpServerState,
+    ctx: McpCallContext,
+    target_name: str,
+    pairs: Vec<(str, str)>,
+    sf: SyncFlags,
+) -> mcp.Tool.Result
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { CliFailure } {
+    let applied_mods: Vec<str> = []
+    let first_err: Option<CliFailure> = .None
+    for pair in pairs {
+        match try execute_sync_pair_with_env(ctx.global_flags, ctx.cfg, pair, sf, state.env_vars) {
+            .Ok(_) => applied_mods.push(pair.1.clone()),
+            .Err(err) => {
+                if sf.fail_fast {
+                    fail err
+                }
+                if first_err.is_none() {
+                    first_err = .Some(move err)
+                }
+            },
+        }
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+    let t_opt = find_target_config(ctx.cfg, target_name)
+    let ns_out = match t_opt { .Some(t) => t.ns.clone(), .None => lookup_env(state.env_vars, "SURREALDB_NAMESPACE") ?? "" }
+    let db_out = match t_opt { .Some(t) => t.db.clone(), .None => lookup_env(state.env_vars, "SURREALDB_NAME") ?? "" }
+    let dry_run = sf.dry_run
+    let pruned_out = !dry_run && sf.prune
+    let json = "{\"target\":{\"target\":${std.json.encode(target_name)},\"namespace\":${std.json.encode(ns_out)},\"database\":${std.json.encode(db_out)}},\"dry_run\":$dry_run,\"pruned\":$pruned_out,\"modules\":${std.json.encode(applied_mods)}}"
+    let verb = if dry_run { "sync (dry run)" } else { "sync" }
+    mcp_tool_ok("$verb: ${applied_mods.len()} module(s) on $target_name (ns $ns_out, db $db_out)", json)
+}
+
 priv fn tool_sync(
     state: McpServerState,
     work: McpWorkRequest,
@@ -2465,13 +2806,12 @@ priv fn tool_sync(
     let allow_all_statements = match find_entry(entries, "allow_all_statements") { .Some(v) => json_expect_bool(v, "allow_all_statements")?, .None => false }
     let confirm = match find_entry(entries, "confirm") { .Some(v) => json_expect_bool(v, "confirm")?, .None => false }
 
-    // Reject contradictory prune flags (`no_prune` + `allow_shared_prune`) and unsupported
-    // `allow_shared_prune: true` upfront so no advertised flag is ever silently dropped.
+    // Reject contradictory prune/statement flags upfront.
     if no_prune && allow_shared_prune {
         fail exec_fail("conflicting parameters: `no_prune: true` cannot be combined with `allow_shared_prune: true`")
     }
-    if allow_shared_prune {
-        fail exec_fail("`allow_shared_prune: true` is not yet supported: shared-object pruning semantics are not implemented")
+    if allow_shared_prune && allow_all_statements {
+        fail exec_fail("conflicting parameters: `allow_shared_prune: true` cannot be combined with `allow_all_statements: true`")
     }
 
     // Validate folder confinement and resolve concrete target/modules BEFORE confirmation gate
@@ -2479,18 +2819,22 @@ priv fn tool_sync(
     let (target_name, pairs) = select_mcp_single_target_pairs(ctx)?
 
     let effective_prune = !no_prune
-    let needs_confirm = !dry_run && (effective_prune || allow_all_statements)
+    let needs_confirm = !dry_run && (effective_prune || allow_shared_prune || allow_all_statements)
     if needs_confirm && !confirm {
         let mod_names: Vec<str> = Vec.with_capacity(pairs.len())
         for p in pairs { mod_names.push(p.1.clone()) }
         let mods_label = std.text.join(mod_names, ", ")
         let effect = if allow_all_statements {
             "Sync with `allow_all_statements: true` executes arbitrary SurrealQL (including non-DEFINE statements) for module(s) [$mods_label] without catalog entity tracking."
+        } else if allow_shared_prune {
+            "Sync with `allow_shared_prune: true` applies changed schema files for module(s) [$mods_label] and REMOVES both stale managed objects and unmanaged/shared database objects outside other modules' catalogs (preserving internal metadata tables)."
         } else {
             "Sync applies changed schema files for module(s) [$mods_label] and REMOVES managed database objects that are no longer defined in them."
         }
         let alt = if allow_all_statements {
             "call `sync` with `dry_run: true` to inspect files first, or omit `allow_all_statements` for tracked DDL sync"
+        } else if allow_shared_prune {
+            "call `sync` with `dry_run: true` to preview changes, omit `allow_shared_prune` to preserve unmanaged/shared tables, or pass `no_prune: true` to skip all removals"
         } else {
             "call `sync` with `dry_run: true` to preview changes, or `no_prune: true` to apply changes without removing stale objects"
         }
@@ -2504,47 +2848,38 @@ priv fn tool_sync(
         }))
     }
 
-    let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-    defer std.sync.Shared.release_mutex(move fl)
-    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
-        try {
-            let sf = SyncFlags {
-                prune: effective_prune,
-                allow_empty: allow_empty_prune,
-                allow_modified: true,
-                allow_all_statements,
-                dry_run,
-                yes: confirm || dry_run || (!effective_prune && !allow_all_statements),
-                fail_fast,
-            }
-            let applied_mods: Vec<str> = []
-            let first_err: Option<CliFailure> = .None
-            for pair in pairs {
-                match try execute_sync_pair_with_env(ctx.global_flags, ctx.cfg, pair, sf, state.env_vars) {
-                    .Ok(_) => applied_mods.push(pair.1.clone()),
-                    .Err(err) => {
-                        if fail_fast {
-                            fail err
-                        }
-                        if first_err.is_none() {
-                            first_err = .Some(move err)
-                        }
-                    },
-                }
-            }
-            if first_err is .Some(err) {
-                fail err
-            }
-            let t_opt = find_target_config(ctx.cfg, target_name)
-            let ns_out = match t_opt { .Some(t) => t.ns.clone(), .None => lookup_env(state.env_vars, "SURREALDB_NAMESPACE") ?? "" }
-            let db_out = match t_opt { .Some(t) => t.db.clone(), .None => lookup_env(state.env_vars, "SURREALDB_NAME") ?? "" }
-            let pruned_out = !dry_run && sf.prune
-            let json = "{\"target\":{\"target\":${std.json.encode(target_name)},\"namespace\":${std.json.encode(ns_out)},\"database\":${std.json.encode(db_out)}},\"dry_run\":$dry_run,\"pruned\":$pruned_out,\"modules\":${std.json.encode(applied_mods)}}"
-            let verb = if dry_run { "sync (dry run)" } else { "sync" }
-            mcp_tool_ok("$verb: ${applied_mods.len()} module(s) on $target_name (ns $ns_out, db $db_out)", json)
-        }
+    let sf = SyncFlags {
+        prune: effective_prune,
+        allow_shared_prune,
+        allow_empty: allow_empty_prune,
+        allow_modified: true,
+        allow_all_statements,
+        dry_run,
+        yes: confirm || dry_run || (!effective_prune && !allow_all_statements),
+        fail_fast,
     }
-    locked_res?
+
+    // Lock ordering invariant: acquire `rollout_lock` BEFORE `folder_lock` when `allow_shared_prune`
+    // is enabled so cross-module shared pruning serializes cleanly with `rollout_*` mutations.
+    if allow_shared_prune {
+        let rl = acquire_rollout_lock_handle(state)
+        defer std.sync.Shared.release_mutex(move rl)
+        let r_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(rl) { mut _rguard =>
+            let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
+            defer release_folder_lock_handle(move fl)
+            std.sync.Shared.with_mutex(fl.lock) { mut _fguard =>
+                try execute_mcp_sync_locked(state, ctx, target_name, pairs, sf)
+            }
+        }
+        r_res?
+    } else {
+        let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
+        defer release_folder_lock_handle(move fl)
+        let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
+            try execute_mcp_sync_locked(state, ctx, target_name, pairs, sf)
+        }
+        locked_res?
+    }
 }
 
 priv fn tool_seed(
@@ -2575,8 +2910,8 @@ priv fn tool_seed(
 
     let preflighted = preflight_seed_pairs(ctx.cfg, pairs, ctx.vars)?
     let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-    defer std.sync.Shared.release_mutex(move fl)
-    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
+    defer release_folder_lock_handle(move fl)
+    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
         try {
             let mods_done: Vec<str> = []
             for pair in pairs {
@@ -2650,8 +2985,8 @@ priv fn tool_compat_raise(
     }
 
     let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-    defer std.sync.Shared.release_mutex(move fl)
-    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
+    defer release_folder_lock_handle(move fl)
+    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
         try {
             let conn = resolve_live_conn_from_env(ctx.global_flags, find_target_config(ctx.cfg, target_name), state.env_vars, true)?
             defer wipe_live_conn(mut conn)
@@ -2710,8 +3045,8 @@ priv fn tool_apply(
         e => fail exec_fail(format_project_error(e)),
     }
     let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-    defer std.sync.Shared.release_mutex(move fl)
-    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
+    defer release_folder_lock_handle(move fl)
+    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
         try {
             let conn = resolve_live_conn_from_env(ctx.global_flags, find_target_config(ctx.cfg, target_name), state.env_vars, true)?
             defer wipe_live_conn(mut conn)
@@ -2763,8 +3098,8 @@ priv fn tool_typegen(
     // `stdout` is ALWAYS forced `false`: never write generated outputs to stdout!
     if write_files {
         let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-        defer std.sync.Shared.release_mutex(move fl)
-        let write_res: Result<(), CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
+        defer release_folder_lock_handle(move fl)
+        let write_res: Result<(), CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
             try {
                 let json_rel = ctx.cfg.typegen.json_out ?? "${ctx.cfg.folder}/types/schema.json"
                 let json_dest = mcp_confine_rel_path(ctx.cfg.root, json_rel, false)?
@@ -2837,8 +3172,8 @@ priv fn tool_test(
     let ctx = resolve_mcp_call_context(state, work)?
     let (target_name, _) = select_mcp_single_target_pairs(ctx)?
     let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-    defer std.sync.Shared.release_mutex(move fl)
-    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
+    defer release_folder_lock_handle(move fl)
+    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
         try {
             let layout = claret.project_module_paths(ctx.cfg, "default") catch {
                 e => fail exec_fail(format_project_error(e)),
@@ -2980,8 +3315,8 @@ priv fn tool_init(
     }
 
     let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-    defer std.sync.Shared.release_mutex(move fl)
-    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
+    defer release_folder_lock_handle(move fl)
+    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
         try {
             let manifest = claret.bundled_default_template()
             let opts = claret.InitScaffoldOptions {
@@ -3248,8 +3583,8 @@ priv fn tool_rollout_plan(
     let ctx = resolve_mcp_call_context(state, work)?
     let (mod_name, layout) = resolve_mcp_rollout_module(ctx, work)?
     let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-    defer std.sync.Shared.release_mutex(move fl)
-    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
+    defer release_folder_lock_handle(move fl)
+    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
         try {
             let schema_dir = mcp_confine_rel_path(ctx.cfg.root, layout.schema_dir, true)?
             let rollouts_dir = mcp_confine_rel_path(ctx.cfg.root, layout.rollouts_dir, false)?
@@ -3337,8 +3672,8 @@ priv fn tool_rollout_baseline(
     defer std.sync.Shared.release_mutex(move rl)
     let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(rl) { mut _rguard =>
         let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-        defer std.sync.Shared.release_mutex(move fl)
-        std.sync.Shared.with_mutex(fl) { mut _fguard =>
+        defer release_folder_lock_handle(move fl)
+        std.sync.Shared.with_mutex(fl.lock) { mut _fguard =>
             try {
                 let schema_dir = mcp_confine_rel_path(ctx.cfg.root, layout.schema_dir, true)?
                 let files = collect_surql_files(schema_dir)?
@@ -3489,8 +3824,8 @@ priv fn tool_rollout_phase(
     defer std.sync.Shared.release_mutex(move rl)
     let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(rl) { mut _rguard =>
         let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-        defer std.sync.Shared.release_mutex(move fl)
-        std.sync.Shared.with_mutex(fl) { mut _fguard =>
+        defer release_folder_lock_handle(move fl)
+        std.sync.Shared.with_mutex(fl.lock) { mut _fguard =>
             try {
                 let rollouts_dir = mcp_confine_rel_path(ctx.cfg.root, layout.rollouts_dir, false)?
                 let conn = resolve_live_conn_from_env(ctx.global_flags, find_target_config(ctx.cfg, target_name), state.env_vars, true)?
@@ -3573,8 +3908,8 @@ priv fn tool_rollout_up(
     defer std.sync.Shared.release_mutex(move rl)
     let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(rl) { mut _rguard =>
         let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-        defer std.sync.Shared.release_mutex(move fl)
-        std.sync.Shared.with_mutex(fl) { mut _fguard =>
+        defer release_folder_lock_handle(move fl)
+        std.sync.Shared.with_mutex(fl.lock) { mut _fguard =>
             try {
                 let rollouts_dir = mcp_confine_rel_path(ctx.cfg.root, layout.rollouts_dir, false)?
                 let chain = load_durable_manifests_dir(rollouts_dir)?
@@ -3623,8 +3958,8 @@ priv fn tool_rollout_freeze(
     let ctx = resolve_mcp_call_context(state, work)?
     let (mod_name, layout) = resolve_mcp_rollout_module(ctx, work)?
     let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-    defer std.sync.Shared.release_mutex(move fl)
-    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
+    defer release_folder_lock_handle(move fl)
+    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
         try {
             let rollouts_dir = mcp_confine_rel_path(ctx.cfg.root, layout.rollouts_dir, true)?
             let manifest_path = mcp_confine_rel_path(rollouts_dir, "$safe_id.toml", true)?
@@ -3680,8 +4015,8 @@ priv fn tool_rollout_discard(
     }
 
     let fl = acquire_folder_lock_handle(state, ctx.abs_folder)
-    defer std.sync.Shared.release_mutex(move fl)
-    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl) { mut _guard =>
+    defer release_folder_lock_handle(move fl)
+    let locked_res: Result<mcp.Tool.Result, CliFailure> = std.sync.Shared.with_mutex(fl.lock) { mut _guard =>
         try {
             let discard_root = if mod_name == "default" {
                 ctx.abs_folder.clone()
@@ -3781,6 +4116,9 @@ pub fn handle_mcp_event(
         .ListResources(req) => handle_mcp_list_resources(state, mut session, req),
         .ReadResource(req) => handle_mcp_read_resource(state, mut session, req),
         .GetPrompt(req) => handle_mcp_get_prompt(mut session, req),
+        .Request { request } => {
+            let _ = session.reply_error(request.id, jsonrpc.RpcError.method_not_found())
+        },
         .Initialized | .ListPrompts | .Cancelled | .LogLevelChanged => (),
     }
 }

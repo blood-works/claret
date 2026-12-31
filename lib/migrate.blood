@@ -754,6 +754,78 @@ priv fn migrate_cancel_tx_and_fail(
     MigrationError { kind: final_kind, write_state: final_ws }
 }
 
+priv fn migrate_select_other_revisions_stmt(active_scope: str) -> Statement {
+    Statement {
+        sql: "SELECT scope, revision FROM _claret_rollout WHERE scope != $$scope",
+        writes: false,
+    }.bind_value("scope", .Str(active_scope.clone()))
+}
+
+priv fn migrate_parse_other_revision_row(
+    pairs: Vec<(str, Value)>,
+    active_scope: str,
+    mut actual: std.BTreeMap<str, u64>,
+) fails { MigrationError } {
+    let map = introspect_pairs_to_btree(pairs) catch {
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    let .Some(scope_val) = map.get_view("scope") else {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let row_scope = match scope_val {
+        .Str(s) => s.clone(),
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    if row_scope == active_scope {
+        return
+    }
+    let .Some(rev_val) = map.get_view("revision") else {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let rev = match rev_val {
+        .Int(n) if n >= 0 => n.to_u64(),
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    if actual.contains(row_scope) {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let _ = actual.insert(move row_scope, rev)
+}
+
+priv fn migrate_verify_other_module_revisions(
+    values: Vec<Value>,
+    active_scope: str,
+    expected: std.BTreeMap<str, u64>,
+) fails { MigrationError } {
+    if values.len() != 1 {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let actual: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    match values[0] {
+        .None => (),
+        .Array(items) => {
+            for item in items {
+                match item {
+                    .Object(pairs) => migrate_parse_other_revision_row(pairs, active_scope, mut actual)?,
+                    _ => fail MigrationError { kind: .Unobservable },
+                }
+            }
+        },
+        .Object(pairs) => migrate_parse_other_revision_row(pairs, active_scope, mut actual)?,
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    if actual.len() != expected.len() {
+        fail MigrationError { kind: .RevisionConflict, write_state: .None }
+    }
+    let exp_entries: Vec<(str, u64)> = []
+    expected.for_each { k, v => exp_entries.push((k.clone(), v)) }
+    for pair in exp_entries {
+        if actual.get_cloned(pair.0) != .Some(pair.1) {
+            fail MigrationError { kind: .RevisionConflict, write_state: .None }
+        }
+    }
+}
+
 priv fn migrate_exec_atomic_cas(
     scope: str,
     expected_rev: u64,
@@ -762,6 +834,7 @@ priv fn migrate_exec_atomic_cas(
     next_state: RolloutState,
     next_ledger: Vec<MigrationLedgerEntry>,
     req_opts: RequestOptions,
+    expected_other_revs: Option<std.BTreeMap<str, u64>> = .None,
 ) -> u64
     needs { QueryExecutor }
     fails { MigrationError } {
@@ -787,6 +860,12 @@ priv fn migrate_exec_atomic_cas(
         let current = migrate_parse_metadata_values(row_vals, scope)?
         if current.revision != expected_rev {
             fail MigrationError { kind: .RevisionConflict, write_state: .None }
+        }
+        if expected_other_revs is .Some(expected_others) {
+            let other_vals = exec_tx_values(tx, migrate_select_other_revisions_stmt(scope), req_opts) catch {
+                e => fail migrate_map_db_error(e, false),
+            }
+            migrate_verify_other_module_revisions(other_vals, scope, expected_others)?
         }
         for stmt in statements {
             if stmt.writes {
@@ -1353,9 +1432,333 @@ pub fn migrate_baseline(
 // 5. migrate_sync (`K08`, `M05–M06`)
 // ============================================================================
 
+priv fn migrate_is_protected_metadata_table(name: str) -> bool {
+    let bare = schema_unquote_name(name.trim())
+    is_tool_metadata_table(bare) ||
+        bare.starts_with("_claret_") ||
+        bare.starts_with("_surrealkit_")
+}
+
+priv fn migrate_is_protected_metadata_entity(ent: SchemaEntity) -> bool {
+    let nk = migrate_norm_entity_key(ent.key)
+    if nk.starts_with("ACCESS:") || nk.starts_with("USER:") {
+        return true
+    }
+    if introspect_extract_managed_table(nk) is .Some(tname) {
+        if migrate_is_protected_metadata_table(tname) {
+            return true
+        }
+    }
+    false
+}
+
+priv struct OtherModuleOwnership {
+    keys: std.BTreeSet<str>,
+    tables: std.BTreeSet<str>,
+    revisions: std.BTreeMap<str, u64>,
+}
+
+priv fn migrate_collect_catalog_ownership(
+    catalog: Vec<SchemaEntity>,
+    mut keys: std.BTreeSet<str>,
+    mut tables: std.BTreeSet<str>,
+) {
+    for ent in catalog {
+        let nk = migrate_norm_entity_key(ent.key)
+        if introspect_extract_managed_table(nk) is .Some(tname) {
+            let _ = tables.insert(move tname)
+        }
+        let _ = keys.insert(move nk)
+    }
+}
+
+priv fn migrate_parse_other_module_row(
+    pairs: Vec<(str, Value)>,
+    active_scope: str,
+    mut keys: std.BTreeSet<str>,
+    mut tables: std.BTreeSet<str>,
+    mut revisions: std.BTreeMap<str, u64>,
+) fails { MigrationError } {
+    let map = introspect_pairs_to_btree(pairs) catch {
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    let .Some(scope_val) = map.get_view("scope") else {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let row_scope = match scope_val {
+        .Str(s) => s.clone(),
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    if row_scope == active_scope {
+        return
+    }
+    let .Some(rev_val) = map.get_view("revision") else {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let rev = match rev_val {
+        .Int(n) if n >= 0 => n.to_u64(),
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    let .Some(state_val) = map.get_view("state_json") else {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let state_str = match state_val {
+        .Str(s) => s.clone(),
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    let st = std.json.decode<RolloutState>(state_str) catch {
+        std.json.Bad { .. } => fail MigrationError { kind: .Unobservable },
+    }
+    if st.revision != rev {
+        fail MigrationError { kind: .Unobservable }
+    }
+    if revisions.contains(row_scope) {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let _ = revisions.insert(move row_scope, rev)
+    migrate_collect_catalog_ownership(st.catalog, mut keys, mut tables)
+    if st.active is .Some(active_plan) {
+        migrate_collect_catalog_ownership(active_plan.before, mut keys, mut tables)
+        migrate_collect_catalog_ownership(active_plan.after, mut keys, mut tables)
+    }
+}
+
+priv fn migrate_read_other_module_ownership(
+    active_scope: str,
+    req_opts: RequestOptions,
+) -> OtherModuleOwnership
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    let stmt = Statement {
+        sql: "SELECT scope, revision, state_json FROM _claret_rollout WHERE scope != $$scope",
+        writes: false,
+    }.bind_value("scope", .Str(active_scope.clone()))
+    let vals = exec_values(stmt, req_opts) catch {
+        e => fail migrate_map_db_error(e, false),
+    }
+    if vals.len() != 1 {
+        fail MigrationError { kind: .Unobservable }
+    }
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let tables: std.BTreeSet<str> = std.BTreeSet.new()
+    let revisions: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    match vals[0] {
+        .None => (),
+        .Array(items) => {
+            for item in items {
+                match item {
+                    .Object(pairs) => migrate_parse_other_module_row(
+                        pairs,
+                        active_scope,
+                        mut keys,
+                        mut tables,
+                        mut revisions,
+                    )?,
+                    _ => fail MigrationError { kind: .Unobservable },
+                }
+            }
+        },
+        .Object(pairs) => migrate_parse_other_module_row(
+            pairs,
+            active_scope,
+            mut keys,
+            mut tables,
+            mut revisions,
+        )?,
+        _ => fail MigrationError { kind: .Unobservable },
+    }
+    OtherModuleOwnership {
+        keys: move keys,
+        tables: move tables,
+        revisions: move revisions,
+    }
+}
+
+priv fn migrate_filter_entities_in_scope(
+    entities: Vec<SchemaEntity>,
+    scope_keys: Vec<str>,
+) -> Vec<SchemaEntity> {
+    let key_set: std.BTreeSet<str> = std.BTreeSet.new()
+    let table_set: std.BTreeSet<str> = std.BTreeSet.new()
+    for k in scope_keys {
+        let nk = migrate_norm_entity_key(k)
+        if introspect_extract_managed_table(nk) is .Some(tname) {
+            let _ = table_set.insert(move tname)
+        }
+        let _ = key_set.insert(move nk)
+    }
+    let out: Vec<SchemaEntity> = []
+    for ent in entities {
+        let nk = migrate_norm_entity_key(ent.key)
+        let include = match introspect_extract_managed_table(nk) {
+            .Some(tname) => table_set.contains(tname),
+            .None => key_set.contains(nk),
+        }
+        if include {
+            out.push(ent.clone())
+        }
+    }
+    out
+}
+
+priv fn migrate_build_shared_prune_before(
+    managed_catalog: Vec<SchemaEntity>,
+    full_observed: Vec<SchemaEntity>,
+    other_owned: OtherModuleOwnership,
+) -> Vec<SchemaEntity> {
+    let before = managed_catalog.clone()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for ent in managed_catalog {
+        let _ = seen.insert(migrate_norm_entity_key(ent.key))
+    }
+
+    // Pass 1: Protect tables owned by other modules as well as any unmanaged table that is
+    // metadata-protected, unknown, or redacted so its child FIELD/INDEX/EVENT entities are
+    // also preserved intact.
+    let protected_tables: std.BTreeSet<str> = std.BTreeSet.new()
+    other_owned.tables.for_each { t =>
+        let _ = protected_tables.insert(t.clone())
+    }
+    for ent in full_observed {
+        let nk = migrate_norm_entity_key(ent.key)
+        if seen.contains(nk) {
+            continue
+        }
+        let is_unprunable = migrate_is_protected_metadata_entity(ent)
+            || schema_entity_is_unknown(ent)
+            || diff_has_redacted_tokens(ent.define)
+            || diff_has_redacted_tokens(ent.remove)
+        if is_unprunable && nk.starts_with("TABLE:") {
+            if introspect_extract_managed_table(nk) is .Some(tname) {
+                let _ = protected_tables.insert(move tname)
+            }
+        }
+    }
+
+    // Pass 2: Include only prune-eligible unmanaged/shared entities.
+    for ent in full_observed {
+        let nk = migrate_norm_entity_key(ent.key)
+        if seen.contains(nk) {
+            continue
+        }
+        if migrate_is_protected_metadata_entity(ent) {
+            continue
+        }
+        if other_owned.keys.contains(nk) {
+            continue
+        }
+        if introspect_extract_managed_table(nk) is .Some(tname) {
+            if protected_tables.contains(tname) {
+                continue
+            }
+        }
+        if schema_entity_is_unknown(ent) || diff_has_redacted_tokens(ent.define) || diff_has_redacted_tokens(ent.remove) {
+            continue
+        }
+        let _ = seen.insert(move nk)
+        before.push(ent.clone())
+    }
+    before
+}
+
+priv struct SyncPlan {
+    stored: StoredMetadata,
+    diff: SchemaDiff,
+    expected_other_revs: Option<std.BTreeMap<str, u64>>,
+}
+
+priv fn migrate_plan_sync(
+    scope: str,
+    desired: Vec<SchemaEntity>,
+    opts: SyncOptions,
+    req_opts: RequestOptions,
+) -> SyncPlan
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_validate_scope(scope)?
+    migrate_validate_authored_catalog(desired)?
+    if !opts.prune && opts.allow_shared_prune {
+        fail MigrationError { kind: .InvalidInput }
+    }
+    if desired.is_empty() && opts.prune && !opts.allow_empty {
+        fail MigrationError { kind: .UnconfirmedDestructive }
+    }
+
+    let stored = migrate_read_stored(scope, req_opts)?
+    if stored.state.active.is_some() {
+        fail MigrationError { kind: .ActiveRolloutExists }
+    }
+
+    let scope_keys = migrate_union_scope_keys([stored.state.catalog.clone(), desired.clone()])
+    let (diff_before, db_compat, expected_other_revs): (Vec<SchemaEntity>, u64, Option<std.BTreeMap<str, u64>>) =
+        if opts.allow_shared_prune {
+            let other_owned = migrate_read_other_module_ownership(scope, req_opts)?
+            let full_observed = introspect_database(
+                IntrospectOptions { managed_scope_keys: .None },
+                req_opts,
+            ) catch { e => fail migrate_map_introspect_error(e) }
+            let observed_in_scope = migrate_filter_entities_in_scope(full_observed.entities, scope_keys)
+            let expected_in_scope = migrate_filter_expected_auto_fields(stored.state.catalog)
+            if !migrate_catalogs_equivalent(expected_in_scope, observed_in_scope)? {
+                fail MigrationError { kind: .DriftDetected }
+            }
+            let shared_before = migrate_build_shared_prune_before(
+                stored.state.catalog,
+                full_observed.entities,
+                other_owned,
+            )
+            (move shared_before, full_observed.compatibility ?? 4, .Some(other_owned.revisions))
+        } else {
+            // Check live drift only within the managed scope (ignoring unmanaged user tables).
+            let observed = introspect_database(
+                IntrospectOptions { managed_scope_keys: .Some(move scope_keys) },
+                req_opts,
+            ) catch { e => fail migrate_map_introspect_error(e) }
+            if !migrate_catalogs_equivalent(stored.state.catalog, observed.entities)? {
+                fail MigrationError { kind: .DriftDetected }
+            }
+            (stored.state.catalog.clone(), observed.compatibility ?? 4, .None)
+        }
+
+    let diff = diff_catalogs(
+        diff_before,
+        desired,
+        DiffOptions {
+            remove_missing: opts.prune,
+            allow_modified: opts.allow_modified,
+            db_compatibility: db_compat,
+        },
+        stored.ledger,
+    ) catch { e => fail migrate_map_diff_error(e) }
+
+    SyncPlan {
+        stored: move stored,
+        diff: move diff,
+        expected_other_revs: move expected_other_revs,
+    }
+}
+
+/// Computes the exact read-only `SchemaDiff` that `migrate_sync` would apply — enforcing the
+/// same active-module ownership filter, managed drift check, internal-metadata/`ACCESS`/`USER`
+/// protection, other-module ownership protection, and `allow_shared_prune` semantics with
+/// zero database writes.
+pub fn migrate_sync_preview(
+    scope: str,
+    desired: Vec<SchemaEntity>,
+    opts: SyncOptions,
+    req_opts: RequestOptions = RequestOptions {},
+) -> SchemaDiff
+    needs { QueryExecutor }
+    fails { MigrationError } {
+    migrate_plan_sync(scope, desired, opts, req_opts)?.diff
+}
+
 /// Reconciles `desired` schema against the managed catalog in a single atomic revision-CAS
-/// transaction. Preserves unmanaged user tables, checks live managed drift, and gates pruning
-/// or destructive removals behind explicit `confirm_destructive: true`.
+/// transaction. Preserves unmanaged user tables unless `opts.allow_shared_prune` is enabled
+/// (which also prunes unmanaged/shared objects while unconditionally protecting internal metadata
+/// tables and other modules' tracked catalogs and re-verifying other-module revisions inside the
+/// atomic transaction), checks live managed drift, and gates pruning or destructive removals
+/// behind explicit `confirm_destructive: true`.
 pub fn migrate_sync(
     scope: str,
     desired: Vec<SchemaEntity>,
@@ -1368,7 +1771,10 @@ pub fn migrate_sync(
     migrate_validate_scope(scope)?
     migrate_validate_authored_catalog(desired)?
 
-    // Pre-dispatch destructive gates (0 RPCs).
+    // Pre-dispatch option consistency & destructive gates (0 RPCs).
+    if !opts.prune && opts.allow_shared_prune {
+        fail MigrationError { kind: .InvalidInput }
+    }
     if opts.prune && !confirm_destructive {
         fail MigrationError { kind: .UnconfirmedDestructive }
     }
@@ -1376,32 +1782,9 @@ pub fn migrate_sync(
         fail MigrationError { kind: .UnconfirmedDestructive }
     }
 
-    let stored = migrate_read_stored(scope, req_opts)?
-    if stored.state.active.is_some() {
-        fail MigrationError { kind: .ActiveRolloutExists }
-    }
-
-    // Check live drift only within the managed scope (ignoring unmanaged user tables).
-    let scope_keys = migrate_union_scope_keys([stored.state.catalog.clone(), desired.clone()])
-    let observed = introspect_database(
-        IntrospectOptions { managed_scope_keys: .Some(move scope_keys) },
-        req_opts,
-    ) catch { e => fail migrate_map_introspect_error(e) }
-
-    if !migrate_catalogs_equivalent(stored.state.catalog, observed.entities)? {
-        fail MigrationError { kind: .DriftDetected }
-    }
-
-    let diff = diff_catalogs(
-        stored.state.catalog,
-        desired,
-        DiffOptions {
-            remove_missing: opts.prune,
-            allow_modified: opts.allow_modified,
-            db_compatibility: observed.compatibility ?? 4,
-        },
-        stored.ledger,
-    ) catch { e => fail migrate_map_diff_error(e) }
+    let plan = migrate_plan_sync(scope, desired, opts, req_opts)?
+    let stored = plan.stored
+    let diff = plan.diff
 
     if diff.has_destructive && !confirm_destructive {
         fail MigrationError { kind: .UnconfirmedDestructive }
@@ -1435,6 +1818,7 @@ pub fn migrate_sync(
         next_state,
         next_ledger,
         req_opts,
+        plan.expected_other_revs,
     )?
     (committed_rev, applied_count)
 }

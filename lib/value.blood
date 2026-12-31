@@ -81,7 +81,7 @@ pub struct ValueSet<T> {
     items: Vec<T>,
 }
 
-/// IEEE 754 binary16 float stored as raw bits for exact-bit `Eq` (Blood 0.0.25 `f16` lacks `Eq`).
+/// IEEE 754 binary16 float stored as raw bits for exact-bit `Eq` (Blood 0.0.28 `f16` lacks `Eq`).
 @derive(Copy, Eq)
 pub struct Float16 {
     priv bits: u16,

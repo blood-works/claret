@@ -1188,7 +1188,12 @@ test "run_test_suite_live refuses database-scoped auth offline with dev_claret_s
     provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
         let report = run_test_suite_live(LiveTestSuiteRequest {
             endpoint: EndpointConfig.local(8000),
-            root_auth: AuthSpec.database_user("ns", "db", "u", "p"),
+            root_auth: AuthSpec.database_user(DatabaseUserCredentials {
+                ns: "ns",
+                db: "db",
+                username: "u",
+                password: "p",
+            }),
             cfg: TestConfig {},
             suite,
             project_root: ".",

@@ -3971,7 +3971,7 @@ priv fn sdoc_topo_sort_names(
             for w in dlist.to_owned() {
                 if !remaining.contains(w) { continue }
                 let cur_deg: u64 = match in_degree.get_view(w) {
-                    .Some(v) => v.to_owned(),
+                    .Some(v) => v,
                     .None => 0u64,
                 }
                 if cur_deg > 0 {
@@ -4486,7 +4486,7 @@ pub fn compile_schema_doc_v2_static(
             }
             let key = schema_entity_key(def)
             let prev_count: u64 = match seen_counts.get_view(key) {
-                .Some(c) => c.to_owned(),
+                .Some(c) => c,
                 .None => 0u64,
             }
             seen_counts.insert(key.clone(), prev_count + 1)

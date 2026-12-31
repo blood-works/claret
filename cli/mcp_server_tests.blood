@@ -1539,8 +1539,8 @@ primary = true
         assert !info_env2_str.contains("rawpass888")
         assert !info_env2_str.contains("rawuser:")
 
-        // Finding #5: allow_shared_prune: true is explicitly refused (never silently dropped)
-        // and sync tool description accurately documents allow_all_statements confirmation & allow_shared_prune refusal
+        // Track 2A: allow_shared_prune requires confirm: true (unless dry_run), rejects no_prune + allow_shared_prune,
+        // and sync tool description accurately documents shared-prune semantics & confirmation requirements.
         let shared_no_confirm = mcp_test_call_tool(
             mut state,
             mut sess,
@@ -1549,17 +1549,28 @@ primary = true
             r#"{"allow_shared_prune":true}"#,
         )?
         assert_tool_is_error_containing(shared_no_confirm, "allow_shared_prune")
-        assert_tool_is_error_containing(shared_no_confirm, "not yet supported")
+        assert_tool_is_error_containing(shared_no_confirm, "confirm")
+        assert_tool_is_error_containing(shared_no_confirm, "dev_local")
+        assert_tool_is_error_containing(shared_no_confirm, "\"confirm\": true")
 
-        let shared_with_confirm = mcp_test_call_tool(
+        let shared_conflict = mcp_test_call_tool(
             mut state,
             mut sess,
             613i64,
             "sync",
-            r#"{"allow_shared_prune":true,"confirm":true}"#,
+            r#"{"no_prune":true,"allow_shared_prune":true,"confirm":true}"#,
         )?
-        assert_tool_is_error_containing(shared_with_confirm, "allow_shared_prune")
-        assert_tool_is_error_containing(shared_with_confirm, "not yet supported")
+        assert_tool_is_error_containing(shared_conflict, "conflicting")
+
+        let shared_all_conflict = mcp_test_call_tool(
+            mut state,
+            mut sess,
+            615i64,
+            "sync",
+            r#"{"allow_shared_prune":true,"allow_all_statements":true,"confirm":true}"#,
+        )?
+        assert_tool_is_error_containing(shared_all_conflict, "conflicting")
+        assert_tool_is_error_containing(shared_all_conflict, "allow_all_statements")
 
         let list_tools_frames = mcp_test_feed_and_dispatch(
             mut state,
@@ -1567,7 +1578,145 @@ primary = true
             r#"{"jsonrpc":"2.0","id":614,"method":"tools/list"}"#,
         )
         assert list_tools_frames.len() == 1
-        assert list_tools_frames[0].contains("allow_all_statements: true requires confirm: true")
-        assert list_tools_frames[0].contains("allow_shared_prune: true is not yet supported")
+        assert list_tools_frames[0].contains("allow_all_statements: true and allow_shared_prune: true require confirm: true")
+        assert list_tools_frames[0].contains("prunes unmanaged/shared database objects")
+        assert list_tools_frames[0].contains("cannot be combined with no_prune: true or allow_all_statements: true")
+        assert !list_tools_frames[0].contains("not yet supported")
     }
+}
+
+test "Track 2A MCP folder lock registry bounds 500 folders, pins active locks, and shares mutex for concurrent callers" {
+    let state = McpServerState.with_env("/tmp/mcp_lock_test", [])
+    defer McpServerState.close(move state)
+
+    // 1. 500 distinct folder paths sequentially keep registry size strictly <= MCP_MAX_FOLDER_LOCKS (256)
+    for i in 0u64..500u64 {
+        let h = acquire_folder_lock_handle(state, "/tmp/mcp_folder_$i")
+        assert mcp_folder_lock_entry_count(state) <= MCP_MAX_FOLDER_LOCKS
+        release_folder_lock_handle(move h)
+        assert mcp_folder_lock_entry_count(state) <= MCP_MAX_FOLDER_LOCKS
+    }
+    assert mcp_folder_lock_entry_count(state) == MCP_MAX_FOLDER_LOCKS
+
+    // 2. Concurrent callers on the same folder share the exact same Mutex handle
+    let h1 = acquire_folder_lock_handle(state, "/tmp/mcp_shared_folder")
+    let h2 = acquire_folder_lock_handle(state, "/tmp/mcp_shared_folder")
+    let contended = std.sync.Shared.with_mutex(h1.lock) { mut _g =>
+        std.sync.Shared.try_with_mutex(h2.lock) { mut _g2 => true }.is_none()
+    }
+    assert contended
+    release_folder_lock_handle(move h1)
+
+    // 3. Active lock (`h2`, active_refs == 1) stays strictly pinned across 350 distinct folder churns
+    for i in 0u64..350u64 {
+        let tmp = acquire_folder_lock_handle(state, "/tmp/mcp_churn_$i")
+        release_folder_lock_handle(move tmp)
+    }
+    let h3 = acquire_folder_lock_handle(state, "/tmp/mcp_shared_folder")
+    let still_same_mutex = std.sync.Shared.with_mutex(h2.lock) { mut _g =>
+        std.sync.Shared.try_with_mutex(h3.lock) { mut _g3 => true }.is_none()
+    }
+    assert still_same_mutex
+    release_folder_lock_handle(move h3)
+    release_folder_lock_handle(move h2)
+    assert mcp_folder_lock_entry_count(state) == MCP_MAX_FOLDER_LOCKS
+
+    // 4. Simultaneously held active locks > MCP_MAX_FOLDER_LOCKS are never evicted while held,
+    //    and trim cleanly back to MCP_MAX_FOLDER_LOCKS once released
+    let active_handles: Vec<FolderLockHandle> = Vec.new_linear<FolderLockHandle>()
+    for i in 0u64..270u64 {
+        active_handles.push_linear(acquire_folder_lock_handle(state, "/tmp/mcp_active_$i"))
+    }
+    assert mcp_folder_lock_entry_count(state) == 270u64
+    Vec.drain_with(move active_handles) { move h =>
+        release_folder_lock_handle(move h)
+    }
+    assert mcp_folder_lock_entry_count(state) == MCP_MAX_FOLDER_LOCKS
+}
+
+test "Track 2A TOML host redaction strips userinfo from triple-quoted strings, escapes, and quoted dotted keys" {
+    let raw_toml = """
+[target.triple]
+host = \"\"\"https://alice:pw-triple-1@db1.example.com:8000\"\"\"
+url = \"\"\"
+https://bob:pw-multi-2@db2.example.com:8000/ns
+\"\"\"
+endpoint = '''ws://tok-single-3@127.0.0.1:8000'''
+clean_host = \"\"\"https://clean.example.com:8000\"\"\"
+escaped_url = "https://eve:pw-esc-4\\u0040db4.example.com:8000"
+
+[target.quoted]
+"my.host" = "https://q1:pw-q1@q1.example.com:8000"
+target."host" = "https://q2:pw-q2@q2.example.com:8000"
+"target.prod".url = "https://q3:pw-q3@q3.example.com:8000"
+'my.endpoint' = \"\"\"https://q4:pw-q4@q4.example.com:8000\"\"\"
+host_env = "SURREAL_HOST"
+contact = "alice@example.com"
+"host.count" = 3
+"""
+    let redacted = redact_mcp_toml_secrets(raw_toml)
+
+    for leaked in [
+        "pw-triple-1",
+        "alice:",
+        "pw-multi-2",
+        "bob:",
+        "tok-single-3",
+        "pw-esc-4",
+        "eve:",
+        "pw-q1",
+        "pw-q2",
+        "pw-q3",
+        "pw-q4",
+    ] {
+        assert !redacted.contains(leaked)
+    }
+    assert redacted.contains("https://db1.example.com:8000")
+    assert redacted.contains("https://db2.example.com:8000/ns")
+    assert redacted.contains("ws://127.0.0.1:8000")
+    assert redacted.contains("\"\"\"https://clean.example.com:8000\"\"\"")
+    assert redacted.contains("https://db4.example.com:8000")
+    assert redacted.contains("https://q1.example.com:8000")
+    assert redacted.contains("https://q2.example.com:8000")
+    assert redacted.contains("https://q3.example.com:8000")
+    assert redacted.contains("https://q4.example.com:8000")
+    assert redacted.contains("host_env = \"SURREAL_HOST\"")
+    assert redacted.contains("contact = \"alice@example.com\"")
+    assert redacted.contains("\"host.count\" = 3")
+
+    // Review fix #5: fail-closed on malformed/unterminated host strings, redact URL userinfo
+    // inside string arrays under host/url/endpoint keys, and decode escaped quoted secret keys.
+    let hostile_toml = """
+[target.arrays]
+urls = ["https://a:arr-pw1@db1.example.com:8000", \"\"\"ws://b:arr-pw2@db2.example.com:8000\"\"\", "https://clean.example.com:8000"]
+endpoint = ['https://c:arr-pw3@db3.example.com:8000']
+host = "https://unterm:unterm-pw1@db4.example.com:8000
+url = https://rawuser:unquoted-pw2@db5.example.com:8000
+"pass\\u0077ord" = "escaped-secret-key-1"
+"api_k\\u0065y" = "escaped-secret-key-2"
+"""
+    let redacted_hostile = redact_mcp_toml_secrets(hostile_toml)
+    for leaked in [
+        "arr-pw1",
+        "arr-pw2",
+        "arr-pw3",
+        "unterm-pw1",
+        "unquoted-pw2",
+        "escaped-secret-key-1",
+        "escaped-secret-key-2",
+    ] {
+        assert !redacted_hostile.contains(leaked)
+    }
+    assert redacted_hostile.contains("https://db1.example.com:8000")
+    assert redacted_hostile.contains("ws://db2.example.com:8000")
+    assert redacted_hostile.contains("https://clean.example.com:8000")
+    assert redacted_hostile.contains("https://db3.example.com:8000")
+    assert redacted_hostile.contains("host = \"<redacted>\"")
+    assert redacted_hostile.contains("url = \"<redacted>\"")
+
+    // Also fail closed on unterminated triple-quoted host string
+    let unterminated_triple = "host = \"\"\"https://t:unterm-triple-pw@db6.example.com:8000\n"
+    let redacted_unterm_triple = redact_mcp_toml_secrets(unterminated_triple)
+    assert !redacted_unterm_triple.contains("unterm-triple-pw")
+    assert redacted_unterm_triple.contains("\"<redacted>\"")
 }

@@ -1,0 +1,2 @@
+DEFINE TABLE invoice SCHEMAFULL;
+DEFINE FIELD total_cents ON TABLE invoice TYPE int;

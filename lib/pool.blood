@@ -431,11 +431,13 @@ priv fn session_restore_pinned(
                 access_method: .Some(move access_method),
             }
             let opts = grpc.CallOptions.default().with_timeout_ms(rem_auth)
-            auth_out = try {
-                let _ = s.client.signin_with(req, move opts)?
-                .Ok(())
-            } catch {
-                st => .Err(st),
+            auth_out = provide { tls.Disabled } {
+                try {
+                    let _ = s.client.signin_with(req, move opts)?
+                    .Ok(())
+                } catch {
+                    st => .Err(st),
+                }
             }
         }
     }
@@ -480,7 +482,9 @@ priv fn session_restore_pinned(
                     database: move db_proto,
                 }
                 let opts = grpc.CallOptions.default().with_timeout_ms(rem_use)
-                use_out = try s.client.use_with(req, move opts)
+                use_out = provide { tls.Disabled } {
+                    try s.client.use_with(req, move opts)
+                }
             }
         }
         match move use_out {

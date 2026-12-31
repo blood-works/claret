@@ -60,6 +60,9 @@ pub struct LiveQueueConfig {
     capacity: u64 = 1_024,
     auto_reconnect: bool = true,
     max_reconnect_attempts: u64 = 3,
+    reconnect_initial_backoff_ms: u64 = 50,
+    reconnect_max_backoff_ms: u64 = 2_000,
+    reconnect_jitter_ms: u64 = 25,
 }
 
 @derive(Eq)
@@ -671,6 +674,13 @@ priv enum LiveRecvOutcome {
     TimedOut
 }
 
+/// Upper bound (50 ms, matching Blood `pkg/http`'s `STREAM_CANCEL_SLICE_NS`) on adaptive wait slices
+/// when bridging an external `CancelToken` not watched by the active task scope (`!scope_watches`).
+/// `CancelToken.wait_timeout` registers directly on the token's `CancelHub`, so cancellation wakes
+/// immediately without waiting for the slice to elapse.
+priv const LIVE_EXTERNAL_CANCEL_INIT_SLICE_NS: u64 = 250_000u64
+priv const LIVE_EXTERNAL_CANCEL_MAX_SLICE_NS: u64 = 50_000_000u64
+
 priv fn live_stream_recv_watched(
     mut session: Session,
     mut stream: surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
@@ -682,63 +692,203 @@ priv fn live_stream_recv_watched(
         .Some(tok) if !std.tasks.scope_watches(tok) => .Some(tok),
         _ => .None,
     }
-    if watch_tok.is_some() || deadline_ns.is_some() {
-        let done = std.sync.Atomic.new(false)
-        let timed_out = std.sync.Atomic.new(false)
-        scope {
-            let inner_tok = std.tasks.scope_token()
-            let watcher = fork {
-                let wf = std.sync.WaitFlag.new()
-                defer wf.close()
-                loop {
-                    if done.load(.Acquire) { break }
-                    if watch_tok is .Some(tok) {
-                        if tok.is_cancelled() {
-                            inner_tok.cancel()
-                            break
-                        }
-                    }
-                    if deadline_ns is .Some(dl) {
-                        if std.sys.Clock.now() >= dl {
-                            timed_out.store(true, .Release)
-                            inner_tok.cancel()
-                            break
-                        }
-                    }
-                    if watch_tok is .Some(tok) {
-                        if tok.wait_timeout(1_000_000u64) {
-                            inner_tok.cancel()
-                            break
-                        }
-                    } else {
-                        let _ = wf.wait_timeout(1_000_000u64)
-                    }
-                }
-            }
-            let res: Result<Option<surrealdb.protocol.rpc.v1.SubscribeResponse>, grpc.Status> = try {
-                .Ok(session_live_stream_recv(mut session, mut stream)?)
-            } catch { st => .Err(st) }
-            done.store(true, .Release)
-            watcher.join_ok()
-            if timed_out.load(.Acquire) {
-                return .TimedOut
-            }
-            match move res {
-                .Ok(.Some(frame)) => .Frame(move frame),
-                .Ok(.None) => .Eof,
-                .Err(st) => .Grpc(st),
-            }
-        }
-    } else {
+    if watch_tok.is_none() && deadline_ns.is_none() {
         let res: Result<Option<surrealdb.protocol.rpc.v1.SubscribeResponse>, grpc.Status> = try {
             .Ok(session_live_stream_recv(mut session, mut stream)?)
         } catch { st => .Err(st) }
+        return match move res {
+            .Ok(.Some(frame)) => .Frame(move frame),
+            .Ok(.None) => .Eof,
+            .Err(st) => .Grpc(st),
+        }
+    }
+
+    let done_flag = std.sync.WaitFlag.new()
+    defer done_flag.close()
+    let timed_out = std.sync.Atomic.new(false)
+    scope {
+        let inner_tok = std.tasks.scope_token()
+        let watcher = fork {
+            if watch_tok is .Some(tok) {
+                let slice_ns: u64 = LIVE_EXTERNAL_CANCEL_INIT_SLICE_NS
+                loop {
+                    if done_flag.is_set() || std.tasks.scope_cancelled() { break }
+                    if tok.is_cancelled() {
+                        inner_tok.cancel()
+                        break
+                    }
+                    let wait_ns: u64 = match deadline_ns {
+                        .Some(dl) => {
+                            let now = std.sys.Clock.now()
+                            if now >= dl {
+                                if !done_flag.is_set() {
+                                    timed_out.store(true, .Release)
+                                    inner_tok.cancel()
+                                }
+                                break
+                            }
+                            let rem = dl - now
+                            if rem < slice_ns { rem } else { slice_ns }
+                        },
+                        .None => slice_ns,
+                    }
+                    if tok.wait_timeout(wait_ns) {
+                        if !done_flag.is_set() {
+                            inner_tok.cancel()
+                        }
+                        break
+                    }
+                    if slice_ns < LIVE_EXTERNAL_CANCEL_MAX_SLICE_NS {
+                        let doubled = slice_ns * 2u64
+                        slice_ns = if doubled > LIVE_EXTERNAL_CANCEL_MAX_SLICE_NS {
+                            LIVE_EXTERNAL_CANCEL_MAX_SLICE_NS
+                        } else {
+                            doubled
+                        }
+                    }
+                }
+            } else if deadline_ns is .Some(dl) {
+                // Pure event-driven deadline watcher: single kernel WaitFlag.wait_cancel park
+                // waking immediately on done_flag.notify_all(), ambient scope cancel, or deadline.
+                loop {
+                    if done_flag.is_set() || std.tasks.scope_cancelled() { break }
+                    let now = std.sys.Clock.now()
+                    if now >= dl {
+                        if !done_flag.is_set() {
+                            timed_out.store(true, .Release)
+                            inner_tok.cancel()
+                        }
+                        break
+                    }
+                    if done_flag.wait_cancel(.Some(dl - now)) {
+                        break
+                    }
+                }
+            }
+        }
+        let res: Result<Option<surrealdb.protocol.rpc.v1.SubscribeResponse>, grpc.Status> = try {
+            .Ok(session_live_stream_recv(mut session, mut stream)?)
+        } catch { st => .Err(st) }
+        done_flag.notify_all()
+        watcher.join_ok()
+        if timed_out.load(.Acquire) {
+            return .TimedOut
+        }
         match move res {
             .Ok(.Some(frame)) => .Frame(move frame),
             .Ok(.None) => .Eof,
             .Err(st) => .Grpc(st),
         }
     }
+}
+
+priv fn live_reconnect_backoff_base_ms(cfg: LiveQueueConfig, attempt: u64) -> u64 {
+    if attempt == 0u64 || cfg.reconnect_initial_backoff_ms == 0u64 || cfg.reconnect_max_backoff_ms == 0u64 {
+        return 0u64
+    }
+    let delay = if cfg.reconnect_initial_backoff_ms > cfg.reconnect_max_backoff_ms {
+        cfg.reconnect_max_backoff_ms
+    } else {
+        cfg.reconnect_initial_backoff_ms
+    }
+    let step: u64 = 1u64
+    while step < attempt && delay < cfg.reconnect_max_backoff_ms {
+        if delay > cfg.reconnect_max_backoff_ms - delay {
+            delay = cfg.reconnect_max_backoff_ms
+            break
+        }
+        delay = delay * 2u64
+        step += 1u64
+    }
+    delay
+}
+
+priv fn live_reconnect_jitter_ms(max_jitter_ms: u64) -> u64 needs { std.sys.Random } {
+    if max_jitter_ms == 0u64 {
+        return 0u64
+    }
+    if max_jitter_ms == std.u64.MAX {
+        let raw = std.sys.Random.bytes(8) catch {
+            std.os.Errno { .. } => return 0u64,
+        }
+        if raw.len() < 8 {
+            return 0u64
+        }
+        return raw[0].to_u64()
+            | (raw[1].to_u64() << 8)
+            | (raw[2].to_u64() << 16)
+            | (raw[3].to_u64() << 24)
+            | (raw[4].to_u64() << 32)
+            | (raw[5].to_u64() << 40)
+            | (raw[6].to_u64() << 48)
+            | (raw[7].to_u64() << 56)
+    }
+    let bound: u64 = max_jitter_ms + 1u64
+    if bound >= 1u64 {
+        std.rand.below(bound) catch {
+            std.os.Errno { .. } => 0u64,
+        }
+    } else {
+        0u64
+    }
+}
+
+priv fn live_reconnect_delay_ms(cfg: LiveQueueConfig, attempt: u64) -> u64 needs { std.sys.Random } {
+    let base = live_reconnect_backoff_base_ms(cfg, attempt)
+    let jitter = live_reconnect_jitter_ms(cfg.reconnect_jitter_ms)
+    if jitter > std.u64.MAX - base { std.u64.MAX } else { base + jitter }
+}
+
+priv fn live_wait_backoff_cancellable(
+    delay_ms: u64,
+    cancel: Option<std.tasks.CancelToken>,
+) -> bool
+    needs { std.sys.Clock, std.tasks.Tasks } {
+    if is_cancelled(RequestOptions { cancel }) {
+        return false
+    }
+    if delay_ms == 0u64 {
+        return true
+    }
+    let deadline = add_ms_deadline(std.sys.Clock.now(), delay_ms)
+    let watch_tok: Option<std.tasks.CancelToken> = match cancel {
+        .Some(tok) if !std.tasks.scope_watches(tok) => .Some(tok),
+        _ => .None,
+    }
+    if watch_tok is .Some(tok) {
+        loop {
+            if tok.is_cancelled() || std.tasks.scope_cancelled() {
+                return false
+            }
+            let now = std.sys.Clock.now()
+            if now >= deadline {
+                break
+            }
+            let rem = deadline - now
+            let wait_ns = if rem < LIVE_EXTERNAL_CANCEL_MAX_SLICE_NS {
+                rem
+            } else {
+                LIVE_EXTERNAL_CANCEL_MAX_SLICE_NS
+            }
+            if tok.wait_timeout(wait_ns) {
+                return false
+            }
+        }
+        return !is_cancelled(RequestOptions { cancel })
+    }
+    let wf = std.sync.WaitFlag.new()
+    defer wf.close()
+    loop {
+        if is_cancelled(RequestOptions { cancel }) {
+            return false
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            break
+        }
+        let _ = wf.wait_cancel(.Some(deadline - now))
+    }
+    !is_cancelled(RequestOptions { cancel })
 }
 
 priv fn live_build_subscribe_request(
@@ -1104,6 +1254,7 @@ priv fn live_attempt_managed_reconnect(
     let server_resumable = s.resumable ?? false
     let try_resume = server_resumable && reason != .CursorTooOld && s.cursor.is_some()
     let fell_back_fresh = false
+    let skip_backoff = false
     let req_opts = RequestOptions { timeout_ms: s.req_timeout_ms, cancel: s.cancel }
     let attempt: u64 = 0
     while attempt < s.cfg.max_reconnect_attempts {
@@ -1111,6 +1262,14 @@ priv fn live_attempt_managed_reconnect(
             s.alive = false
             return .Some(.Closed { reason: .Cancelled })
         }
+        if !skip_backoff {
+            let delay_ms = live_reconnect_delay_ms(s.cfg, attempt + 1u64)
+            if !live_wait_backoff_cancellable(delay_ms, s.cancel) {
+                s.alive = false
+                return .Some(.Closed { reason: .Cancelled })
+            }
+        }
+        skip_backoff = false
         let resume_cursor: Option<LiveCursor> = if try_resume { s.cursor } else { .None }
         let hs_res: Result<LiveHandshakeResult, DbError> = try live_open_and_begin(
             LiveConnectParams {
@@ -1163,6 +1322,7 @@ priv fn live_attempt_managed_reconnect(
                     // registration without consuming a reconnect attempt.
                     try_resume = false
                     fell_back_fresh = true
+                    skip_backoff = true
                     continue
                 }
                 attempt += 1

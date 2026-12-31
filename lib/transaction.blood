@@ -139,11 +139,13 @@ priv fn unmasked_commit_rpc(
                 context: .Some(session_context(session_id, .Some(tx_id.clone()))),
             }
             let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
-            out = try {
-                let _ = client.commit_transaction_with(req, move opts)?
-                .Ok(())
-            } catch {
-                st => .Err(st),
+            out = provide { tls.Disabled } {
+                try {
+                    let _ = client.commit_transaction_with(req, move opts)?
+                    .Ok(())
+                } catch {
+                    st => .Err(st),
+                }
             }
         }
     }
@@ -164,11 +166,13 @@ priv fn unmasked_cancel_rpc(
                 context: .Some(session_context(session_id, .Some(tx_id.clone()))),
             }
             let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
-            out = try {
-                let _ = client.cancel_transaction_with(req, move opts)?
-                .Ok(())
-            } catch {
-                st => .Err(st),
+            out = provide { tls.Disabled } {
+                try {
+                    let _ = client.cancel_transaction_with(req, move opts)?
+                    .Ok(())
+                } catch {
+                    st => .Err(st),
+                }
             }
         }
     }
@@ -198,11 +202,13 @@ priv fn session_begin_rpc(
                         }
                     }
                 }
-                let e: Option<grpc.Status> = try {
-                    let r = client.begin_transaction_with(req, move call_opts)?
-                    resp_out = .Some(move r)
-                    .None
-                } catch { status => .Some(status) }
+                let e: Option<grpc.Status> = provide { tls.Disabled } {
+                    try {
+                        let r = client.begin_transaction_with(req, move call_opts)?
+                        resp_out = .Some(move r)
+                        .None
+                    } catch { status => .Some(status) }
+                }
                 done.store(true, .Release)
                 watcher.join_ok()
                 e
@@ -215,7 +221,7 @@ priv fn session_begin_rpc(
                 .None => fail grpc.Status.internal("missing begin transaction response"),
             }
         },
-        _ => client.begin_transaction_with(req, move call_opts)?,
+        _ => provide { tls.Disabled } { client.begin_transaction_with(req, move call_opts)? },
     }
 }
 

@@ -233,7 +233,7 @@ test "safe_parse_fields Create populates lazy_default, allows READONLY, rejects 
         ("score", .Int(100)),
         ("created_by", .Str("system")),
     ])
-    let res = safe_parse_fields("person", true, false, [], [], fields, input, .Create { fills_defaults: true })
+    let res = safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, input, .Create { fills_defaults: true })
     let .Ok(prepared) = res else {
         assert false
         return
@@ -249,7 +249,7 @@ test "safe_parse_fields Create populates lazy_default, allows READONLY, rejects 
         ("created_by", .Str("system")),
         ("role", .Str("admin")),
     ])
-    let res_exp = safe_parse_fields("person", true, false, [], [], fields, explicit_role, .Create { fills_defaults: true })
+    let res_exp = safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, explicit_role, .Create { fills_defaults: true })
     let .Ok(prep_exp) = res_exp else {
         assert false
         return
@@ -264,11 +264,11 @@ test "safe_parse_fields Create populates lazy_default, allows READONLY, rejects 
         ("full_label", .Str("injected")),
         ("extra_unknown", .Int(1)),
     ])
-    let bad_res = safe_parse_fields("person", true, false, [], [], fields, bad_create, .Create { fills_defaults: true })
+    let bad_res = safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, bad_create, .Create { fills_defaults: true })
     assert bad_res is .Err(e) && has_issue(e.issues, "full_label", .ComputedField) && has_issue(e.issues, "extra_unknown", .UnknownField)
 
     // SCHEMALESS allows unknown fields
-    let schemaless_ok = safe_parse_fields("person", false, false, [], [], fields, Value.Object([
+    let schemaless_ok = safe_parse_fields("person", FieldValidationOptions { schemafull: false }, [], [], fields, Value.Object([
         ("name", .Str("Ada")),
         ("score", .Int(100)),
         ("created_by", .Str("system")),
@@ -280,7 +280,7 @@ test "safe_parse_fields Create populates lazy_default, allows READONLY, rejects 
     let bad_lazy_fields: Vec<FieldSpec> = [
         FieldSpec { name: "count", type_spec: .Int, lazy_default: .Some(validate_test_lazy_bad_int) },
     ]
-    let bad_lazy_res = safe_parse_fields("metric", true, false, [], [], bad_lazy_fields, .Object([]), .Create { fills_defaults: true })
+    let bad_lazy_res = safe_parse_fields("metric", FieldValidationOptions {}, [], [], bad_lazy_fields, .Object([]), .Create { fills_defaults: true })
     assert bad_lazy_res is .Err(e) && has_issue(e.issues, "count", .TypeMismatch)
 }
 
@@ -294,7 +294,7 @@ test "safe_parse_fields Replace, Update, and Row modes enforce exact field contr
         ("role", .Str("admin")),
         ("status", .Str("active")),
     ])
-    assert safe_parse_fields("person", true, false, [], [], fields, valid_replace, .Replace) is .Ok(_)
+    assert safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, valid_replace, .Replace) is .Ok(_)
 
     let bad_replace = Value.Object([
         ("id", .RecordId(RecordId.new("person", .Str("1"))?)),
@@ -303,7 +303,7 @@ test "safe_parse_fields Replace, Update, and Row modes enforce exact field contr
         ("created_by", .Str("hacker")),
         ("full_label", .Str("bad")),
     ])
-    let rep_err = safe_parse_fields("person", true, false, [], [], fields, bad_replace, .Replace)
+    let rep_err = safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, bad_replace, .Replace)
     assert rep_err is .Err(e)
         && has_issue(e.issues, "id", .ReadOnlyField)
         && has_issue(e.issues, "created_by", .ReadOnlyField)
@@ -313,8 +313,8 @@ test "safe_parse_fields Replace, Update, and Row modes enforce exact field contr
         && !has_issue(e.issues, "updated_at", .MissingRequired)
 
     // Update: allows partial fields; rejects READONLY, COMPUTED, id, and unknown on SCHEMAFULL
-    assert safe_parse_fields("person", true, false, [], [], fields, Value.Object([("score", .Int(55))]), .Update) is .Ok(_)
-    let bad_upd = safe_parse_fields("person", true, false, [], [], fields, Value.Object([
+    assert safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, Value.Object([("score", .Int(55))]), .Update) is .Ok(_)
+    let bad_upd = safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, Value.Object([
         ("id", .RecordId(RecordId.new("person", .Str("1"))?)),
         ("created_by", .Str("other")),
         ("full_label", .Str("x")),
@@ -337,7 +337,7 @@ test "safe_parse_fields Replace, Update, and Row modes enforce exact field contr
         ("updated_at", .Str("now")),
         ("full_label", .Str("Ada:member")),
     ])
-    assert safe_parse_fields("person", true, false, [], [], fields, valid_row, .Row) is .Ok(_)
+    assert safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, valid_row, .Row) is .Ok(_)
 
     let missing_id_row = Value.Object([
         ("name", .Str("Ada")),
@@ -348,7 +348,7 @@ test "safe_parse_fields Replace, Update, and Row modes enforce exact field contr
         ("updated_at", .Str("now")),
         ("full_label", .Int(999)),
     ])
-    let row_err = safe_parse_fields("person", true, false, [], [], fields, missing_id_row, .Row)
+    let row_err = safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, missing_id_row, .Row)
     assert row_err is .Err(e)
         && has_issue(e.issues, "id", .MissingRequired)
         && has_issue(e.issues, "full_label", .TypeMismatch)
@@ -363,7 +363,7 @@ test "safe_parse_fields Replace, Update, and Row modes enforce exact field contr
         ("out", .RecordId(RecordId.new("post", .Str("p1"))?)),
         ("weight", .Int(5)),
     ])
-    assert safe_parse_fields("likes", true, true, ["person"], ["post"], edge_fields, good_edge_row, .Row) is .Ok(_)
+    assert safe_parse_fields("likes", FieldValidationOptions { relation: true }, ["person"], ["post"], edge_fields, good_edge_row, .Row) is .Ok(_)
 
     let bad_edge_row = Value.Object([
         ("id", .RecordId(RecordId.new("likes", .Str("1"))?)),
@@ -371,7 +371,7 @@ test "safe_parse_fields Replace, Update, and Row modes enforce exact field contr
         ("out", .RecordId(RecordId.new("person", .Str("wrong"))?)),
         ("weight", .Int(5)),
     ])
-    let edge_err = safe_parse_fields("likes", true, true, ["person"], ["post"], edge_fields, bad_edge_row, .Row)
+    let edge_err = safe_parse_fields("likes", FieldValidationOptions { relation: true }, ["person"], ["post"], edge_fields, bad_edge_row, .Row)
     assert edge_err is .Err(e)
         && has_issue(e.issues, "in", .WrongRecordTable)
         && has_issue(e.issues, "out", .WrongRecordTable)
@@ -391,7 +391,7 @@ test "validate_and_prepare_write_fields handles CREATE/RELATE SET, MERGE, PATCH,
         assign("score", .Set, field<i64>("n")?.add(1))?,
         set_field("created_by", "sys")?,
     ])
-    let prep_set = validate_and_prepare_write_fields("person", true, false, [], [], fields, create_set)
+    let prep_set = validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, create_set)
     let .Ok(valid_w) = prep_set else {
         assert false
         return
@@ -406,7 +406,7 @@ test "validate_and_prepare_write_fields handles CREATE/RELATE SET, MERGE, PATCH,
         set_field("created_by", "sys")?,
         set_field("full_label", "nope")?,
     ])
-    let err_cs = validate_and_prepare_write_fields("person", true, false, [], [], fields, bad_create_set)
+    let err_cs = validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, bad_create_set)
     assert err_cs is .Err(e)
         && has_issue(e.issues, "score", .MissingRequired)
         && has_issue(e.issues, "full_label", .ComputedField)
@@ -419,7 +419,7 @@ test "validate_and_prepare_write_fields handles CREATE/RELATE SET, MERGE, PATCH,
     let from_id = RecordId.text(Table.named("person")?, "a")
     let to_id = RecordId.text(Table.named("post")?, "p1")
     let rel_w = relate(from_id, Table.named("likes")?, to_id).set([set_field<i64>("weight", 3)?])
-    let rel_ok = validate_and_prepare_write_fields("likes", true, true, ["person"], ["post"], edge_fields, rel_w)
+    let rel_ok = validate_and_prepare_write_fields("likes", FieldValidationOptions { relation: true }, ["person"], ["post"], edge_fields, rel_w)
     let .Ok(prep_rel) = rel_ok else {
         assert false
         return
@@ -432,7 +432,7 @@ test "validate_and_prepare_write_fields handles CREATE/RELATE SET, MERGE, PATCH,
         ("score", .Int(10)),
         ("created_by", .Str("sys")),
     ]))
-    let cm_ok = validate_and_prepare_write_fields("person", true, false, [], [], fields, create_merge)
+    let cm_ok = validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, create_merge)
     let .Ok(prep_cm) = cm_ok else {
         assert false
         return
@@ -446,14 +446,14 @@ test "validate_and_prepare_write_fields handles CREATE/RELATE SET, MERGE, PATCH,
         PatchOp.add("/name", .Str("Ada")),
         PatchOp.add("/created_by", .Str("sys")),
     ])
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, create_patch_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, create_patch_ok) is .Ok(_)
 
     let create_patch_bad = create(target).patch<PatchOp>([
         PatchOp.add("/full_label", .Str("bad")),
         PatchOp.replace("/score", .Str("wrong")),
         PatchOp { op: "bogus", path: "/name", value: .Some(.Str("x")) },
     ])
-    let cp_err = validate_and_prepare_write_fields("person", true, false, [], [], fields, create_patch_bad)
+    let cp_err = validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, create_patch_bad)
     assert cp_err is .Err(e)
         && has_issue(e.issues, "full_label", .ComputedField)
         && has_issue(e.issues, "score", .TypeMismatch)
@@ -470,19 +470,19 @@ test "validate_and_prepare_write_fields enforces UPSERT vs UPDATE verb matrix, A
         ("score", .Int(10)),
         ("created_by", .Str("sys")),
     ]))
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, upsert_content) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, upsert_content) is .Ok(_)
 
     // UPSERT ... SET / MERGE / PATCH forbid READONLY (Update)
     let upsert_set_ro = upsert(rec).set([set_field("created_by", "other")?])
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, upsert_set_ro) is .Err(e)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, upsert_set_ro) is .Err(e)
         && has_issue(e.issues, "created_by", .ReadOnlyField)
 
     let upsert_merge_ro = upsert(rec).merge_value(Value.Object([("created_by", .Str("other"))]))
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, upsert_merge_ro) is .Err(e)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, upsert_merge_ro) is .Err(e)
         && has_issue(e.issues, "created_by", .ReadOnlyField)
 
     let upsert_patch_ro = upsert(rec).patch<PatchOp>([PatchOp.replace("/created_by", .Str("other"))])
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, upsert_patch_ro) is .Err(e)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, upsert_patch_ro) is .Err(e)
         && has_issue(e.issues, "created_by", .ReadOnlyField)
 
     // UPSERT ... REPLACE / UPDATE ... CONTENT / UPDATE ... REPLACE validate as Replace
@@ -493,28 +493,28 @@ test "validate_and_prepare_write_fields enforces UPSERT vs UPDATE verb matrix, A
         ("status", .Str("active")),
         ("created_by", .Str("other")),
     ])
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, upsert(rec).replace_value(replace_ro)) is .Err(e)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, upsert(rec).replace_value(replace_ro)) is .Err(e)
         && has_issue(e.issues, "created_by", .ReadOnlyField)
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, update(rec).content_value(replace_ro)) is .Err(e)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, update(rec).content_value(replace_ro)) is .Err(e)
         && has_issue(e.issues, "created_by", .ReadOnlyField)
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, update(rec).replace_value(replace_ro)) is .Err(e)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, update(rec).replace_value(replace_ro)) is .Err(e)
         && has_issue(e.issues, "created_by", .ReadOnlyField)
 
     // AssignmentOp += on Array accepts single element or array, rejects wrong element type
     let add_item = update(rec).set([assign("tags", .Add, param("vip"))?])
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, add_item) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, add_item) is .Ok(_)
     let add_arr = update(rec).set([assign("tags", .Add, param<Vec<str>>(["a", "b"]))?])
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, add_arr) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, add_arr) is .Ok(_)
     let add_bad = update(rec).set([assign("tags", .Add, param<i64>(123))?])
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, add_bad) is .Err(e)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, add_bad) is .Err(e)
         && has_issue(e.issues, "tags", .TypeMismatch)
 
     // UNSET on optional succeeds; UNSET on non-optional, READONLY, or COMPUTED fails cleanly
     let unset_opt = update(rec).unset(["bio"])?
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, unset_opt) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, unset_opt) is .Ok(_)
 
     let unset_bad = update(rec).unset(["name", "created_by", "full_label"])?
-    let ub_err = validate_and_prepare_write_fields("person", true, false, [], [], fields, unset_bad)
+    let ub_err = validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, unset_bad)
     assert ub_err is .Err(e)
         && has_issue(e.issues, "name", .TypeMismatch)
         && has_issue(e.issues, "created_by", .ReadOnlyField)
@@ -530,7 +530,7 @@ test "validate_and_prepare_insert_fields validates batch rows with indexed paths
         .Object([("name", .Str("Ada")), ("score", .Int(10)), ("created_by", .Str("sys"))]),
         .Object([("name", .Str("Grace")), ("score", .Int(20)), ("created_by", .Str("sys"))]),
     ]))
-    let prep_batch = validate_and_prepare_insert_fields("person", true, false, [], [], fields, good_batch)
+    let prep_batch = validate_and_prepare_insert_fields("person", FieldValidationOptions {}, [], [], fields, good_batch)
     let .Ok(valid_ins) = prep_batch else {
         assert false
         return
@@ -549,7 +549,7 @@ test "validate_and_prepare_insert_fields validates batch rows with indexed paths
         .Object([("name", .Str("Ada")), ("score", .Int(10)), ("created_by", .Str("sys"))]),
         .Object([("name", .Str("Grace")), ("score", .Str("not-a-number")), ("created_by", .Str("sys"))]),
     ]))
-    let batch_err = validate_and_prepare_insert_fields("person", true, false, [], [], fields, bad_batch)
+    let batch_err = validate_and_prepare_insert_fields("person", FieldValidationOptions {}, [], [], fields, bad_batch)
     assert batch_err is .Err(e) && has_issue(e.issues, "[1].score", .TypeMismatch)
 }
 
@@ -577,7 +577,7 @@ test "validation issues strictly redact received secret values across values, un
         ("created_by", .Str("sys")),
         ("extra_field", .Str(secret.clone())),
     ])
-    let err_tbl = safe_parse_fields("person", true, false, [], [], fields, bad_row, .Create { fills_defaults: true })
+    let err_tbl = safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, bad_row, .Create { fills_defaults: true })
     let .Err(e2) = err_tbl else {
         assert false
         return
@@ -591,7 +591,7 @@ test "validation issues strictly redact received secret values across values, un
         .Object([("name", .Str("Ada")), ("score", .Int(10)), ("created_by", .Str("sys"))]),
         .Object([("name", .Str("Grace")), ("score", .Str(secret.clone())), ("created_by", .Str("sys"))]),
     ]))
-    let err_batch = validate_and_prepare_insert_fields("person", true, false, [], [], fields, bad_batch)
+    let err_batch = validate_and_prepare_insert_fields("person", FieldValidationOptions {}, [], [], fields, bad_batch)
     let .Err(e3) = err_batch else {
         assert false
         return
@@ -686,7 +686,7 @@ test "safe_parse_fields handles Create fills_defaults false, nested objects, and
         ("score", .Int(10)),
         ("created_by", .Str("sys")),
     ])
-    let no_fill = safe_parse_fields("person", true, false, [], [], fields, partial_create, .Create { fills_defaults: false })
+    let no_fill = safe_parse_fields("person", FieldValidationOptions {}, [], [], fields, partial_create, .Create { fills_defaults: false })
     assert no_fill is .Err(e)
         && has_issue(e.issues, "role", .MissingRequired)
         && has_issue(e.issues, "status", .MissingRequired)
@@ -700,25 +700,25 @@ test "safe_parse_fields handles Create fills_defaults false, nested objects, and
     ]
     let rec = record("order", "1")?
     let partial_merge = update(rec).merge_value(.Object([("address", .Object([("street", .Str("Main"))]))]))
-    assert validate_and_prepare_write_fields("order", true, false, [], [], nested_fields, partial_merge) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], nested_fields, partial_merge) is .Ok(_)
 
     let bad_merge = update(rec).merge_value(.Object([("address", .Object([("bogus", .Int(1))]))]))
-    assert validate_and_prepare_write_fields("order", true, false, [], [], nested_fields, bad_merge) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], nested_fields, bad_merge) is .Err(e)
         && has_issue(e.issues, "address.bogus", .UnknownField)
 
     let set_nested_ok = update(rec).set([set_field("address.street", "Oak")?])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], nested_fields, set_nested_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], nested_fields, set_nested_ok) is .Ok(_)
     let set_nested_bad = update(rec).set([set_field<i64>("address.street", 99)?])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], nested_fields, set_nested_bad) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], nested_fields, set_nested_bad) is .Err(e)
         && has_issue(e.issues, "address.street", .TypeMismatch)
 
     // SET with RecordId.value() catches WrongRecordTable via query_expr_single_binding
     let good_author = RecordId.text(Table.named("person")?, "ada")
     let wrong_author = RecordId.text(Table.named("post")?, "p1")
     let set_author_ok = update(rec).set([assign("author", .Set, good_author.value())?])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], nested_fields, set_author_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], nested_fields, set_author_ok) is .Ok(_)
     let set_author_bad = update(rec).set([assign("author", .Set, wrong_author.value())?])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], nested_fields, set_author_bad) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], nested_fields, set_author_bad) is .Err(e)
         && has_issue(e.issues, "author", .WrongRecordTable)
 
     // Flattened items[*].sku wildcard fields work in safe_parse_fields and PATCH
@@ -732,19 +732,19 @@ test "safe_parse_fields handles Create fills_defaults false, nested objects, and
             .Object([("sku", .Str("ABC")), ("qty", .Int(2))]),
         ])),
     ])
-    assert safe_parse_fields("order", true, false, [], [], flat_fields, valid_order, .Create { fills_defaults: true }) is .Ok(_)
+    assert safe_parse_fields("order", FieldValidationOptions {}, [], [], flat_fields, valid_order, .Create { fills_defaults: true }) is .Ok(_)
     let bad_order = Value.Object([
         ("items", .Array([
             .Object([("sku", .Str("ABC")), ("qty", .Str("two"))]),
         ])),
     ])
-    assert safe_parse_fields("order", true, false, [], [], flat_fields, bad_order, .Create { fills_defaults: true }) is .Err(e)
+    assert safe_parse_fields("order", FieldValidationOptions {}, [], [], flat_fields, bad_order, .Create { fills_defaults: true }) is .Err(e)
         && has_issue(e.issues, "items[0].qty", .TypeMismatch)
 
     let patch_item_ok = update(rec).patch<PatchOp>([PatchOp.replace("/items/0/qty", .Int(5))])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, patch_item_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, patch_item_ok) is .Ok(_)
     let patch_item_bad = update(rec).patch<PatchOp>([PatchOp.replace("/items/0/qty", .Str("five"))])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, patch_item_bad) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, patch_item_bad) is .Err(e)
         && has_issue(e.issues, "items[0].qty", .TypeMismatch)
 }
 
@@ -761,7 +761,7 @@ test "validate_and_prepare_write_fields covers PATCH edge cases, SET NONE, Subtr
         PatchOp.remove("/tags/0"),
         PatchOp.change("/name", "@@ -1,3 +1,3 @@"),
     ])
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, patch_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, patch_ok) is .Ok(_)
 
     // Invalid UPDATE PATCH operations
     let patch_bad = update(rec).patch<PatchOp>([
@@ -773,7 +773,7 @@ test "validate_and_prepare_write_fields covers PATCH edge cases, SET NONE, Subtr
         PatchOp { op: "add", path: "/score", value: .None },
         PatchOp.change("/score", "diff"),
     ])
-    let p_err = validate_and_prepare_write_fields("person", true, false, [], [], fields, patch_bad)
+    let p_err = validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, patch_bad)
     assert p_err is .Err(e)
         && has_issue(e.issues, "name", .TypeMismatch)
         && has_issue(e.issues, "[1].path", .InvalidPatchOp)
@@ -784,18 +784,18 @@ test "validate_and_prepare_write_fields covers PATCH edge cases, SET NONE, Subtr
         && has_issue(e.issues, "score", .InvalidPatchOp)
 
     // SET with none<str>(), Subtract, and Extend
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, update(rec).set([assign("bio", .Set, none<str>())?])) is .Ok(_)
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, update(rec).set([assign("name", .Set, none<str>())?])) is .Err(e)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, update(rec).set([assign("bio", .Set, none<str>())?])) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, update(rec).set([assign("name", .Set, none<str>())?])) is .Err(e)
         && has_issue(e.issues, "name", .TypeMismatch)
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, update(rec).set([assign("tags", .Subtract, param("a"))?])) is .Ok(_)
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, update(rec).set([assign("tags", .Extend, param("b"))?])) is .Ok(_)
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, update(rec).set([assign("tags", .Subtract, param<i64>(5))?])) is .Err(e)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, update(rec).set([assign("tags", .Subtract, param("a"))?])) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, update(rec).set([assign("tags", .Extend, param("b"))?])) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, update(rec).set([assign("tags", .Subtract, param<i64>(5))?])) is .Err(e)
         && has_issue(e.issues, "tags", .TypeMismatch)
 
     // Deferred content_expr and DELETE pass cleanly
     let deferred = create(table_target("person")?).content_expr(trusted_read_expression<Value>("{ name: 'deferred' }"))
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, deferred) is .Ok(_)
-    assert validate_and_prepare_write_fields("person", true, false, [], [], fields, delete(rec)) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, deferred) is .Ok(_)
+    assert validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, delete(rec)) is .Ok(_)
 
     // INSERT ... ON DUPLICATE KEY UPDATE skips insert_input and rejects READONLY/COMPUTED
     let ins_dup_ok = insert_value(tbl, .Object([
@@ -805,7 +805,7 @@ test "validate_and_prepare_write_fields covers PATCH edge cases, SET NONE, Subtr
     ])).on_duplicate([
         assign("score", .Set, insert_input<i64>("score")?)?,
     ])
-    assert validate_and_prepare_insert_fields("person", true, false, [], [], fields, ins_dup_ok) is .Ok(_)
+    assert validate_and_prepare_insert_fields("person", FieldValidationOptions {}, [], [], fields, ins_dup_ok) is .Ok(_)
 
     let ins_dup_bad = insert_value(tbl, .Object([
         ("name", .Str("Ada")),
@@ -815,7 +815,7 @@ test "validate_and_prepare_write_fields covers PATCH edge cases, SET NONE, Subtr
         set_field("created_by", "tamper")?,
         set_field("full_label", "tamper")?,
     ])
-    assert validate_and_prepare_insert_fields("person", true, false, [], [], fields, ins_dup_bad) is .Err(e)
+    assert validate_and_prepare_insert_fields("person", FieldValidationOptions {}, [], [], fields, ins_dup_bad) is .Err(e)
         && has_issue(e.issues, "created_by", .ReadOnlyField)
         && has_issue(e.issues, "full_label", .ComputedField)
 
@@ -826,7 +826,7 @@ test "validate_and_prepare_write_fields covers PATCH edge cases, SET NONE, Subtr
         PatchOp.replace(secret, .Int(1)),
         PatchOp.replace("/score", .Str(secret.clone())),
     ])
-    let .Err(sp_err) = validate_and_prepare_write_fields("person", true, false, [], [], fields, secret_patch) else {
+    let .Err(sp_err) = validate_and_prepare_write_fields("person", FieldValidationOptions {}, [], [], fields, secret_patch) else {
         assert false
         return
     }
@@ -853,7 +853,7 @@ test "flattened dotted and wildcard schemas work in whole-field SET, PATCH, MERG
 
     // Finding 1: whole-field SET on flattened address & items (including += single item and array)
     let set_addr_ok = update(rec).set([set_field("address", Value.Object([("street", .Str("Main"))]))?])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, set_addr_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, set_addr_ok) is .Ok(_)
 
     // Nested READONLY & COMPUTED children rejected on UPDATE parent overwrite
     let set_addr_protected = update(rec).set([
@@ -863,7 +863,7 @@ test "flattened dotted and wildcard schemas work in whole-field SET, PATCH, MERG
             ("comp_label", .Str("tamper")),
         ]))?,
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, set_addr_protected) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, set_addr_protected) is .Err(e)
         && has_issue(e.issues, "address.ro_code", .ReadOnlyField)
         && has_issue(e.issues, "address.comp_label", .ComputedField)
 
@@ -872,7 +872,7 @@ test "flattened dotted and wildcard schemas work in whole-field SET, PATCH, MERG
         set_field("address", Value.Object([("street", .Str("Main")), ("ro_code", .Str("init"))]))?,
         set_field("items", Value.Array([.Object([("sku", .Str("ABC")), ("qty", .Int(2))])]))?,
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, create_flat_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, create_flat_ok) is .Ok(_)
 
     let create_flat_comp = create(tbl_target).set([
         set_field("address", Value.Object([
@@ -882,13 +882,13 @@ test "flattened dotted and wildcard schemas work in whole-field SET, PATCH, MERG
         ]))?,
         set_field("items", Value.Array([.Object([("sku", .Str("ABC")), ("qty", .Int(2))])]))?,
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, create_flat_comp) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, create_flat_comp) is .Err(e)
         && has_issue(e.issues, "address.comp_label", .ComputedField)
 
     let set_items_ok = update(rec).set([
         set_field("items", Value.Array([.Object([("sku", .Str("ABC")), ("qty", .Int(2))])]))?,
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, set_items_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, set_items_ok) is .Ok(_)
 
     let set_items_protected = update(rec).set([
         set_field("items", Value.Array([
@@ -900,25 +900,25 @@ test "flattened dotted and wildcard schemas work in whole-field SET, PATCH, MERG
             ]),
         ]))?,
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, set_items_protected) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, set_items_protected) is .Err(e)
         && has_issue(e.issues, "items[0].ro_tag", .ReadOnlyField)
         && has_issue(e.issues, "items[0].comp_total", .ComputedField)
 
     let add_item_ok = update(rec).set([
         assign("items", .Add, param_value<Value>(.Object([("sku", .Str("ABC")), ("qty", .Int(2))])))?,
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, add_item_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, add_item_ok) is .Ok(_)
 
     let add_item_missing = update(rec).set([
         assign("items", .Add, param_value<Value>(.Object([("sku", .Str("ABC"))])))?,
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, add_item_missing) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, add_item_missing) is .Err(e)
         && has_issue(e.issues, "items.qty", .MissingRequired)
 
     let add_items_arr_ok = update(rec).set([
         assign("items", .Add, param_value<Value>(.Array([.Object([("sku", .Str("ABC")), ("qty", .Int(2))])])))?,
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, add_items_arr_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, add_items_arr_ok) is .Ok(_)
 
     // Finding 1: whole-field PATCH on /address, /items/0, /items/-
     let patch_flat_ok = update(rec).patch<PatchOp>([
@@ -926,7 +926,7 @@ test "flattened dotted and wildcard schemas work in whole-field SET, PATCH, MERG
         PatchOp.replace("/items/0", .Object([("sku", .Str("XYZ")), ("qty", .Int(5))])),
         PatchOp.add("/items/-", .Object([("sku", .Str("NEW")), ("qty", .Int(1))])),
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, patch_flat_ok) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, patch_flat_ok) is .Ok(_)
 
     let patch_addr_protected = update(rec).patch<PatchOp>([
         PatchOp.replace("/address", .Object([
@@ -935,7 +935,7 @@ test "flattened dotted and wildcard schemas work in whole-field SET, PATCH, MERG
             ("comp_label", .Str("tamper")),
         ])),
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, patch_addr_protected) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, patch_addr_protected) is .Err(e)
         && has_issue(e.issues, "address.ro_code", .ReadOnlyField)
         && has_issue(e.issues, "address.comp_label", .ComputedField)
 
@@ -943,7 +943,7 @@ test "flattened dotted and wildcard schemas work in whole-field SET, PATCH, MERG
         PatchOp.replace("/items/0", .Object([("sku", .Str("XYZ"))])),
         PatchOp.add("/items/-", .Object([("sku", .Str("NEW")), ("qty", .Str("bad"))])),
     ])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, patch_item_bad) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, patch_item_bad) is .Err(e)
         && has_issue(e.issues, "items[0].qty", .MissingRequired)
         && has_issue(e.issues, "items[-].qty", .TypeMismatch)
 
@@ -951,27 +951,27 @@ test "flattened dotted and wildcard schemas work in whole-field SET, PATCH, MERG
     let merge_missing_arr = update(rec).merge_value(.Object([
         ("items", .Array([.Object([("sku", .Str("ABC"))])])),
     ]))
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, merge_missing_arr) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, merge_missing_arr) is .Err(e)
         && has_issue(e.issues, "items[0].qty", .MissingRequired)
 
     let merge_ok_arr = update(rec).merge_value(.Object([
         ("items", .Array([.Object([("sku", .Str("ABC")), ("qty", .Int(2))])])),
     ]))
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, merge_ok_arr) is .Ok(_)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, merge_ok_arr) is .Ok(_)
 
     let merge_missing_set = update(rec).merge_value(.Object([
         ("tag_objs", .Set([.Object([("k", .Str("env"))])])),
     ]))
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, merge_missing_set) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, merge_missing_set) is .Err(e)
         && has_issue(e.issues, "tag_objs[0].v", .MissingRequired)
 
     // Finding 3: Non-terminal "-" segment in PATCH rejected on both flattened and inline schemas
     let patch_dash_add = update(rec).patch<PatchOp>([PatchOp.add("/items/-/qty", .Int(1))])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, patch_dash_add) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, patch_dash_add) is .Err(e)
         && has_issue(e.issues, "[0].path", .InvalidPatchOp)
 
     let patch_dash_replace = update(rec).patch<PatchOp>([PatchOp.replace("/items/-/qty", .Int(1))])
-    assert validate_and_prepare_write_fields("order", true, false, [], [], flat_fields, patch_dash_replace) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], flat_fields, patch_dash_replace) is .Err(e)
         && has_issue(e.issues, "[0].path", .InvalidPatchOp)
 
     let inline_item_fields: Vec<FieldSpec> = [
@@ -980,9 +980,9 @@ test "flattened dotted and wildcard schemas work in whole-field SET, PATCH, MERG
             type_spec: TypeSpec.array(TypeSpec.object([("sku", .String), ("qty", .Int)])?)?,
         },
     ]
-    assert validate_and_prepare_write_fields("order", true, false, [], [], inline_item_fields, patch_dash_add) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], inline_item_fields, patch_dash_add) is .Err(e)
         && has_issue(e.issues, "[0].path", .InvalidPatchOp)
-    assert validate_and_prepare_write_fields("order", true, false, [], [], inline_item_fields, patch_dash_replace) is .Err(e)
+    assert validate_and_prepare_write_fields("order", FieldValidationOptions {}, [], [], inline_item_fields, patch_dash_replace) is .Err(e)
         && has_issue(e.issues, "[0].path", .InvalidPatchOp)
 }
 
@@ -997,40 +997,40 @@ test "SCHEMALESS implicit dotted-only roots allow extra keys on SET, PATCH, and 
     let set_meta_extra = update(rec).set([
         set_field("meta", Value.Object([("tag", .Str("v1")), ("extra", .Int(1))]))?,
     ])
-    assert validate_and_prepare_write_fields("doc", false, false, [], [], sparse_fields, set_meta_extra) is .Ok(_)
+    assert validate_and_prepare_write_fields("doc", FieldValidationOptions { schemafull: false }, [], [], sparse_fields, set_meta_extra) is .Ok(_)
 
     let set_meta_bad_tag = update(rec).set([
         set_field("meta", Value.Object([("tag", .Int(99)), ("extra", .Int(1))]))?,
     ])
-    assert validate_and_prepare_write_fields("doc", false, false, [], [], sparse_fields, set_meta_bad_tag) is .Err(e)
+    assert validate_and_prepare_write_fields("doc", FieldValidationOptions { schemafull: false }, [], [], sparse_fields, set_meta_bad_tag) is .Err(e)
         && has_issue(e.issues, "meta.tag", .TypeMismatch)
 
     let patch_meta_extra = update(rec).patch<PatchOp>([
         PatchOp.replace("/meta", .Object([("tag", .Str("v1")), ("extra", .Int(1))])),
     ])
-    assert validate_and_prepare_write_fields("doc", false, false, [], [], sparse_fields, patch_meta_extra) is .Ok(_)
+    assert validate_and_prepare_write_fields("doc", FieldValidationOptions { schemafull: false }, [], [], sparse_fields, patch_meta_extra) is .Ok(_)
 
     let patch_meta_bad_tag = update(rec).patch<PatchOp>([
         PatchOp.replace("/meta", .Object([("tag", .Int(99)), ("extra", .Int(1))])),
     ])
-    assert validate_and_prepare_write_fields("doc", false, false, [], [], sparse_fields, patch_meta_bad_tag) is .Err(e)
+    assert validate_and_prepare_write_fields("doc", FieldValidationOptions { schemafull: false }, [], [], sparse_fields, patch_meta_bad_tag) is .Err(e)
         && has_issue(e.issues, "meta.tag", .TypeMismatch)
 
     // SCHEMALESS: nested implicit dotted path `nested.sub` and `UNSET meta.extra` stay clean
     let set_nested_extra = update(rec).set([
         set_field("nested.sub", Value.Object([("code", .Str("ok")), ("extra", .Bool(true))]))?,
     ])
-    assert validate_and_prepare_write_fields("doc", false, false, [], [], sparse_fields, set_nested_extra) is .Ok(_)
+    assert validate_and_prepare_write_fields("doc", FieldValidationOptions { schemafull: false }, [], [], sparse_fields, set_nested_extra) is .Ok(_)
     let unset_extra = update(rec).unset(["meta.extra"])?
-    assert validate_and_prepare_write_fields("doc", false, false, [], [], sparse_fields, unset_extra) is .Ok(_)
+    assert validate_and_prepare_write_fields("doc", FieldValidationOptions { schemafull: false }, [], [], sparse_fields, unset_extra) is .Ok(_)
 
     // SCHEMAFULL: still rejects `meta.extra` on SET, PATCH, and UNSET
-    assert validate_and_prepare_write_fields("doc", true, false, [], [], sparse_fields, set_meta_extra) is .Err(e)
+    assert validate_and_prepare_write_fields("doc", FieldValidationOptions {}, [], [], sparse_fields, set_meta_extra) is .Err(e)
         && has_issue(e.issues, "meta.extra", .UnknownField)
-    assert validate_and_prepare_write_fields("doc", true, false, [], [], sparse_fields, patch_meta_extra) is .Err(e)
+    assert validate_and_prepare_write_fields("doc", FieldValidationOptions {}, [], [], sparse_fields, patch_meta_extra) is .Err(e)
         && has_issue(e.issues, "meta.extra", .UnknownField)
-    assert validate_and_prepare_write_fields("doc", true, false, [], [], sparse_fields, unset_extra) is .Err(e)
+    assert validate_and_prepare_write_fields("doc", FieldValidationOptions {}, [], [], sparse_fields, unset_extra) is .Err(e)
         && has_issue(e.issues, "meta.extra", .UnknownField)
-    assert validate_and_prepare_write_fields("doc", true, false, [], [], sparse_fields, set_nested_extra) is .Err(e)
+    assert validate_and_prepare_write_fields("doc", FieldValidationOptions {}, [], [], sparse_fields, set_nested_extra) is .Err(e)
         && has_issue(e.issues, "nested.sub.extra", .UnknownField)
 }

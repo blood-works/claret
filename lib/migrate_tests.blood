@@ -2188,3 +2188,366 @@ test "migrate_await_table and AwaitMigrations handle u64.MAX timeout without ove
         .Ok(_) => assert false,
     }
 }
+
+test "Track 2A migrate_sync allow_shared_prune gates invalid combos, preserves metadata and other modules, and prunes unmanaged shared tables" {
+    let full_person = schema_snapshot("DEFINE TABLE person TYPE NORMAL SCHEMAFULL; DEFINE FIELD name ON person TYPE string;")?
+    let shrunk_person = schema_snapshot("DEFINE TABLE person TYPE NORMAL SCHEMAFULL;")?
+    let billing_cat = schema_snapshot("DEFINE TABLE invoice TYPE NORMAL SCHEMAFULL; DEFINE FIELD total ON invoice TYPE int;")?
+    let st_default = RolloutState { revision: 1, catalog: full_person.clone() }
+    let st_billing = RolloutState { revision: 1, catalog: billing_cat.clone() }
+
+    // 1. Pre-dispatch refusal: prune: false + allow_shared_prune: true fails InvalidInput with 0 RPCs
+    let fake_bad = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_bad)
+    let bad_sync = provide { QueryExecutor.Fake(fake_bad.handle()) } {
+        try migrate_sync("default", shrunk_person, SyncOptions { prune: false, allow_shared_prune: true }, true)
+    }
+    assert bad_sync is .Err(e) && e.kind == .InvalidInput && e.write_state == .None
+    assert fake_bad.call_count() == 0
+
+    // Pure sync_schema also refuses prune: false + allow_shared_prune: true
+    assert (try sync_schema(st_default, shrunk_person, SyncOptions { prune: false, allow_shared_prune: true })) is .Err(_)
+
+    // Unconfirmed prune: true + allow_shared_prune: true fails UnconfirmedDestructive with 0 RPCs
+    let fake_unconf = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_unconf)
+    let unconf = provide { QueryExecutor.Fake(fake_unconf.handle()) } {
+        try migrate_sync("default", shrunk_person, SyncOptions { prune: true, allow_shared_prune: true }, false)
+    }
+    assert unconf is .Err(e) && e.kind == .UnconfirmedDestructive
+    assert fake_unconf.call_count() == 0
+
+    // 2. Default prune: false leaves both removed module field and unmanaged/shared table completely untouched
+    let fake_default = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_default)
+    fake_default.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_default.push_reply(.Ok([mig_test_db_info([
+        ("legacy_shared", .Str("DEFINE TABLE legacy_shared TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_default.push_reply(.Ok([mig_test_table_info([
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+    ])]))
+    let (rev_def, app_def) = provide { QueryExecutor.Fake(fake_default.handle()) } {
+        migrate_sync("default", shrunk_person, SyncOptions {})?
+    }
+    assert rev_def == 1
+    assert app_def == 0
+    mig_test_assert_zero_writes(fake_default)
+
+    // 3. prune: true, allow_shared_prune: false prunes removed module field (`person.name`) while
+    //    preserving unmanaged/shared table `legacy_shared` untouched
+    let fake_mod_only = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_mod_only)
+    fake_mod_only.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_mod_only.push_reply(.Ok([mig_test_db_info([
+        ("legacy_shared", .Str("DEFINE TABLE legacy_shared TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_mod_only.push_reply(.Ok([mig_test_table_info([
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+    ])]))
+    // Atomic CAS tx: SELECT + REMOVE FIELD name + UPDATE rev 2
+    fake_mod_only.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_mod_only.push_reply(.Ok([Value.None]))
+    let st_default_v2 = RolloutState { revision: 2, catalog: shrunk_person.clone() }
+    fake_mod_only.push_reply(.Ok([mig_test_rollout_row("default", st_default_v2, "h")]))
+
+    let (rev_mod, app_mod) = provide { QueryExecutor.Fake(fake_mod_only.handle()) } {
+        migrate_sync("default", shrunk_person, SyncOptions { prune: true, allow_shared_prune: false }, true)?
+    }
+    assert rev_mod == 2
+    assert app_mod == 1
+    let saw_drop_name = false
+    for c in fake_mod_only.calls() {
+        if c.sql.contains("REMOVE FIELD") && c.sql.contains("name") {
+            saw_drop_name = true
+        }
+        assert !c.sql.contains("REMOVE TABLE") || !c.sql.contains("legacy_shared")
+    }
+    assert saw_drop_name
+
+    // 4. prune: true, allow_shared_prune: true prunes removed module field (`person.name`) AND
+    //    unmanaged/shared table (`legacy_shared` + its `note` field), while UNCONDITIONALLY protecting
+    //    `_claret_rollout`, `_claret_audit`, `_surrealkit_meta`, `_migrations`, `__entity`, and
+    //    other-module (`billing`) table `invoice`!
+    let fake_shared = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_shared)
+    // 4a. Read active scope `default`
+    fake_shared.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    // 4b. Read other modules (`billing` owns `invoice`)
+    fake_shared.push_reply(.Ok([mig_test_rollout_row("billing", st_billing, "h")]))
+    // 4c. Full INFO FOR DB
+    fake_shared.push_reply(.Ok([mig_test_db_info([
+        ("_claret_audit", .Str("DEFINE TABLE _claret_audit TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("_migrations", .Str("DEFINE TABLE _migrations TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("_surrealkit_meta", .Str("DEFINE TABLE _surrealkit_meta TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("__entity", .Str("DEFINE TABLE __entity TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("invoice", .Str("DEFINE TABLE invoice TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("legacy_shared", .Str("DEFINE TABLE legacy_shared TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    // 4d. INFO FOR TABLE in ASCII order: _claret_audit, _surrealkit_meta, invoice, legacy_shared, person
+    fake_shared.push_reply(.Ok([mig_test_table_info([
+        ("ts", .Str("DEFINE FIELD ts ON _claret_audit TYPE datetime PERMISSIONS FULL")),
+    ])]))
+    fake_shared.push_reply(.Ok([mig_test_table_info([
+        ("ver", .Str("DEFINE FIELD ver ON _surrealkit_meta TYPE string PERMISSIONS FULL")),
+    ])]))
+    fake_shared.push_reply(.Ok([mig_test_table_info([
+        ("total", .Str("DEFINE FIELD total ON invoice TYPE int PERMISSIONS FULL")),
+    ])]))
+    fake_shared.push_reply(.Ok([mig_test_table_info([
+        ("note", .Str("DEFINE FIELD note ON legacy_shared TYPE string PERMISSIONS FULL")),
+    ])]))
+    fake_shared.push_reply(.Ok([mig_test_table_info([
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+    ])]))
+    // 4e. Atomic CAS tx: SELECT scope + SELECT other-module revisions guard + 3 REMOVE DDL stmts + UPDATE rev 2
+    fake_shared.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_shared.push_reply(.Ok([mig_test_rollout_row("billing", st_billing, "h")]))
+    fake_shared.push_reply(.Ok([Value.None]))
+    fake_shared.push_reply(.Ok([Value.None]))
+    fake_shared.push_reply(.Ok([Value.None]))
+    fake_shared.push_reply(.Ok([mig_test_rollout_row("default", st_default_v2, "h")]))
+
+    let (rev_sh, app_sh) = provide { QueryExecutor.Fake(fake_shared.handle()) } {
+        migrate_sync("default", shrunk_person, SyncOptions { prune: true, allow_shared_prune: true }, true)?
+    }
+    assert rev_sh == 2
+    assert app_sh == 3
+
+    let removed_person_name = false
+    let removed_legacy_note = false
+    let removed_legacy_table = false
+    let saw_other_rev_guard_in_tx = false
+    let first_remove_idx: Option<u64> = .None
+    let guard_tx_idx: Option<u64> = .None
+    let calls_sh = fake_shared.calls()
+    for ci in 0..calls_sh.len() {
+        let c = calls_sh[ci]
+        if c.kind == .TxStatement && c.sql.contains("SELECT scope, revision FROM _claret_rollout WHERE scope != $$scope") {
+            saw_other_rev_guard_in_tx = true
+            guard_tx_idx = .Some(ci)
+        }
+        if c.sql.starts_with("REMOVE ") {
+            if first_remove_idx.is_none() {
+                first_remove_idx = .Some(ci)
+            }
+            if c.sql.contains("person") && c.sql.contains("name") {
+                removed_person_name = true
+            }
+            if c.sql.contains("legacy_shared") && c.sql.contains("note") {
+                removed_legacy_note = true
+            }
+            if c.sql.starts_with("REMOVE TABLE") && c.sql.contains("legacy_shared") {
+                removed_legacy_table = true
+            }
+            // Internal metadata tables and other-module tables MUST NEVER be removed!
+            assert !c.sql.contains("_claret_")
+            assert !c.sql.contains("_surrealkit_")
+            assert !c.sql.contains("_migrations")
+            assert !c.sql.contains("__entity")
+            assert !c.sql.contains("invoice")
+        }
+    }
+    assert saw_other_rev_guard_in_tx
+    if guard_tx_idx is .Some(gi) {
+        if first_remove_idx is .Some(ri) {
+            assert gi < ri
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert removed_person_name
+    assert removed_legacy_note
+    assert removed_legacy_table
+
+    // 5. Drift on active managed table is still caught under allow_shared_prune: true with 0 writes
+    let fake_drift = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_drift)
+    fake_drift.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_drift.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_drift.push_reply(.Ok([mig_test_db_info([
+        ("legacy_shared", .Str("DEFINE TABLE legacy_shared TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_drift.push_reply(.Ok([mig_test_table_info([])]))
+    fake_drift.push_reply(.Ok([mig_test_table_info([
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+        ("rogue", .Str("DEFINE FIELD rogue ON person TYPE int PERMISSIONS FULL")),
+    ])]))
+    let drift_sh = provide { QueryExecutor.Fake(fake_drift.handle()) } {
+        try migrate_sync("default", shrunk_person, SyncOptions { prune: true, allow_shared_prune: true }, true)
+    }
+    assert drift_sh is .Err(e) && e.kind == .DriftDetected
+    mig_test_assert_zero_writes(fake_drift)
+}
+
+test "Track 2A review fixes: cross-module TOCTOU CAS guard, migrate_sync_preview dry-run parity, and redacted table child protection" {
+    let full_person = schema_snapshot("DEFINE TABLE person TYPE NORMAL SCHEMAFULL; DEFINE FIELD name ON person TYPE string;")?
+    let shrunk_person = schema_snapshot("DEFINE TABLE person TYPE NORMAL SCHEMAFULL;")?
+    let billing_cat = schema_snapshot("DEFINE TABLE invoice TYPE NORMAL SCHEMAFULL; DEFINE FIELD total ON invoice TYPE int;")?
+    let st_default = RolloutState { revision: 1, catalog: full_person.clone() }
+    let st_billing_v1 = RolloutState { revision: 1, catalog: billing_cat.clone() }
+    let st_billing_v2 = RolloutState { revision: 2, catalog: billing_cat.clone() }
+
+    // 1a. Cross-module TOCTOU guard: other module bumps revision between read and CAS tx ->
+    //     RevisionConflict with WriteState.None, transaction cancelled, ZERO REMOVE statements executed!
+    let fake_race_bump = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_race_bump)
+    fake_race_bump.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_race_bump.push_reply(.Ok([mig_test_rollout_row("billing", st_billing_v1, "h")]))
+    fake_race_bump.push_reply(.Ok([mig_test_db_info([
+        ("invoice", .Str("DEFINE TABLE invoice TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("legacy_shared", .Str("DEFINE TABLE legacy_shared TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_race_bump.push_reply(.Ok([mig_test_table_info([
+        ("total", .Str("DEFINE FIELD total ON invoice TYPE int PERMISSIONS FULL")),
+    ])]))
+    fake_race_bump.push_reply(.Ok([mig_test_table_info([])]))
+    fake_race_bump.push_reply(.Ok([mig_test_table_info([
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+    ])]))
+    // In-tx: active scope matches rev 1, but `billing` concurrently bumped to rev 2!
+    fake_race_bump.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_race_bump.push_reply(.Ok([mig_test_rollout_row("billing", st_billing_v2, "h")]))
+
+    let race_bump_res = provide { QueryExecutor.Fake(fake_race_bump.handle()) } {
+        try migrate_sync("default", shrunk_person, SyncOptions { prune: true, allow_shared_prune: true }, true)
+    }
+    assert race_bump_res == .Err(MigrationError { kind: .RevisionConflict, write_state: .None })
+    let saw_cancel_bump = false
+    for c in fake_race_bump.calls() {
+        assert !c.sql.starts_with("REMOVE ")
+        assert c.kind != .TxCommit
+        if c.kind == .TxCancel { saw_cancel_bump = true }
+    }
+    assert saw_cancel_bump
+
+    // 1b. Cross-module TOCTOU guard: a brand-new module appears between read and CAS tx ->
+    //     RevisionConflict with WriteState.None, ZERO REMOVE statements executed!
+    let fake_race_add = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_race_add)
+    fake_race_add.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_race_add.push_reply(.Ok([mig_test_empty_rows()]))
+    fake_race_add.push_reply(.Ok([mig_test_db_info([
+        ("legacy_shared", .Str("DEFINE TABLE legacy_shared TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+    ])]))
+    fake_race_add.push_reply(.Ok([mig_test_table_info([])]))
+    fake_race_add.push_reply(.Ok([mig_test_table_info([
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+    ])]))
+    // In-tx: a new module `auth` was created at rev 1 after our pre-tx snapshot saw 0 other modules!
+    fake_race_add.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_race_add.push_reply(.Ok([Value.Array([
+        Value.Object([("scope", .Str("auth")), ("revision", .Int(1))]),
+    ])]))
+
+    let race_add_res = provide { QueryExecutor.Fake(fake_race_add.handle()) } {
+        try migrate_sync("default", shrunk_person, SyncOptions { prune: true, allow_shared_prune: true }, true)
+    }
+    assert race_add_res == .Err(MigrationError { kind: .RevisionConflict, write_state: .None })
+    for c in fake_race_add.calls() {
+        assert !c.sql.starts_with("REMOVE ")
+        assert c.kind != .TxCommit
+    }
+
+    // 2. migrate_sync_preview dry-run parity:
+    //    - prune: true, allow_shared_prune: false -> only module-owned removal (1 step), 0 writes, ignores redacted ACCESS & _claret_*
+    let db_with_access_and_meta = Value.Object([
+        ("compatibility", .Int(4)),
+        ("accesses", .Object([
+            ("jwt_auth", .Str("DEFINE ACCESS jwt_auth ON DATABASE TYPE JWT ALGORITHM HS512 KEY '[REDACTED]'")),
+        ])),
+        ("tables", .Object([
+            ("_claret_audit", .Str("DEFINE TABLE _claret_audit TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("_claret_rollout", .Str("DEFINE TABLE _claret_rollout TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("_surrealkit_meta", .Str("DEFINE TABLE _surrealkit_meta TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("invoice", .Str("DEFINE TABLE invoice TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("legacy_shared", .Str("DEFINE TABLE legacy_shared TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+            ("person", .Str("DEFINE TABLE person TYPE NORMAL SCHEMAFULL PERMISSIONS NONE")),
+        ])),
+    ])
+
+    let fake_prev_mod = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_prev_mod)
+    fake_prev_mod.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_prev_mod.push_reply(.Ok([db_with_access_and_meta.clone()]))
+    fake_prev_mod.push_reply(.Ok([mig_test_table_info([
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+    ])]))
+    let diff_mod = provide { QueryExecutor.Fake(fake_prev_mod.handle()) } {
+        migrate_sync_preview("default", shrunk_person, SyncOptions { prune: true, allow_shared_prune: false })?
+    }
+    assert diff_mod.steps.len() == 1
+    assert diff_mod.steps[0].up_sql.contains("REMOVE FIELD") && diff_mod.steps[0].up_sql.contains("name")
+    mig_test_assert_zero_writes(fake_prev_mod)
+
+    //    - prune: true, allow_shared_prune: true -> module removal + unmanaged legacy_shared removal (3 steps),
+    //      preserves redacted ACCESS, _claret_audit, _surrealkit_meta, and billing's invoice, 0 writes!
+    let fake_prev_shared = FakeExecutor.new()
+    defer FakeExecutor.close(move fake_prev_shared)
+    fake_prev_shared.push_reply(.Ok([mig_test_rollout_row("default", st_default, "h")]))
+    fake_prev_shared.push_reply(.Ok([mig_test_rollout_row("billing", st_billing_v1, "h")]))
+    fake_prev_shared.push_reply(.Ok([db_with_access_and_meta]))
+    fake_prev_shared.push_reply(.Ok([mig_test_table_info([])])) // _claret_audit
+    fake_prev_shared.push_reply(.Ok([mig_test_table_info([])])) // _surrealkit_meta
+    fake_prev_shared.push_reply(.Ok([mig_test_table_info([
+        ("total", .Str("DEFINE FIELD total ON invoice TYPE int PERMISSIONS FULL")),
+    ])])) // invoice
+    fake_prev_shared.push_reply(.Ok([mig_test_table_info([
+        ("note", .Str("DEFINE FIELD note ON legacy_shared TYPE string PERMISSIONS FULL")),
+    ])])) // legacy_shared
+    fake_prev_shared.push_reply(.Ok([mig_test_table_info([
+        ("name", .Str("DEFINE FIELD name ON person TYPE string PERMISSIONS FULL")),
+    ])])) // person
+    let diff_shared = provide { QueryExecutor.Fake(fake_prev_shared.handle()) } {
+        migrate_sync_preview("default", shrunk_person, SyncOptions { prune: true, allow_shared_prune: true })?
+    }
+    assert diff_shared.steps.len() == 3
+    for step in diff_shared.steps {
+        assert !step.up_sql.contains("jwt_auth")
+        assert !step.up_sql.contains("_claret_")
+        assert !step.up_sql.contains("_surrealkit_")
+        assert !step.up_sql.contains("invoice")
+    }
+    mig_test_assert_zero_writes(fake_prev_shared)
+
+    // 3. Skipped unknown/redacted unmanaged table protects all its child FIELD/INDEX/EVENT entities
+    let redacted_tbl = SchemaEntity {
+        key: "TABLE:0::opaque_tbl",
+        define: "DEFINE TABLE opaque_tbl COMMENT '[REDACTED]'",
+        remove: "REMOVE TABLE opaque_tbl",
+    }
+    let child_field = SchemaEntity {
+        key: "FIELD:10:opaque_tbl:secret_col",
+        define: "DEFINE FIELD secret_col ON TABLE opaque_tbl TYPE string",
+        remove: "REMOVE FIELD secret_col ON TABLE opaque_tbl",
+    }
+    let child_idx = SchemaEntity {
+        key: "INDEX:10:opaque_tbl:idx_secret",
+        define: "DEFINE INDEX idx_secret ON TABLE opaque_tbl FIELDS secret_col",
+        remove: "REMOVE INDEX idx_secret ON TABLE opaque_tbl",
+    }
+    let normal_unmanaged = schema_snapshot("DEFINE TABLE disposable TYPE NORMAL SCHEMAFULL;")?
+    let full_obs: Vec<SchemaEntity> = [
+        redacted_tbl,
+        child_field,
+        child_idx,
+        normal_unmanaged[0].clone(),
+    ]
+    let empty_other = OtherModuleOwnership {
+        keys: std.BTreeSet.new(),
+        tables: std.BTreeSet.new(),
+        revisions: std.BTreeMap.new(),
+    }
+    let built_before = migrate_build_shared_prune_before([], full_obs, empty_other)
+    assert built_before.len() == 1
+    assert built_before[0].key == normal_unmanaged[0].key
+}

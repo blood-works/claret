@@ -1716,7 +1716,12 @@ test "C02 Q28 Q50 scoped identities, token lifecycle, two-principal permissions,
         assert_err_hides_secrets(ns_write_err.err() ?? claret.DbError { kind: .Failed, phase: .Query }, [ns_pw])
 
         // Database user session (can read DB, denied write under VIEWER)
-        let db_auth = claret.AuthSpec.database_user(f.ns, f.db, "db_u", db_pw)
+        let db_auth = claret.AuthSpec.database_user(claret.DatabaseUserCredentials {
+            ns: f.ns.clone(),
+            db: f.db.clone(),
+            username: "db_u",
+            password: db_pw.clone(),
+        })
         let db_s = claret.connect_with(live_fixture_endpoint(f), .Some(db_auth), live_fixture_scope(f))?
         defer claret.Session.close(move db_s)
         assert db_s.fetch_value<i64>(claret.evaluate(claret.param<i64>(8)))? == 8
@@ -1724,7 +1729,12 @@ test "C02 Q28 Q50 scoped identities, token lifecycle, two-principal permissions,
         assert db_write_err is .Err(e) && e.kind == .Denied && e.write_state == .None
 
         // Bearer access session for db_u
-        let bearer_auth = claret.AuthSpec.bearer(f.ns, f.db, "api_key", bearer_key)
+        let bearer_auth = claret.AuthSpec.bearer(claret.BearerCredentials {
+            ns: f.ns.clone(),
+            db: f.db.clone(),
+            access: "api_key",
+            key: bearer_key.clone(),
+        })
         let bearer_s = claret.connect_with(live_fixture_endpoint(f), .Some(bearer_auth), live_fixture_scope(f))?
         defer claret.Session.close(move bearer_s)
         assert bearer_s.fetch_value<i64>(claret.evaluate(claret.param<i64>(9)))? == 9
@@ -1733,7 +1743,12 @@ test "C02 Q28 Q50 scoped identities, token lifecycle, two-principal permissions,
 
         // Wrong bearer key fails on SurrealDB 4.1.5 with gRPC Internal -> InvalidResponse + quarantine, zero leakage.
         let bad_bearer_key = "wrong_bearer_sentinel_c02_7e1b"
-        let bad_bearer_auth = claret.AuthSpec.bearer(f.ns, f.db, "api_key", bad_bearer_key)
+        let bad_bearer_auth = claret.AuthSpec.bearer(claret.BearerCredentials {
+            ns: f.ns.clone(),
+            db: f.db.clone(),
+            access: "api_key",
+            key: bad_bearer_key.clone(),
+        })
         defer bad_bearer_auth.wipe()
         let bad_b_s = claret.Session.connect(live_fixture_endpoint(f))?
         defer claret.Session.close(move bad_b_s)
@@ -5180,7 +5195,12 @@ test "live SurrealDB M01 M02 M03 K15 K16 INFO introspection, canonical equivalen
         // 3. Database VIEWER actor vs Record-scoped non-owner actor (K16 fail-closed refusal)
         // On SurrealDB 4.1.5, DB ROLES VIEWER may read INFO FOR DB (with redacted secrets),
         // while a TYPE RECORD actor is denied IAM View on the DB catalog -> IntrospectErrorKind.Denied.
-        let viewer_auth = claret.AuthSpec.database_user(f.ns, f.db, "viewer_m3", synthetic_viewer_pw)
+        let viewer_auth = claret.AuthSpec.database_user(claret.DatabaseUserCredentials {
+            ns: f.ns.clone(),
+            db: f.db.clone(),
+            username: "viewer_m3",
+            password: synthetic_viewer_pw.clone(),
+        })
         let viewer_s = claret.connect_with(live_fixture_endpoint(f), .Some(viewer_auth), live_fixture_scope(f))?
         let viewer_h = claret.LiveSessionHandle.new(move viewer_s)
         let viewer_cat = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move viewer_h)) } {
@@ -6170,7 +6190,12 @@ test "live SurrealDB K01 K02 K11 K12 K13 K14 auth levels, apply with template va
         let live_token = {
             let tok_s = claret.Session.connect(live_fixture_endpoint(f))?
             defer claret.Session.close(move tok_s)
-            let db_auth = claret.AuthSpec.database_user(f.ns, f.db, "m4_db_admin", db_pass)
+            let db_auth = claret.AuthSpec.database_user(claret.DatabaseUserCredentials {
+                ns: f.ns.clone(),
+                db: f.db.clone(),
+                username: "m4_db_admin",
+                password: db_pass.clone(),
+            })
             defer claret.AuthSpec.wipe(mut db_auth)
             let auth_res = tok_s.signin(db_auth)?
             match move auth_res.tokens {
@@ -6674,37 +6699,51 @@ DEFINE FUNCTION fn::account_tag($email: string) -> string {
         ]) == EXIT_EXEC
 
         // K09: Real filesystem edit -> debounced `run_sync_watch_loop` -> live sync -> clean shutdown.
+        // Use a bounded-retry background writer so FSEvents startup latency under load never drops the edit.
         let updated_schema = "$initial_schema\nDEFINE FIELD bio ON TABLE account TYPE option<string>;\n"
-        let edit_cmd = std.sys.command("/bin/sh")
-        edit_cmd.args = [
-            "-c",
-            r#"/bin/sleep 0.25 && printf '%s' "$2" > "$1""#,
-            "watch_editor",
-            app_surql_path,
-            updated_schema,
-        ]
-        let editor = std.sys.spawn_io(
-            edit_cmd,
-            std.sys.SpawnOptions {
-                stdin: .Null,
-                stdout: .Null,
-                stderr: .Null,
-                own_group: true,
-                reset_sigpipe: true,
-            },
-        )?
-        defer std.sys.IoChild.abort(move editor)
+        let watch_stop = std.sync.Atomic.new(false)
+        let watch_wf = std.sync.WaitFlag.new()
+        defer watch_wf.close()
+        let _ = watch_wf.wait_timeout(300_000_000u64)
 
         let watch_sync_rc: u8 = 99u8
         let t0 = std.sys.Clock.now()
-        let summary = run_sync_watch_loop([schema_dir], 250, .Some(1)) {
-            let args = m4_conn_args(f)
-            args.push("--root")
-            args.push(proj.clone())
-            args.push("sync")
-            watch_sync_rc = run_cli_args(args)
-            true
-        }?
+        let summary = scope {
+            let edit_path = app_surql_path.clone()
+            let edit_body = updated_schema.clone()
+            let editor = fork {
+                if !watch_wf.wait_timeout(200_000_000u64) && !watch_stop.load(.Acquire) {
+                    let _ = try std.sys.write_text(edit_path, edit_body)
+                }
+                for _ in 0..16u64 {
+                    if watch_wf.wait_timeout(500_000_000u64) || watch_stop.load(.Acquire) {
+                        break
+                    }
+                    let _ = try std.sys.write_text(edit_path, edit_body)
+                }
+            }
+            defer {
+                watch_stop.store(true, .Release)
+                watch_wf.notify_all()
+                std.tasks.Task.join_ok(move editor)
+            }
+
+            run_sync_watch_loop_with(
+                WatchLoopOptions {
+                    roots: [schema_dir],
+                    debounce_ms: 250u64,
+                    max_cycles: .Some(1u64),
+                    max_duration_ms: .Some(12_000u64),
+                },
+            ) {
+                let args = m4_conn_args(f)
+                args.push("--root")
+                args.push(proj.clone())
+                args.push("sync")
+                watch_sync_rc = run_cli_args(args)
+                true
+            }?
+        }
         let watch_elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
         assert summary.cycles_run == 1
         assert summary.stopped_by_max_cycles
@@ -8994,6 +9033,1013 @@ DEFINE FIELD title ON TABLE mcp_item TYPE string;
         assert r9_text.contains("pass_env = \"CLARET_MCP_LIVE_PASS\"")
         assert !r9_text.contains(secret_api_key)
         assert r9_text.contains("<redacted>")
+    }
+}
+
+// ============================================================================
+// Track 2B Live Parity Closure Tests (C09, K03, K05, allow_shared_prune,
+// K17, K19, K20, K21, K28, K42)
+// ============================================================================
+
+priv fn t2b_run_c09_marker_worker(
+    mut s: claret.Session,
+    marker: str,
+    other_a: str,
+    other_b: str,
+    rounds: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { claret.DbError } {
+    let mismatch = claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    s.set_var("worker_tag", .Str(marker.clone()))?
+    for r in 0..rounds {
+        let round_i = r.to_i64()
+        let nonce = "${marker}_r$r"
+        let stmt = claret.Statement {
+            sql: "SELECT marker, tag, $$round AS round_num, $$nonce AS nonce, $$worker_tag AS sess_tag FROM c09_item WHERE marker = $$marker; RETURN [$$marker, $$round, $$nonce, $$worker_tag];",
+            writes: false,
+        }
+            .bind_value("marker", .Str(marker.clone()))
+            .bind_value("round", .Int(round_i))
+            .bind_value("nonce", .Str(nonce.clone()))
+        let vals = s.execute(stmt)?
+        if vals.len() != 2u64 {
+            fail mismatch
+        }
+        let rows = match vals[0] {
+            .Array(xs) => xs,
+            _ => fail mismatch,
+        }
+        if rows.len() != 1u64 {
+            fail mismatch
+        }
+        let row = rows[0]
+        if value_obj_field(row, "marker") != .Some(.Str(marker.clone())) { fail mismatch }
+        if value_obj_field(row, "marker") == .Some(.Str(other_a.clone())) { fail mismatch }
+        if value_obj_field(row, "marker") == .Some(.Str(other_b.clone())) { fail mismatch }
+        if value_obj_field(row, "tag") != .Some(.Str("row_$marker")) { fail mismatch }
+        if value_obj_field(row, "round_num") != .Some(.Int(round_i)) { fail mismatch }
+        if value_obj_field(row, "nonce") != .Some(.Str(nonce.clone())) { fail mismatch }
+        if value_obj_field(row, "sess_tag") != .Some(.Str(marker.clone())) { fail mismatch }
+        let expected_ret = claret.Value.Array([
+            .Str(marker.clone()),
+            .Int(round_i),
+            .Str(move nonce),
+            .Str(marker.clone()),
+        ])
+        if vals[1] != expected_ret {
+            fail mismatch
+        }
+    }
+}
+
+test "live SurrealDB C09 concurrent multi-session response routing and loopback framing corruption guards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("c09_live")? else { return }
+        defer live_fixture_close(move f)
+
+        // Seed distinct marker rows on live SurrealDB 4.1.5.
+        let _ = f.actor.execute(claret.Statement {
+            sql: """
+DEFINE TABLE c09_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD marker ON TABLE c09_item TYPE string;
+DEFINE FIELD tag ON TABLE c09_item TYPE string;
+CREATE c09_item:a SET marker = 'marker_a', tag = 'row_marker_a';
+CREATE c09_item:b SET marker = 'marker_b', tag = 'row_marker_b';
+CREATE c09_item:c SET marker = 'marker_c', tag = 'row_marker_c';
+CREATE c09_item:p SET marker = 'marker_parent', tag = 'row_marker_parent';
+""",
+            writes: true,
+        })?
+
+        // 1. Concurrent Session.fork + independent sessions issuing interleaved bound queries
+        //    with distinct correlation markers across 12 rounds with zero cross-talk.
+        let ch_a: std.sync.Channel<claret.Session> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ch_a) { move s => claret.Session.close(move s) }
+        let ch_b: std.sync.Channel<claret.Session> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ch_b) { move s => claret.Session.close(move s) }
+        let ch_c: std.sync.Channel<claret.Session> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ch_c) { move s => claret.Session.close(move s) }
+
+        let sess_a = f.actor.fork(.WithAuth(live_fixture_root_auth(f)))?
+        match ch_a.try_send(move sess_a) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => { claret.Session.close(move item); assert false; return },
+        }
+        let sess_b = f.actor.fork(.WithAuthAndScope {
+            auth: live_fixture_root_auth(f),
+            scope: live_fixture_scope(f),
+        })?
+        match ch_b.try_send(move sess_b) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => { claret.Session.close(move item); assert false; return },
+        }
+        let sess_c = live_fixture_fresh_observer(f)?
+        match ch_c.try_send(move sess_c) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => { claret.Session.close(move item); assert false; return },
+        }
+
+        let (ra, rb, rc, rp): (
+            Result<(), claret.DbError>,
+            Result<(), claret.DbError>,
+            Result<(), claret.DbError>,
+            Result<(), claret.DbError>,
+        ) = scope {
+            let wa = fork {
+                let recv = try ch_a.recv()
+                let out: Result<(), claret.DbError> = match move recv {
+                    .Ok(sa) => {
+                        defer claret.Session.close(move sa)
+                        try t2b_run_c09_marker_worker(mut sa, "marker_a", "marker_b", "marker_c", 12u64)
+                    },
+                    .Err(std.sync.ChannelClosed {}) => .Err(claret.DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                }
+                out
+            }
+            let wb = fork {
+                let recv = try ch_b.recv()
+                let out: Result<(), claret.DbError> = match move recv {
+                    .Ok(sb) => {
+                        defer claret.Session.close(move sb)
+                        try t2b_run_c09_marker_worker(mut sb, "marker_b", "marker_a", "marker_c", 12u64)
+                    },
+                    .Err(std.sync.ChannelClosed {}) => .Err(claret.DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                }
+                out
+            }
+            let wc = fork {
+                let recv = try ch_c.recv()
+                let out: Result<(), claret.DbError> = match move recv {
+                    .Ok(sc) => {
+                        defer claret.Session.close(move sc)
+                        try t2b_run_c09_marker_worker(mut sc, "marker_c", "marker_a", "marker_b", 12u64)
+                    },
+                    .Err(std.sync.ChannelClosed {}) => .Err(claret.DbError { kind: .Unavailable, phase: .Open, write_state: .None }),
+                }
+                out
+            }
+            let r_parent = try t2b_run_c09_marker_worker(mut f.actor, "marker_parent", "marker_a", "marker_b", 12u64)
+            (wa.join_ok(), wb.join_ok(), wc.join_ok(), r_parent)
+        }
+        assert ra == .Ok(())
+        assert rb == .Ok(())
+        assert rc == .Ok(())
+        assert rp == .Ok(())
+
+        // 2. Loopback commit_relay framing guard: truncated gRPC length-prefixed wire frame
+        //    on read query -> fail-closed DbError (WriteState.None), quarantined session, zero leak, no hang.
+        let trunc_read_secret = "C09_SECRET_TRUNC_READ_991"
+        let t_trunc_r0 = std.sys.Clock.now()
+        let (trunc_read_out, _) = run_with_grpc_relay(f.port, .TruncatedQueryFrame) { proxy_port =>
+            let s = live_fixture_connect_port(f, proxy_port)?
+            defer claret.Session.close(move s)
+            let stmt = claret.Statement { sql: "RETURN $$secret;", writes: false }
+                .bind_value("secret", .Str(trunc_read_secret.clone()))
+            let first = try s.execute(stmt, claret.RequestOptions { timeout_ms: .Some(5_000) })
+            let broken_after = s.is_broken()
+            let follow_up = try s.execute(
+                claret.Statement { sql: "RETURN 1;", writes: false },
+                claret.RequestOptions { timeout_ms: .Some(2_000) },
+            )
+            (first, broken_after, follow_up)
+        }?
+        let trunc_read_ms = (std.sys.Clock.now() - t_trunc_r0) / 1_000_000u64
+        assert trunc_read_ms < 5_000u64
+        match trunc_read_out.0 {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err == claret.DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+                assert_err_hides_secrets(err, ["RAW_TRUNC_LEAK", trunc_read_secret, f.password.clone()])
+            },
+        }
+        assert trunc_read_out.1
+        assert trunc_read_out.2 == .Err(claret.DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+
+        // 3. Loopback commit_relay framing guard: corrupt protobuf wire payload on read query
+        //    -> fail-closed DbError (WriteState.None), quarantined session, zero leak, no hang.
+        let corrupt_read_secret = "C09_SECRET_CORRUPT_READ_992"
+        let t_corr_r0 = std.sys.Clock.now()
+        let (corr_read_out, _) = run_with_grpc_relay(f.port, .CorruptQueryPayload) { proxy_port =>
+            let s = live_fixture_connect_port(f, proxy_port)?
+            defer claret.Session.close(move s)
+            let stmt = claret.Statement { sql: "RETURN $$secret;", writes: false }
+                .bind_value("secret", .Str(corrupt_read_secret.clone()))
+            let first = try s.execute(stmt, claret.RequestOptions { timeout_ms: .Some(5_000) })
+            let broken_after = s.is_broken()
+            let follow_up = try s.execute(
+                claret.Statement { sql: "RETURN 1;", writes: false },
+                claret.RequestOptions { timeout_ms: .Some(2_000) },
+            )
+            (first, broken_after, follow_up)
+        }?
+        let corr_read_ms = (std.sys.Clock.now() - t_corr_r0) / 1_000_000u64
+        assert corr_read_ms < 5_000u64
+        match corr_read_out.0 {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err == claret.DbError { kind: .InvalidResponse, phase: .Query, write_state: .None }
+                assert_err_hides_secrets(err, ["RAW_CORRUPT_LEAK", corrupt_read_secret, f.password.clone()])
+            },
+        }
+        assert corr_read_out.1
+        assert corr_read_out.2 == .Err(claret.DbError { kind: .Unavailable, phase: .Query, write_state: .None })
+
+        // 4. Truncated and corrupt response frames after a forwarded write query preserve
+        //    UnknownCommit (WriteState.Unknown), quarantine the session, and leak zero raw bytes.
+        let (trunc_write_out, _) = run_with_grpc_relay(f.port, .TruncatedQueryFrame) { proxy_port =>
+            let s = live_fixture_connect_port(f, proxy_port)?
+            defer claret.Session.close(move s)
+            let res = try s.execute(
+                claret.Statement {
+                    sql: "CREATE c09_item:trunc_w SET marker = 'marker_w', tag = 'trunc';",
+                    writes: true,
+                },
+                claret.RequestOptions { timeout_ms: .Some(5_000) },
+            )
+            (res, s.is_broken())
+        }?
+        match trunc_write_out.0 {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err == claret.DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+                assert_err_hides_secrets(err, ["RAW_TRUNC_LEAK", f.password.clone()])
+            },
+        }
+        assert trunc_write_out.1
+
+        let (corr_write_out, _) = run_with_grpc_relay(f.port, .CorruptQueryPayload) { proxy_port =>
+            let s = live_fixture_connect_port(f, proxy_port)?
+            defer claret.Session.close(move s)
+            let res = try s.execute(
+                claret.Statement {
+                    sql: "CREATE c09_item:corrupt_w SET marker = 'marker_w', tag = 'corrupt';",
+                    writes: true,
+                },
+                claret.RequestOptions { timeout_ms: .Some(5_000) },
+            )
+            (res, s.is_broken())
+        }?
+        match corr_write_out.0 {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err == claret.DbError { kind: .UnknownCommit, phase: .Query, write_state: .Unknown }
+                assert_err_hides_secrets(err, ["RAW_CORRUPT_LEAK", f.password.clone()])
+            },
+        }
+        assert corr_write_out.1
+
+        // Independent observer confirms both forwarded writes actually committed on SurrealDB 4.1.5.
+        let trunc_row = f.observer.execute(claret.Statement { sql: "SELECT * FROM ONLY c09_item:trunc_w;", writes: false })?
+        assert value_obj_field(trunc_row[0], "tag") == .Some(.Str("trunc"))
+        let corr_row = f.observer.execute(claret.Statement { sql: "SELECT * FROM ONLY c09_item:corrupt_w;", writes: false })?
+        assert value_obj_field(corr_row[0], "tag") == .Some(.Str("corrupt"))
+    }
+}
+
+test "live SurrealDB K03 K05 module DAG ordering, 5-tier template precedence, and allow_shared_prune end-to-end" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = m4_open_isolated_ns_fixture("k03_k05_prune")? else { return }
+        defer m4_close_isolated_ns_fixture(move f)
+
+        let td = std.r#test.TempDir.with_prefix("claret_k03_k05_prune_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let proj = td.join("proj")?
+        let core_schema_dir = std.path.join(proj, "database/modules/core/schema")
+        let app_schema_dir = std.path.join(proj, "database/modules/app/schema")
+        std.sys.Fs.make_dir_all(core_schema_dir)?
+        std.sys.Fs.make_dir_all(app_schema_dir)?
+
+        let toml_cfg = """
+folder = "database"
+
+[variables]
+tier_toml = "from_toml"
+tier_dotenv = "from_toml"
+tier_local = "from_toml"
+tier_env = "from_toml"
+tier_flag = "from_toml"
+
+[schema.core]
+
+[schema.app]
+depends_on = ["core"]
+
+[target.live]
+host = "http://127.0.0.1:${f.port}"
+ns = "${f.ns}"
+db = "${f.db}"
+user = "${f.user}"
+pass_env = "CLARET_K03_LIVE_PASS"
+schemas = ["core", "app"]
+primary = true
+"""
+        std.sys.write_text(std.path.join(proj, "surrealkit.toml"), toml_cfg)?
+
+        // K03: Discover project upward from nested module schema directory and verify DAG order.
+        let .Some(discovered) = claret.discover_project_config(app_schema_dir)? else {
+            assert false
+            return
+        }
+        assert claret.resolve_project_modules(discovered, ["app"], false)? == ["core", "app"]
+        assert claret.resolve_project_modules(discovered, ["app"], true)? == ["app"]
+
+        std.sys.write_text(
+            std.path.join(core_schema_dir, "01_core.surql"),
+            r#"DEFINE TABLE core_tbl TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD core_tag ON TABLE core_tbl TYPE string DEFAULT '${TIER_TOML}';
+"#,
+        )?
+
+        let app_v1_template = r#"DEFINE TABLE app_tbl TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD core_ref ON TABLE app_tbl TYPE option<record<core_tbl>>;
+DEFINE FIELD v_toml ON TABLE app_tbl TYPE string DEFAULT '${TIER_TOML}';
+DEFINE FIELD v_dotenv ON TABLE app_tbl TYPE string DEFAULT '${TIER_DOTENV}';
+DEFINE FIELD v_local ON TABLE app_tbl TYPE string DEFAULT '${TIER_LOCAL}';
+DEFINE FIELD v_env ON TABLE app_tbl TYPE string DEFAULT '${TIER_ENV}';
+DEFINE FIELD v_flag ON TABLE app_tbl TYPE string DEFAULT '${TIER_FLAG}';
+DEFINE FIELD v_escaped ON TABLE app_tbl TYPE string DEFAULT '$${NOT_A_VAR}';
+DEFINE TABLE app_drop_tbl TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD note ON TABLE app_drop_tbl TYPE string;
+"#
+        let app_schema_file = std.path.join(app_schema_dir, "01_app.surql")
+        std.sys.write_text(app_schema_file, app_v1_template)?
+
+        // Tier 2 (.env): present initially without .env.local
+        std.sys.write_text(
+            std.path.join(proj, ".env"),
+            "TIER_DOTENV=from_dotenv\nTIER_LOCAL=from_dotenv\nTIER_ENV=from_dotenv\nTIER_FLAG=from_dotenv\n",
+        )?
+
+        let env_pairs: Vec<(str, str)> = [
+            ("CLARET_K03_LIVE_PASS", f.password.clone()),
+            ("SURREALKIT_VAR_TIER_ENV", "from_env"),
+            ("SURREALKIT_VAR_TIER_FLAG", "from_env"),
+        ]
+
+        // 1. Live DAG sync (`-t live -s app` selects `app`, automatically expanding & ordering
+        //    dependency `core` before `app`) under tiers: TOML < .env < SURREALKIT_VAR_* < --var.
+        let sync_a = m5_run_claret_bin(
+            ["--root", proj.clone(), "-t", "live", "-s", "app", "--var", "TIER_FLAG=from_flag", "--json", "sync"],
+            env_pairs,
+        )?
+        assert sync_a.status == .Code { code: EXIT_OK }
+        let parsed_a = std.json.Value.parse(sync_a.stdout.trim())?
+        assert parsed_a.get_view("succeeded") == .Some(std.json.Value.from_u64(2u64))
+        assert parsed_a.get_view("failed") == .Some(std.json.Value.from_u64(0u64))
+        let .Some(pairs_a) = parsed_a.get_view("pairs") else { assert false; return }
+        assert pairs_a.len() == 2u64
+        assert pairs_a.at_view(0u64) is .Some(p0)
+            && p0.get_view("module") == .Some(std.json.Value.Str { value: "core" })
+            && p0.get_view("ok") == .Some(std.json.Value.Bool { value: true })
+        assert pairs_a.at_view(1u64) is .Some(p1)
+            && p1.get_view("module") == .Some(std.json.Value.Str { value: "app" })
+            && p1.get_view("ok") == .Some(std.json.Value.Bool { value: true })
+
+        // Observer creates a row and verifies live DEFAULT values resolved in Phase A.
+        let _ = f.observer.execute(claret.Statement { sql: "CREATE core_tbl:c1; CREATE app_tbl:phase_a SET core_ref = core_tbl:c1;", writes: true })?
+        let row_a = f.observer.execute(claret.Statement { sql: "SELECT * FROM ONLY app_tbl:phase_a;", writes: false })?
+        assert value_obj_field(row_a[0], "v_toml") == .Some(.Str("from_toml"))
+        assert value_obj_field(row_a[0], "v_dotenv") == .Some(.Str("from_dotenv"))
+        assert value_obj_field(row_a[0], "v_local") == .Some(.Str("from_dotenv"))
+        assert value_obj_field(row_a[0], "v_env") == .Some(.Str("from_env"))
+        assert value_obj_field(row_a[0], "v_flag") == .Some(.Str("from_flag"))
+        assert value_obj_field(row_a[0], "v_escaped") == .Some(.Str("$${NOT_A_VAR}"))
+
+        // 2. Tier 3 (.env.local): completely replaces .env (omits TIER_DOTENV so it falls back
+        //    to TOML, sets TIER_LOCAL=from_dotenv_local, still overridden by SURREALKIT_VAR_* & --var).
+        std.sys.write_text(
+            std.path.join(proj, ".env.local"),
+            "TIER_LOCAL=from_dotenv_local\nTIER_ENV=from_dotenv_local\nTIER_FLAG=from_dotenv_local\n",
+        )?
+        let sync_b = m5_run_claret_bin(
+            [
+                "--root", proj.clone(), "-t", "live", "-s", "app", "--no-deps",
+                "--var", "TIER_FLAG=from_flag", "--json", "sync", "--yes",
+            ],
+            env_pairs,
+        )?
+        assert sync_b.status == .Code { code: EXIT_OK }
+
+        let _ = f.observer.execute(claret.Statement { sql: "CREATE app_tbl:phase_b;", writes: true })?
+        let row_b = f.observer.execute(claret.Statement { sql: "SELECT * FROM ONLY app_tbl:phase_b;", writes: false })?
+        assert value_obj_field(row_b[0], "v_toml") == .Some(.Str("from_toml"))
+        assert value_obj_field(row_b[0], "v_dotenv") == .Some(.Str("from_toml"))
+        assert value_obj_field(row_b[0], "v_local") == .Some(.Str("from_dotenv_local"))
+        assert value_obj_field(row_b[0], "v_env") == .Some(.Str("from_env"))
+        assert value_obj_field(row_b[0], "v_flag") == .Some(.Str("from_flag"))
+        assert value_obj_field(row_b[0], "v_escaped") == .Some(.Str("$${NOT_A_VAR}"))
+
+        // 3. Live `allow_shared_prune` end-to-end against SurrealDB 4.1.5:
+        //    Add an unmanaged shared table `legacy_shared_tbl` via observer, then remove `app_drop_tbl` from `app`.
+        let _ = f.observer.execute(claret.Statement {
+            sql: """
+DEFINE TABLE legacy_shared_tbl TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD legacy_note ON TABLE legacy_shared_tbl TYPE string;
+""",
+            writes: true,
+        })?
+        let tables_before = m3_info_db_tables(mut f.observer)?
+        assert vec_str_contains(tables_before, "core_tbl")
+        assert vec_str_contains(tables_before, "app_tbl")
+        assert vec_str_contains(tables_before, "app_drop_tbl")
+        assert vec_str_contains(tables_before, "legacy_shared_tbl")
+        assert vec_str_contains(tables_before, "_claret_rollout")
+
+        let app_v2_template = r#"DEFINE TABLE app_tbl TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD core_ref ON TABLE app_tbl TYPE option<record<core_tbl>>;
+DEFINE FIELD v_toml ON TABLE app_tbl TYPE string DEFAULT '${TIER_TOML}';
+DEFINE FIELD v_dotenv ON TABLE app_tbl TYPE string DEFAULT '${TIER_DOTENV}';
+DEFINE FIELD v_local ON TABLE app_tbl TYPE string DEFAULT '${TIER_LOCAL}';
+DEFINE FIELD v_env ON TABLE app_tbl TYPE string DEFAULT '${TIER_ENV}';
+DEFINE FIELD v_flag ON TABLE app_tbl TYPE string DEFAULT '${TIER_FLAG}';
+DEFINE FIELD v_escaped ON TABLE app_tbl TYPE string DEFAULT '$${NOT_A_VAR}';
+"#
+        std.sys.write_text(app_schema_file, app_v2_template)?
+
+        let app_v2_rendered = claret.render_project_template(
+            app_v2_template,
+            [
+                ("TIER_TOML", "from_toml"),
+                ("TIER_DOTENV", "from_toml"),
+                ("TIER_LOCAL", "from_dotenv_local"),
+                ("TIER_ENV", "from_env"),
+                ("TIER_FLAG", "from_flag"),
+            ],
+        )?
+        let app_v2_cat = claret.schema_snapshot(app_v2_rendered)?
+
+        // 3a. Direct library `migrate_sync_preview` with allow_shared_prune=false vs true
+        let s_prev = live_fixture_fresh_observer(f)?
+        let h_prev = claret.LiveSessionHandle.new(move s_prev)
+        let (diff_mod, diff_shared) = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h_prev)) } {
+            let dm = claret.migrate_sync_preview(
+                "app",
+                app_v2_cat,
+                claret.SyncOptions { prune: true, allow_shared_prune: false },
+            )?
+            let ds = claret.migrate_sync_preview(
+                "app",
+                app_v2_cat,
+                claret.SyncOptions { prune: true, allow_shared_prune: true },
+            )?
+            (dm, ds)
+        }
+        let mod_removes_drop_tbl = false
+        for st in diff_mod.steps {
+            if st.up_sql.contains("REMOVE TABLE") && st.up_sql.contains("app_drop_tbl") {
+                mod_removes_drop_tbl = true
+            }
+            assert !st.up_sql.contains("legacy_shared_tbl")
+            assert !st.up_sql.contains("core_tbl")
+            assert !st.up_sql.contains("_claret_rollout")
+        }
+        assert mod_removes_drop_tbl
+
+        let shared_removes_drop_tbl = false
+        let shared_removes_legacy_tbl = false
+        for st in diff_shared.steps {
+            if st.up_sql.contains("REMOVE TABLE") && st.up_sql.contains("app_drop_tbl") {
+                shared_removes_drop_tbl = true
+            }
+            if st.up_sql.contains("REMOVE TABLE") && st.up_sql.contains("legacy_shared_tbl") {
+                shared_removes_legacy_tbl = true
+            }
+            assert !st.up_sql.contains("core_tbl")
+            assert !st.up_sql.contains("_claret_rollout")
+        }
+        assert shared_removes_drop_tbl
+        assert shared_removes_legacy_tbl
+        assert diff_shared.steps.len() > diff_mod.steps.len()
+
+        // 3b. CLI `--prune --dry-run` vs `--prune --allow-shared-prune --dry-run` parity (zero DB writes)
+        let dry_mod = m5_run_claret_bin(
+            [
+                "--root", proj.clone(), "-t", "live", "-s", "app", "--no-deps",
+                "--var", "TIER_FLAG=from_flag", "--json", "sync", "--prune", "--dry-run",
+            ],
+            env_pairs,
+        )?
+        assert dry_mod.status == .Code { code: EXIT_OK }
+        let dry_mod_json = std.json.Value.parse(dry_mod.stdout.trim())?
+        assert dry_mod_json.get_view("dry_run") == .Some(std.json.Value.Bool { value: true })
+        assert dry_mod_json.get_view("changes") == .Some(std.json.Value.from_u64(diff_mod.steps.len()))
+
+        let dry_shared = m5_run_claret_bin(
+            [
+                "--root", proj.clone(), "-t", "live", "-s", "app", "--no-deps",
+                "--var", "TIER_FLAG=from_flag", "--json", "sync", "--prune", "--allow-shared-prune", "--dry-run",
+            ],
+            env_pairs,
+        )?
+        assert dry_shared.status == .Code { code: EXIT_OK }
+        let dry_shared_json = std.json.Value.parse(dry_shared.stdout.trim())?
+        assert dry_shared_json.get_view("dry_run") == .Some(std.json.Value.Bool { value: true })
+        assert dry_shared_json.get_view("changes") == .Some(std.json.Value.from_u64(diff_shared.steps.len()))
+
+        // Dry runs must not mutate live DB
+        let tables_after_dry = m3_info_db_tables(mut f.observer)?
+        assert vec_str_contains(tables_after_dry, "app_drop_tbl")
+        assert vec_str_contains(tables_after_dry, "legacy_shared_tbl")
+
+        // 3c. Live `claret sync --prune --yes` (without `--allow-shared-prune`):
+        //     prunes `app_drop_tbl` while `core_tbl`, `legacy_shared_tbl`, and `_claret_rollout` survive!
+        let prune_mod = m5_run_claret_bin(
+            [
+                "--root", proj.clone(), "-t", "live", "-s", "app", "--no-deps",
+                "--var", "TIER_FLAG=from_flag", "--json", "sync", "--prune", "--yes",
+            ],
+            env_pairs,
+        )?
+        assert prune_mod.status == .Code { code: EXIT_OK }
+        let tables_after_mod_prune = m3_info_db_tables(mut f.observer)?
+        assert !vec_str_contains(tables_after_mod_prune, "app_drop_tbl")
+        assert vec_str_contains(tables_after_mod_prune, "app_tbl")
+        assert vec_str_contains(tables_after_mod_prune, "core_tbl")
+        assert vec_str_contains(tables_after_mod_prune, "legacy_shared_tbl")
+        assert vec_str_contains(tables_after_mod_prune, "_claret_rollout")
+
+        // 3d. Live `claret sync --prune --allow-shared-prune --yes`:
+        //     prunes `legacy_shared_tbl` while `core_tbl` (other module!) and `_claret_rollout` survive!
+        let prune_shared = m5_run_claret_bin(
+            [
+                "--root", proj, "-t", "live", "-s", "app", "--no-deps",
+                "--var", "TIER_FLAG=from_flag", "--json", "sync", "--prune", "--allow-shared-prune", "--yes",
+            ],
+            env_pairs,
+        )?
+        assert prune_shared.status == .Code { code: EXIT_OK }
+        let tables_after_shared_prune = m3_info_db_tables(mut f.observer)?
+        assert !vec_str_contains(tables_after_shared_prune, "legacy_shared_tbl")
+        assert !vec_str_contains(tables_after_shared_prune, "app_drop_tbl")
+        assert vec_str_contains(tables_after_shared_prune, "app_tbl")
+        assert vec_str_contains(tables_after_shared_prune, "core_tbl")
+        assert vec_str_contains(tables_after_shared_prune, "_claret_rollout")
+    }
+}
+
+test "live SurrealDB K17 K19 K20 K21 K28 rollout routing, plan, freeze, lint, live start/complete, and discard lifecycle" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = m4_open_isolated_ns_fixture("k17_k28")? else { return }
+        defer m4_close_isolated_ns_fixture(move f)
+
+        let td = std.r#test.TempDir.with_prefix("claret_k17_k28_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let proj = td.join("rollout_proj")?
+        let schema_dir = std.path.join(proj, "database/schema")
+        let snap_dir = std.path.join(proj, "database/snapshots")
+        let rollouts_dir = std.path.join(proj, "database/rollouts")
+        std.sys.Fs.make_dir_all(schema_dir)?
+        std.sys.Fs.make_dir_all(snap_dir)?
+        std.sys.Fs.make_dir_all(rollouts_dir)?
+
+        let toml_cfg = """
+folder = "database"
+
+[target.live]
+host = "http://127.0.0.1:${f.port}"
+ns = "${f.ns}"
+db = "${f.db}"
+user = "${f.user}"
+pass_env = "CLARET_K17_LIVE_PASS"
+primary = true
+
+[target.secondary]
+host = "http://127.0.0.1:${f.port}"
+ns = "${f.ns}"
+db = "dev_claret_smoke_k17_secondary"
+user = "${f.user}"
+pass_env = "CLARET_K17_LIVE_PASS"
+"""
+        std.sys.write_text(std.path.join(proj, "surrealkit.toml"), toml_cfg)?
+
+        let baseline_sql = """
+DEFINE TABLE account TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD handle ON TABLE account TYPE string;
+DEFINE FIELD legacy_tag ON TABLE account TYPE option<string>;
+"""
+        let schema_file = std.path.join(schema_dir, "01_user.surql")
+        let snap_file = std.path.join(snap_dir, "01_user.surql")
+        std.sys.write_text(schema_file, baseline_sql)?
+        std.sys.write_text(snap_file, baseline_sql)?
+
+        // Apply baseline DDL on live SurrealDB 4.1.5 and record baseline via CLI `-t live`.
+        let _ = f.actor.execute(claret.Statement { sql: baseline_sql, writes: true })?
+        let live_env: Vec<(str, str)> = [("CLARET_K17_LIVE_PASS", f.password.clone())]
+        let no_cred_env: Vec<(str, str)> = []
+
+        // K17: Refuse multi-target, --all, and named schema modules on rollout commands.
+        assert m5_run_claret_bin(["--root", proj.clone(), "rollout", "baseline", "-t", "live", "-t", "secondary"], live_env)?.status == .Code { code: EXIT_USAGE }
+        assert m5_run_claret_bin(["--root", proj.clone(), "rollout", "baseline", "--all"], live_env)?.status == .Code { code: EXIT_USAGE }
+        assert m5_run_claret_bin(["--root", proj.clone(), "rollout", "start", "001_add_profile", "-s", "core"], live_env)?.status == .Code { code: EXIT_USAGE }
+
+        let base_out = m5_run_claret_bin(
+            ["--root", proj.clone(), "rollout", "baseline", "-t", "live", "--json"],
+            live_env,
+        )?
+        assert base_out.status == .Code { code: EXIT_OK }
+        let base_json = std.json.Value.parse(base_out.stdout.trim())?
+        assert base_json.get_view("revision") == .Some(std.json.Value.from_u64(1u64))
+
+        // K19: Evolve schema (add `profile` table + `account.email`, drop `account.legacy_tag`)
+        //      and generate rollout manifest via `claret rollout plan` offline (zero credentials).
+        let evolved_sql = """
+DEFINE TABLE account TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD handle ON TABLE account TYPE string;
+DEFINE FIELD email ON TABLE account TYPE option<string>;
+DEFINE TABLE profile TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD bio ON TABLE profile TYPE string;
+"""
+        std.sys.write_text(schema_file, evolved_sql)?
+
+        let plan_dry = m5_run_claret_bin(
+            ["--root", proj.clone(), "rollout", "plan", "--name", "001_add_profile", "--dry-run"],
+            no_cred_env,
+        )?
+        assert plan_dry.status == .Code { code: EXIT_OK }
+        let manifest_json_path = std.path.join(rollouts_dir, "001_add_profile.manifest.json")
+        assert !std.sys.Fs.exists(manifest_json_path)?
+
+        let plan_write = m5_run_claret_bin(
+            ["--root", proj.clone(), "rollout", "plan", "--name", "001_add_profile"],
+            no_cred_env,
+        )?
+        assert plan_write.status == .Code { code: EXIT_OK }
+        assert std.sys.Fs.exists(manifest_json_path)?
+        let dm = std.json.decode<claret.DurableManifest>(std.sys.Fs.read_text(manifest_json_path)?)?
+        claret.verify_durable_manifest(dm)?
+        assert dm.plan.id == "001_add_profile"
+        let prev = claret.preview_rollout(dm.plan)?
+        assert !prev.expand.is_empty()
+        assert !prev.contract.is_empty()
+
+        // K21: Comment-preserving CST `claret rollout freeze` offline (zero credentials)
+        let rollout_toml_path = std.path.join(rollouts_dir, "001_add_profile.toml")
+        let expected_sha = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(evolved_sql).view_of()))
+        std.sys.write_text(
+            rollout_toml_path,
+            """
+# Live K21 header comment
+id = "001_add_profile" # inline id comment
+name = "add profile"
+source_schema_hash = "h0"
+target_schema_hash = "h1"
+
+[[steps]]
+id = "apply_start"
+phase = "start"
+kind = "apply_files"
+files = [
+    # keep this schema comment
+    "database/schema/01_user.surql", # trailing file comment
+]
+""",
+        )?
+        let freeze_out = m5_run_claret_bin(
+            ["--root", proj.clone(), "rollout", "freeze", "001_add_profile", "--json"],
+            no_cred_env,
+        )?
+        assert freeze_out.status == .Code { code: EXIT_OK }
+        let freeze_json = std.json.Value.parse(freeze_out.stdout.trim())?
+        assert freeze_json.get_view("command") == .Some(std.json.Value.Str { value: "rollout freeze" })
+        assert freeze_json.get_view("id") == .Some(std.json.Value.Str { value: "001_add_profile" })
+        assert freeze_json.get_view("frozen") == .Some(std.json.Value.Bool { value: true })
+        let frozen_text = std.sys.Fs.read_text(rollout_toml_path)?
+        assert frozen_text.contains("# Live K21 header comment")
+        assert frozen_text.contains("# inline id comment")
+        assert frozen_text.contains("# keep this schema comment")
+        assert frozen_text.contains("# trailing file comment")
+        assert frozen_text.contains("{ path = \"database/schema/01_user.surql\", hash = \"$expected_sha\" }")
+
+        // K20: `claret rollout lint` validates full chain and single ID offline, and rejects broken chain.
+        let lint_all = m5_run_claret_bin(["--root", proj.clone(), "rollout", "lint", "--json"], no_cred_env)?
+        assert lint_all.status == .Code { code: EXIT_OK }
+        let lint_all_json = std.json.Value.parse(lint_all.stdout.trim())?
+        assert lint_all_json.get_view("command") == .Some(std.json.Value.Str { value: "rollout lint" })
+        assert lint_all_json.get_view("valid") == .Some(std.json.Value.Bool { value: true })
+        assert lint_all_json.get_view("count") == .Some(std.json.Value.from_u64(1u64))
+
+        let lint_one = m5_run_claret_bin(
+            ["--root", proj.clone(), "rollout", "lint", "001_add_profile", "--json"],
+            no_cred_env,
+        )?
+        assert lint_one.status == .Code { code: EXIT_OK }
+        let lint_one_json = std.json.Value.parse(lint_one.stdout.trim())?
+        assert lint_one_json.get_view("command") == .Some(std.json.Value.Str { value: "rollout lint" })
+        assert lint_one_json.get_view("valid") == .Some(std.json.Value.Bool { value: true })
+        assert lint_one_json.get_view("count") == .Some(std.json.Value.from_u64(1u64))
+
+        let broken_toml_path = std.path.join(rollouts_dir, "002_broken_pred.toml")
+        std.sys.write_text(
+            broken_toml_path,
+            """
+id = "002_broken_pred"
+name = "broken"
+source_schema_hash = "wrong_predecessor_hash"
+target_schema_hash = "h2"
+""",
+        )?
+        let broken_lint = m5_run_claret_bin(["--root", proj.clone(), "rollout", "lint"], no_cred_env)?
+        assert broken_lint.status == .Code { code: EXIT_EXEC }
+        assert broken_lint.stderr.contains("schema drift detected")
+        std.sys.Fs.remove(broken_toml_path)?
+
+        // K17 + Live `rollout start` (positional ROLLOUT_ID BEFORE `-t live`) against SurrealDB 4.1.5
+        let start_out = m5_run_claret_bin(
+            ["--root", proj.clone(), "rollout", "start", "001_add_profile", "-t", "live", "--json"],
+            live_env,
+        )?
+        assert start_out.status == .Code { code: EXIT_OK }
+        let start_json = std.json.Value.parse(start_out.stdout.trim())?
+        assert start_json.get_view("command") == .Some(std.json.Value.Str { value: "rollout start" })
+        assert start_json.get_view("id") == .Some(std.json.Value.Str { value: "001_add_profile" })
+        assert start_json.get_view("revision") == .Some(std.json.Value.from_u64(2u64))
+
+        // Independent observer checks live SurrealDB 4.1.5 after expand (`start`):
+        // `profile` and `account.email` exist; `account.legacy_tag` still exists until `complete`.
+        let s_after_start = live_fixture_fresh_observer(f)?
+        let h_after_start = claret.LiveSessionHandle.new(move s_after_start)
+        let obs_start = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h_after_start)) } {
+            claret.introspect_database()?
+        }
+        assert vec_str_contains(m3_info_db_tables(mut f.observer)?, "profile")
+        assert m3_find_entity(obs_start.entities, "FIELD:7:account:email").is_some()
+        assert m3_find_entity(obs_start.entities, "FIELD:7:account:legacy_tag").is_some()
+        assert m3_find_entity(obs_start.entities, "FIELD:7:profile:bio").is_some()
+
+        // K17: `-t live` BEFORE `rollout status <ID>` routes cleanly without shadowing
+        let status_out = m5_run_claret_bin(
+            ["--root", proj.clone(), "-t", "live", "rollout", "status", "001_add_profile", "--json"],
+            live_env,
+        )?
+        assert status_out.status == .Code { code: EXIT_OK }
+        let status_json = std.json.Value.parse(status_out.stdout.trim())?
+        assert status_json.get_view("scope") == .Some(std.json.Value.Str { value: "default" })
+        assert status_json.get_view("exists") == .Some(std.json.Value.Bool { value: true })
+        assert status_json.get_view("revision") == .Some(std.json.Value.from_u64(2u64))
+        assert status_json.get_view("active_id") == .Some(std.json.Value.Str { value: "001_add_profile" })
+
+        // K17 + Live `rollout complete` (positional ROLLOUT_ID AFTER `-t live`) against SurrealDB 4.1.5
+        let complete_out = m5_run_claret_bin(
+            ["--root", proj.clone(), "rollout", "complete", "-t", "live", "001_add_profile", "--yes", "--json"],
+            live_env,
+        )?
+        assert complete_out.status == .Code { code: EXIT_OK }
+        let complete_json = std.json.Value.parse(complete_out.stdout.trim())?
+        assert complete_json.get_view("command") == .Some(std.json.Value.Str { value: "rollout complete" })
+        assert complete_json.get_view("id") == .Some(std.json.Value.Str { value: "001_add_profile" })
+        assert complete_json.get_view("revision") == .Some(std.json.Value.from_u64(3u64))
+
+        // Independent observer checks live SurrealDB 4.1.5 after contract (`complete`):
+        // `profile` and `account.email` remain; `account.legacy_tag` is now removed!
+        let s_after_complete = live_fixture_fresh_observer(f)?
+        let h_after_complete = claret.LiveSessionHandle.new(move s_after_complete)
+        let obs_complete = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h_after_complete)) } {
+            claret.introspect_database()?
+        }
+        assert vec_str_contains(m3_info_db_tables(mut f.observer)?, "profile")
+        assert m3_find_entity(obs_complete.entities, "FIELD:7:account:email").is_some()
+        assert m3_find_entity(obs_complete.entities, "FIELD:7:account:legacy_tag").is_none()
+
+        // K28 (matching SurrealKit `src/rollout/discard.rs` offline newest-only chain guard):
+        // refuses non-newest (older) IDs, path escapes, and missing backup snapshots without
+        // `--keep-snapshots`; cleanly removes the newest eligible manifest both with snapshot
+        // restoration and with `--keep-snapshots`.
+        let draft_toml_path = std.path.join(rollouts_dir, "002_draft_notes.toml")
+        let draft_snap_dir = std.path.join(rollouts_dir, "002_draft_notes/snapshots")
+        std.sys.Fs.make_dir_all(draft_snap_dir)?
+        std.sys.write_text(
+            draft_toml_path,
+            """
+id = "002_draft_notes"
+name = "draft notes"
+source_schema_hash = "h1"
+target_schema_hash = "h2"
+""",
+        )?
+        std.sys.write_text(std.path.join(draft_snap_dir, "01_user.surql"), evolved_sql)?
+        std.sys.write_text(snap_file, "DEFINE TABLE draft_only TYPE NORMAL SCHEMAFULL;\n")?
+
+        // Refuses discarding non-newest older ID `001_add_profile` (even with `--keep-snapshots`)
+        let disc_older = m5_run_claret_bin(["--root", proj.clone(), "rollout", "discard", "001_add_profile"], no_cred_env)?
+        assert disc_older.status == .Code { code: EXIT_EXEC }
+        assert disc_older.stderr.contains("invalid migration or rollout input")
+        let disc_older_keep = m5_run_claret_bin(["--root", proj.clone(), "rollout", "discard", "001_add_profile", "--keep-snapshots"], no_cred_env)?
+        assert disc_older_keep.status == .Code { code: EXIT_EXEC }
+        assert disc_older_keep.stderr.contains("invalid migration or rollout input")
+        assert std.sys.Fs.exists(rollout_toml_path)?
+
+        // Refuses unsafe path traversal ID
+        let disc_escape = m5_run_claret_bin(["--root", proj.clone(), "rollout", "discard", "../escape"], no_cred_env)?
+        assert disc_escape.status == .Code { code: EXIT_EXEC }
+        assert disc_escape.stderr.contains("invalid or unsafe rollout identifier")
+
+        // Cleanly discards newest unapplied draft rollout and restores snapshot content
+        let discard_draft = m5_run_claret_bin(
+            ["--root", proj.clone(), "rollout", "discard", "002_draft_notes", "--json"],
+            no_cred_env,
+        )?
+        assert discard_draft.status == .Code { code: EXIT_OK }
+        let discard_draft_json = std.json.Value.parse(discard_draft.stdout.trim())?
+        assert discard_draft_json.get_view("command") == .Some(std.json.Value.Str { value: "rollout discard" })
+        assert discard_draft_json.get_view("id") == .Some(std.json.Value.Str { value: "002_draft_notes" })
+        assert discard_draft_json.get_view("discarded") == .Some(std.json.Value.Bool { value: true })
+        assert !std.sys.Fs.exists(draft_toml_path)?
+        assert !std.sys.Fs.exists(std.path.join(rollouts_dir, "002_draft_notes"))?
+        assert std.sys.Fs.read_text(snap_file)? == evolved_sql
+        assert std.sys.Fs.exists(rollout_toml_path)?
+
+        // Cleanly discards a newest draft without backup snapshots when `--keep-snapshots` is passed,
+        // leaving `snapshots/` untouched.
+        let keep_toml_path = std.path.join(rollouts_dir, "003_draft_keep.toml")
+        std.sys.write_text(
+            keep_toml_path,
+            """
+id = "003_draft_keep"
+name = "draft keep"
+source_schema_hash = "h1"
+target_schema_hash = "h3"
+""",
+        )?
+        let discard_keep = m5_run_claret_bin(
+            ["--root", proj.clone(), "rollout", "discard", "003_draft_keep", "--keep-snapshots", "--json"],
+            no_cred_env,
+        )?
+        assert discard_keep.status == .Code { code: EXIT_OK }
+        let discard_keep_json = std.json.Value.parse(discard_keep.stdout.trim())?
+        assert discard_keep_json.get_view("command") == .Some(std.json.Value.Str { value: "rollout discard" })
+        assert discard_keep_json.get_view("id") == .Some(std.json.Value.Str { value: "003_draft_keep" })
+        assert discard_keep_json.get_view("discarded") == .Some(std.json.Value.Bool { value: true })
+        assert !std.sys.Fs.exists(keep_toml_path)?
+        assert std.sys.Fs.read_text(snap_file)? == evolved_sql
+
+        // Without `--keep-snapshots`, discarding a newest manifest lacking backup snapshots fails closed
+        let disc_no_snap = m5_run_claret_bin(["--root", proj.clone(), "rollout", "discard", "001_add_profile"], no_cred_env)?
+        assert disc_no_snap.status == .Code { code: EXIT_EXEC }
+        assert disc_no_snap.stderr.contains("invalid migration or rollout input")
+        assert std.sys.Fs.exists(rollout_toml_path)?
+
+        // Surviving frozen manifest chain still lints cleanly
+        let lint_final = m5_run_claret_bin(["--root", proj, "rollout", "lint", "--json"], no_cred_env)?
+        assert lint_final.status == .Code { code: EXIT_OK }
+        let lint_final_json = std.json.Value.parse(lint_final.stdout.trim())?
+        assert lint_final_json.get_view("valid") == .Some(std.json.Value.Bool { value: true })
+        assert lint_final_json.get_view("count") == .Some(std.json.Value.from_u64(1u64))
+    }
+}
+
+test "live SurrealDB K42 watch loop output-dir suppression wired to live execute_sync_pair_with_env" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let .Some(f) = live_fixture_open("k42_watch")? else { return }
+        defer live_fixture_close(move f)
+
+        let td = std.r#test.TempDir.with_prefix("claret_live_k42_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let proj = td.join("k42_proj")?
+        let schema_dir = std.path.join(proj, "database/schema")
+        let gen_dir = std.path.join(schema_dir, "gen")
+        std.sys.Fs.make_dir_all(gen_dir)?
+
+        let toml_cfg = """
+folder = "database"
+
+[typegen]
+blood = "database/schema/gen/models.blood"
+json = "database/schema/gen/schema.json"
+
+[target.live]
+host = "http://127.0.0.1:${f.port}"
+ns = "${f.ns}"
+db = "${f.db}"
+user = "${f.user}"
+pass_env = "CLARET_K42_WATCH_PASS"
+primary = true
+"""
+        std.sys.write_text(std.path.join(proj, "surrealkit.toml"), toml_cfg)?
+        std.sys.write_text(
+            std.path.join(schema_dir, "01_base.surql"),
+            """
+DEFINE TABLE watch_base TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD label ON TABLE watch_base TYPE string;
+""",
+        )?
+
+        let cfg = claret.parse_project_config_toml(proj, toml_cfg)?
+        let g = ParsedGlobalFlags {
+            root_dir: .Some(proj.clone()),
+            targets: ["live"],
+        }
+        let sf = SyncFlags {}
+        let env_vars: Vec<(str, str)> = [("CLARET_K42_WATCH_PASS", f.password.clone())]
+
+        // Initial live sync lands `watch_base` on SurrealDB 4.1.5.
+        let init_res = execute_sync_pair_with_env(g, cfg, ("live", "default"), sf, env_vars)?
+        assert init_res.applied >= 1u64
+        let tables_init = m3_info_db_tables(mut f.observer)?
+        assert vec_str_contains(tables_init, "watch_base")
+        assert !vec_str_contains(tables_init, "watch_added")
+
+        let ignored_dirs = collect_watch_ignored_dirs(cfg, [schema_dir.clone()])
+        assert ignored_dirs.contains(gen_dir)
+
+        let gen_blood_file = std.path.join(gen_dir, "models.blood")
+        let gen_json_file = std.path.join(gen_dir, "schema.json")
+        let added_schema_file = std.path.join(schema_dir, "02_added.surql")
+        let added_schema_sql = """
+DEFINE TABLE watch_added TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE watch_added TYPE string;
+"""
+
+        let stop = std.sync.Atomic.new(false)
+        let wf = std.sync.WaitFlag.new()
+        defer wf.close()
+        // Let macOS FSEvents flush fixture setup writes before attaching the watcher.
+        let _ = wf.wait_timeout(300_000_000u64)
+
+        let spurious_syncs: u64 = 0u64
+        let live_sync_cycles: u64 = 0u64
+        let sync_failed = false
+        let last_applied: u64 = 0u64
+
+        let summary = scope {
+            let gb_p = gen_blood_file.clone()
+            let gj_p = gen_json_file.clone()
+            let add_p = added_schema_file.clone()
+            let add_sql = move added_schema_sql
+            let writer = fork {
+                // Phase 1: Repeatedly write inside generated output dir (`gen/`) well past debounce.
+                let halted = false
+                for i in 0..3u64 {
+                    if wf.wait_timeout(200_000_000u64) || stop.load(.Acquire) {
+                        halted = true
+                        break
+                    }
+                    let _ = try std.sys.write_text(gb_p, "// generated iteration $i\n")
+                    let _ = try std.sys.write_text(gj_p, "{\"iteration\":$i}\n")
+                }
+                if !halted && !wf.wait_timeout(450_000_000u64) && !stop.load(.Acquire) {
+                    // Phase 2: Write real schema file adding `watch_added` (with bounded retries for FSEvents).
+                    let _ = try std.sys.write_text(add_p, add_sql)
+                    for _ in 0..16u64 {
+                        if wf.wait_timeout(500_000_000u64) || stop.load(.Acquire) { break }
+                        let _ = try std.sys.write_text(add_p, add_sql)
+                    }
+                }
+            }
+            defer {
+                stop.store(true, .Release)
+                wf.notify_all()
+                std.tasks.Task.join_ok(move writer)
+            }
+
+            run_sync_watch_loop_with(
+                WatchLoopOptions {
+                    roots: [schema_dir],
+                    ignored_dirs,
+                    debounce_ms: 250u64,
+                    max_cycles: .Some(2u64),
+                    max_duration_ms: .Some(12_000u64),
+                },
+            ) {
+                let has_added = (try std.sys.Fs.exists(added_schema_file)).ok() == .Some(true)
+                if !has_added {
+                    spurious_syncs += 1u64
+                    return true
+                }
+                match try execute_sync_pair_with_env(g, cfg, ("live", "default"), sf, env_vars) {
+                    .Ok(res) => {
+                        live_sync_cycles += 1u64
+                        last_applied = res.applied
+                    },
+                    .Err(_) => {
+                        sync_failed = true
+                    },
+                }
+                false
+            }?
+        }
+
+        assert !sync_failed
+        assert spurious_syncs == 0u64 || summary.overflows_handled > 0u64
+        assert summary.ignored_events >= 1u64
+        assert live_sync_cycles == 1u64
+        assert summary.cycles_run == 1u64 || summary.overflows_handled > 0u64
+        assert summary.stopped_by_callback
+        assert !summary.stopped_by_signal
+        assert last_applied >= 1u64
+
+        // Independent observer confirms `watch_added` (and its `title` field) landed live on SurrealDB 4.1.5.
+        let tables_after = m3_info_db_tables(mut f.observer)?
+        assert vec_str_contains(tables_after, "watch_base")
+        assert vec_str_contains(tables_after, "watch_added")
+        let s_obs = live_fixture_fresh_observer(f)?
+        let h_obs = claret.LiveSessionHandle.new(move s_obs)
+        let obs = provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move h_obs)) } {
+            claret.introspect_database()?
+        }
+        assert m3_find_entity(obs.entities, "FIELD:11:watch_added:title").is_some()
     }
 }
 

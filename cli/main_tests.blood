@@ -798,38 +798,57 @@ test "K09 watch debounce clamping, clean signal shutdown, and temp dir change de
     }
 
     // 2. Live temp directory edit triggers debounced cycle (>= 250ms) and clean signal shutdown
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Test, std.os.Libc } {
+    //    Use a bounded-retry background writer so FSEvents startup latency under heavy parallel
+    //    CPU load can never drop the only edit and stall until test timeout.
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Signals.Test, std.os.Libc, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("claret_watch_sig_")?
         defer std.r#test.TempDir.close_quiet(move td)
 
         let target_file = td.join("schema.surql")?
-        let cmd = std.sys.command("/bin/sh")
-        cmd.args = [
-            "-c",
-            r#"/bin/sleep 0.25 && printf 'DEFINE TABLE a;\n' > "$1" && /bin/sleep 0.05 && printf 'DEFINE TABLE b;\n' > "$1""#,
-            "toucher",
-            target_file,
-        ]
-        let writer = std.sys.spawn_io(
-            cmd,
-            std.sys.SpawnOptions {
-                stdin: .Null,
-                stdout: .Null,
-                stderr: .Null,
-                own_group: true,
-                reset_sigpipe: true,
-            },
-        )?
-        defer std.sys.IoChild.abort(move writer)
+        let stop = std.sync.Atomic.new(false)
+        let done_wf = std.sync.WaitFlag.new()
+        defer done_wf.close()
+        // Let macOS FSEvents flush the TempDir mkdir event before attaching the watcher.
+        let _ = done_wf.wait_timeout(300_000_000u64)
 
         let seen: u64 = 0
         let t0 = std.sys.Clock.now()
-        let summary = run_sync_watch_loop([td.path()], 100, .Some(5)) {
-            assert std.sys.Signals.Test.is_watching(.Int)
-            seen += 1
-            std.sys.Signals.Test.inject(.Int)
-            true
-        }?
+        let summary = scope {
+            let writer_path = target_file.clone()
+            let writer = fork {
+                if !done_wf.wait_timeout(200_000_000u64) && !stop.load(.Acquire) {
+                    let _ = try std.sys.write_text(writer_path, "DEFINE TABLE a;\n")
+                }
+                if !done_wf.wait_timeout(50_000_000u64) && !stop.load(.Acquire) {
+                    let _ = try std.sys.write_text(writer_path, "DEFINE TABLE b;\n")
+                }
+                for retry_i in 0..16u64 {
+                    if done_wf.wait_timeout(500_000_000u64) || stop.load(.Acquire) {
+                        break
+                    }
+                    let _ = try std.sys.write_text(writer_path, "DEFINE TABLE b_$retry_i;\n")
+                }
+            }
+            defer {
+                stop.store(true, .Release)
+                done_wf.notify_all()
+                std.tasks.Task.join_ok(move writer)
+            }
+
+            run_sync_watch_loop_with(
+                WatchLoopOptions {
+                    roots: [td.path()],
+                    debounce_ms: 100u64,
+                    max_cycles: .Some(5u64),
+                    max_duration_ms: .Some(12_000u64),
+                },
+            ) {
+                assert std.sys.Signals.Test.is_watching(.Int)
+                seen += 1
+                std.sys.Signals.Test.inject(.Int)
+                true
+            }?
+        }
         let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
         assert seen == 1
         assert summary.cycles_run == 1
@@ -840,35 +859,49 @@ test "K09 watch debounce clamping, clean signal shutdown, and temp dir change de
     }
 
     // 3. Live temp directory edit with real Host signals stops cleanly at max_cycles = 1
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("claret_watch_dir_")?
         defer std.r#test.TempDir.close_quiet(move td)
 
         let target_file = td.join("schema.surql")?
-        let cmd = std.sys.command("/bin/sh")
-        cmd.args = [
-            "-c",
-            r#"/bin/sleep 0.25 && printf 'DEFINE TABLE c;\n' > "$1""#,
-            "toucher",
-            target_file,
-        ]
-        let writer = std.sys.spawn_io(
-            cmd,
-            std.sys.SpawnOptions {
-                stdin: .Null,
-                stdout: .Null,
-                stderr: .Null,
-                own_group: true,
-                reset_sigpipe: true,
-            },
-        )?
-        defer std.sys.IoChild.abort(move writer)
+        let stop = std.sync.Atomic.new(false)
+        let done_wf = std.sync.WaitFlag.new()
+        defer done_wf.close()
+        // Let macOS FSEvents flush the TempDir mkdir event before attaching the watcher.
+        let _ = done_wf.wait_timeout(300_000_000u64)
 
         let seen: u64 = 0
-        let summary = run_sync_watch_loop([td.path()], 250, .Some(1)) {
-            seen += 1
-            true
-        }?
+        let summary = scope {
+            let writer_path = target_file.clone()
+            let writer = fork {
+                if !done_wf.wait_timeout(200_000_000u64) && !stop.load(.Acquire) {
+                    let _ = try std.sys.write_text(writer_path, "DEFINE TABLE c;\n")
+                }
+                for retry_i in 0..16u64 {
+                    if done_wf.wait_timeout(500_000_000u64) || stop.load(.Acquire) {
+                        break
+                    }
+                    let _ = try std.sys.write_text(writer_path, "DEFINE TABLE c_$retry_i;\n")
+                }
+            }
+            defer {
+                stop.store(true, .Release)
+                done_wf.notify_all()
+                std.tasks.Task.join_ok(move writer)
+            }
+
+            run_sync_watch_loop_with(
+                WatchLoopOptions {
+                    roots: [td.path()],
+                    debounce_ms: 250u64,
+                    max_cycles: .Some(1u64),
+                    max_duration_ms: .Some(12_000u64),
+                },
+            ) {
+                seen += 1
+                true
+            }?
+        }
         assert seen == 1
         assert summary.cycles_run == 1
         assert summary.stopped_by_max_cycles
@@ -2105,7 +2138,7 @@ test "M5 K42 watch_path_is_ignored boundary matching, collect_watch_ignored_dirs
     assert !watch_path_is_ignored("", ["/proj/generated"])
 
     // 2. collect_watch_ignored_dirs gathers configured json_out/ts_out/blood_out parents & emitter outs
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let cfg = claret.ProjectConfig {
             root: "/proj",
             folder: "database",
@@ -2157,48 +2190,62 @@ test "M5 K42 watch_path_is_ignored boundary matching, collect_watch_ignored_dirs
 
         let gen_file = std.path.join(generated_dir, "types.ts")
         let schema_file = std.path.join(schema_dir, "app.surql")
-        let cmd = std.sys.command("/bin/sh")
-        cmd.args = [
-            "-c",
-            r#"/bin/sleep 0.35 && printf 'export type Generated = {};\n' > "$1" && /bin/sleep 0.65 && printf 'DEFINE TABLE person SCHEMAFULL;\n' > "$2""#,
-            "watch_filter_probe",
-            gen_file.clone(),
-            schema_file.clone(),
-        ]
-        let writer = std.sys.spawn_io(
-            cmd,
-            std.sys.SpawnOptions {
-                stdin: .Null,
-                stdout: .Null,
-                stderr: .Null,
-                own_group: true,
-                reset_sigpipe: true,
-            },
-        )?
-        defer std.sys.IoChild.abort(move writer)
+        let stop1 = std.sync.Atomic.new(false)
+        let wf1 = std.sync.WaitFlag.new()
+        defer wf1.close()
+        // Let macOS FSEvents flush fixture directory mkdir events before attaching the watcher.
+        let _ = wf1.wait_timeout(300_000_000u64)
 
         let saw_schema_file = false
         let fired_on_ignored_only = false
-        let summary = run_sync_watch_loop_with(
-            WatchLoopOptions {
-                roots: [td.path()],
-                ignored_dirs: [generated_dir],
-                debounce_ms: 250u64,
-                max_cycles: .Some(4u64),
-            },
-        ) {
-            let has_schema = (try std.sys.Fs.exists(schema_file)).ok() == .Some(true)
-            let has_gen = (try std.sys.Fs.exists(gen_file)).ok() == .Some(true)
-            if has_schema {
-                saw_schema_file = true
-                false
-            } else {
-                if has_gen {
-                    fired_on_ignored_only = true
+        let summary = scope {
+            let gen_p = gen_file.clone()
+            let schema_p = schema_file.clone()
+            let writer = fork {
+                let halted = false
+                for g_i in 0..3u64 {
+                    if wf1.wait_timeout(200_000_000u64) || stop1.load(.Acquire) {
+                        halted = true
+                        break
+                    }
+                    let _ = try std.sys.write_text(gen_p, "export type Generated$g_i = {};\n")
                 }
-                true
+                if !halted && !wf1.wait_timeout(450_000_000u64) && !stop1.load(.Acquire) {
+                    let _ = try std.sys.write_text(schema_p, "DEFINE TABLE person SCHEMAFULL;\n")
+                    for retry_i in 0..16u64 {
+                        if wf1.wait_timeout(500_000_000u64) || stop1.load(.Acquire) { break }
+                        let _ = try std.sys.write_text(schema_p, "DEFINE TABLE person_$retry_i SCHEMAFULL;\n")
+                    }
+                }
             }
-        }?
+            defer {
+                stop1.store(true, .Release)
+                wf1.notify_all()
+                std.tasks.Task.join_ok(move writer)
+            }
+
+            run_sync_watch_loop_with(
+                WatchLoopOptions {
+                    roots: [td.path()],
+                    ignored_dirs: [generated_dir],
+                    debounce_ms: 250u64,
+                    max_cycles: .Some(4u64),
+                    max_duration_ms: .Some(12_000u64),
+                },
+            ) {
+                let has_schema = (try std.sys.Fs.exists(schema_file)).ok() == .Some(true)
+                let has_gen = (try std.sys.Fs.exists(gen_file)).ok() == .Some(true)
+                if has_schema {
+                    saw_schema_file = true
+                    false
+                } else {
+                    if has_gen {
+                        fired_on_ignored_only = true
+                    }
+                    true
+                }
+            }?
+        }
         assert saw_schema_file
         assert !fired_on_ignored_only || summary.overflows_handled > 0u64
         assert summary.cycles_run >= 1u64
@@ -2210,49 +2257,64 @@ test "M5 K42 watch_path_is_ignored boundary matching, collect_watch_ignored_dirs
         let future_gen_dir = td.join("future_generated")?
         let future_gen_file = std.path.join(future_gen_dir, "models.blood")
         let schema_file2 = std.path.join(schema_dir, "app2.surql")
-        let cmd2 = std.sys.command("/bin/sh")
-        cmd2.args = [
-            "-c",
-            r#"/bin/sleep 0.35 && /bin/mkdir -p "$1" && printf 'namespace gen\n' > "$2" && /bin/sleep 0.65 && printf 'DEFINE TABLE item SCHEMAFULL;\n' > "$3""#,
-            "watch_future_dir_probe",
-            future_gen_dir.clone(),
-            future_gen_file.clone(),
-            schema_file2.clone(),
-        ]
-        let writer2 = std.sys.spawn_io(
-            cmd2,
-            std.sys.SpawnOptions {
-                stdin: .Null,
-                stdout: .Null,
-                stderr: .Null,
-                own_group: true,
-                reset_sigpipe: true,
-            },
-        )?
-        defer std.sys.IoChild.abort(move writer2)
+        let stop2 = std.sync.Atomic.new(false)
+        let wf2 = std.sync.WaitFlag.new()
+        defer wf2.close()
+        // Let macOS FSEvents flush prior writes from part 3 before opening the second watcher.
+        let _ = wf2.wait_timeout(300_000_000u64)
 
         let saw_schema_file2 = false
         let fired_on_ignored_only2 = false
-        let summary2 = run_sync_watch_loop_with(
-            WatchLoopOptions {
-                roots: [td.path()],
-                ignored_dirs: [future_gen_dir],
-                debounce_ms: 250u64,
-                max_cycles: .Some(4u64),
-            },
-        ) {
-            let has_schema = (try std.sys.Fs.exists(schema_file2)).ok() == .Some(true)
-            let has_gen = (try std.sys.Fs.exists(future_gen_file)).ok() == .Some(true)
-            if has_schema {
-                saw_schema_file2 = true
-                false
-            } else {
-                if has_gen {
-                    fired_on_ignored_only2 = true
+        let summary2 = scope {
+            let fdir_p = future_gen_dir.clone()
+            let fgen_p = future_gen_file.clone()
+            let schema2_p = schema_file2.clone()
+            let writer2 = fork {
+                let halted = false
+                for g_i in 0..3u64 {
+                    if wf2.wait_timeout(200_000_000u64) || stop2.load(.Acquire) {
+                        halted = true
+                        break
+                    }
+                    let _ = try std.sys.Fs.make_dir_all(fdir_p)
+                    let _ = try std.sys.write_text(fgen_p, "namespace gen_$g_i\n")
                 }
-                true
+                if !halted && !wf2.wait_timeout(450_000_000u64) && !stop2.load(.Acquire) {
+                    let _ = try std.sys.write_text(schema2_p, "DEFINE TABLE item SCHEMAFULL;\n")
+                    for retry_i in 0..16u64 {
+                        if wf2.wait_timeout(500_000_000u64) || stop2.load(.Acquire) { break }
+                        let _ = try std.sys.write_text(schema2_p, "DEFINE TABLE item_$retry_i SCHEMAFULL;\n")
+                    }
+                }
             }
-        }?
+            defer {
+                stop2.store(true, .Release)
+                wf2.notify_all()
+                std.tasks.Task.join_ok(move writer2)
+            }
+
+            run_sync_watch_loop_with(
+                WatchLoopOptions {
+                    roots: [td.path()],
+                    ignored_dirs: [future_gen_dir],
+                    debounce_ms: 250u64,
+                    max_cycles: .Some(4u64),
+                    max_duration_ms: .Some(12_000u64),
+                },
+            ) {
+                let has_schema = (try std.sys.Fs.exists(schema_file2)).ok() == .Some(true)
+                let has_gen = (try std.sys.Fs.exists(future_gen_file)).ok() == .Some(true)
+                if has_schema {
+                    saw_schema_file2 = true
+                    false
+                } else {
+                    if has_gen {
+                        fired_on_ignored_only2 = true
+                    }
+                    true
+                }
+            }?
+        }
         assert saw_schema_file2
         assert !fired_on_ignored_only2 || summary2.overflows_handled > 0u64
         assert summary2.cycles_run >= 1u64
@@ -2318,12 +2380,42 @@ test "M5 Final Review fixes: mcp stdout JSON-RPC purity under --json/env, --allo
                 }
             }
 
-            // Finding #5 CLI side: `claret sync --allow-shared-prune` is refused with EXIT_USAGE
+            // Track 2A CLI side: `--allow-shared-prune` requires `--prune` and refuses `--no-prune` combos with EXIT_USAGE
             std.sys.Stdio.Capture.clear_stdout()
             std.sys.Stdio.Capture.clear_stderr()
             assert run_cli_args(["sync", "--allow-shared-prune"]) == EXIT_USAGE
             let sp_err = std.sys.Stdio.Capture.stderr_text()?
-            assert sp_err.contains("--allow-shared-prune is not yet supported")
+            assert sp_err.contains("--allow-shared-prune requires --prune")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(["sync", "--no-prune", "--allow-shared-prune"]) == EXIT_USAGE
+            let sp_conflict1 = std.sys.Stdio.Capture.stderr_text()?
+            assert sp_conflict1.contains("--no-prune cannot be combined with --allow-shared-prune")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(["sync", "--allow-shared-prune", "--no-prune"]) == EXIT_USAGE
+            let sp_conflict2 = std.sys.Stdio.Capture.stderr_text()?
+            assert sp_conflict2.contains("--no-prune cannot be combined with --allow-shared-prune")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(["sync", "--prune", "--no-prune", "--allow-shared-prune"]) == EXIT_USAGE
+            let sp_conflict3 = std.sys.Stdio.Capture.stderr_text()?
+            assert sp_conflict3.contains("--no-prune cannot be combined with --allow-shared-prune")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_cli_args(["sync", "--prune", "--allow-shared-prune", "--allow-all-statements"]) == EXIT_USAGE
+            let sp_conflict_all = std.sys.Stdio.Capture.stderr_text()?
+            assert sp_conflict_all.contains("--allow-shared-prune cannot be combined with --allow-all-statements")
+
+            // Valid combination `--prune --allow-shared-prune` parses cleanly into SyncFlags
+            let parsed_sf = parse_sync_flags(["sync", "--prune", "--allow-shared-prune", "--yes"], "claret")?
+            assert parsed_sf.prune
+            assert parsed_sf.allow_shared_prune
+            assert parsed_sf.yes
         }
 
         // Finding #6: collect_watch_ignored_dirs canonicalizes symlink aliases for watch roots

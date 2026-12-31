@@ -1,0 +1,3 @@
+DEFINE TABLE post SCHEMAFULL;
+DEFINE FIELD author ON TABLE post TYPE record<user>;
+DEFINE FIELD title ON TABLE post TYPE string;

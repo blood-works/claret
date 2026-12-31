@@ -1,0 +1,12 @@
+[package]
+name = "claret-macros"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust proc-macros (embed_schema!, embed_seed!) for Claret (K41)"
+license = "Apache-2.0"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+claret-embed-core = { path = "../claret-embed-core" }

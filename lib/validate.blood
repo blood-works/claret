@@ -44,6 +44,13 @@ pub enum ValidationMode {
     Row
 }
 
+/// Table-level validation flags grouping schemafulness and relation mode cleanly.
+@derive(Copy, Eq)
+pub struct FieldValidationOptions {
+    schemafull: bool = true,
+    relation: bool = false,
+}
+
 // ---------------------------------------------------------------------------
 // Path Formatting & Internal Helpers
 // ---------------------------------------------------------------------------
@@ -1303,8 +1310,7 @@ priv fn validate_table_object_inner(
 /// Populates absent client `lazy_default` fields on `Create { fills_defaults: true }`.
 pub fn safe_parse_fields(
     table_name: str,
-    schemafull: bool,
-    relation: bool,
+    options: FieldValidationOptions,
     in_tables: Vec<str>,
     out_tables: Vec<str>,
     fields: Vec<FieldSpec>,
@@ -1314,8 +1320,8 @@ pub fn safe_parse_fields(
     let issues: Vec<ValidationIssue> = []
     let prepared = validate_table_object_inner(
         table_name,
-        schemafull,
-        relation,
+        options.schemafull,
+        options.relation,
         in_tables,
         out_tables,
         fields,
@@ -2185,13 +2191,14 @@ priv fn validate_prepare_create_set_fields(
 /// applying client-side `lazy_default`s before dispatch and rejecting invalid writes with redacted errors.
 pub fn validate_and_prepare_write_fields(
     table_name: str,
-    schemafull: bool,
-    relation: bool,
+    options: FieldValidationOptions,
     in_tables: Vec<str>,
     out_tables: Vec<str>,
     fields: Vec<FieldSpec>,
     write: Write,
 ) -> Result<Write, ValidationError> {
+    let schemafull = options.schemafull
+    let relation = options.relation
     let kind = query_write_kind(write)
     if kind is .Delete {
         return .Ok(write.clone())
@@ -2375,13 +2382,14 @@ pub fn validate_and_prepare_write_fields(
 /// `lazy_default`s per row and failing with indexed paths (`[i].field`) before dispatch on any error.
 pub fn validate_and_prepare_insert_fields(
     table_name: str,
-    schemafull: bool,
-    relation: bool,
+    options: FieldValidationOptions,
     in_tables: Vec<str>,
     out_tables: Vec<str>,
     fields: Vec<FieldSpec>,
     insert_q: Insert,
 ) -> Result<Insert, ValidationError> {
+    let schemafull = options.schemafull
+    let relation = options.relation
     let issues: Vec<ValidationIssue> = []
     let val_expr = query_insert_value(insert_q)
     let prepared_opt: Option<Value> = .None

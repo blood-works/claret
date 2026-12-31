@@ -273,7 +273,7 @@ test "typegen handles self-referential links, Blood keywords, and colliding fiel
     assert count_occurrences(blood, "pub struct PersonTable {}") == 1
     assert blood.contains("pub fn PersonTable.parent() -> claret.LinkField<PersonTable, PersonTable, claret.Writable>")
 
-    // Review Focus #2: Blood 0.0.25 keywords escaped with r#... and colliding names deterministically disambiguated.
+    // Review Focus #2: Blood 0.0.28 keywords escaped with r#... and colliding names deterministically disambiguated.
     assert blood.contains("r#in: str")
     assert blood.contains("r#type: str")
     assert blood.contains("r#match: i64")

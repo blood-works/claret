@@ -5222,18 +5222,7 @@ pub fn ImportMlModelResponse.merge_reader(move msg: ImportMlModelResponse, mut r
 
 pub const SURREAL_DB_SERVICE_SERVICE: str = "surrealdb.protocol.rpc.v1.SurrealDBService"
 
-pub struct SurrealDBServiceMethodDesc {
-    pub name: str,
-    pub path: str,
-    pub input_proto: str,
-    pub output_proto: str,
-    pub input_blood: str,
-    pub output_blood: str,
-    pub client_streaming: bool,
-    pub server_streaming: bool,
-}
-
-pub const SURREAL_DB_SERVICE_GET_CAPABILITIES: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_GET_CAPABILITIES: proto.MethodDesc = proto.MethodDesc {
     name: "GetCapabilities",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/GetCapabilities",
     input_proto: "surrealdb.protocol.rpc.v1.GetCapabilitiesRequest",
@@ -5244,7 +5233,7 @@ pub const SURREAL_DB_SERVICE_GET_CAPABILITIES: SurrealDBServiceMethodDesc = Surr
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_HEALTH: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_HEALTH: proto.MethodDesc = proto.MethodDesc {
     name: "Health",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/Health",
     input_proto: "surrealdb.protocol.rpc.v1.HealthRequest",
@@ -5255,7 +5244,7 @@ pub const SURREAL_DB_SERVICE_HEALTH: SurrealDBServiceMethodDesc = SurrealDBServi
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_ATTACH_SESSION: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_ATTACH_SESSION: proto.MethodDesc = proto.MethodDesc {
     name: "AttachSession",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession",
     input_proto: "surrealdb.protocol.rpc.v1.AttachSessionRequest",
@@ -5266,7 +5255,7 @@ pub const SURREAL_DB_SERVICE_ATTACH_SESSION: SurrealDBServiceMethodDesc = Surrea
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_DETACH_SESSION: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_DETACH_SESSION: proto.MethodDesc = proto.MethodDesc {
     name: "DetachSession",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession",
     input_proto: "surrealdb.protocol.rpc.v1.DetachSessionRequest",
@@ -5277,7 +5266,7 @@ pub const SURREAL_DB_SERVICE_DETACH_SESSION: SurrealDBServiceMethodDesc = Surrea
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_RESET_SESSION: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_RESET_SESSION: proto.MethodDesc = proto.MethodDesc {
     name: "ResetSession",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/ResetSession",
     input_proto: "surrealdb.protocol.rpc.v1.ResetSessionRequest",
@@ -5288,7 +5277,7 @@ pub const SURREAL_DB_SERVICE_RESET_SESSION: SurrealDBServiceMethodDesc = Surreal
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_USE: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_USE: proto.MethodDesc = proto.MethodDesc {
     name: "Use",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/Use",
     input_proto: "surrealdb.protocol.rpc.v1.UseRequest",
@@ -5299,7 +5288,7 @@ pub const SURREAL_DB_SERVICE_USE: SurrealDBServiceMethodDesc = SurrealDBServiceM
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_SET_VARIABLE: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_SET_VARIABLE: proto.MethodDesc = proto.MethodDesc {
     name: "SetVariable",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/SetVariable",
     input_proto: "surrealdb.protocol.rpc.v1.SetVariableRequest",
@@ -5310,7 +5299,7 @@ pub const SURREAL_DB_SERVICE_SET_VARIABLE: SurrealDBServiceMethodDesc = SurrealD
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_UNSET_VARIABLE: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_UNSET_VARIABLE: proto.MethodDesc = proto.MethodDesc {
     name: "UnsetVariable",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/UnsetVariable",
     input_proto: "surrealdb.protocol.rpc.v1.UnsetVariableRequest",
@@ -5321,7 +5310,7 @@ pub const SURREAL_DB_SERVICE_UNSET_VARIABLE: SurrealDBServiceMethodDesc = Surrea
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_SIGNUP: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_SIGNUP: proto.MethodDesc = proto.MethodDesc {
     name: "Signup",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/Signup",
     input_proto: "surrealdb.protocol.rpc.v1.SignupRequest",
@@ -5332,7 +5321,7 @@ pub const SURREAL_DB_SERVICE_SIGNUP: SurrealDBServiceMethodDesc = SurrealDBServi
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_SIGNIN: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_SIGNIN: proto.MethodDesc = proto.MethodDesc {
     name: "Signin",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin",
     input_proto: "surrealdb.protocol.rpc.v1.SigninRequest",
@@ -5343,7 +5332,7 @@ pub const SURREAL_DB_SERVICE_SIGNIN: SurrealDBServiceMethodDesc = SurrealDBServi
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_AUTHENTICATE: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_AUTHENTICATE: proto.MethodDesc = proto.MethodDesc {
     name: "Authenticate",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/Authenticate",
     input_proto: "surrealdb.protocol.rpc.v1.AuthenticateRequest",
@@ -5354,7 +5343,7 @@ pub const SURREAL_DB_SERVICE_AUTHENTICATE: SurrealDBServiceMethodDesc = SurrealD
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_REFRESH_TOKENS: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_REFRESH_TOKENS: proto.MethodDesc = proto.MethodDesc {
     name: "RefreshTokens",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/RefreshTokens",
     input_proto: "surrealdb.protocol.rpc.v1.RefreshTokensRequest",
@@ -5365,7 +5354,7 @@ pub const SURREAL_DB_SERVICE_REFRESH_TOKENS: SurrealDBServiceMethodDesc = Surrea
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_REVOKE_TOKENS: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_REVOKE_TOKENS: proto.MethodDesc = proto.MethodDesc {
     name: "RevokeTokens",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/RevokeTokens",
     input_proto: "surrealdb.protocol.rpc.v1.RevokeTokensRequest",
@@ -5376,7 +5365,7 @@ pub const SURREAL_DB_SERVICE_REVOKE_TOKENS: SurrealDBServiceMethodDesc = Surreal
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_INVALIDATE: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_INVALIDATE: proto.MethodDesc = proto.MethodDesc {
     name: "Invalidate",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/Invalidate",
     input_proto: "surrealdb.protocol.rpc.v1.InvalidateRequest",
@@ -5387,7 +5376,7 @@ pub const SURREAL_DB_SERVICE_INVALIDATE: SurrealDBServiceMethodDesc = SurrealDBS
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_BEGIN_TRANSACTION: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_BEGIN_TRANSACTION: proto.MethodDesc = proto.MethodDesc {
     name: "BeginTransaction",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/BeginTransaction",
     input_proto: "surrealdb.protocol.rpc.v1.BeginTransactionRequest",
@@ -5398,7 +5387,7 @@ pub const SURREAL_DB_SERVICE_BEGIN_TRANSACTION: SurrealDBServiceMethodDesc = Sur
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_COMMIT_TRANSACTION: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_COMMIT_TRANSACTION: proto.MethodDesc = proto.MethodDesc {
     name: "CommitTransaction",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/CommitTransaction",
     input_proto: "surrealdb.protocol.rpc.v1.CommitTransactionRequest",
@@ -5409,7 +5398,7 @@ pub const SURREAL_DB_SERVICE_COMMIT_TRANSACTION: SurrealDBServiceMethodDesc = Su
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_CANCEL_TRANSACTION: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_CANCEL_TRANSACTION: proto.MethodDesc = proto.MethodDesc {
     name: "CancelTransaction",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/CancelTransaction",
     input_proto: "surrealdb.protocol.rpc.v1.CancelTransactionRequest",
@@ -5420,7 +5409,7 @@ pub const SURREAL_DB_SERVICE_CANCEL_TRANSACTION: SurrealDBServiceMethodDesc = Su
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_QUERY: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_QUERY: proto.MethodDesc = proto.MethodDesc {
     name: "Query",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/Query",
     input_proto: "surrealdb.protocol.rpc.v1.QueryRequest",
@@ -5431,7 +5420,7 @@ pub const SURREAL_DB_SERVICE_QUERY: SurrealDBServiceMethodDesc = SurrealDBServic
     server_streaming: true,
 }
 
-pub const SURREAL_DB_SERVICE_RUN: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_RUN: proto.MethodDesc = proto.MethodDesc {
     name: "Run",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/Run",
     input_proto: "surrealdb.protocol.rpc.v1.RunRequest",
@@ -5442,7 +5431,7 @@ pub const SURREAL_DB_SERVICE_RUN: SurrealDBServiceMethodDesc = SurrealDBServiceM
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_KILL: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_KILL: proto.MethodDesc = proto.MethodDesc {
     name: "Kill",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/Kill",
     input_proto: "surrealdb.protocol.rpc.v1.KillRequest",
@@ -5453,7 +5442,7 @@ pub const SURREAL_DB_SERVICE_KILL: SurrealDBServiceMethodDesc = SurrealDBService
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_SUBSCRIBE: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_SUBSCRIBE: proto.MethodDesc = proto.MethodDesc {
     name: "Subscribe",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/Subscribe",
     input_proto: "surrealdb.protocol.rpc.v1.SubscribeRequest",
@@ -5464,7 +5453,7 @@ pub const SURREAL_DB_SERVICE_SUBSCRIBE: SurrealDBServiceMethodDesc = SurrealDBSe
     server_streaming: true,
 }
 
-pub const SURREAL_DB_SERVICE_IMPORT_SURQL: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_IMPORT_SURQL: proto.MethodDesc = proto.MethodDesc {
     name: "ImportSurql",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/ImportSurql",
     input_proto: "surrealdb.protocol.rpc.v1.ImportSurqlRequest",
@@ -5475,7 +5464,7 @@ pub const SURREAL_DB_SERVICE_IMPORT_SURQL: SurrealDBServiceMethodDesc = SurrealD
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_EXPORT_SURQL: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_EXPORT_SURQL: proto.MethodDesc = proto.MethodDesc {
     name: "ExportSurql",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/ExportSurql",
     input_proto: "surrealdb.protocol.rpc.v1.ExportSurqlRequest",
@@ -5486,7 +5475,7 @@ pub const SURREAL_DB_SERVICE_EXPORT_SURQL: SurrealDBServiceMethodDesc = SurrealD
     server_streaming: true,
 }
 
-pub const SURREAL_DB_SERVICE_EXPORT_ML_MODEL: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_EXPORT_ML_MODEL: proto.MethodDesc = proto.MethodDesc {
     name: "ExportMlModel",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/ExportMlModel",
     input_proto: "surrealdb.protocol.rpc.v1.ExportMlModelRequest",
@@ -5497,7 +5486,7 @@ pub const SURREAL_DB_SERVICE_EXPORT_ML_MODEL: SurrealDBServiceMethodDesc = Surre
     server_streaming: true,
 }
 
-pub const SURREAL_DB_SERVICE_IMPORT_ML_MODEL: SurrealDBServiceMethodDesc = SurrealDBServiceMethodDesc {
+pub const SURREAL_DB_SERVICE_IMPORT_ML_MODEL: proto.MethodDesc = proto.MethodDesc {
     name: "ImportMlModel",
     path: "/surrealdb.protocol.rpc.v1.SurrealDBService/ImportMlModel",
     input_proto: "surrealdb.protocol.rpc.v1.ImportMlModelRequest",
@@ -5508,7 +5497,7 @@ pub const SURREAL_DB_SERVICE_IMPORT_ML_MODEL: SurrealDBServiceMethodDesc = Surre
     server_streaming: false,
 }
 
-pub const SURREAL_DB_SERVICE_METHODS: [SurrealDBServiceMethodDesc; 25] = [
+pub const SURREAL_DB_SERVICE_METHODS: [proto.MethodDesc; 25] = [
     SURREAL_DB_SERVICE_GET_CAPABILITIES,
     SURREAL_DB_SERVICE_HEALTH,
     SURREAL_DB_SERVICE_ATTACH_SESSION,

@@ -44,7 +44,7 @@ priv fn mock_h2_respond_ok(
     mut socket: http.H2Socket,
     stream: u32,
     move body: Vec<u8>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let msg = http.H2Message {
         headers: grpc.response_headers(.Identity, grpc.Metadata.new()),
         body: move body,
@@ -58,7 +58,7 @@ priv fn mock_h2_respond_status(
     mut socket: http.H2Socket,
     stream: u32,
     status: grpc.Status,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let msg = http.H2Message {
         headers: grpc.trailers_only_headers(status, grpc.Metadata.new()),
         body: [],
@@ -106,6 +106,17 @@ priv fn serve_mock_upstream_conn(
     state: MockUpstreamState,
     stop: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { tls.Disabled } {
+        serve_mock_upstream_conn_inner(move fd, conn_num, state, stop)
+    }
+}
+
+priv fn serve_mock_upstream_conn_inner(
+    move fd: std.os.Fd,
+    conn_num: u64,
+    state: MockUpstreamState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Buffered }) catch {
         http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
         | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }

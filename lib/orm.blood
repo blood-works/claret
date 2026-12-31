@@ -218,8 +218,10 @@ pub fn TableSchema.ddl_statements(t: TableSchema) -> Vec<SchemaDefinition> fails
 pub fn safe_parse_table(table: TableSchema, value: Value, mode: ValidationMode) -> Result<Value, ValidationError> {
     safe_parse_fields(
         table.name,
-        table.options.mode is .Full,
-        table.kind is .Relation,
+        FieldValidationOptions {
+            schemafull: table.options.mode is .Full,
+            relation: table.kind is .Relation,
+        },
         table.in_tables,
         table.out_tables,
         table.fields,
@@ -1681,8 +1683,10 @@ pub fn Orm.build_write(
     let prepared = if should_validate {
         match validate_and_prepare_write_fields(
             tbl.name,
-            tbl.options.mode is .Full,
-            tbl.kind is .Relation,
+            FieldValidationOptions {
+                schemafull: tbl.options.mode is .Full,
+                relation: tbl.kind is .Relation,
+            },
             tbl.in_tables,
             tbl.out_tables,
             tbl.fields,
@@ -1770,8 +1774,10 @@ pub fn Orm.build_insert(
     let prepared = if should_validate {
         match validate_and_prepare_insert_fields(
             tbl.name,
-            tbl.options.mode is .Full,
-            tbl.kind is .Relation,
+            FieldValidationOptions {
+                schemafull: tbl.options.mode is .Full,
+                relation: tbl.kind is .Relation,
+            },
             tbl.in_tables,
             tbl.out_tables,
             tbl.fields,
@@ -1949,8 +1955,10 @@ pub fn Orm.build_relate(
     orm_validate_relate_endpoint("out", to, tbl.out_tables, tbl.find_field("out"), mut endpoint_issues)
     let data_res = validate_and_prepare_write_fields(
         tbl.name,
-        tbl.options.mode is .Full,
-        tbl.kind is .Relation,
+        FieldValidationOptions {
+            schemafull: tbl.options.mode is .Full,
+            relation: tbl.kind is .Relation,
+        },
         tbl.in_tables,
         tbl.out_tables,
         tbl.fields,

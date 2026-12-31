@@ -3198,7 +3198,7 @@ priv fn tester_run_api_case_live(
                 }
             }
         }
-        let raw_resp = provide { http.DnsLookup } {
+        let raw_resp = provide { http.DnsLookup, tls.Disabled } {
             provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                 try http.Client.execute(req)
             }
@@ -4097,7 +4097,16 @@ priv fn tester_connect_actor_live(
                 let .Some(p) = password else {
                     fail TesterError { kind: .InvalidActor }
                 }
-                let tok = tester_auth_session(mut actor_sess, AuthSpec.database_user(ans, adb, u, p), req_opts) catch {
+                let tok = tester_auth_session(
+                    mut actor_sess,
+                    AuthSpec.database_user(DatabaseUserCredentials {
+                        ns: ans.clone(),
+                        db: adb.clone(),
+                        username: u.clone(),
+                        password: p.clone(),
+                    }),
+                    req_opts,
+                ) catch {
                     DbError { .. } => fail TesterError { kind: .AuthFailed },
                 }
                 let _ = actor_sess.use_ns_db(ans, adb, req_opts) catch {

@@ -80,6 +80,7 @@ pub struct SyncOptions {
     prune: bool = false,
     allow_empty: bool = false,
     allow_modified: bool = false,
+    allow_shared_prune: bool = false,
 }
 
 priv fn rollout_identity(value: str) -> bool {
@@ -361,6 +362,9 @@ pub fn sync_schema(state: RolloutState, desired: Vec<SchemaEntity>, options: Syn
     rollout_guard_state(state)?
     let _ = rollout_catalog_index(desired)?
     rollout_idle(state)?
+    if !options.prune && options.allow_shared_prune {
+        fail RolloutError { message: "allow_shared_prune requires prune to be enabled" }
+    }
     if desired.is_empty() && options.prune && !options.allow_empty {
         fail RolloutError { message: "pruning an empty schema requires explicit approval" }
     }

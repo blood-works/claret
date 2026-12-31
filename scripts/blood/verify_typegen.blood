@@ -327,7 +327,7 @@ priv fn copy_lib_only_lockfile(src: str, dst: str) needs { std.sys.Fs } fails { 
                 let line = lines[i]
                 block.push(line.clone())
                 let trimmed = line.trim()
-                if trimmed == "name: \"watch\"" || trimmed == "name: \"walk\"" || trimmed == "name: \"mcp\"" || trimmed == "name: \"mcp.stdio\"" || trimmed == "name: \"jsonrpc\"" {
+                if trimmed == "name: \"watch\"" || trimmed == "name: \"walk\"" || trimmed == "name: \"git.config\"" || trimmed == "name: \"mcp\"" || trimmed == "name: \"mcp.stdio\"" || trimmed == "name: \"jsonrpc\"" {
                     drop_block = true
                 }
                 i += 1
@@ -373,11 +373,10 @@ priv fn run_verify()
         td.join("workspace.blood")?,
         r#"Workspace {
     members: ["lib", "fixture"]
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 "#,

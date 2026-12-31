@@ -14,14 +14,16 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  BLOOD_VERSION: "0.0.25"
-  BLOOD_LINUX_X86_64_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_LINUX_X86_64_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  BUN_VERSION: "1.5.0"
+  BUN_LINUX_X64_SHA256: "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e"
 
 jobs:
   check-and-test:
-    name: Check, lint, test & CLI build
+    name: Blood 0.0.28 check, lint, test, CLI & TS adapters
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -58,24 +60,78 @@ jobs:
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
           "$HOME/.local/blood/blood" --version
 
+      - name: Verify .proto checksums
+        run: sha256sum -c proto/SHA256SUMS
+
       - name: Fetch locked Blood packages
         run: blood pkg fetch
 
-      - name: Check and lint
+      - name: Check and lint (zero findings)
         run: |
           set -eu
           blood --frozen check
           blood --frozen lint
 
+      - name: Run offline script probes
+        run: |
+          set -eu
+          blood run scripts/blood/live_smoke.blood -- --check
+          blood run scripts/blood/live_persistent.blood -- --check
+          blood run scripts/blood/bench_claret.blood -- --check
+          blood run scripts/blood/compare_differential.blood -- --check
+
       - name: Run offline test suite
         env:
+          CLARET_INTEGRATION: "0"
           BLOOD_NO_VERDICT_CACHE: "1"
         run: blood --frozen test
 
-      - name: Build CLI and run smoke check
+      - name: Build CLI and run typegen & preview safety probes
         run: |
           set -eu
           mkdir -p build
           blood --frozen build claret_cli.main -o build/claret
           ./build/claret --help >/dev/null
           ./build/claret check examples/schema.surql examples/select.surql
+          blood run scripts/blood/verify_typegen.blood
+          blood run scripts/blood/verify_preview.blood
+
+      - name: Install verified Bun toolchain
+        run: |
+          set -eu
+          archive="bun-linux-x64.zip"
+          url="https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${archive}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          curl -fsSL "$url" -o "$tmp/$archive"
+          printf '%s  %s\n' "$BUN_LINUX_X64_SHA256" "$tmp/$archive" | sha256sum -c -
+
+          mkdir -p "$HOME/.local/bun"
+          unzip -q "$tmp/$archive" -d "$tmp/extract"
+          install -m 0755 "$tmp/extract/bun-linux-x64/bun" "$HOME/.local/bun/bun"
+
+          echo "$HOME/.local/bun" >> "$GITHUB_PATH"
+          "$HOME/.local/bun/bun" --version
+
+      - name: Verify external TypeScript adapters (adapters/ts)
+        working-directory: adapters/ts
+        run: |
+          set -eu
+          bun install --frozen-lockfile
+          bun run type-check
+          bun test
+
+  adapters-rust:
+    name: External Rust proc-macro adapter (adapters/rust)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run zero-dependency Rust proc-macro tests offline
+        run: cargo test --manifest-path adapters/rust/Cargo.toml --offline --locked

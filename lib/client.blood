@@ -1080,22 +1080,24 @@ priv fn session_unary_send(
 ) -> UnaryResp
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { grpc.Status } {
-    match req {
-        .AttachSession(r) => .AttachSession(client.attach_session_with(r, move call_opts)?),
-        .GetCapabilities(r) => .GetCapabilities(client.get_capabilities_with(r, move call_opts)?),
-        .Health(r) => .Health(client.health_with(r, move call_opts)?),
-        .Use(r) => .Use(client.use_with(r, move call_opts)?),
-        .SetVariable(r) => .SetVariable(client.set_variable_with(r, move call_opts)?),
-        .UnsetVariable(r) => .UnsetVariable(client.unset_variable_with(r, move call_opts)?),
-        .ResetSession(r) => .ResetSession(client.reset_session_with(r, move call_opts)?),
-        .Signin(r) => .Signin(client.signin_with(r, move call_opts)?),
-        .Signup(r) => .Signup(client.signup_with(r, move call_opts)?),
-        .Authenticate(r) => .Authenticate(client.authenticate_with(r, move call_opts)?),
-        .RefreshTokens(r) => .RefreshTokens(client.refresh_tokens_with(r, move call_opts)?),
-        .RevokeTokens(r) => .RevokeTokens(client.revoke_tokens_with(r, move call_opts)?),
-        .Invalidate(r) => .Invalidate(client.invalidate_with(r, move call_opts)?),
-        .Run(r) => .Run(client.run_with(r, move call_opts)?),
-        .Kill(r) => .Kill(client.kill_with(r, move call_opts)?),
+    provide { tls.Disabled } {
+        match req {
+            .AttachSession(r) => .AttachSession(client.attach_session_with(r, move call_opts)?),
+            .GetCapabilities(r) => .GetCapabilities(client.get_capabilities_with(r, move call_opts)?),
+            .Health(r) => .Health(client.health_with(r, move call_opts)?),
+            .Use(r) => .Use(client.use_with(r, move call_opts)?),
+            .SetVariable(r) => .SetVariable(client.set_variable_with(r, move call_opts)?),
+            .UnsetVariable(r) => .UnsetVariable(client.unset_variable_with(r, move call_opts)?),
+            .ResetSession(r) => .ResetSession(client.reset_session_with(r, move call_opts)?),
+            .Signin(r) => .Signin(client.signin_with(r, move call_opts)?),
+            .Signup(r) => .Signup(client.signup_with(r, move call_opts)?),
+            .Authenticate(r) => .Authenticate(client.authenticate_with(r, move call_opts)?),
+            .RefreshTokens(r) => .RefreshTokens(client.refresh_tokens_with(r, move call_opts)?),
+            .RevokeTokens(r) => .RevokeTokens(client.revoke_tokens_with(r, move call_opts)?),
+            .Invalidate(r) => .Invalidate(client.invalidate_with(r, move call_opts)?),
+            .Run(r) => .Run(client.run_with(r, move call_opts)?),
+            .Kill(r) => .Kill(client.kill_with(r, move call_opts)?),
+        }
     }
 }
 
@@ -1190,7 +1192,7 @@ priv fn open_client_for_endpoint(
         }),
         .None => chan_cfg,
     }
-    let channel = provide { http.DnsLookup } {
+    let channel = provide { http.DnsLookup, tls.Disabled } {
         grpc.Channel.open(move chan_cfg) catch {
             st => {
                 let (err, _) = classify_grpc_status(st, .Open, false, false)
@@ -1411,12 +1413,14 @@ pub fn connect_local(move config: LocalConfig) -> Session
     }
     errdefer s.close()
 
-    let attach_resp = s.client.attach_session(surrealdb.protocol.rpc.v1.AttachSessionRequest {}) catch {
-        st => {
-            let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
-            if quarantine { s.broken = true }
-            fail err
-        },
+    let attach_resp = provide { tls.Disabled } {
+        s.client.attach_session(surrealdb.protocol.rpc.v1.AttachSessionRequest {}) catch {
+            st => {
+                let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
+                if quarantine { s.broken = true }
+                fail err
+            },
+        }
     }
     let .Some(sid) = attach_resp.session else {
         s.broken = true
@@ -1437,12 +1441,14 @@ pub fn connect_local(move config: LocalConfig) -> Session
             })),
         }),
     }
-    let _ = s.client.signin(signin_req) catch {
-        st => {
-            let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
-            if quarantine { s.broken = true }
-            fail err
-        },
+    let _ = provide { tls.Disabled } {
+        s.client.signin(signin_req) catch {
+            st => {
+                let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
+                if quarantine { s.broken = true }
+                fail err
+            },
+        }
     }
     s.auth_spec = .Some(AuthSpec.root(user, password))
 
@@ -1455,12 +1461,14 @@ pub fn connect_local(move config: LocalConfig) -> Session
             value: .Some(.Some(db.clone())),
         }),
     }
-    let use_resp = s.client.use(use_req) catch {
-        st => {
-            let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
-            if quarantine { s.broken = true }
-            fail err
-        },
+    let use_resp = provide { tls.Disabled } {
+        s.client.use(use_req) catch {
+            st => {
+                let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
+                if quarantine { s.broken = true }
+                fail err
+            },
+        }
     }
     s.current_ns = if use_resp.r#namespace.is_empty() { .Some(ns.clone()) } else { .Some(use_resp.r#namespace.clone()) }
     s.current_db = if use_resp.database.is_empty() { .Some(db.clone()) } else { .Some(use_resp.database.clone()) }
@@ -1514,7 +1522,7 @@ pub fn Session.capabilities(
         client: .Some(surrealdb.protocol.rpc.v1.ClientInfo {
             name: "claret",
             version: "0.1.0",
-            platform: "blood/0.0.25",
+            platform: "blood/0.0.28",
         }),
     }
     let raw_resp = session_unary_cancel_watch(mut s.client, .GetCapabilities(req), timeout_ms, options) catch {
@@ -1742,11 +1750,13 @@ priv fn session_reset_unmasked(mut s: Session, timeout_ms: u64) -> bool
                 context: .Some(session_context(s.session_id, .None)),
             }
             let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
-            out = try {
-                let _ = s.client.reset_session_with(req, move opts)?
-                .Ok(())
-            } catch {
-                st => .Err(st),
+            out = provide { tls.Disabled } {
+                try {
+                    let _ = s.client.reset_session_with(req, move opts)?
+                    .Ok(())
+                } catch {
+                    st => .Err(st),
+                }
             }
         }
     }
@@ -2110,14 +2120,16 @@ pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys
     let auth_tmp = move auth_spec
     wipe_auth_spec_opt(mut auth_tmp)
     defer {
-        if !broken && session_id.len() == 16 {
-            let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
-                context: .Some(session_context(session_id, .None)),
+        provide { tls.Disabled } {
+            if !broken && session_id.len() == 16 {
+                let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
+                    context: .Some(session_context(session_id, .None)),
+                }
+                let opts = grpc.CallOptions.default().with_timeout_ms(2000)
+                let _ = try client.detach_session_with(req, move opts)
             }
-            let opts = grpc.CallOptions.default().with_timeout_ms(2000)
-            let _ = try client.detach_session_with(req, move opts)
+            client.close()
         }
-        client.close()
     }
 }
 
@@ -2146,37 +2158,39 @@ pub fn Session.close_and_detach(
     let detached = false
     {
         defer {
-            if timeout_ms == 0 || session_id.len() != 16 {
-                client.close()
-            } else if !broken {
-                let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
-                    context: .Some(session_context(session_id, .None)),
-                }
-                let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
-                let res: Result<surrealdb.protocol.rpc.v1.DetachSessionResponse, grpc.Status> =
-                    try client.detach_session_with(req, move opts)
-                detached = res.is_ok()
-                client.close()
-            } else {
-                client.close()
-                let deadline = add_ms_deadline(std.sys.Clock.now(), timeout_ms)
-                let ctrl_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceClient, DbError> =
-                    try open_client_for_endpoint(endpoint, .Some(timeout_ms))
-                match move ctrl_res {
-                    .Ok(ctrl) => {
-                        let rem = remaining_ms(deadline, std.sys.Clock.now())
-                        if rem > 0 {
-                            let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
-                                context: .Some(session_context(session_id, .None)),
+            provide { tls.Disabled } {
+                if timeout_ms == 0 || session_id.len() != 16 {
+                    client.close()
+                } else if !broken {
+                    let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
+                        context: .Some(session_context(session_id, .None)),
+                    }
+                    let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+                    let res: Result<surrealdb.protocol.rpc.v1.DetachSessionResponse, grpc.Status> =
+                        try client.detach_session_with(req, move opts)
+                    detached = res.is_ok()
+                    client.close()
+                } else {
+                    client.close()
+                    let deadline = add_ms_deadline(std.sys.Clock.now(), timeout_ms)
+                    let ctrl_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceClient, DbError> =
+                        try open_client_for_endpoint(endpoint, .Some(timeout_ms))
+                    match move ctrl_res {
+                        .Ok(ctrl) => {
+                            let rem = remaining_ms(deadline, std.sys.Clock.now())
+                            if rem > 0 {
+                                let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
+                                    context: .Some(session_context(session_id, .None)),
+                                }
+                                let opts = grpc.CallOptions.default().with_timeout_ms(rem)
+                                let res: Result<surrealdb.protocol.rpc.v1.DetachSessionResponse, grpc.Status> =
+                                    try ctrl.detach_session_with(req, move opts)
+                                detached = res.is_ok()
                             }
-                            let opts = grpc.CallOptions.default().with_timeout_ms(rem)
-                            let res: Result<surrealdb.protocol.rpc.v1.DetachSessionResponse, grpc.Status> =
-                                try ctrl.detach_session_with(req, move opts)
-                            detached = res.is_ok()
-                        }
-                        ctrl.close()
-                    },
-                    .Err(_) => (),
+                            ctrl.close()
+                        },
+                        .Err(_) => (),
+                    }
                 }
             }
         }
@@ -2191,16 +2205,18 @@ priv fn session_query_collect_frames(
 ) -> Vec<surrealdb.protocol.rpc.v1.QueryResponse>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { grpc.Status } {
-    let stream = client.query_with(req, move call_opts)?
-    defer stream.close(mut client)
-    let frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = []
-    loop {
-        match stream.recv(mut client)? {
-            .Some(frame) => frames.push(move frame),
-            .None => break,
+    provide { tls.Disabled } {
+        let stream = client.query_with(req, move call_opts)?
+        defer stream.close(mut client)
+        let frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = []
+        loop {
+            match stream.recv(mut client)? {
+                .Some(frame) => frames.push(move frame),
+                .None => break,
+            }
         }
+        frames
     }
-    frames
 }
 
 priv fn session_query_stream(
@@ -2610,6 +2626,18 @@ priv fn session_export_collect(
     max_bytes: u64,
 ) -> Result<str, ExportCollectErr>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { tls.Disabled } {
+        session_export_collect_inner(mut client, req, move call_opts, max_bytes)
+    }
+}
+
+priv fn session_export_collect_inner(
+    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    req: surrealdb.protocol.rpc.v1.ExportSurqlRequest,
+    move call_opts: grpc.CallOptions,
+    max_bytes: u64,
+) -> Result<str, ExportCollectErr>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let stream_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceExportSurqlStream, grpc.Status> =
         try client.export_surql_with(req, move call_opts)
     let stream = match move stream_res {
@@ -2778,6 +2806,19 @@ priv fn session_import_send(
     move call_opts: grpc.CallOptions,
 )
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { grpc.Status } {
+    provide { tls.Disabled } {
+        session_import_send_inner(mut client, session_id, surql, move call_opts)?
+    }
+}
+
+priv fn session_import_send_inner(
+    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    session_id: Vec<u8>,
+    surql: str,
+    move call_opts: grpc.CallOptions,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { grpc.Status } {
     let call = client.import_surql_with(move call_opts)?
     defer call.close(mut client)
@@ -2961,7 +3002,7 @@ priv fn open_live_client_for_endpoint(
         }),
         .None => chan_cfg,
     }
-    let channel = provide { http.DnsLookup } {
+    let channel = provide { http.DnsLookup, tls.Disabled } {
         grpc.Channel.open(move chan_cfg) catch {
             st => {
                 let (err, _) = classify_grpc_status(st, .Open, false, false)
@@ -3095,7 +3136,9 @@ priv fn session_open_live_stream(
 ) -> surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { grpc.Status } {
-    s.client.subscribe_with(req, move call_opts)?
+    provide { tls.Disabled } {
+        s.client.subscribe_with(req, move call_opts)?
+    }
 }
 
 priv fn session_live_stream_recv(
@@ -3104,17 +3147,21 @@ priv fn session_live_stream_recv(
 ) -> Option<surrealdb.protocol.rpc.v1.SubscribeResponse>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { grpc.Status } {
-    stream.recv(mut s.client)?
+    provide { tls.Disabled } {
+        stream.recv(mut s.client)?
+    }
 }
 
 priv fn session_live_stream_cancel_and_close(
     mut s: Session,
     mut stream: surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if !s.broken && s.client.channel.failure().is_none() {
-        stream.cancel(mut s.client)
+    provide { tls.Disabled } {
+        if !s.broken && s.client.channel.failure().is_none() {
+            stream.cancel(mut s.client)
+        }
+        stream.close(mut s.client)
     }
-    stream.close(mut s.client)
 }
 
 priv fn session_kill_live_query_unmasked(
@@ -3133,46 +3180,48 @@ priv fn session_kill_live_query_unmasked(
     let out: Result<(), DbError> = .Ok(())
     {
         defer {
-            if !control.broken && control.client.channel.failure().is_none() {
-                let req = surrealdb.protocol.rpc.v1.KillRequest {
-                    context: .Some(session_context(control.session_id, .None)),
-                    live_query_id: .Some(surrealdb.protocol.v1.Uuid { bytes: raw_id.clone() }),
-                }
-                let call_opts = grpc.CallOptions.default().with_timeout_ms(eff_timeout)
-                let res: Result<surrealdb.protocol.rpc.v1.KillResponse, grpc.Status> =
-                    try control.client.kill_with(req, move call_opts)
-                match move res {
-                    .Ok(_) => { out = .Ok(()) },
-                    .Err(st) => {
-                        let (err, quarantine) = classify_grpc_status(st, .Cancel, false, false)
-                        if quarantine || control.client.channel.failure().is_some() {
-                            control.broken = true
-                        }
-                        out = .Err(err)
-                    },
-                }
-            } else {
-                let ctrl_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceClient, DbError> =
-                    try open_client_for_endpoint(fallback_endpoint, .Some(eff_timeout))
-                match move ctrl_res {
-                    .Ok(ctrl) => {
-                        let req = surrealdb.protocol.rpc.v1.KillRequest {
-                            context: .Some(session_context(fallback_session_id, .None)),
-                            live_query_id: .Some(surrealdb.protocol.v1.Uuid { bytes: raw_id.clone() }),
-                        }
-                        let call_opts = grpc.CallOptions.default().with_timeout_ms(eff_timeout)
-                        let res: Result<surrealdb.protocol.rpc.v1.KillResponse, grpc.Status> =
-                            try ctrl.kill_with(req, move call_opts)
-                        ctrl.close()
-                        match move res {
-                            .Ok(_) => { out = .Ok(()) },
-                            .Err(st) => {
-                                let (err, _) = classify_grpc_status(st, .Cancel, false, false)
-                                out = .Err(err)
-                            },
-                        }
-                    },
-                    .Err(err) => { out = .Err(err) },
+            provide { tls.Disabled } {
+                if !control.broken && control.client.channel.failure().is_none() {
+                    let req = surrealdb.protocol.rpc.v1.KillRequest {
+                        context: .Some(session_context(control.session_id, .None)),
+                        live_query_id: .Some(surrealdb.protocol.v1.Uuid { bytes: raw_id.clone() }),
+                    }
+                    let call_opts = grpc.CallOptions.default().with_timeout_ms(eff_timeout)
+                    let res: Result<surrealdb.protocol.rpc.v1.KillResponse, grpc.Status> =
+                        try control.client.kill_with(req, move call_opts)
+                    match move res {
+                        .Ok(_) => { out = .Ok(()) },
+                        .Err(st) => {
+                            let (err, quarantine) = classify_grpc_status(st, .Cancel, false, false)
+                            if quarantine || control.client.channel.failure().is_some() {
+                                control.broken = true
+                            }
+                            out = .Err(err)
+                        },
+                    }
+                } else {
+                    let ctrl_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceClient, DbError> =
+                        try open_client_for_endpoint(fallback_endpoint, .Some(eff_timeout))
+                    match move ctrl_res {
+                        .Ok(ctrl) => {
+                            let req = surrealdb.protocol.rpc.v1.KillRequest {
+                                context: .Some(session_context(fallback_session_id, .None)),
+                                live_query_id: .Some(surrealdb.protocol.v1.Uuid { bytes: raw_id.clone() }),
+                            }
+                            let call_opts = grpc.CallOptions.default().with_timeout_ms(eff_timeout)
+                            let res: Result<surrealdb.protocol.rpc.v1.KillResponse, grpc.Status> =
+                                try ctrl.kill_with(req, move call_opts)
+                            ctrl.close()
+                            match move res {
+                                .Ok(_) => { out = .Ok(()) },
+                                .Err(st) => {
+                                    let (err, _) = classify_grpc_status(st, .Cancel, false, false)
+                                    out = .Err(err)
+                                },
+                            }
+                        },
+                        .Err(err) => { out = .Err(err) },
+                    }
                 }
             }
         }

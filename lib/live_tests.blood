@@ -95,7 +95,7 @@ priv fn sub_mock_respond_ok(
     mut socket: http.H2Socket,
     stream: u32,
     move framed_body: Vec<u8>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let _ = try socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
     if !framed_body.is_empty() {
         let _ = try socket.send_data(stream, framed_body.view_of(), false)
@@ -108,7 +108,7 @@ priv fn sub_mock_respond_status(
     mut socket: http.H2Socket,
     stream: u32,
     status: grpc.Status,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let _ = try socket.send_headers(stream, grpc.trailers_only_headers(status, grpc.Metadata.new()), true)
     let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
 }
@@ -117,7 +117,7 @@ priv fn sub_mock_send_frame(
     mut socket: http.H2Socket,
     stream: u32,
     resp: surrealdb.protocol.rpc.v1.SubscribeResponse,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let framed = live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(resp))
     let _ = try socket.send_data(stream, framed.view_of(), false)
     let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
@@ -126,7 +126,7 @@ priv fn sub_mock_send_frame(
 priv fn sub_mock_finish_ok(
     mut socket: http.H2Socket,
     stream: u32,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let _ = try socket.send_trailers(stream, grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()))
     let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
 }
@@ -233,7 +233,7 @@ priv fn sub_mock_next_req(
     mut pending: Map<u32, SubMockPendingReq>,
     stop: std.sync.Atomic<bool>,
 ) -> Option<(u32, Vec<http.H2Field>, Vec<u8>)>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     while !stop.load(.Acquire) {
         let ev_opt: Option<http.H2StreamEvent> = try {
             socket.next_stream(std.sys.Clock.now() + 10_000_000u64)?
@@ -283,6 +283,17 @@ priv fn sub_mock_serve_conn(
     state: LiveMockState,
     stop: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { tls.Disabled } {
+        sub_mock_serve_conn_inner(move fd, session_seed, state, stop)
+    }
+}
+
+priv fn sub_mock_serve_conn_inner(
+    move fd: std.os.Fd,
+    session_seed: u8,
+    state: LiveMockState,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Streaming }) catch {
         http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
         | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
@@ -1533,7 +1544,11 @@ test "Review Focus #1 managed reconnect handles NodeReassigned cursor resume, Cu
                 defer Session.close(move ctrl)
                 let _ = ctrl.capabilities()?
 
-                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+                let sub = LiveSubscription.subscribe(
+                    mut ctrl,
+                    LiveQuery.table("item"),
+                    LiveQueueConfig { reconnect_initial_backoff_ms: 0, reconnect_jitter_ms: 0 },
+                )?
                 defer LiveSubscription.close(move sub)
                 assert sub.id() == live_test_uuid(101)
 
@@ -1571,7 +1586,11 @@ test "Review Focus #1 managed reconnect handles NodeReassigned cursor resume, Cu
                 defer Session.close(move ctrl)
                 let _ = ctrl.capabilities()?
 
-                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+                let sub = LiveSubscription.subscribe(
+                    mut ctrl,
+                    LiveQuery.table("item"),
+                    LiveQueueConfig { reconnect_initial_backoff_ms: 0, reconnect_jitter_ms: 0 },
+                )?
                 defer LiveSubscription.close(move sub)
 
                 let e1 = sub.next_event()?
@@ -1623,7 +1642,15 @@ test "Review Focus #1 managed reconnect handles NodeReassigned cursor resume, Cu
                 let ctrl = Session.connect(EndpointConfig.local(port))?
                 defer Session.close(move ctrl)
 
-                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("secret"), LiveQueueConfig { max_reconnect_attempts: 3 })?
+                let sub = LiveSubscription.subscribe(
+                    mut ctrl,
+                    LiveQuery.table("secret"),
+                    LiveQueueConfig {
+                        max_reconnect_attempts: 3,
+                        reconnect_initial_backoff_ms: 0,
+                        reconnect_jitter_ms: 0,
+                    },
+                )?
                 defer LiveSubscription.close(move sub)
                 assert sub.next_event()? == .Some(.Closed { reason: .PermissionDenied })
                 assert !sub.is_alive()
@@ -1647,7 +1674,15 @@ test "Review Focus #1 managed reconnect handles NodeReassigned cursor resume, Cu
                 let ctrl = Session.connect(EndpointConfig.local(port))?
                 defer Session.close(move ctrl)
 
-                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("orders"), LiveQueueConfig { max_reconnect_attempts: 2 })?
+                let sub = LiveSubscription.subscribe(
+                    mut ctrl,
+                    LiveQuery.table("orders"),
+                    LiveQueueConfig {
+                        max_reconnect_attempts: 2,
+                        reconnect_initial_backoff_ms: 0,
+                        reconnect_jitter_ms: 0,
+                    },
+                )?
                 defer LiveSubscription.close(move sub)
                 assert sub.next_event()? == .Some(.Stale { reason: .ServerShutdown, dropped_count: 0 })
                 assert sub.next_event()? == .Some(.Closed { reason: .ServerShutdown })
@@ -1691,7 +1726,11 @@ test "Review Focus #1 explicit non-resumable capability and auto_reconnect false
                     retention_secs: .None,
                 })
 
-                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+                let sub = LiveSubscription.subscribe(
+                    mut ctrl,
+                    LiveQuery.table("item"),
+                    LiveQueueConfig { reconnect_initial_backoff_ms: 0, reconnect_jitter_ms: 0 },
+                )?
                 defer LiveSubscription.close(move sub)
                 assert sub.next_event()? is .Some(.Message(m)) && m.action == .Created
                 assert sub.next_event()? == .Some(.Resynced { live_query_id: live_test_uuid(103), resumed_cursor: false })
@@ -1826,7 +1865,11 @@ test "Round 1 regressions: resume_from fallback works at max_reconnect_attempts 
                 let sub = LiveSubscription.subscribe(
                     mut ctrl,
                     LiveQuery.table("item"),
-                    LiveQueueConfig { max_reconnect_attempts: 1 },
+                    LiveQueueConfig {
+                        max_reconnect_attempts: 1,
+                        reconnect_initial_backoff_ms: 0,
+                        reconnect_jitter_ms: 0,
+                    },
                 )?
                 defer LiveSubscription.close(move sub)
 
@@ -1910,7 +1953,11 @@ test "M5 Final Review Findings #7 & #8: fresh reconnect clears stale cursor when
                 defer Session.close(move ctrl)
                 let _ = ctrl.capabilities()?
 
-                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("item"))?
+                let sub = LiveSubscription.subscribe(
+                    mut ctrl,
+                    LiveQuery.table("item"),
+                    LiveQueueConfig { reconnect_initial_backoff_ms: 0, reconnect_jitter_ms: 0 },
+                )?
                 defer LiveSubscription.close(move sub)
 
                 assert sub.next_typed<LiveTestUser>()? is .Some(.Message(m))
@@ -1961,6 +2008,240 @@ test "M5 Final Review Findings #7 & #8: fresh reconnect clears stale cursor when
                 defer LiveSubscription.close(move sub)
                 assert sub_mock_snapshot(st_rev).authenticate_count == 1
                 assert sub_mock_snapshot(st_rev).signin_count == 0
+            }
+        }
+    }
+}
+
+test "Track 2A live reconnect backoff grows exponentially, caps cleanly, adds bounded jitter, and cancels mid-backoff" {
+    // 1. Pure exponential backoff & cap calculation
+    let default_cfg = LiveQueueConfig {}
+    assert default_cfg.reconnect_initial_backoff_ms == 50
+    assert default_cfg.reconnect_max_backoff_ms == 2_000
+    assert default_cfg.reconnect_jitter_ms == 25
+
+    assert live_reconnect_backoff_base_ms(default_cfg, 0) == 0
+    assert live_reconnect_backoff_base_ms(default_cfg, 1) == 50
+    assert live_reconnect_backoff_base_ms(default_cfg, 2) == 100
+    assert live_reconnect_backoff_base_ms(default_cfg, 3) == 200
+    assert live_reconnect_backoff_base_ms(default_cfg, 4) == 400
+    assert live_reconnect_backoff_base_ms(default_cfg, 5) == 800
+    assert live_reconnect_backoff_base_ms(default_cfg, 6) == 1_600
+    assert live_reconnect_backoff_base_ms(default_cfg, 7) == 2_000
+    assert live_reconnect_backoff_base_ms(default_cfg, 100) == 2_000
+
+    // Odd cap boundary: 50 -> 100 -> 101 (never prematurely jumps 50 -> 101)
+    let odd_cfg = LiveQueueConfig {
+        reconnect_initial_backoff_ms: 50,
+        reconnect_max_backoff_ms: 101,
+        reconnect_jitter_ms: 0,
+    }
+    assert live_reconnect_backoff_base_ms(odd_cfg, 1) == 50
+    assert live_reconnect_backoff_base_ms(odd_cfg, 2) == 100
+    assert live_reconnect_backoff_base_ms(odd_cfg, 3) == 101
+
+    // Initial > max clamps to max; zero initial or zero max returns 0
+    let clamped_cfg = LiveQueueConfig {
+        reconnect_initial_backoff_ms: 500,
+        reconnect_max_backoff_ms: 100,
+        reconnect_jitter_ms: 0,
+    }
+    assert live_reconnect_backoff_base_ms(clamped_cfg, 1) == 100
+    assert live_reconnect_backoff_base_ms(LiveQueueConfig { reconnect_initial_backoff_ms: 0 }, 3) == 0
+    assert live_reconnect_backoff_base_ms(LiveQueueConfig { reconnect_max_backoff_ms: 0 }, 3) == 0
+
+    // Bounded jitter stays within [base, base + jitter]
+    provide { std.sys.Random.Live } {
+        for _ in 0..32 {
+            let d = live_reconnect_delay_ms(default_cfg, 2)
+            assert d >= 100 && d <= 125
+        }
+        assert live_reconnect_delay_ms(odd_cfg, 2) == 100
+    }
+
+    // 2. Cancelling CancelToken mid-backoff exits immediately without waiting for the 5s backoff
+    //    or issuing another reconnect attempt.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let st = sub_mock_state()
+        defer sub_mock_close(move st)
+        st.subscribe_mode.store(7, .SeqCst) // initial Begin + End(ServerShutdown) triggers managed reconnect
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let s1 = fork { sub_mock_serve_one(listener, 121, st, stop) }
+            let s2 = fork { sub_mock_serve_one(listener, 122, st, stop) }
+            defer { stop.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+            let ctrl = Session.connect(EndpointConfig.local(port))?
+            defer Session.close(move ctrl)
+
+            let cancel_src = std.tasks.CancelSource.new()
+            defer cancel_src.close()
+
+            let sub = LiveSubscription.subscribe(
+                mut ctrl,
+                LiveQuery.table("orders"),
+                LiveQueueConfig {
+                    max_reconnect_attempts: 3,
+                    reconnect_initial_backoff_ms: 5_000,
+                    reconnect_max_backoff_ms: 10_000,
+                    reconnect_jitter_ms: 0,
+                },
+                RequestOptions { cancel: .Some(cancel_src.token()) },
+            )?
+            defer LiveSubscription.close(move sub)
+
+            let start_ns = std.sys.Clock.now()
+            let res: Result<Option<LiveEvent<Value>>, DbError> = scope {
+                let canceller = fork {
+                    let h = cancel_src.share()
+                    defer h.close()
+                    let pace = std.sync.WaitFlag.new()
+                    defer pace.close()
+                    let _ = pace.wait_timeout(30_000_000u64)
+                    h.cancel()
+                }
+                let out = try sub.next_event()
+                canceller.join_ok()
+                out
+            }
+            let elapsed_ns = std.sys.Clock.now() - start_ns
+            assert res == .Ok(.Some(.Closed { reason: .Cancelled }))
+            assert !sub.is_alive()
+            assert elapsed_ns < 1_000_000_000u64
+            // Only the initial Subscribe happened; cancelling mid-backoff prevented any reconnect RPC!
+            assert st.subscribe_call_seq.load(.SeqCst) == 1
+        }
+    }
+}
+
+test "Track 2A event-driven idle next_event wakes immediately on CancelToken and exits watcher cleanly on normal frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        // A. Normal frame delivery with an uncancelled external CancelToken exits watcher cleanly without hanging
+        {
+            let st_ok = sub_mock_state()
+            defer sub_mock_close(move st_ok)
+            st_ok.subscribe_mode.store(1, .SeqCst)
+            let stop_ok = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 130, st_ok, stop_ok) }
+                let s2 = fork { sub_mock_serve_one(listener, 131, st_ok, stop_ok) }
+                defer { stop_ok.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+
+                let cancel_src = std.tasks.CancelSource.new()
+                defer cancel_src.close()
+
+                let sub = LiveSubscription.subscribe(
+                    mut ctrl,
+                    LiveQuery.table("person"),
+                    LiveQueueConfig { reconnect_initial_backoff_ms: 0, reconnect_jitter_ms: 0 },
+                    RequestOptions { cancel: .Some(cancel_src.token()) },
+                )?
+                defer LiveSubscription.close(move sub)
+
+                let ev = sub.next_typed<LiveTestUser>()?
+                assert ev is .Some(.Message(m)) && m.action == .Created
+            }
+        }
+
+        // B. Idle stream wakes promptly on external CancelToken without polling
+        {
+            let st_idle = sub_mock_state()
+            defer sub_mock_close(move st_idle)
+            st_idle.subscribe_mode.store(2, .SeqCst)
+            let stop_idle = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 132, st_idle, stop_idle) }
+                let s2 = fork { sub_mock_serve_one(listener, 133, st_idle, stop_idle) }
+                defer { stop_idle.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+
+                let cancel_src = std.tasks.CancelSource.new()
+                defer cancel_src.close()
+
+                let sub = LiveSubscription.subscribe(
+                    mut ctrl,
+                    LiveQuery.table("events"),
+                    LiveQueueConfig {},
+                    RequestOptions { cancel: .Some(cancel_src.token()) },
+                )?
+                defer LiveSubscription.close(move sub)
+
+                let _ = st_idle.entered_idle_stream.wait_timeout(1_000_000_000u64)
+                let start_ns = std.sys.Clock.now()
+                let res: Result<Option<LiveEvent<Value>>, DbError> = scope {
+                    let canceller = fork {
+                        let h = cancel_src.share()
+                        defer h.close()
+                        let pace = std.sync.WaitFlag.new()
+                        defer pace.close()
+                        let _ = pace.wait_timeout(15_000_000u64)
+                        h.cancel()
+                    }
+                    let out = try sub.next_event()
+                    canceller.join_ok()
+                    out
+                }
+                let elapsed_ns = std.sys.Clock.now() - start_ns
+                assert res == .Ok(.Some(.Closed { reason: .Cancelled }))
+                assert !sub.is_alive()
+                assert elapsed_ns < 500_000_000u64
+            }
+        }
+
+        // C. Ambient scope cancel wakes idle next_event directly via Poll.Live CancelHub (0 watcher forks)
+        {
+            let st_amb = sub_mock_state()
+            defer sub_mock_close(move st_amb)
+            st_amb.subscribe_mode.store(2, .SeqCst)
+            let stop_amb = std.sync.Atomic.new(false)
+            scope {
+                let s1 = fork { sub_mock_serve_one(listener, 134, st_amb, stop_amb) }
+                let s2 = fork { sub_mock_serve_one(listener, 135, st_amb, stop_amb) }
+                defer { stop_amb.store(true, .Release); s1.join_ok(); s2.join_ok() }
+
+                let ctrl = Session.connect(EndpointConfig.local(port))?
+                defer Session.close(move ctrl)
+
+                let sub = LiveSubscription.subscribe(mut ctrl, LiveQuery.table("events"))?
+                defer LiveSubscription.close(move sub)
+
+                let _ = st_amb.entered_idle_stream.wait_timeout(1_000_000_000u64)
+                let start_ns = std.sys.Clock.now()
+                let res: Result<Option<LiveEvent<Value>>, DbError> = scope {
+                    let tok = std.tasks.scope_token()
+                    let canceller = fork {
+                        let pace = std.sync.WaitFlag.new()
+                        defer pace.close()
+                        let _ = pace.wait_timeout(15_000_000u64)
+                        tok.cancel()
+                    }
+                    let out = try sub.next_event()
+                    canceller.join_ok()
+                    out
+                }
+                let elapsed_ns = std.sys.Clock.now() - start_ns
+                assert res == .Ok(.Some(.Closed { reason: .Cancelled }))
+                assert !sub.is_alive()
+                assert elapsed_ns < 500_000_000u64
             }
         }
     }

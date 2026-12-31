@@ -10,6 +10,23 @@ pub enum AuthSpec {
     Token { priv token: Vec<u8> }
 }
 
+/// Secret-bearing database-level user credentials. Deliberately omits `Show` and `std.Json`.
+pub struct DatabaseUserCredentials {
+    ns: str,
+    db: str,
+    username: str,
+    password: str,
+    access: Option<str> = .None,
+}
+
+/// Secret-bearing bearer access credentials. Deliberately omits `Show` and `std.Json`.
+pub struct BearerCredentials {
+    ns: str,
+    db: str,
+    access: str,
+    key: str,
+}
+
 /// Secret-bearing access/refresh token pair. Deliberately omits `Show` and `std.Json`.
 pub struct TokenPair {
     priv access: Vec<u8>,
@@ -46,19 +63,13 @@ pub fn AuthSpec.namespace_user(
     }
 }
 
-pub fn AuthSpec.database_user(
-    ns: str,
-    db: str,
-    username: str,
-    password: str,
-    access: Option<str> = .None,
-) -> AuthSpec {
+pub fn AuthSpec.database_user(creds: DatabaseUserCredentials) -> AuthSpec {
     .Database {
-        ns: ns.clone(),
-        db: db.clone(),
-        username: username.clone(),
-        password: std.bytes.of_str(password),
-        access: access.clone(),
+        ns: creds.ns.clone(),
+        db: creds.db.clone(),
+        username: creds.username.clone(),
+        password: std.bytes.of_str(creds.password),
+        access: creds.access.clone(),
     }
 }
 
@@ -76,17 +87,12 @@ pub fn AuthSpec.record(
     }
 }
 
-pub fn AuthSpec.bearer(
-    ns: str,
-    db: str,
-    access: str,
-    key: str,
-) -> AuthSpec {
+pub fn AuthSpec.bearer(creds: BearerCredentials) -> AuthSpec {
     .Bearer {
-        ns: ns.clone(),
-        db: db.clone(),
-        access: access.clone(),
-        key: std.bytes.of_str(key),
+        ns: creds.ns.clone(),
+        db: creds.db.clone(),
+        access: creds.access.clone(),
+        key: std.bytes.of_str(creds.key),
     }
 }
 
@@ -149,7 +155,7 @@ pub fn AuthSpec.wipe(mut a: AuthSpec) {
             wipe_secret_bytes(mut p)
         },
         .Record { vars, .. } => {
-            // Blood 0.0.25 `str` is not `Wipe`; clear map entries so references drop immediately.
+            // Blood 0.0.28 `str` is not `Wipe`; clear map entries so references drop immediately.
             let v = vars
             v.clear()
         },

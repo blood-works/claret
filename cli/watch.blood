@@ -25,6 +25,7 @@ pub struct WatchLoopOptions {
     ignored_dirs: Vec<str> = [],
     debounce_ms: u64 = WATCH_MIN_DEBOUNCE_MS,
     max_cycles: Option<u64> = .None,
+    max_duration_ms: Option<u64> = .None,
 }
 
 /// Enforces the minimum debounce window (`>= 250 ms`, `K09`).
@@ -206,6 +207,7 @@ pub fn run_sync_watch_loop_with(
         let _ = try std.sys.Signals.close(move sigs)
     }
 
+    let start_ns = std.sys.Clock.now()
     let summary = WatchLoopSummary {}
     let events: Vec<watch.Event> = Vec.with_capacity(16u64)
     let overflows: Vec<watch.Overflow> = Vec.with_capacity(4u64)
@@ -215,6 +217,12 @@ pub fn run_sync_watch_loop_with(
             if summary.cycles_run >= limit {
                 summary.stopped_by_max_cycles = true
                 break
+            }
+        }
+        if opts.max_duration_ms is .Some(max_ms) {
+            let now_ns = std.sys.Clock.now()
+            if now_ns >= start_ns && (now_ns - start_ns) / 1_000_000u64 >= max_ms {
+                fail std.sys.IoError { kind: .TimedOut, path: "watch_loop" }
             }
         }
 

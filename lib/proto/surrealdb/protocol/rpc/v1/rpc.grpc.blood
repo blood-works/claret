@@ -979,7 +979,7 @@ pub fn SurrealDBServiceClient.new(move channel: grpc.Channel) -> SurrealDBServic
     SurrealDBServiceClient { channel }
 }
 
-pub fn SurrealDBServiceClient.close(move c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceClient.close(move c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.close(move c.channel)
 }
 
@@ -987,22 +987,22 @@ pub fn SurrealDBServiceClient.into_channel(move c: SurrealDBServiceClient) -> gr
     c.channel
 }
 
-pub fn SurrealDBServiceClient.get_capabilities(mut c: SurrealDBServiceClient, req: GetCapabilitiesRequest) -> GetCapabilitiesResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.get_capabilities(mut c: SurrealDBServiceClient, req: GetCapabilitiesRequest) -> GetCapabilitiesResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.get_capabilities_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.get_capabilities_with(mut c: SurrealDBServiceClient, req: GetCapabilitiesRequest, move opts: grpc.CallOptions) -> GetCapabilitiesResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.get_capabilities_with(mut c: SurrealDBServiceClient, req: GetCapabilitiesRequest, move opts: grpc.CallOptions) -> GetCapabilitiesResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<GetCapabilitiesResponse> = SurrealDBServiceClient.get_capabilities_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.get_capabilities_reply(mut c: SurrealDBServiceClient, req: GetCapabilitiesRequest) -> grpc.TypedUnary<GetCapabilitiesResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.get_capabilities_reply(mut c: SurrealDBServiceClient, req: GetCapabilitiesRequest) -> grpc.TypedUnary<GetCapabilitiesResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.get_capabilities_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.get_capabilities_reply_with(mut c: SurrealDBServiceClient, req: GetCapabilitiesRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<GetCapabilitiesResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.get_capabilities_reply_with(mut c: SurrealDBServiceClient, req: GetCapabilitiesRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<GetCapabilitiesResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = GetCapabilitiesRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_GET_CAPABILITIES.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<GetCapabilitiesResponse, grpc.Status> {
@@ -1014,22 +1014,22 @@ pub fn SurrealDBServiceClient.get_capabilities_reply_with(mut c: SurrealDBServic
     )?
 }
 
-pub fn SurrealDBServiceClient.health(mut c: SurrealDBServiceClient, req: HealthRequest) -> HealthResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.health(mut c: SurrealDBServiceClient, req: HealthRequest) -> HealthResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.health_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.health_with(mut c: SurrealDBServiceClient, req: HealthRequest, move opts: grpc.CallOptions) -> HealthResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.health_with(mut c: SurrealDBServiceClient, req: HealthRequest, move opts: grpc.CallOptions) -> HealthResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<HealthResponse> = SurrealDBServiceClient.health_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.health_reply(mut c: SurrealDBServiceClient, req: HealthRequest) -> grpc.TypedUnary<HealthResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.health_reply(mut c: SurrealDBServiceClient, req: HealthRequest) -> grpc.TypedUnary<HealthResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.health_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.health_reply_with(mut c: SurrealDBServiceClient, req: HealthRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<HealthResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.health_reply_with(mut c: SurrealDBServiceClient, req: HealthRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<HealthResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = HealthRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_HEALTH.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<HealthResponse, grpc.Status> {
@@ -1041,22 +1041,22 @@ pub fn SurrealDBServiceClient.health_reply_with(mut c: SurrealDBServiceClient, r
     )?
 }
 
-pub fn SurrealDBServiceClient.attach_session(mut c: SurrealDBServiceClient, req: AttachSessionRequest) -> AttachSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.attach_session(mut c: SurrealDBServiceClient, req: AttachSessionRequest) -> AttachSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.attach_session_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.attach_session_with(mut c: SurrealDBServiceClient, req: AttachSessionRequest, move opts: grpc.CallOptions) -> AttachSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.attach_session_with(mut c: SurrealDBServiceClient, req: AttachSessionRequest, move opts: grpc.CallOptions) -> AttachSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<AttachSessionResponse> = SurrealDBServiceClient.attach_session_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.attach_session_reply(mut c: SurrealDBServiceClient, req: AttachSessionRequest) -> grpc.TypedUnary<AttachSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.attach_session_reply(mut c: SurrealDBServiceClient, req: AttachSessionRequest) -> grpc.TypedUnary<AttachSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.attach_session_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.attach_session_reply_with(mut c: SurrealDBServiceClient, req: AttachSessionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<AttachSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.attach_session_reply_with(mut c: SurrealDBServiceClient, req: AttachSessionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<AttachSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = AttachSessionRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_ATTACH_SESSION.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<AttachSessionResponse, grpc.Status> {
@@ -1068,22 +1068,22 @@ pub fn SurrealDBServiceClient.attach_session_reply_with(mut c: SurrealDBServiceC
     )?
 }
 
-pub fn SurrealDBServiceClient.detach_session(mut c: SurrealDBServiceClient, req: DetachSessionRequest) -> DetachSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.detach_session(mut c: SurrealDBServiceClient, req: DetachSessionRequest) -> DetachSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.detach_session_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.detach_session_with(mut c: SurrealDBServiceClient, req: DetachSessionRequest, move opts: grpc.CallOptions) -> DetachSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.detach_session_with(mut c: SurrealDBServiceClient, req: DetachSessionRequest, move opts: grpc.CallOptions) -> DetachSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<DetachSessionResponse> = SurrealDBServiceClient.detach_session_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.detach_session_reply(mut c: SurrealDBServiceClient, req: DetachSessionRequest) -> grpc.TypedUnary<DetachSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.detach_session_reply(mut c: SurrealDBServiceClient, req: DetachSessionRequest) -> grpc.TypedUnary<DetachSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.detach_session_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.detach_session_reply_with(mut c: SurrealDBServiceClient, req: DetachSessionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<DetachSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.detach_session_reply_with(mut c: SurrealDBServiceClient, req: DetachSessionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<DetachSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = DetachSessionRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_DETACH_SESSION.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<DetachSessionResponse, grpc.Status> {
@@ -1095,22 +1095,22 @@ pub fn SurrealDBServiceClient.detach_session_reply_with(mut c: SurrealDBServiceC
     )?
 }
 
-pub fn SurrealDBServiceClient.reset_session(mut c: SurrealDBServiceClient, req: ResetSessionRequest) -> ResetSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.reset_session(mut c: SurrealDBServiceClient, req: ResetSessionRequest) -> ResetSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.reset_session_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.reset_session_with(mut c: SurrealDBServiceClient, req: ResetSessionRequest, move opts: grpc.CallOptions) -> ResetSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.reset_session_with(mut c: SurrealDBServiceClient, req: ResetSessionRequest, move opts: grpc.CallOptions) -> ResetSessionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<ResetSessionResponse> = SurrealDBServiceClient.reset_session_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.reset_session_reply(mut c: SurrealDBServiceClient, req: ResetSessionRequest) -> grpc.TypedUnary<ResetSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.reset_session_reply(mut c: SurrealDBServiceClient, req: ResetSessionRequest) -> grpc.TypedUnary<ResetSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.reset_session_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.reset_session_reply_with(mut c: SurrealDBServiceClient, req: ResetSessionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<ResetSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.reset_session_reply_with(mut c: SurrealDBServiceClient, req: ResetSessionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<ResetSessionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = ResetSessionRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_RESET_SESSION.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<ResetSessionResponse, grpc.Status> {
@@ -1122,22 +1122,22 @@ pub fn SurrealDBServiceClient.reset_session_reply_with(mut c: SurrealDBServiceCl
     )?
 }
 
-pub fn SurrealDBServiceClient.use(mut c: SurrealDBServiceClient, req: UseRequest) -> UseResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.use(mut c: SurrealDBServiceClient, req: UseRequest) -> UseResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.use_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.use_with(mut c: SurrealDBServiceClient, req: UseRequest, move opts: grpc.CallOptions) -> UseResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.use_with(mut c: SurrealDBServiceClient, req: UseRequest, move opts: grpc.CallOptions) -> UseResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<UseResponse> = SurrealDBServiceClient.use_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.use_reply(mut c: SurrealDBServiceClient, req: UseRequest) -> grpc.TypedUnary<UseResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.use_reply(mut c: SurrealDBServiceClient, req: UseRequest) -> grpc.TypedUnary<UseResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.use_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.use_reply_with(mut c: SurrealDBServiceClient, req: UseRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<UseResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.use_reply_with(mut c: SurrealDBServiceClient, req: UseRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<UseResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = UseRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_USE.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<UseResponse, grpc.Status> {
@@ -1149,22 +1149,22 @@ pub fn SurrealDBServiceClient.use_reply_with(mut c: SurrealDBServiceClient, req:
     )?
 }
 
-pub fn SurrealDBServiceClient.set_variable(mut c: SurrealDBServiceClient, req: SetVariableRequest) -> SetVariableResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.set_variable(mut c: SurrealDBServiceClient, req: SetVariableRequest) -> SetVariableResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.set_variable_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.set_variable_with(mut c: SurrealDBServiceClient, req: SetVariableRequest, move opts: grpc.CallOptions) -> SetVariableResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.set_variable_with(mut c: SurrealDBServiceClient, req: SetVariableRequest, move opts: grpc.CallOptions) -> SetVariableResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<SetVariableResponse> = SurrealDBServiceClient.set_variable_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.set_variable_reply(mut c: SurrealDBServiceClient, req: SetVariableRequest) -> grpc.TypedUnary<SetVariableResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.set_variable_reply(mut c: SurrealDBServiceClient, req: SetVariableRequest) -> grpc.TypedUnary<SetVariableResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.set_variable_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.set_variable_reply_with(mut c: SurrealDBServiceClient, req: SetVariableRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<SetVariableResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.set_variable_reply_with(mut c: SurrealDBServiceClient, req: SetVariableRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<SetVariableResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = SetVariableRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_SET_VARIABLE.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<SetVariableResponse, grpc.Status> {
@@ -1176,22 +1176,22 @@ pub fn SurrealDBServiceClient.set_variable_reply_with(mut c: SurrealDBServiceCli
     )?
 }
 
-pub fn SurrealDBServiceClient.unset_variable(mut c: SurrealDBServiceClient, req: UnsetVariableRequest) -> UnsetVariableResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.unset_variable(mut c: SurrealDBServiceClient, req: UnsetVariableRequest) -> UnsetVariableResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.unset_variable_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.unset_variable_with(mut c: SurrealDBServiceClient, req: UnsetVariableRequest, move opts: grpc.CallOptions) -> UnsetVariableResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.unset_variable_with(mut c: SurrealDBServiceClient, req: UnsetVariableRequest, move opts: grpc.CallOptions) -> UnsetVariableResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<UnsetVariableResponse> = SurrealDBServiceClient.unset_variable_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.unset_variable_reply(mut c: SurrealDBServiceClient, req: UnsetVariableRequest) -> grpc.TypedUnary<UnsetVariableResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.unset_variable_reply(mut c: SurrealDBServiceClient, req: UnsetVariableRequest) -> grpc.TypedUnary<UnsetVariableResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.unset_variable_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.unset_variable_reply_with(mut c: SurrealDBServiceClient, req: UnsetVariableRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<UnsetVariableResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.unset_variable_reply_with(mut c: SurrealDBServiceClient, req: UnsetVariableRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<UnsetVariableResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = UnsetVariableRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_UNSET_VARIABLE.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<UnsetVariableResponse, grpc.Status> {
@@ -1203,22 +1203,22 @@ pub fn SurrealDBServiceClient.unset_variable_reply_with(mut c: SurrealDBServiceC
     )?
 }
 
-pub fn SurrealDBServiceClient.signup(mut c: SurrealDBServiceClient, req: SignupRequest) -> SignupResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.signup(mut c: SurrealDBServiceClient, req: SignupRequest) -> SignupResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.signup_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.signup_with(mut c: SurrealDBServiceClient, req: SignupRequest, move opts: grpc.CallOptions) -> SignupResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.signup_with(mut c: SurrealDBServiceClient, req: SignupRequest, move opts: grpc.CallOptions) -> SignupResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<SignupResponse> = SurrealDBServiceClient.signup_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.signup_reply(mut c: SurrealDBServiceClient, req: SignupRequest) -> grpc.TypedUnary<SignupResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.signup_reply(mut c: SurrealDBServiceClient, req: SignupRequest) -> grpc.TypedUnary<SignupResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.signup_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.signup_reply_with(mut c: SurrealDBServiceClient, req: SignupRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<SignupResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.signup_reply_with(mut c: SurrealDBServiceClient, req: SignupRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<SignupResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = SignupRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_SIGNUP.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<SignupResponse, grpc.Status> {
@@ -1230,22 +1230,22 @@ pub fn SurrealDBServiceClient.signup_reply_with(mut c: SurrealDBServiceClient, r
     )?
 }
 
-pub fn SurrealDBServiceClient.signin(mut c: SurrealDBServiceClient, req: SigninRequest) -> SigninResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.signin(mut c: SurrealDBServiceClient, req: SigninRequest) -> SigninResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.signin_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.signin_with(mut c: SurrealDBServiceClient, req: SigninRequest, move opts: grpc.CallOptions) -> SigninResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.signin_with(mut c: SurrealDBServiceClient, req: SigninRequest, move opts: grpc.CallOptions) -> SigninResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<SigninResponse> = SurrealDBServiceClient.signin_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.signin_reply(mut c: SurrealDBServiceClient, req: SigninRequest) -> grpc.TypedUnary<SigninResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.signin_reply(mut c: SurrealDBServiceClient, req: SigninRequest) -> grpc.TypedUnary<SigninResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.signin_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.signin_reply_with(mut c: SurrealDBServiceClient, req: SigninRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<SigninResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.signin_reply_with(mut c: SurrealDBServiceClient, req: SigninRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<SigninResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = SigninRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_SIGNIN.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<SigninResponse, grpc.Status> {
@@ -1257,22 +1257,22 @@ pub fn SurrealDBServiceClient.signin_reply_with(mut c: SurrealDBServiceClient, r
     )?
 }
 
-pub fn SurrealDBServiceClient.authenticate(mut c: SurrealDBServiceClient, req: AuthenticateRequest) -> AuthenticateResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.authenticate(mut c: SurrealDBServiceClient, req: AuthenticateRequest) -> AuthenticateResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.authenticate_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.authenticate_with(mut c: SurrealDBServiceClient, req: AuthenticateRequest, move opts: grpc.CallOptions) -> AuthenticateResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.authenticate_with(mut c: SurrealDBServiceClient, req: AuthenticateRequest, move opts: grpc.CallOptions) -> AuthenticateResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<AuthenticateResponse> = SurrealDBServiceClient.authenticate_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.authenticate_reply(mut c: SurrealDBServiceClient, req: AuthenticateRequest) -> grpc.TypedUnary<AuthenticateResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.authenticate_reply(mut c: SurrealDBServiceClient, req: AuthenticateRequest) -> grpc.TypedUnary<AuthenticateResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.authenticate_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.authenticate_reply_with(mut c: SurrealDBServiceClient, req: AuthenticateRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<AuthenticateResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.authenticate_reply_with(mut c: SurrealDBServiceClient, req: AuthenticateRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<AuthenticateResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = AuthenticateRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_AUTHENTICATE.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<AuthenticateResponse, grpc.Status> {
@@ -1284,22 +1284,22 @@ pub fn SurrealDBServiceClient.authenticate_reply_with(mut c: SurrealDBServiceCli
     )?
 }
 
-pub fn SurrealDBServiceClient.refresh_tokens(mut c: SurrealDBServiceClient, req: RefreshTokensRequest) -> RefreshTokensResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.refresh_tokens(mut c: SurrealDBServiceClient, req: RefreshTokensRequest) -> RefreshTokensResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.refresh_tokens_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.refresh_tokens_with(mut c: SurrealDBServiceClient, req: RefreshTokensRequest, move opts: grpc.CallOptions) -> RefreshTokensResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.refresh_tokens_with(mut c: SurrealDBServiceClient, req: RefreshTokensRequest, move opts: grpc.CallOptions) -> RefreshTokensResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<RefreshTokensResponse> = SurrealDBServiceClient.refresh_tokens_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.refresh_tokens_reply(mut c: SurrealDBServiceClient, req: RefreshTokensRequest) -> grpc.TypedUnary<RefreshTokensResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.refresh_tokens_reply(mut c: SurrealDBServiceClient, req: RefreshTokensRequest) -> grpc.TypedUnary<RefreshTokensResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.refresh_tokens_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.refresh_tokens_reply_with(mut c: SurrealDBServiceClient, req: RefreshTokensRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<RefreshTokensResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.refresh_tokens_reply_with(mut c: SurrealDBServiceClient, req: RefreshTokensRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<RefreshTokensResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = RefreshTokensRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_REFRESH_TOKENS.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<RefreshTokensResponse, grpc.Status> {
@@ -1311,22 +1311,22 @@ pub fn SurrealDBServiceClient.refresh_tokens_reply_with(mut c: SurrealDBServiceC
     )?
 }
 
-pub fn SurrealDBServiceClient.revoke_tokens(mut c: SurrealDBServiceClient, req: RevokeTokensRequest) -> RevokeTokensResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.revoke_tokens(mut c: SurrealDBServiceClient, req: RevokeTokensRequest) -> RevokeTokensResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.revoke_tokens_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.revoke_tokens_with(mut c: SurrealDBServiceClient, req: RevokeTokensRequest, move opts: grpc.CallOptions) -> RevokeTokensResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.revoke_tokens_with(mut c: SurrealDBServiceClient, req: RevokeTokensRequest, move opts: grpc.CallOptions) -> RevokeTokensResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<RevokeTokensResponse> = SurrealDBServiceClient.revoke_tokens_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.revoke_tokens_reply(mut c: SurrealDBServiceClient, req: RevokeTokensRequest) -> grpc.TypedUnary<RevokeTokensResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.revoke_tokens_reply(mut c: SurrealDBServiceClient, req: RevokeTokensRequest) -> grpc.TypedUnary<RevokeTokensResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.revoke_tokens_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.revoke_tokens_reply_with(mut c: SurrealDBServiceClient, req: RevokeTokensRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<RevokeTokensResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.revoke_tokens_reply_with(mut c: SurrealDBServiceClient, req: RevokeTokensRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<RevokeTokensResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = RevokeTokensRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_REVOKE_TOKENS.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<RevokeTokensResponse, grpc.Status> {
@@ -1338,22 +1338,22 @@ pub fn SurrealDBServiceClient.revoke_tokens_reply_with(mut c: SurrealDBServiceCl
     )?
 }
 
-pub fn SurrealDBServiceClient.invalidate(mut c: SurrealDBServiceClient, req: InvalidateRequest) -> InvalidateResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.invalidate(mut c: SurrealDBServiceClient, req: InvalidateRequest) -> InvalidateResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.invalidate_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.invalidate_with(mut c: SurrealDBServiceClient, req: InvalidateRequest, move opts: grpc.CallOptions) -> InvalidateResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.invalidate_with(mut c: SurrealDBServiceClient, req: InvalidateRequest, move opts: grpc.CallOptions) -> InvalidateResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<InvalidateResponse> = SurrealDBServiceClient.invalidate_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.invalidate_reply(mut c: SurrealDBServiceClient, req: InvalidateRequest) -> grpc.TypedUnary<InvalidateResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.invalidate_reply(mut c: SurrealDBServiceClient, req: InvalidateRequest) -> grpc.TypedUnary<InvalidateResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.invalidate_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.invalidate_reply_with(mut c: SurrealDBServiceClient, req: InvalidateRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<InvalidateResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.invalidate_reply_with(mut c: SurrealDBServiceClient, req: InvalidateRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<InvalidateResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = InvalidateRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_INVALIDATE.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<InvalidateResponse, grpc.Status> {
@@ -1365,22 +1365,22 @@ pub fn SurrealDBServiceClient.invalidate_reply_with(mut c: SurrealDBServiceClien
     )?
 }
 
-pub fn SurrealDBServiceClient.begin_transaction(mut c: SurrealDBServiceClient, req: BeginTransactionRequest) -> BeginTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.begin_transaction(mut c: SurrealDBServiceClient, req: BeginTransactionRequest) -> BeginTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.begin_transaction_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.begin_transaction_with(mut c: SurrealDBServiceClient, req: BeginTransactionRequest, move opts: grpc.CallOptions) -> BeginTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.begin_transaction_with(mut c: SurrealDBServiceClient, req: BeginTransactionRequest, move opts: grpc.CallOptions) -> BeginTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<BeginTransactionResponse> = SurrealDBServiceClient.begin_transaction_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.begin_transaction_reply(mut c: SurrealDBServiceClient, req: BeginTransactionRequest) -> grpc.TypedUnary<BeginTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.begin_transaction_reply(mut c: SurrealDBServiceClient, req: BeginTransactionRequest) -> grpc.TypedUnary<BeginTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.begin_transaction_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.begin_transaction_reply_with(mut c: SurrealDBServiceClient, req: BeginTransactionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<BeginTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.begin_transaction_reply_with(mut c: SurrealDBServiceClient, req: BeginTransactionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<BeginTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = BeginTransactionRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_BEGIN_TRANSACTION.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<BeginTransactionResponse, grpc.Status> {
@@ -1392,22 +1392,22 @@ pub fn SurrealDBServiceClient.begin_transaction_reply_with(mut c: SurrealDBServi
     )?
 }
 
-pub fn SurrealDBServiceClient.commit_transaction(mut c: SurrealDBServiceClient, req: CommitTransactionRequest) -> CommitTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.commit_transaction(mut c: SurrealDBServiceClient, req: CommitTransactionRequest) -> CommitTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.commit_transaction_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.commit_transaction_with(mut c: SurrealDBServiceClient, req: CommitTransactionRequest, move opts: grpc.CallOptions) -> CommitTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.commit_transaction_with(mut c: SurrealDBServiceClient, req: CommitTransactionRequest, move opts: grpc.CallOptions) -> CommitTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<CommitTransactionResponse> = SurrealDBServiceClient.commit_transaction_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.commit_transaction_reply(mut c: SurrealDBServiceClient, req: CommitTransactionRequest) -> grpc.TypedUnary<CommitTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.commit_transaction_reply(mut c: SurrealDBServiceClient, req: CommitTransactionRequest) -> grpc.TypedUnary<CommitTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.commit_transaction_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.commit_transaction_reply_with(mut c: SurrealDBServiceClient, req: CommitTransactionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<CommitTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.commit_transaction_reply_with(mut c: SurrealDBServiceClient, req: CommitTransactionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<CommitTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = CommitTransactionRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_COMMIT_TRANSACTION.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<CommitTransactionResponse, grpc.Status> {
@@ -1419,22 +1419,22 @@ pub fn SurrealDBServiceClient.commit_transaction_reply_with(mut c: SurrealDBServ
     )?
 }
 
-pub fn SurrealDBServiceClient.cancel_transaction(mut c: SurrealDBServiceClient, req: CancelTransactionRequest) -> CancelTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.cancel_transaction(mut c: SurrealDBServiceClient, req: CancelTransactionRequest) -> CancelTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.cancel_transaction_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.cancel_transaction_with(mut c: SurrealDBServiceClient, req: CancelTransactionRequest, move opts: grpc.CallOptions) -> CancelTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.cancel_transaction_with(mut c: SurrealDBServiceClient, req: CancelTransactionRequest, move opts: grpc.CallOptions) -> CancelTransactionResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<CancelTransactionResponse> = SurrealDBServiceClient.cancel_transaction_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.cancel_transaction_reply(mut c: SurrealDBServiceClient, req: CancelTransactionRequest) -> grpc.TypedUnary<CancelTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.cancel_transaction_reply(mut c: SurrealDBServiceClient, req: CancelTransactionRequest) -> grpc.TypedUnary<CancelTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.cancel_transaction_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.cancel_transaction_reply_with(mut c: SurrealDBServiceClient, req: CancelTransactionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<CancelTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.cancel_transaction_reply_with(mut c: SurrealDBServiceClient, req: CancelTransactionRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<CancelTransactionResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = CancelTransactionRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_CANCEL_TRANSACTION.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<CancelTransactionResponse, grpc.Status> {
@@ -1450,18 +1450,18 @@ pub struct SurrealDBServiceQueryStream {
     priv rx: grpc.CallReceiver
 }
 
-pub fn SurrealDBServiceClient.query(mut c: SurrealDBServiceClient, req: QueryRequest) -> SurrealDBServiceQueryStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.query(mut c: SurrealDBServiceClient, req: QueryRequest) -> SurrealDBServiceQueryStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.query_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.query_with(mut c: SurrealDBServiceClient, req: QueryRequest, move opts: grpc.CallOptions) -> SurrealDBServiceQueryStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.query_with(mut c: SurrealDBServiceClient, req: QueryRequest, move opts: grpc.CallOptions) -> SurrealDBServiceQueryStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = QueryRequest.encode(req)
     let rx: grpc.CallReceiver = grpc.Channel.server_stream(mut c.channel, SURREAL_DB_SERVICE_QUERY.path, wire.view_of(), move opts)?
     SurrealDBServiceQueryStream { rx }
 }
 
-pub fn SurrealDBServiceQueryStream.recv(mut s: SurrealDBServiceQueryStream, mut c: SurrealDBServiceClient) -> std.Option<QueryResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceQueryStream.recv(mut s: SurrealDBServiceQueryStream, mut c: SurrealDBServiceClient) -> std.Option<QueryResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.internal.typed_recv(mut c.channel, s.rx,
         |data: [u8], max_bytes: u64| -> std.Result<QueryResponse, grpc.Status> {
             try {
@@ -1480,11 +1480,11 @@ pub fn SurrealDBServiceQueryStream.trailers(s: SurrealDBServiceQueryStream, c: S
     grpc.Channel.trailers(c.channel, s.rx)
 }
 
-pub fn SurrealDBServiceQueryStream.cancel(mut s: SurrealDBServiceQueryStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceQueryStream.cancel(mut s: SurrealDBServiceQueryStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.cancel(mut c.channel, s.rx)
 }
 
-pub fn SurrealDBServiceQueryStream.close(mut s: SurrealDBServiceQueryStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceQueryStream.close(mut s: SurrealDBServiceQueryStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.release(mut c.channel, s.rx)
 }
 
@@ -1496,22 +1496,22 @@ pub fn SurrealDBServiceQueryStream.receiver_with<D: grpc.Decoder<QueryResponse>>
     grpc.Receiver.new<QueryResponse, D>(s.rx, move decoder)
 }
 
-pub fn SurrealDBServiceClient.run(mut c: SurrealDBServiceClient, req: RunRequest) -> RunResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.run(mut c: SurrealDBServiceClient, req: RunRequest) -> RunResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.run_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.run_with(mut c: SurrealDBServiceClient, req: RunRequest, move opts: grpc.CallOptions) -> RunResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.run_with(mut c: SurrealDBServiceClient, req: RunRequest, move opts: grpc.CallOptions) -> RunResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<RunResponse> = SurrealDBServiceClient.run_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.run_reply(mut c: SurrealDBServiceClient, req: RunRequest) -> grpc.TypedUnary<RunResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.run_reply(mut c: SurrealDBServiceClient, req: RunRequest) -> grpc.TypedUnary<RunResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.run_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.run_reply_with(mut c: SurrealDBServiceClient, req: RunRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<RunResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.run_reply_with(mut c: SurrealDBServiceClient, req: RunRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<RunResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = RunRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_RUN.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<RunResponse, grpc.Status> {
@@ -1523,22 +1523,22 @@ pub fn SurrealDBServiceClient.run_reply_with(mut c: SurrealDBServiceClient, req:
     )?
 }
 
-pub fn SurrealDBServiceClient.kill(mut c: SurrealDBServiceClient, req: KillRequest) -> KillResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.kill(mut c: SurrealDBServiceClient, req: KillRequest) -> KillResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.kill_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.kill_with(mut c: SurrealDBServiceClient, req: KillRequest, move opts: grpc.CallOptions) -> KillResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.kill_with(mut c: SurrealDBServiceClient, req: KillRequest, move opts: grpc.CallOptions) -> KillResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<KillResponse> = SurrealDBServiceClient.kill_reply_with(mut c, req, move opts)?
     reply.value
 }
 
-pub fn SurrealDBServiceClient.kill_reply(mut c: SurrealDBServiceClient, req: KillRequest) -> grpc.TypedUnary<KillResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.kill_reply(mut c: SurrealDBServiceClient, req: KillRequest) -> grpc.TypedUnary<KillResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.kill_reply_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.kill_reply_with(mut c: SurrealDBServiceClient, req: KillRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<KillResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.kill_reply_with(mut c: SurrealDBServiceClient, req: KillRequest, move opts: grpc.CallOptions) -> grpc.TypedUnary<KillResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = KillRequest.encode(req)
     grpc.internal.typed_unary(mut c.channel, SURREAL_DB_SERVICE_KILL.path, wire.view_of(), move opts,
         |data: [u8], max_bytes: u64| -> std.Result<KillResponse, grpc.Status> {
@@ -1554,18 +1554,18 @@ pub struct SurrealDBServiceSubscribeStream {
     priv rx: grpc.CallReceiver
 }
 
-pub fn SurrealDBServiceClient.subscribe(mut c: SurrealDBServiceClient, req: SubscribeRequest) -> SurrealDBServiceSubscribeStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.subscribe(mut c: SurrealDBServiceClient, req: SubscribeRequest) -> SurrealDBServiceSubscribeStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.subscribe_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.subscribe_with(mut c: SurrealDBServiceClient, req: SubscribeRequest, move opts: grpc.CallOptions) -> SurrealDBServiceSubscribeStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.subscribe_with(mut c: SurrealDBServiceClient, req: SubscribeRequest, move opts: grpc.CallOptions) -> SurrealDBServiceSubscribeStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = SubscribeRequest.encode(req)
     let rx: grpc.CallReceiver = grpc.Channel.server_stream(mut c.channel, SURREAL_DB_SERVICE_SUBSCRIBE.path, wire.view_of(), move opts)?
     SurrealDBServiceSubscribeStream { rx }
 }
 
-pub fn SurrealDBServiceSubscribeStream.recv(mut s: SurrealDBServiceSubscribeStream, mut c: SurrealDBServiceClient) -> std.Option<SubscribeResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceSubscribeStream.recv(mut s: SurrealDBServiceSubscribeStream, mut c: SurrealDBServiceClient) -> std.Option<SubscribeResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.internal.typed_recv(mut c.channel, s.rx,
         |data: [u8], max_bytes: u64| -> std.Result<SubscribeResponse, grpc.Status> {
             try {
@@ -1584,11 +1584,11 @@ pub fn SurrealDBServiceSubscribeStream.trailers(s: SurrealDBServiceSubscribeStre
     grpc.Channel.trailers(c.channel, s.rx)
 }
 
-pub fn SurrealDBServiceSubscribeStream.cancel(mut s: SurrealDBServiceSubscribeStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceSubscribeStream.cancel(mut s: SurrealDBServiceSubscribeStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.cancel(mut c.channel, s.rx)
 }
 
-pub fn SurrealDBServiceSubscribeStream.close(mut s: SurrealDBServiceSubscribeStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceSubscribeStream.close(mut s: SurrealDBServiceSubscribeStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.release(mut c.channel, s.rx)
 }
 
@@ -1605,31 +1605,31 @@ pub struct SurrealDBServiceImportSurqlCall {
     priv rx: grpc.CallReceiver
 }
 
-pub fn SurrealDBServiceClient.import_surql(mut c: SurrealDBServiceClient) -> SurrealDBServiceImportSurqlCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.import_surql(mut c: SurrealDBServiceClient) -> SurrealDBServiceImportSurqlCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.import_surql_with(mut c, move opts)?
 }
 
-pub fn SurrealDBServiceClient.import_surql_with(mut c: SurrealDBServiceClient, move opts: grpc.CallOptions) -> SurrealDBServiceImportSurqlCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.import_surql_with(mut c: SurrealDBServiceClient, move opts: grpc.CallOptions) -> SurrealDBServiceImportSurqlCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let (tx, rx) = grpc.Channel.client_stream(mut c.channel, SURREAL_DB_SERVICE_IMPORT_SURQL.path, move opts)?
     SurrealDBServiceImportSurqlCall { tx, rx }
 }
 
-pub fn SurrealDBServiceImportSurqlCall.send(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient, msg: ImportSurqlRequest) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceImportSurqlCall.send(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient, msg: ImportSurqlRequest) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = ImportSurqlRequest.encode(msg)
     grpc.Channel.send(mut c.channel, call.tx, wire.view_of())?
 }
 
-pub fn SurrealDBServiceImportSurqlCall.finish(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceImportSurqlCall.finish(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.Channel.half_close(mut c.channel, call.tx)?
 }
 
-pub fn SurrealDBServiceImportSurqlCall.recv(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient) -> ImportSurqlResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceImportSurqlCall.recv(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient) -> ImportSurqlResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<ImportSurqlResponse> = SurrealDBServiceImportSurqlCall.recv_reply(mut call, mut c)?
     reply.value
 }
 
-pub fn SurrealDBServiceImportSurqlCall.recv_reply(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient) -> grpc.TypedUnary<ImportSurqlResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceImportSurqlCall.recv_reply(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient) -> grpc.TypedUnary<ImportSurqlResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.internal.typed_recv_one(mut c.channel, call.rx,
         |data: [u8], max_bytes: u64| -> std.Result<ImportSurqlResponse, grpc.Status> {
             try {
@@ -1656,11 +1656,11 @@ pub fn SurrealDBServiceImportSurqlCall.trailers(call: SurrealDBServiceImportSurq
     grpc.Channel.trailers(c.channel, call.rx)
 }
 
-pub fn SurrealDBServiceImportSurqlCall.cancel(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceImportSurqlCall.cancel(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.cancel(mut c.channel, call.rx)
 }
 
-pub fn SurrealDBServiceImportSurqlCall.close(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceImportSurqlCall.close(mut call: SurrealDBServiceImportSurqlCall, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.release(mut c.channel, call.rx)
 }
 
@@ -1668,18 +1668,18 @@ pub struct SurrealDBServiceExportSurqlStream {
     priv rx: grpc.CallReceiver
 }
 
-pub fn SurrealDBServiceClient.export_surql(mut c: SurrealDBServiceClient, req: ExportSurqlRequest) -> SurrealDBServiceExportSurqlStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.export_surql(mut c: SurrealDBServiceClient, req: ExportSurqlRequest) -> SurrealDBServiceExportSurqlStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.export_surql_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.export_surql_with(mut c: SurrealDBServiceClient, req: ExportSurqlRequest, move opts: grpc.CallOptions) -> SurrealDBServiceExportSurqlStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.export_surql_with(mut c: SurrealDBServiceClient, req: ExportSurqlRequest, move opts: grpc.CallOptions) -> SurrealDBServiceExportSurqlStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = ExportSurqlRequest.encode(req)
     let rx: grpc.CallReceiver = grpc.Channel.server_stream(mut c.channel, SURREAL_DB_SERVICE_EXPORT_SURQL.path, wire.view_of(), move opts)?
     SurrealDBServiceExportSurqlStream { rx }
 }
 
-pub fn SurrealDBServiceExportSurqlStream.recv(mut s: SurrealDBServiceExportSurqlStream, mut c: SurrealDBServiceClient) -> std.Option<ExportSurqlResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceExportSurqlStream.recv(mut s: SurrealDBServiceExportSurqlStream, mut c: SurrealDBServiceClient) -> std.Option<ExportSurqlResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.internal.typed_recv(mut c.channel, s.rx,
         |data: [u8], max_bytes: u64| -> std.Result<ExportSurqlResponse, grpc.Status> {
             try {
@@ -1698,11 +1698,11 @@ pub fn SurrealDBServiceExportSurqlStream.trailers(s: SurrealDBServiceExportSurql
     grpc.Channel.trailers(c.channel, s.rx)
 }
 
-pub fn SurrealDBServiceExportSurqlStream.cancel(mut s: SurrealDBServiceExportSurqlStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceExportSurqlStream.cancel(mut s: SurrealDBServiceExportSurqlStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.cancel(mut c.channel, s.rx)
 }
 
-pub fn SurrealDBServiceExportSurqlStream.close(mut s: SurrealDBServiceExportSurqlStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceExportSurqlStream.close(mut s: SurrealDBServiceExportSurqlStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.release(mut c.channel, s.rx)
 }
 
@@ -1718,18 +1718,18 @@ pub struct SurrealDBServiceExportMlModelStream {
     priv rx: grpc.CallReceiver
 }
 
-pub fn SurrealDBServiceClient.export_ml_model(mut c: SurrealDBServiceClient, req: ExportMlModelRequest) -> SurrealDBServiceExportMlModelStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.export_ml_model(mut c: SurrealDBServiceClient, req: ExportMlModelRequest) -> SurrealDBServiceExportMlModelStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.export_ml_model_with(mut c, req, move opts)?
 }
 
-pub fn SurrealDBServiceClient.export_ml_model_with(mut c: SurrealDBServiceClient, req: ExportMlModelRequest, move opts: grpc.CallOptions) -> SurrealDBServiceExportMlModelStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.export_ml_model_with(mut c: SurrealDBServiceClient, req: ExportMlModelRequest, move opts: grpc.CallOptions) -> SurrealDBServiceExportMlModelStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = ExportMlModelRequest.encode(req)
     let rx: grpc.CallReceiver = grpc.Channel.server_stream(mut c.channel, SURREAL_DB_SERVICE_EXPORT_ML_MODEL.path, wire.view_of(), move opts)?
     SurrealDBServiceExportMlModelStream { rx }
 }
 
-pub fn SurrealDBServiceExportMlModelStream.recv(mut s: SurrealDBServiceExportMlModelStream, mut c: SurrealDBServiceClient) -> std.Option<ExportMlModelResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceExportMlModelStream.recv(mut s: SurrealDBServiceExportMlModelStream, mut c: SurrealDBServiceClient) -> std.Option<ExportMlModelResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.internal.typed_recv(mut c.channel, s.rx,
         |data: [u8], max_bytes: u64| -> std.Result<ExportMlModelResponse, grpc.Status> {
             try {
@@ -1748,11 +1748,11 @@ pub fn SurrealDBServiceExportMlModelStream.trailers(s: SurrealDBServiceExportMlM
     grpc.Channel.trailers(c.channel, s.rx)
 }
 
-pub fn SurrealDBServiceExportMlModelStream.cancel(mut s: SurrealDBServiceExportMlModelStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceExportMlModelStream.cancel(mut s: SurrealDBServiceExportMlModelStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.cancel(mut c.channel, s.rx)
 }
 
-pub fn SurrealDBServiceExportMlModelStream.close(mut s: SurrealDBServiceExportMlModelStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceExportMlModelStream.close(mut s: SurrealDBServiceExportMlModelStream, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.release(mut c.channel, s.rx)
 }
 
@@ -1769,31 +1769,31 @@ pub struct SurrealDBServiceImportMlModelCall {
     priv rx: grpc.CallReceiver
 }
 
-pub fn SurrealDBServiceClient.import_ml_model(mut c: SurrealDBServiceClient) -> SurrealDBServiceImportMlModelCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.import_ml_model(mut c: SurrealDBServiceClient) -> SurrealDBServiceImportMlModelCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let opts: grpc.CallOptions = grpc.CallOptions.default()
     SurrealDBServiceClient.import_ml_model_with(mut c, move opts)?
 }
 
-pub fn SurrealDBServiceClient.import_ml_model_with(mut c: SurrealDBServiceClient, move opts: grpc.CallOptions) -> SurrealDBServiceImportMlModelCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceClient.import_ml_model_with(mut c: SurrealDBServiceClient, move opts: grpc.CallOptions) -> SurrealDBServiceImportMlModelCall needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let (tx, rx) = grpc.Channel.client_stream(mut c.channel, SURREAL_DB_SERVICE_IMPORT_ML_MODEL.path, move opts)?
     SurrealDBServiceImportMlModelCall { tx, rx }
 }
 
-pub fn SurrealDBServiceImportMlModelCall.send(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient, msg: ImportMlModelRequest) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceImportMlModelCall.send(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient, msg: ImportMlModelRequest) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let wire: std.Vec<u8> = ImportMlModelRequest.encode(msg)
     grpc.Channel.send(mut c.channel, call.tx, wire.view_of())?
 }
 
-pub fn SurrealDBServiceImportMlModelCall.finish(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceImportMlModelCall.finish(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.Channel.half_close(mut c.channel, call.tx)?
 }
 
-pub fn SurrealDBServiceImportMlModelCall.recv(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient) -> ImportMlModelResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceImportMlModelCall.recv(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient) -> ImportMlModelResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let reply: grpc.TypedUnary<ImportMlModelResponse> = SurrealDBServiceImportMlModelCall.recv_reply(mut call, mut c)?
     reply.value
 }
 
-pub fn SurrealDBServiceImportMlModelCall.recv_reply(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient) -> grpc.TypedUnary<ImportMlModelResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn SurrealDBServiceImportMlModelCall.recv_reply(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient) -> grpc.TypedUnary<ImportMlModelResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     grpc.internal.typed_recv_one(mut c.channel, call.rx,
         |data: [u8], max_bytes: u64| -> std.Result<ImportMlModelResponse, grpc.Status> {
             try {
@@ -1820,11 +1820,11 @@ pub fn SurrealDBServiceImportMlModelCall.trailers(call: SurrealDBServiceImportMl
     grpc.Channel.trailers(c.channel, call.rx)
 }
 
-pub fn SurrealDBServiceImportMlModelCall.cancel(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceImportMlModelCall.cancel(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.cancel(mut c.channel, call.rx)
 }
 
-pub fn SurrealDBServiceImportMlModelCall.close(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn SurrealDBServiceImportMlModelCall.close(mut call: SurrealDBServiceImportMlModelCall, mut c: SurrealDBServiceClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     grpc.Channel.release(mut c.channel, call.rx)
 }
 

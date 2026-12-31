@@ -915,7 +915,7 @@ priv fn fam_mock_respond_ok(
     mut socket: http.H2Socket,
     stream: u32,
     move framed_body: Vec<u8>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let _ = try socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
     if !framed_body.is_empty() {
         let _ = try socket.send_data(stream, framed_body.view_of(), false)
@@ -934,7 +934,7 @@ priv fn fam_mock_next_req(
     mut pending: Map<u32, FamMockPendingReq>,
     stop: std.sync.Atomic<bool>,
 ) -> Option<(u32, Vec<http.H2Field>, Vec<u8>)>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     while !stop.load(.Acquire) {
         let ev_opt: Option<http.H2StreamEvent> = try {
             socket.next_stream(std.sys.Clock.now() + 10_000_000u64)?
@@ -979,6 +979,18 @@ priv fn fam_mock_serve_one(
     notif_count: u64 = 1,
     hold_open: bool = false,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { tls.Disabled } {
+        fam_mock_serve_one_inner(listener, seed, stop, notif_count, hold_open)
+    }
+}
+
+priv fn fam_mock_serve_one_inner(
+    listener: std.os.Fd,
+    seed: u8,
+    stop: std.sync.Atomic<bool>,
+    notif_count: u64 = 1,
+    hold_open: bool = false,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
     let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Streaming }) catch {
         http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }

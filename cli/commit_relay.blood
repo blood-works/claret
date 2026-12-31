@@ -12,6 +12,8 @@ priv enum FaultMode {
     DropBeforeCommitForward
     DropAfterCommitForward
     DropAfterWritingQueryForward
+    TruncatedQueryFrame
+    CorruptQueryPayload
 }
 
 @derive(Copy, Eq)
@@ -46,7 +48,7 @@ priv fn relay_h2_config() -> http.H2Config {
 }
 
 priv fn relay_open_upstream(upstream_port: u16) -> grpc.Channel
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls }
     fails { grpc.Status } {
     let cfg = grpc.ChannelConfig.cleartext("127.0.0.1", upstream_port)?
     let cfg = cfg.with_private_ips().with_default_timeout_ms(15_000)
@@ -84,7 +86,7 @@ priv fn relay_write_message(
     mut socket: http.H2Socket,
     stream: u32,
     move msg: http.H2Message,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     try {
         socket.respond(stream, move msg)?
         socket.flush(std.sys.Clock.now() + 1_000_000_000u64)?
@@ -104,7 +106,7 @@ priv fn relay_send_status_with_trailers(
     stream: u32,
     status: grpc.Status,
     move trailers: grpc.Metadata,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let msg = http.H2Message {
         headers: grpc.trailers_only_headers(status, move trailers),
         body: [],
@@ -117,7 +119,7 @@ priv fn relay_send_status(
     mut socket: http.H2Socket,
     stream: u32,
     status: grpc.Status,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     relay_send_status_with_trailers(mut socket, stream, status, grpc.Metadata.new())
 }
 
@@ -126,7 +128,7 @@ priv fn relay_send_unary_reply(
     stream: u32,
     move reply: grpc.UnaryReply,
     limits: grpc.EnvelopeLimits,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let grpc.UnaryReply { payload, headers, trailers } = move reply
     let framed = grpc.frame_message(payload.view_of(), .Identity, limits) catch {
         st => return relay_send_status(mut socket, stream, st),
@@ -147,7 +149,7 @@ priv fn relay_forward_unary(
     payload: [u8],
     move call_opts: grpc.CallOptions,
     limits: grpc.EnvelopeLimits,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let res: Result<grpc.UnaryReply, grpc.Status> = try upstream.unary(path, payload, move call_opts)
     match move res {
         .Ok(reply) => relay_send_unary_reply(mut socket, stream, move reply, limits),
@@ -165,7 +167,7 @@ priv fn relay_handle_query(
     move call_opts: grpc.CallOptions,
     mode: FaultMode,
     limits: grpc.EnvelopeLimits,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let open_res: Result<grpc.CallReceiver, grpc.Status> = try upstream.server_stream(path, payload, move call_opts)
     let rx = match move open_res {
         .Ok(r) => r,
@@ -177,13 +179,16 @@ priv fn relay_handle_query(
         },
     }
 
+    let need_frames = mode != .DropAfterWritingQueryForward
+        && mode != .TruncatedQueryFrame
+        && mode != .CorruptQueryPayload
     let frames_body: Vec<u8> = []
     let stream_err: Option<grpc.Status> = .None
     loop {
         let next_res: Result<Option<Vec<u8>>, grpc.Status> = try upstream.recv(rx)
         match move next_res {
             .Ok(.Some(frame)) => {
-                if mode != .DropAfterWritingQueryForward {
+                if need_frames {
                     let framed = grpc.frame_message(frame.view_of(), .Identity, limits) catch {
                         st => {
                             stream_err = .Some(st)
@@ -206,6 +211,40 @@ priv fn relay_handle_query(
 
     if mode == .DropAfterWritingQueryForward {
         return true
+    }
+
+    if mode == .TruncatedQueryFrame {
+        // 5-byte gRPC frame header declaring 1024-byte payload, truncated after 14 sentinel bytes.
+        // Keep the socket open after flushing so the client's gRPC deframer reads the full
+        // truncated stream cleanly instead of racing an abrupt TCP RST.
+        let truncated_body: Vec<u8> = [
+            0u8, 0u8, 0u8, 4u8, 0u8,
+            'R', 'A', 'W', '_', 'T', 'R', 'U', 'N', 'C', '_', 'L', 'E', 'A', 'K',
+        ]
+        let msg = http.H2Message {
+            headers: grpc.response_headers(.Identity, move resp_headers),
+            body: move truncated_body,
+            trailers: grpc.response_trailers(grpc.Status.ok(), move resp_trailers),
+        }
+        return !relay_write_message(mut socket, stream, move msg)
+    }
+
+    if mode == .CorruptQueryPayload {
+        // Valid gRPC frame wrapper around malformed protobuf bytes (11-byte runaway varint + wire type 7 + sentinel).
+        // Keep the socket open after flushing so the client's protobuf decoder always observes the corrupt payload.
+        let corrupt_pb: Vec<u8> = [
+            0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x07u8,
+            'R', 'A', 'W', '_', 'C', 'O', 'R', 'R', 'U', 'P', 'T', '_', 'L', 'E', 'A', 'K',
+        ]
+        let framed = grpc.frame_message(corrupt_pb.view_of(), .Identity, limits) catch {
+            grpc.Status { .. } => return true,
+        }
+        let msg = http.H2Message {
+            headers: grpc.response_headers(.Identity, move resp_headers),
+            body: move framed,
+            trailers: grpc.response_trailers(grpc.Status.ok(), move resp_trailers),
+        }
+        return !relay_write_message(mut socket, stream, move msg)
     }
 
     let wrote = match move stream_err {
@@ -306,6 +345,18 @@ priv fn relay_serve_connection(
     counters: RelayCounters,
     done: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    provide { tls.Disabled } {
+        relay_serve_connection_inner(move client_fd, upstream_port, mode, counters, done)
+    }
+}
+
+priv fn relay_serve_connection_inner(
+    move client_fd: std.os.Fd,
+    upstream_port: u16,
+    mode: FaultMode,
+    counters: RelayCounters,
+    done: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, tls.Tls } {
     let socket = http.H2Socket.accept(move client_fd, relay_h2_config()) catch {
         http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
         | http.FetchError.NoAddress { .. } | http.FetchError.BadAddress { .. } | http.FetchError.UnsupportedAddress { .. }
@@ -401,7 +452,10 @@ priv fn relay_serve_connection(
                         }
                         break
                     },
-                    .Passthrough | .DropAfterWritingQueryForward => {
+                    .Passthrough
+                    | .DropAfterWritingQueryForward
+                    | .TruncatedQueryFrame
+                    | .CorruptQueryPayload => {
                         let up_res: Result<grpc.UnaryReply, grpc.Status> = try upstream.unary(path, payload.view_of(), move call_opts)
                         let ok = match move up_res {
                             .Ok(reply) => {

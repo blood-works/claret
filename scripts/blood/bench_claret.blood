@@ -385,6 +385,7 @@ priv fn filter_lib_only_lockfile_text(raw: str) -> str {
                 let trimmed = line.trim()
                 if trimmed == "name: \"watch\""
                     || trimmed == "name: \"walk\""
+                    || trimmed == "name: \"git.config\""
                     || trimmed == "name: \"mcp\""
                     || trimmed == "name: \"mcp.stdio\""
                     || trimmed == "name: \"jsonrpc\"" {
@@ -500,13 +501,17 @@ priv fn run_self_checks()
     assert_check(cur.field("k")?.as_str()? == tricky, "JSON escape cursor round-trip")?
     std.sys.Stdio.write_out("  PASS: ops/s formatting, duration formatting, and JSON string escaping\n")?
 
-    // 3. Temp lib-only lockfile filter strips watch/walk/mcp/mcp.stdio/jsonrpc cleanly.
+    // 3. Temp lib-only lockfile filter strips watch/walk/git.config/mcp/mcp.stdio/jsonrpc cleanly.
     let sample_lock = """
 Lock {
   deps: [
     LockedDep {
       name: "decimal"
       path: "pkg/decimal"
+    }
+    LockedDep {
+      name: "git.config"
+      path: "pkg/git/config"
     }
     LockedDep {
       name: "grpc"
@@ -545,6 +550,7 @@ Lock {
     assert_check(filtered_sample.contains("name: \"proto\""), "sample retains proto")?
     assert_check(!filtered_sample.contains("name: \"watch\""), "sample strips watch")?
     assert_check(!filtered_sample.contains("name: \"walk\""), "sample strips walk")?
+    assert_check(!filtered_sample.contains("name: \"git.config\""), "sample strips git.config")?
     assert_check(!filtered_sample.contains("name: \"mcp\""), "sample strips mcp")?
     assert_check(!filtered_sample.contains("name: \"mcp.stdio\""), "sample strips mcp.stdio")?
     assert_check(!filtered_sample.contains("name: \"jsonrpc\""), "sample strips jsonrpc")?
@@ -561,11 +567,12 @@ Lock {
         assert_check(filtered_real.contains("name: \"toml\""), "real lock retains toml")?
         assert_check(!filtered_real.contains("name: \"watch\""), "real lock strips watch")?
         assert_check(!filtered_real.contains("name: \"walk\""), "real lock strips walk")?
+        assert_check(!filtered_real.contains("name: \"git.config\""), "real lock strips git.config")?
         assert_check(!filtered_real.contains("name: \"mcp\""), "real lock strips mcp")?
         assert_check(!filtered_real.contains("name: \"mcp.stdio\""), "real lock strips mcp.stdio")?
         assert_check(!filtered_real.contains("name: \"jsonrpc\""), "real lock strips jsonrpc")?
     }
-    std.sys.Stdio.write_out("  PASS: temp lib-only lockfile filter strips watch/walk/mcp/mcp.stdio/jsonrpc\n")?
+    std.sys.Stdio.write_out("  PASS: temp lib-only lockfile filter strips watch/walk/git.config/mcp/mcp.stdio/jsonrpc\n")?
 
     // 4. Loopback port parser safeguard.
     assert_check(parse_loopback_port("127.0.0.1:54321\n")? == "54321", "accepts loopback mapping")?
@@ -617,7 +624,7 @@ Lock {
     )
     assert_check(r_ok.status == "ok" && r_ok.exit_code == .Some(0) && r_ok.scenarios.len() == 1, "succeeded bench.ts is ok with exit code 0")?
 
-    let failed_json = render_report_json("offline", "Darwin arm64", "blood 0.0.25", "", [], r_bench_nz)?
+    let failed_json = render_report_json("offline", "Darwin arm64", "blood 0.0.28", "", [], r_bench_nz)?
     let failed_json_bytes = std.bytes.of_str(failed_json)
     let failed_cur = std.json.Cursor.new(failed_json_bytes)
     let sq_cur = failed_cur.field("surqlize")?
@@ -2455,7 +2462,7 @@ priv fn run_suite(cfg: CliConfig)
     }
 
     let host_uname = try_capture("uname", ["-sm"]) ?? "unknown"
-    let blood_version = try_capture("blood", ["--version"]) ?? "blood 0.0.25"
+    let blood_version = try_capture("blood", ["--version"]) ?? "blood 0.0.28"
 
     // 1. Build native optimized benchmark runner in a TempDir BEFORE timing any scenario.
     let td = std.r#test.TempDir.with_prefix("claret_bench_")?
@@ -2477,11 +2484,10 @@ priv fn run_suite(cfg: CliConfig)
         td.join("workspace.blood")?,
         r#"Workspace {
     members: ["lib", "bench_runner"]
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
 "#,

@@ -1294,7 +1294,12 @@ pub fn resolve_target_auth_spec(
             if target.ns.is_empty() || target.db.is_empty() {
                 fail ProjectError { kind: .InvalidConfig }
             }
-            .Some(AuthSpec.database_user(target.ns, target.db, username, password))
+            .Some(AuthSpec.database_user(DatabaseUserCredentials {
+                ns: target.ns.clone(),
+                db: target.db.clone(),
+                username: username.clone(),
+                password: password.clone(),
+            }))
         },
         .None => .None,
     }
@@ -1799,7 +1804,7 @@ pub fn resolve_surqlize_config(
             SurqlizeConfig.wipe(mut cfg)
             fail ProjectError { kind: .UnknownEnvironment }
         }
-        let env_idx: u64 = env_idx_view.to_owned()
+        let env_idx: u64 = env_idx_view
         surqlize_apply_partial(mut cfg, doc.env_partials[env_idx])
         cfg.env_name = .Some(req_env.clone())
     }

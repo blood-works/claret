@@ -298,7 +298,7 @@ priv fn mock_respond_ok(
     mut socket: http.H2Socket,
     stream: u32,
     move framed_body: Vec<u8>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let msg = http.H2Message {
         headers: grpc.response_headers(.Identity, grpc.Metadata.new()),
         body: move framed_body,
@@ -312,7 +312,7 @@ priv fn mock_respond_status(
     mut socket: http.H2Socket,
     stream: u32,
     status: grpc.Status,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let msg = http.H2Message {
         headers: grpc.trailers_only_headers(status, grpc.Metadata.new()),
         body: [],
@@ -368,6 +368,17 @@ priv fn serve_one_mock_conn(
     cancel_on_begin: Option<std.tasks.CancelToken>,
     stop: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    provide { tls.Disabled } {
+        serve_one_mock_conn_inner(listener, state, cancel_on_begin, stop)
+    }
+}
+
+priv fn serve_one_mock_conn_inner(
+    listener: std.os.Fd,
+    state: MockTxState,
+    cancel_on_begin: Option<std.tasks.CancelToken>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } {
     let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
     let socket = http.H2Socket.accept(move fd, http.H2Config { mode: .Buffered }) catch {
         http.FetchError.BadUrl { .. } | http.FetchError.Insecure { .. } | http.FetchError.BadRedirect { .. }
