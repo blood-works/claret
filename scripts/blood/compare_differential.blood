@@ -14,6 +14,7 @@ priv struct CliConfig {
     offline: bool = false,
     with_ref_suites: bool = false,
     with_surrealkit: bool = false,
+    with_effect_surrealkit: bool = false,
     json_out: Option<str> = .None,
 }
 
@@ -77,6 +78,17 @@ priv struct SuiteSummary {
     failed: u64,
     skipped: u64,
     sample_failures: Vec<str>,
+    files_passed: u64 = 0,
+    files_failed: u64 = 0,
+}
+
+priv struct EffectSurrealKitProbe {
+    commit: str,
+    bun_found: bool,
+    node_found: bool,
+    pkg_found: bool,
+    status: str,
+    reason: str,
 }
 
 priv struct SurrealKitProbe {
@@ -897,6 +909,14 @@ Lock {
             surqlize_divergence: .Null,
         },
     ]
+    let sample_es = EffectSurrealKitProbe {
+        commit: "606b3a0",
+        bun_found: true,
+        node_found: true,
+        pkg_found: true,
+        status: "ok",
+        reason: "sample",
+    }
     let clean_md = render_markdown_report(
         "live",
         "Darwin arm64",
@@ -905,17 +925,20 @@ Lock {
         "fd11d7b",
         "1.5.0",
         sample_sk,
+        sample_es,
         sample_off,
         clean_sc,
         clean_sk_sc,
+        [],
         false,
+        sample_skip,
         sample_skip,
         sample_skip,
     )
     assert_check(clean_md.contains("## Claret Side-by-Side Differential Comparison Report"), "rendered markdown contains report heading")?
     assert_check(clean_md.contains("### Live SurrealKit Side-by-Side Scenarios (`S01–S10`)"), "rendered markdown contains SurrealKit scenario heading")?
     assert_check((try assert_no_leaked_secrets(clean_md, ["SYNTHETIC_MD_SECRET_7777"])).is_ok(), "clean rendered markdown passes redaction check")?
-    let (clean_fails, clean_stderr) = format_failure_details(clean_sc, clean_sk_sc)
+    let (clean_fails, clean_stderr) = format_failure_details(clean_sc, clean_sk_sc, [], sample_skip)
     assert_check(clean_fails == 0 && clean_stderr.is_empty(), "matching scenarios produce zero stderr failure details")?
 
     let leaked_sc: Vec<EvaluatedScenario> = [
@@ -958,16 +981,19 @@ Lock {
         "fd11d7b",
         "1.5.0",
         sample_sk,
+        sample_es,
         sample_off,
         leaked_sc,
         leaked_sk_sc,
+        [],
         false,
+        sample_skip,
         sample_skip,
         sample_skip,
     )
     assert_check((try assert_no_leaked_secrets(leaked_md, ["SYNTHETIC_MD_SECRET_7777"])).is_err(), "leaked secret embedded in rendered markdown triggers redaction error")?
     assert_check((try assert_no_leaked_secrets(leaked_md, ["SYNTHETIC_SK_SECRET_9999"])).is_err(), "leaked surrealkit secret in markdown triggers redaction error")?
-    let (leaked_fails, leaked_stderr) = format_failure_details(leaked_sc, leaked_sk_sc)
+    let (leaked_fails, leaked_stderr) = format_failure_details(leaked_sc, leaked_sk_sc, [], sample_skip)
     assert_check(leaked_fails == 2, "mismatched D and S scenarios both counted in stderr failure details")?
     assert_check((try assert_no_leaked_secrets(leaked_stderr, ["SYNTHETIC_MD_SECRET_7777"])).is_err(), "leaked secret embedded in stderr mismatch detail triggers redaction error")?
     assert_check((try assert_no_leaked_secrets(leaked_stderr, ["SYNTHETIC_SK_SECRET_9999"])).is_err(), "leaked surrealkit secret in stderr triggers redaction error")?
@@ -1076,10 +1102,165 @@ Lock {
 
     assert_check(should_strip_ambient_env_key("SURREALDB_HOST"), "build_env strips ambient SURREALDB_*")?
     assert_check(should_strip_ambient_env_key("SURREALKIT_VAR_FOO"), "build_env strips ambient SURREALKIT_VAR_*")?
+    assert_check(should_strip_ambient_env_key("SURREALKIT_EMIT_PROTOCOL"), "build_env strips ambient SURREALKIT_EMIT_*")?
+    assert_check(should_strip_ambient_env_key("SURREAL_URL"), "build_env strips ambient SURREAL_*")?
     assert_check(should_strip_ambient_env_key("DATABASE_URL"), "build_env strips ambient DATABASE_*")?
     assert_check(!should_strip_ambient_env_key("PATH"), "build_env preserves PATH")?
 
-    std.sys.Stdio.write_out("  PASS: lockfile filter, loopback port parser, --with-surrealkit CLI/divergence/shared-invariant/MCP-error guards, ambient env isolation, and pre-emission secret redaction\n")?
+    // Offline checks for --with-effect-surrealkit CLI parsing, Vitest summary parser, and E01-E03 guards.
+    let cli_es = parse_cli_args(["--with-ref-suites", "--with-surrealkit", "--with-effect-surrealkit"])?
+    assert_check(cli_es.with_effect_surrealkit && cli_es.with_surrealkit && cli_es.with_ref_suites, "parse_cli_args parses --with-effect-surrealkit")?
+
+    let ansi_line = "\x1b[32m Test Files \x1b[39m 18 passed (18)\n\x1b[32m      Tests \x1b[39m 378 passed | 2 skipped (380)\n"
+    let vt_ok = parse_vitest_summary(
+        std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: ansi_line, stderr: "" },
+        "18 targeted suites passed on SurrealDB 4.1.5",
+    )
+    assert_check(
+        vt_ok.status == "ok" && vt_ok.exit_code == 0 && vt_ok.files_passed == 18 && vt_ok.files_failed == 0 && vt_ok.passed == 378 && vt_ok.failed == 0 && vt_ok.skipped == 2,
+        "parse_vitest_summary must parse ANSI-colored passing Vitest output accurately",
+    )?
+    let vt_fail = parse_vitest_summary(
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 1u8 },
+            stdout: "FAIL test/drift.test.ts > drift\n Test Files  2 failed | 16 passed (18)\n      Tests  3 failed | 375 passed | 2 skipped (380)\n",
+            stderr: "",
+        },
+        "ok",
+    )
+    assert_check(
+        vt_fail.status == "failed" && vt_fail.exit_code == 1 && vt_fail.files_passed == 16 && vt_fail.files_failed == 2 && vt_fail.passed == 375 && vt_fail.failed == 3 && vt_fail.skipped == 2 && !vt_fail.sample_failures.is_empty(),
+        "parse_vitest_summary must parse failing Vitest output accurately",
+    )?
+    let vt_zero = parse_vitest_summary(
+        std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: " Test Files  0 passed (0)\n      Tests  0 passed (0)\n", stderr: "" },
+        "ok",
+    )
+    assert_check(vt_zero.status == "failed", "parse_vitest_summary must reject degenerate 0-file pass")?
+    let vt_zero_tests = parse_vitest_summary(
+        std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: " Test Files  18 passed (18)\n      Tests  0 passed (0)\n", stderr: "" },
+        "ok",
+    )
+    assert_check(vt_zero_tests.status == "failed", "parse_vitest_summary must reject degenerate 0-test pass")?
+
+    let fake_digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let fake_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bad_e01 = JVal.Object([
+        ("pin_clean_ok", .Bool(true)),
+        ("pin_path", .Str("accounts/top_accounts.surql")),
+        ("pin_sha256", .Str(fake_hash.clone())),
+        ("pin_tampered_refused", .Bool(true)),
+        ("protocol1_exit", .Int(0)),
+        ("protocol1_file_hashes", .Array([])),
+        ("semantic_digest", .Str(fake_digest.clone())),
+        ("statements_invalid_codes", jval_str_arr(["dynamicThrow", "undeclaredField", "undeclaredTable"])),
+        ("statements_invalid_dynamic_throw_has_col", .Bool(true)),
+        ("statements_invalid_has_line", .Bool(true)),
+        ("statements_invalid_refused", .Bool(true)),
+        ("statements_valid_exit", .Int(0)),
+        ("statements_valid_free_params", jval_str_arr(["min_score"])),
+        ("typed_covers_account_fields", jval_str_arr(["bio", "handle", "score"])),
+        ("typed_covers_fn_double_score", .Bool(true)),
+        ("typed_covers_post_fields", jval_str_arr(["author", "title"])),
+        ("typed_covers_tables", jval_str_arr(["account", "post"])),
+    ])
+    assert_check(!verify_effect_shared_invariants("E01", bad_e01).0, "E01 shared invariant must reject empty protocol1_file_hashes")?
+    let good_e01_files: Vec<JVal> = [
+        JVal.Object([("path", .Str("_store.ts")), ("sha256", .Str(fake_hash.clone()))]),
+        JVal.Object([("path", .Str("account.ts")), ("sha256", .Str(fake_hash.clone()))]),
+        JVal.Object([("path", .Str("functions.ts")), ("sha256", .Str(fake_hash.clone()))]),
+        JVal.Object([("path", .Str("ids.ts")), ("sha256", .Str(fake_hash.clone()))]),
+        JVal.Object([("path", .Str("index.ts")), ("sha256", .Str(fake_hash.clone()))]),
+        JVal.Object([("path", .Str("manifest.ts")), ("sha256", .Str(fake_hash.clone()))]),
+        JVal.Object([("path", .Str("post.ts")), ("sha256", .Str(fake_hash.clone()))]),
+    ]
+    let good_e01 = JVal.Object([
+        ("pin_clean_ok", .Bool(true)),
+        ("pin_path", .Str("accounts/top_accounts.surql")),
+        ("pin_sha256", .Str(fake_hash.clone())),
+        ("pin_tampered_refused", .Bool(true)),
+        ("protocol1_exit", .Int(0)),
+        ("protocol1_file_hashes", .Array(move good_e01_files)),
+        ("semantic_digest", .Str(fake_digest)),
+        ("statements_invalid_codes", jval_str_arr(["dynamicThrow", "undeclaredField", "undeclaredTable"])),
+        ("statements_invalid_dynamic_throw_has_col", .Bool(true)),
+        ("statements_invalid_has_line", .Bool(true)),
+        ("statements_invalid_refused", .Bool(true)),
+        ("statements_valid_exit", .Int(0)),
+        ("statements_valid_free_params", jval_str_arr(["min_score"])),
+        ("typed_covers_account_fields", jval_str_arr(["bio", "handle", "score"])),
+        ("typed_covers_fn_double_score", .Bool(true)),
+        ("typed_covers_post_fields", jval_str_arr(["author", "title"])),
+        ("typed_covers_tables", jval_str_arr(["account", "post"])),
+    ])
+    assert_check(verify_effect_shared_invariants("E01", good_e01).0, "E01 shared invariant must accept valid 7-file Protocol 1 + statements/pin output")?
+    let good_e01_c_div = JVal.Object([
+        ("claret_all_diags_have_line_col", .Bool(true)),
+        ("claret_emitter_manifest_written", .Bool(true)),
+        ("claret_static_provenance_adapter", .Str("static-ddl")),
+        ("claret_static_provenance_generator", .Str("claret")),
+        ("claret_static_provenance_mode", .Str("static")),
+        ("native_blood_check_ok", .Bool(true)),
+        ("native_blood_module_emitted", .Bool(true)),
+        ("native_target_language", .Str("blood")),
+    ])
+    let good_e01_r_div = JVal.Object([
+        ("native_target_language", .Str("typescript-effect-v4")),
+        ("protocol2_refused", .Bool(true)),
+        ("raw_claret_provenance_rejected", .Bool(true)),
+    ])
+    assert_check(verify_effect_divergence("E01", good_e01_c_div, good_e01_r_div).0, "E01 divergence validator must accept valid Blood vs Effect v4 divergence")?
+    let bad_e01_r_div = JVal.Object([
+        ("native_target_language", .Str("typescript-effect-v4")),
+        ("protocol2_refused", .Bool(false)),
+        ("raw_claret_provenance_rejected", .Bool(true)),
+    ])
+    assert_check(!verify_effect_divergence("E01", good_e01_c_div, bad_e01_r_div).0, "E01 divergence validator must reject missing protocol2_refused")?
+
+    let bad_e02 = JVal.Object([
+        ("array_distinct", jval_str_arr(["b", "a", "c"])),
+        ("crypto_sha256", .Str(fake_hash.clone())),
+        ("duration_mins", .Int(150)),
+        ("geo_distance_cm", .Int(11119508)),
+        ("invalid_arg_rejected", .Bool(true)),
+        ("math_sum", .Int(0)),
+        ("record_exists_missing", .Bool(false)),
+        ("record_exists_present", .Bool(true)),
+        ("record_id", .Str("present")),
+        ("record_is_edge_edge", .Bool(true)),
+        ("record_is_edge_normal", .Bool(false)),
+        ("record_plain_string_rejected", .Bool(true)),
+        ("record_table", .Str("e02_item")),
+        ("record_tb", .Str("e02_item")),
+        ("string_uppercase", .Str("ZOË-CLARET")),
+        ("time_year", .Int(2026)),
+        ("vector_euclidean_scaled", .Int(5000)),
+    ])
+    assert_check(!verify_effect_shared_invariants("E02", bad_e02).0, "E02 shared invariant must reject wrong math_sum 0")?
+
+    let bad_e03 = JVal.Object([
+        ("bulk_chunk_count", .Int(3)),
+        ("bulk_observer_titles", jval_str_arr(["b1", "b2", "b3", "b4", "b5"])),
+        ("bulk_total_items", .Int(5)),
+        ("drift_clean_count", .Int(0)),
+        ("drift_detected_missing_index", .Bool(true)),
+        ("drift_detected_missing_table", .Bool(true)),
+        ("drift_detected_relation_enforced", .Bool(true)),
+        ("drift_mutated_count", .Int(3)),
+        ("pipeline_persisted_titles", jval_str_arr(["p0", "p2"])),
+        ("pipeline_slot_ok", .Array([.Bool(true), .Bool(false), .Bool(true)])),
+        ("stream_bad_decode_failed", .Bool(true)),
+        ("stream_bad_decode_row_persisted", .Bool(true)),
+        ("stream_decoded_scores", jval_i64_arr([10, 30])),
+        ("stream_decoded_titles", jval_str_arr(["p0", "p2"])),
+        ("verify_invalid_refused", .Bool(false)),
+        ("verify_valid_ok", .Bool(true)),
+        ("watch_initial_titles", jval_str_arr(["w1"])),
+        ("watch_updated_titles", jval_str_arr(["w1", "w2"])),
+    ])
+    assert_check(!verify_effect_shared_invariants("E03", bad_e03).0, "E03 shared invariant must reject unrefused invalid verify_statements")?
+
+    std.sys.Stdio.write_out("  PASS: lockfile filter, loopback port parser, --with-surrealkit & --with-effect-surrealkit CLI/Vitest/divergence/shared-invariant/MCP-error guards, ambient env isolation, and pre-emission secret redaction\n")?
 
     std.sys.Stdio.write_out("ok: compare_differential.blood offline self-checks passed\n")?
 }
@@ -1089,7 +1270,11 @@ Lock {
 // ============================================================================
 
 priv fn should_strip_ambient_env_key(key: str) -> bool {
-    key.starts_with("SURREALDB_") || key.starts_with("SURREALKIT_VAR_") || key.starts_with("DATABASE_")
+    key.starts_with("SURREALDB_")
+        || key.starts_with("SURREAL_")
+        || key.starts_with("SURREALKIT_VAR_")
+        || key.starts_with("SURREALKIT_EMIT_")
+        || key.starts_with("DATABASE_")
 }
 
 priv fn build_env(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
@@ -1311,6 +1496,38 @@ priv fn probe_surrealkit() -> SurrealKitProbe
         docker_image: SURREALKIT_DOCKER_IMAGE,
         runner_mode,
         surrealkit_version,
+        status,
+        reason,
+    }
+}
+
+priv fn probe_effect_surrealkit() -> EffectSurrealKitProbe
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bun_ver = try_capture("bun", ["--version"])
+    let node_ver = try_capture("node", ["--version"])
+    let bun_found = bun_ver.is_some()
+    let node_found = node_ver.is_some()
+    let sk_dir_opt = resolve_ref_dir("surrealkit", "packages/effect-surrealkit/package.json")
+    let pkg_found = sk_dir_opt.is_some()
+    let commit = match sk_dir_opt {
+        .Some(sk_dir) => try_capture("git", ["-C", sk_dir.clone(), "rev-parse", "--short", "HEAD"]) ?? "unknown",
+        .None => "missing",
+    }
+    let status = if pkg_found && bun_found && node_found { "available" } else { "skipped" }
+    let reason = if pkg_found && bun_found && node_found {
+        "packages/effect-surrealkit ($commit, Bun ${bun_ver ?? ""}, Node ${node_ver ?? ""}) ready for offline TempDir install & live 4.1.5 verification"
+    } else if !pkg_found {
+        "references/surrealkit/packages/effect-surrealkit not found"
+    } else if !bun_found {
+        "bun executable not found in PATH"
+    } else {
+        "node executable not found in PATH"
+    }
+    EffectSurrealKitProbe {
+        commit,
+        bun_found,
+        node_found,
+        pkg_found,
         status,
         reason,
     }
@@ -3289,6 +3506,15 @@ priv fn run_diff_runner()
     }
     let cfg = LiveCfg { port: port_u64.to_u16(), ns, prefix, user, password }
 
+    if mode == "effect" {
+        let out_eff: Vec<ScenarioOut> = []
+        push_scenario(mut out_eff, "E01_ANALYZE", "K35", "Claret analyze_authored_statement free params probe", "Match", try run_e01_analyze())
+        push_scenario(mut out_eff, "E02", "Q54, K43", "record::* and multi-namespace built-in functions on live SurrealDB 4.1.5", "Match", try run_e02(cfg))
+        push_scenario(mut out_eff, "E03", "K36, K44", "Statement families (pipeline/bulk/stream/watch_query), verify_drift, and rolled-back verify_statements_live on live SurrealDB 4.1.5", "Match", try run_e03(cfg))
+        std.sys.write_text(out_path, encode_scenarios_doc(out_eff))?
+        return
+    }
+
     let out: Vec<ScenarioOut> = []
     push_scenario(mut out, "D01", "C05, Q01", "Hostile string bindings, query reuse, and second-tenant isolation", "Match", try run_d01(cfg))
     push_scenario(mut out, "D02", "C10, C11", "Lossless values (NONE/NULL/absent, RecordId, Datetime, Decimal, Duration, Uuid, Bytes, nested)", "DocumentedDivergence", try run_d02(cfg))
@@ -3324,6 +3550,399 @@ pub fn main() -> u8 {
             },
         }
     }
+}
+"##
+}
+
+priv fn claret_runner_part4() -> str {
+    r##"
+// ============================================================================
+// Scenarios E01_ANALYZE, E02, E03 (Claret Native Side for effect-surrealkit)
+// ============================================================================
+
+priv struct E03Item {
+    title: str,
+    score: i64,
+}
+
+impl claret.FromValue for E03Item {
+    fn from_value(v: claret.Value) -> E03Item fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        E03Item {
+            title: r.require<str>("title")?,
+            score: r.require<i64>("score")?,
+        }
+    }
+}
+
+priv struct E03BadRow {
+    title: str,
+    score: str,
+}
+
+impl claret.FromValue for E03BadRow {
+    fn from_value(v: claret.Value) -> E03BadRow fails { claret.DecodeError } {
+        let r = claret.ObjectReader.from_value(v)?
+        E03BadRow {
+            title: r.require<str>("title")?,
+            score: r.require<str>("score")?,
+        }
+    }
+}
+
+priv fn run_e01_analyze() -> (str, str) fails { RunnerError } {
+    let schema_sql = """
+DEFINE TABLE account TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD handle ON TABLE account TYPE string;
+DEFINE FIELD score ON TABLE account TYPE int;
+DEFINE FIELD bio ON TABLE account TYPE option<string>;
+DEFINE INDEX account_handle_uniq ON TABLE account FIELDS handle UNIQUE;
+DEFINE TABLE post TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD author ON TABLE post TYPE record<account>;
+DEFINE FIELD title ON TABLE post TYPE string;
+DEFINE FUNCTION fn::double_score($$n: int) -> int { RETURN $$n * 2; };
+"""
+    let valid_sql = "SELECT handle, score FROM account WHERE score >= $$min_score ORDER BY score DESC;"
+    let analysis = claret.analyze_authored_statement(
+        schema_sql,
+        claret.AuthoredStatementInput {
+            scope: "accounts",
+            name: "top_accounts",
+            file: "accounts/top_accounts.surql",
+            sql: valid_sql,
+        },
+    ) catch { _ => fail RunnerError { message: "e01 analyze valid failed" } }
+    if !analysis.diagnostics.is_empty() {
+        fail RunnerError { message: "e01 analyze valid returned unexpected diagnostics" }
+    }
+    let shared = "{\"free_params\":${jstr_arr(analysis.free_params)}}"
+    (move shared, "{}")
+}
+
+priv fn run_e02(cfg: LiveCfg) -> (str, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { RunnerError } {
+    let db_name = "${cfg.prefix}_e02"
+    let s = connect_db(cfg, db_name)?
+    defer claret.Session.close(move s)
+
+    let setup_sql = """
+DEFINE TABLE e02_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD label ON TABLE e02_item TYPE string;
+DEFINE TABLE e02_link TYPE RELATION IN e02_item OUT e02_item ENFORCED SCHEMAFULL;
+CREATE e02_item:present SET label = 'alpha';
+CREATE e02_item:target SET label = 'beta';
+RELATE e02_item:present->e02_link:edge1->e02_item:target;
+"""
+    let _ = exec_sql(mut s, setup_sql, true)?
+
+    let rid_present = claret.RecordId.new("e02_item", .Str("present")) catch { _ => fail RunnerError { message: "e02 rid_p" } }
+    let rid_absent = claret.RecordId.new("e02_item", .Str("absent")) catch { _ => fail RunnerError { message: "e02 rid_a" } }
+    let rid_edge = claret.RecordId.new("e02_link", .Str("edge1")) catch { _ => fail RunnerError { message: "e02 rid_e" } }
+
+    let rec_exists_p = s.fetch_value<bool>(claret.evaluate(claret.fn_record_exists(claret.param(rid_present.clone())))) catch { _ => fail RunnerError { message: "e02 rep" } }
+    let rec_exists_m = s.fetch_value<bool>(claret.evaluate(claret.fn_record_exists(claret.param(rid_absent)))) catch { _ => fail RunnerError { message: "e02 rem" } }
+    let rec_id_val = s.fetch_value<claret.Value>(claret.evaluate(claret.fn_record_id(claret.param(rid_present.clone())))) catch { _ => fail RunnerError { message: "e02 rid" } }
+    let rec_id = match rec_id_val {
+        .Str(k) => k,
+        _ => fail RunnerError { message: "e02 rid not str" },
+    }
+    let rec_tb = s.fetch_value<str>(claret.evaluate(claret.fn_record_tb(claret.param(rid_present.clone())))) catch { _ => fail RunnerError { message: "e02 rtb" } }
+    let rec_table = s.fetch_value<str>(claret.evaluate(claret.fn_record_table(claret.param(rid_present.clone())))) catch { _ => fail RunnerError { message: "e02 rtable" } }
+    let rec_is_edge_normal = s.fetch_value<bool>(claret.evaluate(claret.fn_record_is_edge(claret.param(rid_present.clone())))) catch { _ => fail RunnerError { message: "e02 rien" } }
+    let rec_is_edge_edge = s.fetch_value<bool>(claret.evaluate(claret.fn_record_is_edge(claret.param(rid_edge)))) catch { _ => fail RunnerError { message: "e02 riee" } }
+
+    let bad_rec_stmt = claret.evaluate(claret.call<bool>("record::exists", [claret.param("e02_item:present").erase()]) catch { _ => fail RunnerError { message: "e02 bad_rec" } })
+    let rec_plain_string_rejected = (try s.execute(bad_rec_stmt)).is_err()
+
+    // Also verify K43 signature registry + Run RPC agreement
+    let .Ok(ret_spec) = claret.validate_builtin_call("record::table", [.RecordId(rid_present.clone())]) else { fail RunnerError { message: "e02 k43 reg" } }
+    let live_run_val = s.run_function("record::table", [.RecordId(rid_present)], false) catch { _ => fail RunnerError { message: "e02 k43 run" } }
+    let .Ok(_) = claret.safe_parse_value(ret_spec, live_run_val) else { fail RunnerError { message: "e02 k43 parse" } }
+
+    let str_up = s.fetch_value<str>(claret.evaluate(claret.fn_string_uppercase(claret.param("Zoë-claret")))) catch { _ => fail RunnerError { message: "e02 str_up" } }
+    let arr_dist = s.fetch_value<Vec<str>>(claret.evaluate(claret.fn_array_distinct(claret.param<Vec<str>>(["b", "a", "b", "c", "a"])))) catch { _ => fail RunnerError { message: "e02 arr_dist" } }
+    let math_sum = s.fetch_value<i64>(claret.evaluate(claret.fn_math_sum(claret.param<Vec<i64>>([10, 20, 12, -2])))) catch { _ => fail RunnerError { message: "e02 math_sum" } }
+    let crypto_sha = s.fetch_value<str>(claret.evaluate(claret.fn_crypto_sha256(claret.param("claret-e02")))) catch { _ => fail RunnerError { message: "e02 sha" } }
+    let vec_euclid = round_scaled_i64(
+        s.fetch_value<f64>(claret.evaluate(claret.fn_vector_distance_euclidean(claret.param<Vec<f64>>([0.0, 0.0]), claret.param<Vec<f64>>([3.0, 4.0])))) catch { _ => fail RunnerError { message: "e02 vec" } },
+        1000.0,
+    )
+    let p0 = claret.Point.new(0.0, 0.0) catch { _ => fail RunnerError { message: "e02 p0" } }
+    let p1 = claret.Point.new(1.0, 0.0) catch { _ => fail RunnerError { message: "e02 p1" } }
+    let geo_dist_cm = round_scaled_i64(
+        s.fetch_value<f64>(claret.evaluate(claret.fn_geo_distance(claret.param(p0), claret.param(p1)))) catch { _ => fail RunnerError { message: "e02 geo" } },
+        100.0,
+    )
+    let dt = claret.Datetime.parse_rfc3339("2026-12-31T10:30:00Z") catch { _ => fail RunnerError { message: "e02 dt" } }
+    let time_year = s.fetch_value<i64>(claret.evaluate(claret.fn_time_year(claret.param(dt)))) catch { _ => fail RunnerError { message: "e02 ty" } }
+    let dur = claret.Duration.new(9000, 0) catch { _ => fail RunnerError { message: "e02 dur" } }
+    let dur_mins = s.fetch_value<i64>(claret.evaluate(claret.fn_duration_mins(claret.param(dur)))) catch { _ => fail RunnerError { message: "e02 dm" } }
+
+    let reg_bad = claret.validate_builtin_call("crypto::sha256", [.Int(7)]).is_err()
+    let live_bad = (try s.run_function("crypto::sha256", [.Int(7)], false)).is_err()
+    let invalid_arg_rejected = reg_bad && live_bad
+
+    let shared = "{"
+    shared.push("\"array_distinct\":${jstr_arr(arr_dist)},")
+    shared.push("\"crypto_sha256\":${jq(crypto_sha)},")
+    shared.push("\"duration_mins\":$dur_mins,")
+    shared.push("\"geo_distance_cm\":$geo_dist_cm,")
+    shared.push("\"invalid_arg_rejected\":${jbool(invalid_arg_rejected)},")
+    shared.push("\"math_sum\":$math_sum,")
+    shared.push("\"record_exists_missing\":${jbool(rec_exists_m)},")
+    shared.push("\"record_exists_present\":${jbool(rec_exists_p)},")
+    shared.push("\"record_id\":${jq(rec_id)},")
+    shared.push("\"record_is_edge_edge\":${jbool(rec_is_edge_edge)},")
+    shared.push("\"record_is_edge_normal\":${jbool(rec_is_edge_normal)},")
+    shared.push("\"record_plain_string_rejected\":${jbool(rec_plain_string_rejected)},")
+    shared.push("\"record_table\":${jq(rec_table)},")
+    shared.push("\"record_tb\":${jq(rec_tb)},")
+    shared.push("\"string_uppercase\":${jq(str_up)},")
+    shared.push("\"time_year\":$time_year,")
+    shared.push("\"vector_euclidean_scaled\":$vec_euclid")
+    shared.push("}")
+    (move shared, "{}")
+}
+
+priv fn run_e03(cfg: LiveCfg) -> (str, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { RunnerError } {
+    let db_name = "${cfg.prefix}_e03"
+    let s = connect_db(cfg, db_name)?
+    defer claret.Session.close(move s)
+    let obs = connect_db(cfg, db_name)?
+    defer claret.Session.close(move obs)
+
+    let item_tbl = claret.table_schema(
+        "e03_item",
+        [
+            claret.FieldSpec { name: "title", type_spec: .String },
+            claret.FieldSpec { name: "score", type_spec: .Int },
+        ],
+        claret.SchemaTableOptions { mode: .Full, permissions: .None },
+    ) catch { _ => fail RunnerError { message: "e03 tbl item" } }
+    item_tbl = item_tbl.with_index(claret.IndexSpec { name: "e03_title_uniq", fields: ["title"], kind: .Unique }) catch { _ => fail RunnerError { message: "e03 idx" } }
+    let probe_tbl = claret.table_schema(
+        "e03_probe",
+        [claret.FieldSpec { name: "label", type_spec: .String }],
+        claret.SchemaTableOptions { mode: .Full, permissions: .None },
+    ) catch { _ => fail RunnerError { message: "e03 tbl probe" } }
+    let link_tbl = claret.edge_schema(
+        "e03_link",
+        ["e03_item"],
+        ["e03_probe"],
+        true,
+        [],
+        claret.SchemaTableOptions { mode: .Full, permissions: .None },
+    ) catch { _ => fail RunnerError { message: "e03 tbl link" } }
+    let orm = claret.Orm.new([item_tbl, probe_tbl, link_tbl]) catch { _ => fail RunnerError { message: "e03 orm" } }
+
+    let ddl = orm.generate_ddl() catch { _ => fail RunnerError { message: "e03 ddl" } }
+    let _ = exec_sql(mut s, ddl, true)?
+    let _ = exec_sql(
+        mut s,
+        """
+DEFINE TABLE e03_watch TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE e03_watch TYPE string;
+DEFINE FIELD score ON TABLE e03_watch TYPE int;
+CREATE e03_watch:w1 SET title = 'w1', score = 1;
+""",
+        true,
+    )?
+
+    // 1. pipeline + 2. bulk + 3. stream decode via QueryExecutor.LiveSession
+    let exec_s = connect_db(cfg, db_name)?
+    let exec_h = claret.LiveSessionHandle.new(move exec_s)
+    let (pipe_ok0, pipe_ok1, pipe_ok2, bulk_total, bulk_chunks, stream_titles, stream_scores, bad_stream_failed) =
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move exec_h)) } {
+            let pipe_rep = claret.execute_pipeline(
+                [
+                    claret.Statement { sql: "CREATE e03_item:p0 SET title = 'p0', score = 10 RETURN NONE;", writes: true },
+                    claret.Statement { sql: "THROW 'e03_mid_throw';", writes: true },
+                    claret.Statement { sql: "CREATE e03_item:p2 SET title = 'p2', score = 30 RETURN NONE;", writes: true },
+                ],
+                claret.PipelineOptions { wrap_each_in_tx: true, stop_on_error: false },
+            )
+            if pipe_rep.outcomes.len() != 3u64 {
+                fail RunnerError { message: "e03 pipeline outcome count" }
+            }
+            let p0_ok = pipe_rep.outcomes[0].result.is_ok()
+            let p1_ok = pipe_rep.outcomes[1].result.is_ok()
+            let p2_ok = pipe_rep.outcomes[2].result.is_ok()
+
+            let bulk_rep = claret.execute_bulk(
+                [
+                    claret.Statement { sql: "CREATE e03_item:b1 SET title = 'b1', score = 1 RETURN NONE;", writes: true },
+                    claret.Statement { sql: "CREATE e03_item:b2 SET title = 'b2', score = 2 RETURN NONE;", writes: true },
+                    claret.Statement { sql: "CREATE e03_item:b3 SET title = 'b3', score = 3 RETURN NONE;", writes: true },
+                    claret.Statement { sql: "CREATE e03_item:b4 SET title = 'b4', score = 4 RETURN NONE;", writes: true },
+                    claret.Statement { sql: "CREATE e03_item:b5 SET title = 'b5', score = 5 RETURN NONE;", writes: true },
+                ],
+                claret.BulkOptions { chunk_size: 2, atomic_chunks: true, retry_conflicts_only: true, max_retries: 2 },
+            )
+            if bulk_rep.failed_chunk.is_some() {
+                fail RunnerError { message: "e03 bulk failed" }
+            }
+
+            let read_stream = claret.execute_stream_decode<E03Item>(claret.Statement {
+                sql: "SELECT title, score FROM e03_item WHERE title = 'p0' OR title = 'p2' ORDER BY score;",
+                writes: false,
+            }) catch { _ => fail RunnerError { message: "e03 stream read" } }
+            let st_titles: Vec<str> = []
+            let st_scores: Vec<i64> = []
+            for row in read_stream {
+                match row.value {
+                    .Ok(it) => {
+                        st_titles.push(it.title.clone())
+                        st_scores.push(it.score)
+                    },
+                    .Err(_) => fail RunnerError { message: "e03 stream row decode" },
+                }
+            }
+
+            let bad_stream = claret.execute_stream_decode<E03BadRow>(claret.Statement {
+                sql: "CREATE e03_item:s_bad SET title = 's_bad', score = 77 RETURN AFTER;",
+                writes: true,
+            }) catch { _ => fail RunnerError { message: "e03 stream bad" } }
+            let bad_failed = bad_stream.len() == 1u64
+                && bad_stream[0].write_state == .Committed
+                && bad_stream[0].value.is_err()
+
+            (p0_ok, p1_ok, p2_ok, bulk_rep.total_items.to_i64(), bulk_rep.completed_chunks.to_i64(), move st_titles, move st_scores, bad_failed)
+        }
+
+    // Independent observer checks for pipeline, bulk, and committed bad-decode write
+    let pipe_obs_rows = obs.fetch_value<Vec<E03Item>>(claret.Statement {
+        sql: "SELECT title, score FROM e03_item WHERE title = 'p0' OR title = 'p2' ORDER BY score;",
+        writes: false,
+    }) catch { _ => fail RunnerError { message: "e03 pipe obs" } }
+    let pipe_persisted_titles: Vec<str> = []
+    for r in pipe_obs_rows { pipe_persisted_titles.push(r.title.clone()) }
+
+    let bulk_obs_rows = obs.fetch_value<Vec<E03Item>>(claret.Statement {
+        sql: "SELECT title, score FROM e03_item WHERE string::starts_with(title, 'b') ORDER BY score;",
+        writes: false,
+    }) catch { _ => fail RunnerError { message: "e03 bulk obs" } }
+    let bulk_obs_titles: Vec<str> = []
+    for r in bulk_obs_rows { bulk_obs_titles.push(r.title.clone()) }
+
+    let bad_obs_rows = obs.fetch_value<Vec<E03Item>>(claret.Statement {
+        sql: "SELECT title, score FROM e03_item WHERE title = 's_bad';",
+        writes: false,
+    }) catch { _ => fail RunnerError { message: "e03 bad obs" } }
+    let bad_row_persisted = bad_obs_rows.len() == 1u64 && bad_obs_rows[0].score == 77
+
+    // 4. watch_query live change notification
+    let wq_stmt = claret.Statement {
+        sql: "SELECT title, score FROM e03_watch ORDER BY score;",
+        writes: false,
+    }
+    let wq_key = claret.make_store_key("root:e03_wq", .Refetch, wq_stmt) catch { _ => fail RunnerError { message: "e03 wq key" } }
+    let wq_store = claret.QueryStore.new<claret.Value>(wq_key)
+    let wq_sub_s = connect_db(cfg, db_name)?
+    defer claret.Session.close(move wq_sub_s)
+    let wq_sub = claret.LiveSubscription.subscribe(
+        mut wq_sub_s,
+        claret.LiveQuery.table("e03_watch"),
+        claret.LiveQueueConfig { capacity: 16, auto_reconnect: false, max_reconnect_attempts: 0 },
+    ) catch { _ => fail RunnerError { message: "e03 wq sub" } }
+    defer claret.LiveSubscription.close(move wq_sub)
+
+    let wq_exec_s = connect_db(cfg, db_name)?
+    let wq_exec_h = claret.LiveSessionHandle.new(move wq_exec_s)
+    let (watch_init_titles, watch_upd_titles) =
+        provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move wq_exec_h)) } {
+            let f1 = claret.run_watch_query_step<E03Item>(mut wq_sub, mut wq_store, claret.RequestOptions {}, .Some(wq_stmt.clone())) catch { _ => fail RunnerError { message: "e03 wq f1" } }
+            let t1: Vec<str> = []
+            for it in f1.data { t1.push(it.title.clone()) }
+
+            let _ = exec_sql(mut obs, "CREATE e03_watch:w2 SET title = 'w2', score = 2;", true)?
+            let f2 = claret.run_watch_query_step<E03Item>(mut wq_sub, mut wq_store, claret.RequestOptions {}, .Some(wq_stmt)) catch { _ => fail RunnerError { message: "e03 wq f2" } }
+            let t2: Vec<str> = []
+            for it in f2.data { t2.push(it.title.clone()) }
+
+            let _ = try wq_sub_s.kill_live_query(wq_sub.id())
+            (move t1, move t2)
+        }
+
+    // 5. Rolled-back verify_statements_live on live 4.1.5 BEFORE dropping e03_probe for drift test.
+    //    Hard-assert 0 persisted mutations on live observer (Claret uses cancelled live transactions).
+    let ver_valid = claret.verify_statements_live(
+        mut s,
+        orm,
+        [
+            ("valid_read", claret.Statement { sql: "SELECT title, score FROM e03_item;", writes: false }),
+            ("valid_write", claret.Statement { sql: "CREATE e03_probe SET label = 'ephemeral_verify';", writes: true }),
+        ],
+    ) catch { _ => fail RunnerError { message: "e03 verify valid" } }
+    let verify_valid_ok = ver_valid.is_ok()
+    if count_rows(mut obs, "e03_probe")? != 0 {
+        fail RunnerError { message: "e03 verify_statements_live (valid) persisted rows on live observer" }
+    }
+
+    let ver_bad = claret.verify_statements_live(
+        mut s,
+        orm,
+        [
+            ("bad_syntax", claret.Statement { sql: "SELECT * FORM e03_item;", writes: false }),
+            ("valid_write_2", claret.Statement { sql: "CREATE e03_probe SET label = 'ephemeral_verify_2';", writes: true }),
+        ],
+    ) catch { _ => fail RunnerError { message: "e03 verify bad" } }
+    let verify_invalid_refused = !ver_bad.is_ok()
+    if count_rows(mut obs, "e03_probe")? != 0 {
+        fail RunnerError { message: "e03 verify_statements_live (invalid) persisted rows on live observer" }
+    }
+
+    // 6. verify_drift: clean (0) vs mutated (missing-index + relation-enforced + missing-table = 3)
+    let clean_drifts = claret.verify_drift(mut obs, orm) catch { _ => fail RunnerError { message: "e03 drift clean" } }
+    let drift_clean_count = clean_drifts.len().to_i64()
+
+    let _ = exec_sql(
+        mut s,
+        """
+REMOVE INDEX e03_title_uniq ON TABLE e03_item;
+DEFINE TABLE OVERWRITE e03_link TYPE RELATION IN e03_item OUT e03_probe SCHEMAFULL;
+REMOVE TABLE e03_probe;
+""",
+        true,
+    )?
+    let mut_drifts = claret.verify_drift(mut obs, orm) catch { _ => fail RunnerError { message: "e03 drift mut" } }
+    let drift_mutated_count = mut_drifts.len().to_i64()
+    let found_missing_idx = false
+    let found_rel_enforced = false
+    let found_missing_tbl = false
+    for d in mut_drifts {
+        match d.kind {
+            .MissingIndex => if d.table == "e03_item" && d.member == .Some("e03_title_uniq") { found_missing_idx = true },
+            .RelationEnforcedMismatch => if d.table == "e03_link" { found_rel_enforced = true },
+            .MissingTable => if d.table == "e03_probe" { found_missing_tbl = true },
+            _ => (),
+        }
+    }
+
+    let shared = "{"
+    shared.push("\"bulk_chunk_count\":$bulk_chunks,")
+    shared.push("\"bulk_observer_titles\":${jstr_arr(bulk_obs_titles)},")
+    shared.push("\"bulk_total_items\":$bulk_total,")
+    shared.push("\"drift_clean_count\":$drift_clean_count,")
+    shared.push("\"drift_detected_missing_index\":${jbool(found_missing_idx)},")
+    shared.push("\"drift_detected_missing_table\":${jbool(found_missing_tbl)},")
+    shared.push("\"drift_detected_relation_enforced\":${jbool(found_rel_enforced)},")
+    shared.push("\"drift_mutated_count\":$drift_mutated_count,")
+    shared.push("\"pipeline_persisted_titles\":${jstr_arr(pipe_persisted_titles)},")
+    shared.push("\"pipeline_slot_ok\":[${jbool(pipe_ok0)},${jbool(pipe_ok1)},${jbool(pipe_ok2)}],")
+    shared.push("\"stream_bad_decode_failed\":${jbool(bad_stream_failed)},")
+    shared.push("\"stream_bad_decode_row_persisted\":${jbool(bad_row_persisted)},")
+    shared.push("\"stream_decoded_scores\":${ji64_arr(stream_scores)},")
+    shared.push("\"stream_decoded_titles\":${jstr_arr(stream_titles)},")
+    shared.push("\"verify_invalid_refused\":${jbool(verify_invalid_refused)},")
+    shared.push("\"verify_valid_ok\":${jbool(verify_valid_ok)},")
+    shared.push("\"watch_initial_titles\":${jstr_arr(watch_init_titles)},")
+    shared.push("\"watch_updated_titles\":${jstr_arr(watch_upd_titles)}")
+    shared.push("}")
+    let div = "{\"bulk_chunk_atomicity\":\"per_chunk_atomic\",\"verify_isolation_mode\":\"live_cancelled_tx\",\"verify_live_obs_zero_rows\":true}"
+    (move shared, move div)
 }
 "##
 }
@@ -6308,14 +6927,14 @@ DEFINE PARAM $$app_version VALUE '1.0';
         ("core_semantic_digest", .Str(move core_digest)),
         ("core_tables", move core_tables),
         ("core_version", .Int(core_version)),
+        ("fn_block", .Str(move fn_block)),
         ("fn_name", .Str(move fn_name)),
         ("fn_return_kind", .Str(move fn_ret_kind)),
+        ("fn_semantic_digest", .Str(move fn_digest)),
         ("live_user_tables", jval_str_arr(observer_user_tables(ctx, db_name)?)),
         ("typegen_user_authored", .Array(move tg_user_authored)),
     ])
     let divergence = JVal.Object([
-        ("fn_block", .Str(move fn_block)),
-        ("fn_semantic_digest", .Str(move fn_digest)),
         ("provenance_engine_mode", .Str(move prov_mode)),
         ("provenance_engine_version", .Str(move prov_ver)),
         ("typegen_includes_implicit_id", .Bool(tg_has_implicit_id)),
@@ -7451,13 +8070,11 @@ priv fn verify_surrealkit_divergence(id: str, claret_div: JVal, sk_div: JVal) ->
             && check_bool_field(sk_div, "typegen_includes_metadata_tables", true)
             && check_bool_field(sk_div, "typegen_includes_implicit_id", false)
             && check_bool_field(sk_div, "typegen_includes_indexes", true)
-        let c_blk = jval_as_str(jval_obj_get(claret_div, "fn_block") ?? .Null) ?? ""
-        let s_blk = jval_as_str(jval_obj_get(sk_div, "fn_block") ?? .Null) ?? ""
         if c_ok && s_ok {
             return (
                 true,
                 "",
-                "Core compile Schema Document v2 semanticDigest (tables/fields/options/links/indexes/params) and user authored typegen fields match byte-for-byte; documented differences: Claret uses static 4.1.5 DDL compiler & SchemaFormat.Json (excludes metadata tables, adds implicit id, omits indexes), whereas SurrealKit uses embedded 4.0.0 engine & v1 Schema Document JSON (includes __entity/__rollout/__seed and indexes; function block spacing also differs: '$c_blk' vs '$s_blk').",
+                "Core AND DEFINE FUNCTION compile Schema Document v2 semanticDigest (tables/fields/options/links/indexes/params/functions, including fn_block '{ RETURN $$n * 2 }') and user authored typegen fields match byte-for-byte; documented differences: Claret uses static 4.1.5 DDL compiler & SchemaFormat.Json (excludes metadata tables, adds implicit id, omits indexes), whereas SurrealKit uses embedded 4.0.0 engine & v1 Schema Document JSON (includes __entity/__rollout/__seed and indexes).",
             )
         }
         return (false, "S05 compile/typegen divergence invariant failed (c_ok=$c_ok, s_ok=$s_ok)", "")
@@ -7631,9 +8248,14 @@ priv fn verify_surrealkit_shared_invariants(id: str, c_norm: JVal) -> (bool, str
     }
     if id == "S05" {
         let dig = jval_as_str(jval_obj_get(c_norm, "core_semantic_digest") ?? .Null) ?? ""
+        let fn_dig = jval_as_str(jval_obj_get(c_norm, "fn_semantic_digest") ?? .Null) ?? ""
         let ok = check_i64_field(c_norm, "core_version", 2)
             && dig.starts_with("sha256:")
             && dig.len() == 71
+            && fn_dig.starts_with("sha256:")
+            && fn_dig.len() == 71
+            && fn_dig != dig
+            && check_str_field(c_norm, "fn_block", "{ RETURN $$n * 2 }")
             && check_bool_field(c_norm, "compile_check_missing_refused", true)
             && check_i64_field(c_norm, "compile_check_fresh_exit", 0)
             && check_bool_field(c_norm, "compile_check_stale_refused", true)
@@ -7857,6 +8479,1462 @@ priv fn evaluate_surrealkit_scenarios(
 }
 
 // ============================================================================
+// Live Side-by-Side effect-surrealkit (606b3a029a55) Suite (E01-E03 + 18 Vitest)
+// ============================================================================
+
+priv fn strip_ansi_escapes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 27u8 && i + 1 < s.len() && s.byte(i + 1) == '[' {
+            i += 2
+            while i < s.len() {
+                let c = s.byte(i)
+                i += 1
+                if c >= 64u8 && c <= 126u8 {
+                    break
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn parse_vitest_counts_from_tail(tail: str) -> (u64, u64, u64) {
+    let clean = match try tail.find("(") {
+        .Ok(idx) => {
+            let p: view str = tail[..tail.floor_char_boundary(idx)]
+            p.to_owned()
+        },
+        .Err(_) => tail.clone(),
+    }
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    for seg in clean.split("|") {
+        let t = seg.trim()
+        if t.ends_with(" passed") {
+            if parse_leading_u64(t) is .Some(n) { passed = n }
+        } else if t.ends_with(" failed") {
+            if parse_leading_u64(t) is .Some(n) { failed = n }
+        } else if t.ends_with(" skipped") {
+            if parse_leading_u64(t) is .Some(n) { skipped = n }
+        }
+    }
+    (passed, failed, skipped)
+}
+
+priv fn parse_vitest_summary(out: std.sys.Output, ok_note: str) -> SuiteSummary {
+    let code = exit_code_of(out.status)
+    let text = combined_output(out)
+    let files_passed: u64 = 0
+    let files_failed: u64 = 0
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    let samples: Vec<str> = []
+
+    for raw_line in text.lines() {
+        let t = strip_ansi_escapes(raw_line).trim()
+        if t.starts_with("Test Files ") {
+            let rest_start = t.floor_char_boundary(std.num.min(t.len(), 11))
+            let rest_v: view str = t[rest_start..]
+            let (fp, ff, _) = parse_vitest_counts_from_tail(rest_v.to_owned())
+            files_passed = fp
+            files_failed = ff
+        } else if t.starts_with("Tests ") {
+            let rest_start = t.floor_char_boundary(std.num.min(t.len(), 6))
+            let rest_v: view str = t[rest_start..]
+            let (tp, tf, ts) = parse_vitest_counts_from_tail(rest_v.to_owned())
+            passed = tp
+            failed = tf
+            skipped = ts
+        } else if (t.starts_with("FAIL ") || t.starts_with("× ") || t.starts_with("AssertionError:") || t.starts_with("Error:")) && samples.len() < 30 {
+            let max_end = t.floor_char_boundary(std.num.min(t.len(), 200))
+            let clipped: view str = t[..max_end]
+            let owned = clipped.to_owned()
+            if !vec_str_has(samples, owned) {
+                samples.push(move owned)
+            }
+        }
+    }
+
+    let status = if code == 0 && failed == 0 && files_failed == 0 && files_passed > 0 && passed > 0 { "ok" } else { "failed" }
+    let reason = if status == "ok" {
+        ok_note.clone()
+    } else if (files_passed == 0 || passed == 0) && code == 0 {
+        "vitest reported 0 passed files or 0 passed tests (degenerate run: $files_passed files, $passed tests)"
+    } else {
+        "exited with code $code ($files_passed files pass, $files_failed files fail; $passed pass, $failed fail, $skipped skip)"
+    }
+    SuiteSummary {
+        status,
+        reason,
+        exit_code: code,
+        passed,
+        failed,
+        skipped,
+        sample_failures: move samples,
+        files_passed,
+        files_failed,
+    }
+}
+
+priv fn run_effect_surrealkit_vitest_suites(es_pkg_dir: str) -> SuiteSummary
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock }
+    fails { DiffError, std.sys.IoError, std.sys.Nonzero } {
+    // Dedicated disposable loopback --deny-net SurrealDB 4.1.5 container strictly for upstream
+    // effect-surrealkit Vitest suites (upstream test/engine.ts hardcodes root:root on SURREAL_URL).
+    std.sys.Stdio.write_out("==> start dedicated ephemeral SurrealDB 4.1.5 container for upstream effect-surrealkit Vitest suites\n")?
+    let cid = run_capture(
+        "docker",
+        [
+            "run", "--rm", "--detach", "--memory", "512m",
+            "--publish", "127.0.0.1::8000",
+            "--env", "SURREAL_USER",
+            "--env", "SURREAL_PASS",
+            SURREALDB_IMAGE,
+            "start", "--bind", "0.0.0.0:8000",
+            "--no-banner", "--log", "error",
+            "memory", "--deny-net",
+        ],
+        [("SURREAL_USER", "root"), ("SURREAL_PASS", "root")],
+    )?
+    if cid.is_empty() {
+        fail DiffError { message: "docker run returned empty container id for effect-surrealkit Vitest suite" }
+    }
+    defer {
+        let stopped: Option<str> = try run_capture("docker", ["stop", cid.clone()], [])
+        if stopped.is_none() {
+            let _: Option<str> = try run_capture("docker", ["rm", "-f", cid.clone()], [])
+        }
+    }
+
+    let port_map = run_capture("docker", ["port", cid.clone(), "8000/tcp"], [])?
+    let port = parse_loopback_port(port_map)?
+
+    let colima_fwd = false
+    let home = std.sys.Env.var("HOME") ?? ""
+    let ssh_cfg = "$home/.colima/_lima/colima/ssh.config"
+    let ssh_sock = "$home/.colima/_lima/colima/ssh.sock"
+    defer {
+        if colima_fwd {
+            let _: Option<str> = try run_capture(
+                "ssh",
+                [
+                    "-F", ssh_cfg.clone(),
+                    "-S", ssh_sock.clone(),
+                    "-O", "cancel",
+                    "-L", "127.0.0.1:$port:127.0.0.1:$port",
+                    "lima-colima",
+                ],
+                [],
+            )
+        }
+    }
+
+    let ver = wait_version(port, 4)
+    if ver.is_none() && !home.is_empty() && std.sys.Fs.exists(ssh_cfg)? && std.sys.Fs.exists(ssh_sock)? {
+        let _ = run_capture(
+            "ssh",
+            [
+                "-F", ssh_cfg.clone(),
+                "-S", ssh_sock.clone(),
+                "-O", "forward",
+                "-L", "127.0.0.1:$port:127.0.0.1:$port",
+                "lima-colima",
+            ],
+            [],
+        )?
+        colima_fwd = true
+        ver = wait_version(port, 12)
+    }
+    let .Some(actual_ver) = ver else {
+        fail DiffError { message: "effect-surrealkit Vitest SurrealDB probe failed on 127.0.0.1:$port" }
+    }
+    if actual_ver != EXPECTED_SURREALDB_VERSION {
+        fail DiffError { message: "unexpected effect-surrealkit Vitest SurrealDB version: $actual_ver" }
+    }
+
+    std.sys.Stdio.write_out("==> run 18 targeted upstream effect-surrealkit Vitest suites against SurrealDB 4.1.5\n")?
+    let vitest_args: Vec<str> = [
+        "./node_modules/vitest/vitest.mjs",
+        "run",
+        "test/cli.test.ts",
+        "test/emitter.test.ts",
+        "test/codecs.test.ts",
+        "test/types.test.ts",
+        "test/statements-cli.test.ts",
+        "test/analyze.test.ts",
+        "test/pin-statements.test.ts",
+        "test/family-engine.test.ts",
+        "test/pipeline-engine.test.ts",
+        "test/bulk-engine.test.ts",
+        "test/interactive-engine.test.ts",
+        "test/watch-query-engine.test.ts",
+        "test/functions.test.ts",
+        "test/functions-engine.test.ts",
+        "test/fake.test.ts",
+        "test/testing.test.ts",
+        "test/verify.test.ts",
+        "test/drift.test.ts",
+    ]
+    let vt_out = run_status_cmd(
+        "node",
+        vitest_args,
+        es_pkg_dir,
+        [
+            ("SURREAL_URL", "ws://127.0.0.1:$port/rpc"),
+            ("NO_COLOR", "1"),
+            ("CI", "1"),
+        ],
+    )?
+    let summary = parse_vitest_summary(vt_out, "18/18 targeted suites passed on SurrealDB 4.1.5 (2 HTTP-only skips under ws://)")
+    if summary.status == "ok" && summary.files_passed != 18 {
+        summary.status = "failed"
+        summary.reason = "expected 18 passed Vitest files, got ${summary.files_passed}"
+    }
+    std.sys.Stdio.write_out(
+        "    effect-surrealkit vitest: exit=${summary.exit_code} files=${summary.files_passed}/${summary.files_passed + summary.files_failed} pass=${summary.passed} fail=${summary.failed} skip=${summary.skipped}\n",
+    )?
+    summary
+}
+
+priv fn sha256_hex_str(text: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text).view_of()))
+}
+
+priv fn rewrite_v2_provenance_for_effect(raw_doc: JVal) -> JVal fails { DiffError } {
+    let JVal.Object(top_fields) = raw_doc else {
+        fail DiffError { message: "E01 compiled schema doc is not a JSON object" }
+    }
+    let out_fields: Vec<(str, JVal)> = []
+    for pair in top_fields {
+        if pair.0 == "provenance" {
+            let JVal.Object(prov_fields) = pair.1 else {
+                fail DiffError { message: "E01 provenance is not an object" }
+            }
+            let new_prov: Vec<(str, JVal)> = []
+            for pp in prov_fields {
+                if pp.0 == "generator" {
+                    new_prov.push(("generator", JVal.Object([
+                        ("name", .Str("surrealkit")),
+                        ("version", .Str("1.0.0")),
+                    ])))
+                } else if pp.0 == "engine" {
+                    new_prov.push(("engine", JVal.Object([
+                        ("mode", .Str("remote")),
+                        ("version", .Str("4.1.5")),
+                    ])))
+                } else if pp.0 == "adapter" {
+                    new_prov.push(("adapter", .Str("structure-4.0")))
+                } else {
+                    new_prov.push(pp.clone())
+                }
+            }
+            out_fields.push(("provenance", JVal.Object(move new_prov)))
+        } else {
+            out_fields.push(pair.clone())
+        }
+    }
+    JVal.Object(move out_fields)
+}
+
+priv fn effect_surrealkit_driver_src() -> str {
+    r##"import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Effect, Exit, Result, Schema, Stream } from "effect";
+import { DateTime, Duration, GeometryPoint, RecordId, Surreal } from "surrealdb";
+import * as SurrealSchema from "./dist/index.js";
+import * as functions from "./dist/functions.js";
+import {
+	codecOf,
+	insert,
+	live,
+	make as makeStatement,
+	param,
+	paramsOf,
+	sqlOf,
+} from "./dist/statement.js";
+import { bind, bindLive, make as makeClient } from "./dist/client.js";
+import {
+	analyzeSync,
+	pinnedStatementProblems,
+	renderPinnedStatements,
+	schemaProblems,
+} from "./dist/analyze.js";
+import { declaredNames, decodeDocument } from "./dist/emitter.js";
+import { layerFrom, schemaDrift, verifyStatements } from "./dist/testing.js";
+
+const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+
+const parseArgs = () => {
+	const args = process.argv.slice(2);
+	let outPath = "";
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === "--out" && i + 1 < args.length) {
+			outPath = args[i + 1];
+			i++;
+		}
+	}
+	if (!outPath) throw new Error("missing --out");
+	return { outPath };
+};
+
+const envReq = (k) => {
+	const v = process.env[k];
+	if (!v) throw new Error(`missing env ${k}`);
+	return v;
+};
+
+const connectDb = async (url, user, pass, ns, dbName) => {
+	const db = new Surreal();
+	await db.connect(url, { authentication: { username: user, password: pass } });
+	await db.query(`DEFINE NAMESPACE IF NOT EXISTS \`${ns}\`; USE NS \`${ns}\`; DEFINE DATABASE IF NOT EXISTS \`${dbName}\`;`).collect();
+	await db.use({ namespace: ns, database: dbName });
+	return db;
+};
+
+const cleanCliEnv = (extra = {}) => ({
+	PATH: process.env.PATH ?? "",
+	HOME: process.env.HOME ?? "",
+	NODE_ENV: process.env.NODE_ENV ?? "",
+	...extra,
+});
+
+const runE01 = async () => {
+	const rawDocPath = envReq("E01_RAW_DOC");
+	const compatDocPath = envReq("E01_COMPAT_DOC");
+	const validDir = envReq("E01_VALID_DIR");
+	const badDir = envReq("E01_BAD_DIR");
+	const workDir = envReq("E01_WORK_DIR");
+	const cliJs = join(process.cwd(), "dist", "cli.js");
+
+	const rawDocText = readFileSync(rawDocPath, "utf8");
+	const compatDocText = readFileSync(compatDocPath, "utf8");
+	const compatJson = JSON.parse(compatDocText);
+	const semanticDigest = String(compatJson.semanticDigest ?? "");
+
+	// 1. Direct Protocol 1 invocation with compat_v2.json
+	const p1 = spawnSync(process.execPath, [cliJs, "--store", "e01_app"], {
+		input: compatDocText,
+		encoding: "utf8",
+		env: cleanCliEnv({
+			SURREALKIT_EMIT_PROTOCOL: "1",
+			SURREALKIT_EMIT_NAME: "effect",
+			SURREALKIT_EMIT_OUT: "gen_effect",
+		}),
+	});
+	if (p1.status !== 0) {
+		throw new Error(`E01 effect-surrealkit Protocol 1 failed (status=${p1.status}): ${p1.stderr}`);
+	}
+	const reply = JSON.parse(p1.stdout);
+	if (reply.protocol !== 1 || !Array.isArray(reply.files)) {
+		throw new Error("E01 Protocol 1 reply shape invalid");
+	}
+	const fileMap = new Map();
+	const fileHashes = reply.files
+		.map((f) => {
+			fileMap.set(f.path, f.contents);
+			return { path: f.path, sha256: sha256(f.contents) };
+		})
+		.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+	const accountTs = fileMap.get("account.ts") ?? "";
+	const postTs = fileMap.get("post.ts") ?? "";
+	const fnTs = fileMap.get("functions.ts") ?? "";
+
+	const typedCoversTables = [];
+	if (fileMap.has("account.ts") && accountTs.includes("account")) typedCoversTables.push("account");
+	if (fileMap.has("post.ts") && postTs.includes("post")) typedCoversTables.push("post");
+	typedCoversTables.sort();
+
+	const typedCoversAccountFields = ["bio", "handle", "score"].filter((f) => accountTs.includes(f)).sort();
+	const typedCoversPostFields = ["author", "title"].filter((f) => postTs.includes(f)).sort();
+	const typedCoversFnDouble = fnTs.includes("double_score") || fnTs.includes("doubleScore");
+
+	// Check Protocol 2 refusal & raw Claret provenance rejection
+	const p2 = spawnSync(process.execPath, [cliJs, "--store", "e01_app"], {
+		input: compatDocText,
+		encoding: "utf8",
+		env: cleanCliEnv({
+			SURREALKIT_EMIT_PROTOCOL: "2",
+			SURREALKIT_EMIT_NAME: "effect",
+			SURREALKIT_EMIT_OUT: "gen_effect",
+		}),
+	});
+	const protocol2Refused = p2.status !== 0 && (p2.stdout ?? "").trim() === "";
+
+	const pRaw = spawnSync(process.execPath, [cliJs, "--store", "e01_app"], {
+		input: rawDocText,
+		encoding: "utf8",
+		env: cleanCliEnv({
+			SURREALKIT_EMIT_PROTOCOL: "1",
+			SURREALKIT_EMIT_NAME: "effect",
+			SURREALKIT_EMIT_OUT: "gen_effect",
+		}),
+	});
+	const rawClaretProvRejected =
+		pRaw.status !== 0 && (pRaw.stderr ?? "").includes("provenance");
+
+	// 2. Statements CLI & analyze/schemaProblems/pin
+	const validSql = readFileSync(join(validDir, "accounts", "top_accounts.surql"), "utf8");
+	const badSql = readFileSync(join(badDir, "accounts", "bad_query.surql"), "utf8");
+
+	const outValidDir = join(workDir, "es_stmt_valid");
+	const outBadDir = join(workDir, "es_stmt_bad");
+	mkdirSync(outValidDir, { recursive: true });
+	mkdirSync(outBadDir, { recursive: true });
+
+	const cliValid = spawnSync(
+		process.execPath,
+		[cliJs, "statements", "--input", validDir, "--out", outValidDir, "--schema", compatDocPath],
+		{ encoding: "utf8", env: cleanCliEnv() },
+	);
+	const cliBad = spawnSync(
+		process.execPath,
+		[cliJs, "statements", "--input", badDir, "--out", outBadDir, "--schema", compatDocPath],
+		{ encoding: "utf8", env: cleanCliEnv() },
+	);
+
+	const decodedDoc = await Effect.runPromise(decodeDocument(compatJson));
+	const declared = declaredNames(decodedDoc);
+
+	const validAnalysis = analyzeSync(validSql);
+	const validSchemaProbs = schemaProblems([{ name: "accounts/top_accounts.surql", sql: validSql }], declared);
+	if (validSchemaProbs.length !== 0) {
+		throw new Error(`E01 unexpected valid schemaProblems: ${JSON.stringify(validSchemaProbs)}`);
+	}
+	const validFreeParams = [...validAnalysis.free].sort();
+
+	const badAnalysis = analyzeSync(badSql);
+	const badSchemaProbs = schemaProblems([{ name: "accounts/bad_query.surql", sql: badSql }], declared);
+	const codeSet = new Set();
+	let allHaveLine = badAnalysis.diagnostics.length > 0 && badSchemaProbs.length > 0;
+	let dynamicThrowHasCol = false;
+	for (const d of badAnalysis.diagnostics) {
+		codeSet.add(d.code);
+		if (!(typeof d.line === "number" && d.line >= 1)) allHaveLine = false;
+		if (d.code === "dynamicThrow") {
+			dynamicThrowHasCol = typeof d.column === "number" && d.column >= 1;
+		}
+	}
+	for (const p of badSchemaProbs) {
+		codeSet.add(p.code);
+		if (!(typeof p.line === "number" && p.line >= 1)) allHaveLine = false;
+	}
+	const badCodes = [...codeSet].sort();
+	const cliBadHasLine = /bad_query\.surql:[0-9]+:/u.test(cliBad.stderr ?? "");
+
+	// 3. Pinned statements
+	const pinnable = [{ name: "accounts.top_accounts", sql: validSql }];
+	const pinned = renderPinnedStatements(pinnable);
+	if (pinned.length !== 1) throw new Error("E01 expected 1 pinned file");
+	const pinPath = pinned[0].path;
+	const pinSha = sha256(pinned[0].content);
+	const cleanProblems = pinnedStatementProblems(pinnable, pinned);
+	const tamperedProblems = pinnedStatementProblems(pinnable, [
+		{ path: pinPath, content: `${pinned[0].content}-- tamper\n` },
+	]);
+
+	return {
+		shared: {
+			pin_clean_ok: cleanProblems.length === 0,
+			pin_path: pinPath,
+			pin_sha256: pinSha,
+			pin_tampered_refused: tamperedProblems.length === 1 && tamperedProblems[0].kind === "changed",
+			protocol1_exit: p1.status,
+			protocol1_file_hashes: fileHashes,
+			semantic_digest: semanticDigest,
+			statements_invalid_codes: badCodes,
+			statements_invalid_dynamic_throw_has_col: dynamicThrowHasCol,
+			statements_invalid_has_line: allHaveLine && cliBadHasLine,
+			statements_invalid_refused: cliBad.status !== 0 && badSchemaProbs.length > 0,
+			statements_valid_exit: cliValid.status,
+			statements_valid_free_params: validFreeParams,
+			typed_covers_account_fields: typedCoversAccountFields,
+			typed_covers_fn_double_score: typedCoversFnDouble,
+			typed_covers_post_fields: typedCoversPostFields,
+			typed_covers_tables: typedCoversTables,
+		},
+		divergence: {
+			native_target_language: "typescript-effect-v4",
+			protocol2_refused: protocol2Refused,
+			raw_claret_provenance_rejected: rawClaretProvRejected,
+		},
+	};
+};
+
+const runE02 = async (url, user, pass, ns, prefix) => {
+	const dbName = `${prefix}_e02`;
+	const db = await connectDb(url, user, pass, ns, dbName);
+	try {
+		await db.query(`
+			DEFINE TABLE e02_item TYPE NORMAL SCHEMAFULL;
+			DEFINE FIELD label ON TABLE e02_item TYPE string;
+			DEFINE TABLE e02_link TYPE RELATION IN e02_item OUT e02_item ENFORCED SCHEMAFULL;
+			CREATE e02_item:present SET label = 'alpha';
+			CREATE e02_item:target SET label = 'beta';
+			RELATE e02_item:present->e02_link:edge1->e02_item:target;
+		`).collect();
+
+		const client = makeClient(db);
+		const runExpr = async (expr, input = {}, name = "e02_expr") => {
+			const stmt = makeStatement({
+				name,
+				sql: `RETURN ${sqlOf(expr)};`,
+				params: paramsOf(expr),
+				result: codecOf(expr),
+			});
+			return Effect.runPromise(client.run(stmt, input));
+		};
+
+		const pRec = param("r", SurrealSchema.RecordIdAny);
+		const ridPresent = new RecordId("e02_item", "present");
+		const ridAbsent = new RecordId("e02_item", "absent");
+		const ridEdge = new RecordId("e02_link", "edge1");
+
+		const recExistsPresent = await runExpr(functions.record.exists(pRec), { r: ridPresent }, "record::exists present");
+		const recExistsMissing = await runExpr(functions.record.exists(pRec), { r: ridAbsent }, "record::exists missing");
+		const recId = await runExpr(functions.record.id(pRec), { r: ridPresent }, "record::id");
+		const recTb = await runExpr(functions.record.tb(pRec), { r: ridPresent }, "record::tb");
+		const recTable = await runExpr(functions.record.table(pRec), { r: ridPresent }, "record::table");
+		const recIsEdgeNormal = await runExpr(functions.record.isEdge(pRec), { r: ridPresent }, "record::is_edge normal");
+		const recIsEdgeEdge = await runExpr(functions.record.isEdge(pRec), { r: ridEdge }, "record::is_edge edge");
+
+		const badRecExit = await Effect.runPromiseExit(
+			client.run(
+				makeStatement({
+					name: "record::exists plain string",
+					sql: "RETURN record::exists($s);",
+					params: { s: SurrealSchema.String },
+					result: Schema.Boolean,
+				}),
+				{ s: "e02_item:present" },
+			),
+		);
+		const recPlainStringRejected = Exit.isFailure(badRecExit);
+
+		const strUp = await runExpr(
+			functions.string.uppercase(param("s", SurrealSchema.String)),
+			{ s: "Zoë-claret" },
+			"string::uppercase",
+		);
+		const arrDist = await runExpr(
+			functions.array.distinct(param("xs", Schema.Array(SurrealSchema.String))),
+			{ xs: ["b", "a", "b", "c", "a"] },
+			"array::distinct",
+		);
+		const mathSum = await runExpr(
+			functions.math.sum(param("xs", Schema.Array(SurrealSchema.Int))),
+			{ xs: [10, 20, 12, -2] },
+			"math::sum",
+		);
+		const cryptoSha = await runExpr(
+			functions.crypto.sha256(param("s", SurrealSchema.String)),
+			{ s: "claret-e02" },
+			"crypto::sha256",
+		);
+		const vecEuclid = await runExpr(
+			functions.vector.distanceEuclidean(
+				param("a", Schema.Array(SurrealSchema.Float)),
+				param("b", Schema.Array(SurrealSchema.Float)),
+			),
+			{ a: [0.0, 0.0], b: [3.0, 4.0] },
+			"vector::distance::euclidean",
+		);
+		const geoDist = await runExpr(
+			functions.geo.distance(
+				param("a", SurrealSchema.GeometryPoint),
+				param("b", SurrealSchema.GeometryPoint),
+			),
+			{ a: new GeometryPoint([0.0, 0.0]), b: new GeometryPoint([1.0, 0.0]) },
+			"geo::distance",
+		);
+		const timeYear = await runExpr(
+			functions.time.year(param("dt", SurrealSchema.DateTime)),
+			{ dt: new DateTime("2026-12-31T10:30:00Z") },
+			"time::year",
+		);
+		const durMins = await runExpr(
+			functions.duration.mins(param("d", SurrealSchema.Duration)),
+			{ d: new Duration("2h30m") },
+			"duration::mins",
+		);
+
+		const badCryptoExit = await Effect.runPromiseExit(
+			client.run(
+				makeStatement({
+					name: "crypto::sha256 bad int",
+					sql: "RETURN crypto::sha256($n);",
+					params: { n: SurrealSchema.Int },
+					result: SurrealSchema.String,
+				}),
+				{ n: 7 },
+			),
+		);
+		const invalidArgRejected = Exit.isFailure(badCryptoExit);
+
+		return {
+			shared: {
+				array_distinct: arrDist,
+				crypto_sha256: cryptoSha,
+				duration_mins: Number(durMins),
+				geo_distance_cm: Math.round(Number(geoDist) * 100),
+				invalid_arg_rejected: invalidArgRejected,
+				math_sum: Number(mathSum),
+				record_exists_missing: Boolean(recExistsMissing),
+				record_exists_present: Boolean(recExistsPresent),
+				record_id: String(recId),
+				record_is_edge_edge: Boolean(recIsEdgeEdge),
+				record_is_edge_normal: Boolean(recIsEdgeNormal),
+				record_plain_string_rejected: recPlainStringRejected,
+				record_table: String(recTable),
+				record_tb: String(recTb),
+				string_uppercase: String(strUp),
+				time_year: Number(timeYear),
+				vector_euclidean_scaled: Math.round(Number(vecEuclid) * 1000),
+			},
+			divergence: {},
+		};
+	} finally {
+		await db.close();
+	}
+};
+
+const runE03 = async (url, user, pass, ns, prefix) => {
+	const dbName = `${prefix}_e03`;
+	const db = await connectDb(url, user, pass, ns, dbName);
+	const obs = await connectDb(url, user, pass, ns, dbName);
+	try {
+		const schemaSql = `
+DEFINE TABLE e03_item TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE e03_item TYPE string;
+DEFINE FIELD score ON TABLE e03_item TYPE int;
+DEFINE INDEX e03_title_uniq ON TABLE e03_item FIELDS title UNIQUE;
+DEFINE TABLE e03_probe TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD label ON TABLE e03_probe TYPE string;
+DEFINE TABLE e03_link TYPE RELATION IN e03_item OUT e03_probe ENFORCED SCHEMAFULL;
+`;
+		await db.query(`
+${schemaSql}
+DEFINE TABLE e03_watch TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD title ON TABLE e03_watch TYPE string;
+DEFINE FIELD score ON TABLE e03_watch TYPE int;
+CREATE e03_watch:w1 SET title = 'w1', score = 1;
+`).collect();
+
+		const client = makeClient(db);
+
+		// 1. pipeline
+		const p0 = makeStatement({
+			name: "e03 pipe 0",
+			sql: "CREATE e03_item:p0 SET title = 'p0', score = 10 RETURN NONE;",
+			params: {},
+			result: Schema.Tuple([]),
+			writes: true,
+		});
+		const p1 = makeStatement({
+			name: "e03 pipe 1",
+			sql: "THROW 'e03_mid_throw';",
+			params: {},
+			result: Schema.Undefined,
+			throws: ["e03_mid_throw"],
+			writes: true,
+		});
+		const p2 = makeStatement({
+			name: "e03 pipe 2",
+			sql: "CREATE e03_item:p2 SET title = 'p2', score = 30 RETURN NONE;",
+			params: {},
+			result: Schema.Tuple([]),
+			writes: true,
+		});
+		const pipeRes = await Effect.runPromise(
+			client.pipeline([bind(p0), bind(p1), bind(p2)], { each: "transaction" }),
+		);
+		const pipelineSlotOk = pipeRes.map((r) => Result.isSuccess(r));
+		const [pipeObs] = await obs.query("SELECT title, score FROM e03_item WHERE title = 'p0' OR title = 'p2' ORDER BY score;").collect();
+		const pipelinePersistedTitles = pipeObs.map((r) => r.title);
+
+		// 2. bulk (5 rows, chunk 2 -> 3 chunks)
+		const ItemId = SurrealSchema.RecordIdFor("e03_item");
+		const ItemTable = {
+			name: "e03_item",
+			type: "normal",
+			schemafull: true,
+			id: ItemId,
+			select: Schema.Struct({ id: ItemId, title: SurrealSchema.String, score: SurrealSchema.Int }),
+			create: Schema.Struct({ title: SurrealSchema.String, score: SurrealSchema.Int }),
+			indexes: {
+				e03_title_uniq: { type: "unique", columns: [["title"]] },
+			},
+		};
+		const bulkRowsSchema = Schema.Array(
+			Schema.Struct({ id: ItemId, title: SurrealSchema.String, score: SurrealSchema.Int }),
+		);
+		const bulkInsert = insert(ItemTable, param("rows", bulkRowsSchema))
+			.returning("none")
+			.build("e03 bulk insert");
+		const makeItemId = (k) => Schema.decodeUnknownSync(ItemId)(new RecordId("e03_item", k));
+		const bulkSummary = await Effect.runPromise(
+			client.bulk(
+				bulkInsert,
+				{
+					rows: [
+						{ id: makeItemId("b1"), title: "b1", score: 1 },
+						{ id: makeItemId("b2"), title: "b2", score: 2 },
+						{ id: makeItemId("b3"), title: "b3", score: 3 },
+						{ id: makeItemId("b4"), title: "b4", score: 4 },
+						{ id: makeItemId("b5"), title: "b5", score: 5 },
+					],
+				},
+				{ over: "rows", chunk: 2, atomic: false },
+			),
+		);
+		const [bulkObs] = await obs.query("SELECT title, score FROM e03_item WHERE string::starts_with(title, 'b') ORDER BY score;").collect();
+		const bulkObserverTitles = bulkObs.map((r) => r.title);
+
+		// 3. stream decode (valid read + incompatible write decode while row persists)
+		const readStreamStmt = makeStatement({
+			name: "e03 stream read",
+			sql: "SELECT title, score FROM e03_item WHERE title = 'p0' OR title = 'p2' ORDER BY score;",
+			params: {},
+			result: Schema.Array(Schema.Struct({ title: SurrealSchema.String, score: SurrealSchema.Int })),
+			writes: false,
+		});
+		const streamRows = await Effect.runPromise(Stream.runCollect(client.stream(readStreamStmt)));
+		const streamRowsArr = Array.from(streamRows);
+		const streamDecodedTitles = streamRowsArr.map((r) => r.title);
+		const streamDecodedScores = streamRowsArr.map((r) => Number(r.score));
+
+		const badStreamStmt = makeStatement({
+			name: "e03 stream bad decode",
+			sql: "CREATE e03_item:s_bad SET title = 's_bad', score = 77 RETURN AFTER;",
+			params: {},
+			result: Schema.Array(Schema.Struct({ title: SurrealSchema.String, score: SurrealSchema.String })),
+			writes: true,
+		});
+		const badStreamExit = await Effect.runPromiseExit(Stream.runCollect(client.stream(badStreamStmt)));
+		const streamBadDecodeFailed = Exit.isFailure(badStreamExit);
+		const [badObs] = await obs.query("SELECT title, score FROM e03_item WHERE title = 's_bad';").collect();
+		const streamBadDecodePersisted = Array.isArray(badObs) && badObs.length === 1 && Number(badObs[0].score) === 77;
+
+		// 4. watchQuery live change notification
+		const WatchId = SurrealSchema.RecordIdFor("e03_watch");
+		const watchTable = {
+			name: "e03_watch",
+			id: WatchId,
+			select: Schema.Struct({ id: WatchId, title: SurrealSchema.String, score: SurrealSchema.Int }),
+		};
+		const watchSource = bindLive(
+			live(watchTable)
+				.project((row) => ({ id: row.id }))
+				.build("e03 watch source"),
+		);
+		const watchSelect = makeStatement({
+			name: "e03 watch select",
+			sql: "SELECT title, score FROM e03_watch ORDER BY score;",
+			params: {},
+			result: Schema.Array(Schema.Struct({ title: SurrealSchema.String, score: SurrealSchema.Int })),
+			writes: false,
+		});
+		const watchResult = await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const pull = yield* client
+						.watchQuery(watchSelect, { sources: [watchSource], reconcileEvery: "1 hour" })
+						.pipe(
+							Stream.rechunk(1),
+							Stream.toPull,
+							Effect.map(Effect.map(([state]) => state)),
+						);
+					const s0 = yield* pull;
+					if (s0._tag !== "Loading") throw new Error(`expected Loading, got ${s0._tag}`);
+					const s1 = yield* pull;
+					if (s1._tag !== "Current") throw new Error(`expected Current, got ${s1._tag}`);
+					const initTitles = s1.value.map((r) => r.title);
+					yield* Effect.promise(() =>
+						obs.query("CREATE e03_watch:w2 SET title = 'w2', score = 2;").collect(),
+					);
+					const s2 = yield* pull;
+					if (s2._tag !== "Current") throw new Error(`expected updated Current, got ${s2._tag}`);
+					const updTitles = s2.value.map((r) => r.title);
+					return { initTitles, updTitles };
+				}),
+			).pipe(Effect.timeout("15 seconds")),
+		);
+
+		// 5. verifyStatements (runs against a discarded embedded @surrealdb/node mem:// engine;
+		//    hard-assert reported engine string is non-empty rather than vacuously probing live obs)
+		const verValidExit = await Effect.runPromiseExit(
+			verifyStatements({
+				schema: [schemaSql],
+				scopes: [
+					{
+						name: "e03",
+						files: [
+							{ name: "valid_read", sql: "SELECT title, score FROM e03_item;" },
+							{ name: "valid_write", sql: "CREATE e03_probe SET label = 'ephemeral_verify';" },
+						],
+					},
+				],
+			}),
+		);
+		const verifyValidOk = Exit.isSuccess(verValidExit);
+		const verifyEngineNonEmpty =
+			verifyValidOk &&
+			typeof verValidExit.value.engine === "string" &&
+			verValidExit.value.engine.length > 0;
+		if (!verifyEngineNonEmpty) {
+			throw new Error("E03 verifyStatements did not report a non-empty embedded engine version");
+		}
+
+		const verBadExit = await Effect.runPromiseExit(
+			verifyStatements({
+				schema: [schemaSql],
+				scopes: [
+					{
+						name: "e03",
+						files: [
+							{ name: "bad_syntax", sql: "SELECT * FORM e03_item;" },
+							{ name: "valid_write_2", sql: "CREATE e03_probe SET label = 'ephemeral_verify_2';" },
+						],
+					},
+				],
+			}),
+		);
+		const verifyInvalidRefused = Exit.isFailure(verBadExit);
+
+		// 6. schemaDrift: clean (0) vs mutated (missing-index, relation-enforced, missing-table = 3)
+		const ProbeId = SurrealSchema.RecordIdFor("e03_probe");
+		const LinkId = SurrealSchema.RecordIdFor("e03_link");
+		const ProbeTable = {
+			name: "e03_probe",
+			type: "normal",
+			schemafull: true,
+			id: ProbeId,
+			select: Schema.Struct({ id: ProbeId, label: SurrealSchema.String }),
+		};
+		const LinkEdge = { table: "e03_link", in: [ItemId], out: [ProbeId], enforced: true };
+		const LinkTable = {
+			name: "e03_link",
+			type: "relation",
+			schemafull: true,
+			id: LinkId,
+			select: Schema.Struct({ id: LinkId, in: ItemId, out: ProbeId }),
+			edge: LinkEdge,
+		};
+		const declaredStore = {
+			tables: { e03_item: ItemTable, e03_probe: ProbeTable, e03_link: LinkTable },
+			edges: { e03_link: LinkEdge },
+		};
+		const dbLayer = layerFrom(obs, { namespace: ns, database: dbName });
+
+		const cleanDrifts = await Effect.runPromise(
+			schemaDrift(declaredStore).pipe(Effect.provide(dbLayer)),
+		);
+		const driftCleanCount = cleanDrifts.length;
+
+		await db.query(`
+			REMOVE INDEX e03_title_uniq ON TABLE e03_item;
+			DEFINE TABLE OVERWRITE e03_link TYPE RELATION IN e03_item OUT e03_probe SCHEMAFULL;
+			REMOVE TABLE e03_probe;
+		`).collect();
+
+		const mutDrifts = await Effect.runPromise(
+			schemaDrift(declaredStore).pipe(Effect.provide(dbLayer)),
+		);
+		const driftMutatedCount = mutDrifts.length;
+		const foundMissingIdx = mutDrifts.some(
+			(d) => d.kind === "missing-index" && d.table === "e03_item" && d.index === "e03_title_uniq",
+		);
+		const foundRelEnforced = mutDrifts.some(
+			(d) => d.kind === "relation-enforced" && d.table === "e03_link",
+		);
+		const foundMissingTbl = mutDrifts.some(
+			(d) => d.kind === "missing-table" && d.table === "e03_probe",
+		);
+
+		return {
+			shared: {
+				bulk_chunk_count: Number(bulkSummary.chunks),
+				bulk_observer_titles: bulkObserverTitles,
+				bulk_total_items: Number(bulkSummary.rows),
+				drift_clean_count: driftCleanCount,
+				drift_detected_missing_index: foundMissingIdx,
+				drift_detected_missing_table: foundMissingTbl,
+				drift_detected_relation_enforced: foundRelEnforced,
+				drift_mutated_count: driftMutatedCount,
+				pipeline_persisted_titles: pipelinePersistedTitles,
+				pipeline_slot_ok: pipelineSlotOk,
+				stream_bad_decode_failed: streamBadDecodeFailed,
+				stream_bad_decode_row_persisted: streamBadDecodePersisted,
+				stream_decoded_scores: streamDecodedScores,
+				stream_decoded_titles: streamDecodedTitles,
+				verify_invalid_refused: verifyInvalidRefused,
+				verify_valid_ok: verifyValidOk,
+				watch_initial_titles: watchResult.initTitles,
+				watch_updated_titles: watchResult.updTitles,
+			},
+			divergence: {
+				bulk_chunk_atomicity: "sequential_non_atomic_chunks",
+				verify_engine_non_empty: verifyEngineNonEmpty,
+				verify_isolation_mode: "embedded_mem",
+			},
+		};
+	} finally {
+		await obs.close();
+		await db.close();
+	}
+};
+
+const wrap = async (id, groups, title, expectedVerdict, fn) => {
+	try {
+		const { shared, divergence } = await fn();
+		return { id, groups, title, expected_verdict: expectedVerdict, ok: true, error: "", shared, divergence };
+	} catch (err) {
+		return {
+			id,
+			groups,
+			title,
+			expected_verdict: expectedVerdict,
+			ok: false,
+			error: err instanceof Error ? err.message : String(err),
+			shared: {},
+			divergence: {},
+		};
+	}
+};
+
+const main = async () => {
+	const { outPath } = parseArgs();
+	const url = envReq("SURREAL_URL");
+	const user = envReq("SURREAL_USER");
+	const pass = envReq("SURREAL_PASS");
+	const ns = envReq("SURREAL_NAMESPACE");
+	const prefix = envReq("SURREAL_PREFIX");
+
+	const scenarios = [
+		await wrap("E01", "K33, K34, K35", "Protocol 1 emitter, typed module generation, authored .surql analysis & pinning", "DocumentedDivergence", () => runE01()),
+		await wrap("E02", "Q54, K43", "record::* and multi-namespace built-in functions on live SurrealDB 4.1.5", "Match", () => runE02(url, user, pass, ns, prefix)),
+		await wrap("E03", "K36, K44", "Statement families (pipeline/bulk/stream/watch_query), verify_drift, and rolled-back verify_statements_live on live SurrealDB 4.1.5", "Match", () => runE03(url, user, pass, ns, prefix)),
+	];
+	writeFileSync(outPath, JSON.stringify({ impl: "effect-surrealkit", scenarios }, null, 2));
+};
+
+main().catch((err) => {
+	console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+	process.exit(1);
+});
+"##
+}
+
+priv fn run_e01_claret_side(
+    claret_cli_bin: str,
+    es_pkg_dir: str,
+    e01_work_dir: str,
+    claret_free_params: Vec<str>,
+) -> (RunnerScenario, str, str, str, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { DiffError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let proj_dir = std.path.join(e01_work_dir, "claret_proj")
+    let valid_dir = std.path.join(e01_work_dir, "queries_valid")
+    let bad_dir = std.path.join(e01_work_dir, "queries_bad")
+    let pins_dir = std.path.join(e01_work_dir, "pins_claret")
+    let raw_doc_path = std.path.join(e01_work_dir, "claret_v2.json")
+    let compat_doc_path = std.path.join(e01_work_dir, "compat_v2.json")
+
+    let schema_sql = """
+DEFINE TABLE account TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD handle ON TABLE account TYPE string;
+DEFINE FIELD score ON TABLE account TYPE int;
+DEFINE FIELD bio ON TABLE account TYPE option<string>;
+DEFINE INDEX account_handle_uniq ON TABLE account FIELDS handle UNIQUE;
+DEFINE TABLE post TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD author ON TABLE post TYPE record<account>;
+DEFINE FIELD title ON TABLE post TYPE string;
+DEFINE FUNCTION fn::double_score($$n: int) -> int { RETURN $$n * 2; };
+"""
+    let schema_file = std.path.join(proj_dir, "database/schema/01_app.surql")
+    sk_write_file(schema_file, schema_sql)?
+
+    let valid_sql = "SELECT handle, score FROM account WHERE score >= $$min_score ORDER BY score DESC;"
+    let bad_sql = "SELECT missing_col FROM account;\nSELECT * FROM ghost_tbl;\nTHROW $$err_msg;"
+    let valid_file = std.path.join(valid_dir, "accounts/top_accounts.surql")
+    let bad_file = std.path.join(bad_dir, "accounts/bad_query.surql")
+    sk_write_file(valid_file, valid_sql)?
+    sk_write_file(bad_file, bad_sql)?
+
+    // 1. Compile Schema Document v2 via Claret CLI
+    let comp_out = run_status_cmd(
+        claret_cli_bin,
+        ["--root", proj_dir.clone(), "compile", "--stdout", "--compact"],
+        proj_dir,
+        [],
+    )?
+    if comp_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail DiffError { message: "E01 claret compile failed: ${combined_output(comp_out)}" }
+    }
+    let raw_json_txt = comp_out.stdout.trim()
+    std.sys.write_text(raw_doc_path, raw_json_txt)?
+    let raw_val = parse_jval(raw_json_txt)?
+    let semantic_digest = jval_as_str(jval_obj_get(raw_val, "semanticDigest") ?? .Null) ?? ""
+    let prov_obj = jval_obj_get(raw_val, "provenance") ?? .Null
+    let prov_gen = jval_as_str(jval_obj_get(jval_obj_get(prov_obj, "generator") ?? .Null, "name") ?? .Null) ?? ""
+    let prov_mode = jval_as_str(jval_obj_get(jval_obj_get(prov_obj, "engine") ?? .Null, "mode") ?? .Null) ?? ""
+    let prov_adapter = jval_as_str(jval_obj_get(prov_obj, "adapter") ?? .Null) ?? ""
+
+    let compat_val = rewrite_v2_provenance_for_effect(raw_val)?
+    let compat_json_txt = encode_jval(compat_val)
+    std.sys.write_text(compat_doc_path, compat_json_txt)?
+
+    // 2. Configure REAL upstream effect-surrealkit Protocol 1 emitter in surrealkit.toml & run claret typegen --from
+    let cli_js_path = std.path.join(es_pkg_dir, "dist/cli.js")
+    sk_write_file(
+        std.path.join(proj_dir, "surrealkit.toml"),
+        "folder = \"database\"\n\n[typegen.emit.effect]\ncommand = [\"node\", ${json_quote(cli_js_path)}, \"--store\", \"e01_app\"]\nout = \"gen_effect\"\n",
+    )?
+
+    let blood_out_file = std.path.join(proj_dir, "gen_blood/models.blood")
+    let tg_out = run_status_cmd(
+        claret_cli_bin,
+        [
+            "--root", proj_dir.clone(),
+            "typegen", "--from", compat_doc_path.clone(),
+            "--format", "blood", "--namespace", "e01_models",
+            "--out", blood_out_file.clone(),
+        ],
+        proj_dir,
+        [],
+    )?
+    let p1_exit = exit_code_of(tg_out.status)
+    if p1_exit != 0 {
+        fail DiffError { message: "E01 claret typegen --from (with effect-surrealkit Protocol 1 emitter) failed:\n${combined_output(tg_out)}" }
+    }
+    let tg_chk = run_status_cmd(
+        claret_cli_bin,
+        [
+            "--root", proj_dir.clone(),
+            "typegen", "--from", compat_doc_path.clone(),
+            "--format", "blood", "--namespace", "e01_models",
+            "--out", blood_out_file.clone(),
+            "--check",
+        ],
+        proj_dir,
+        [],
+    )?
+    let blood_check_ok = exit_code_of(tg_chk.status) == 0
+
+    let gen_effect_dir = std.path.join(proj_dir, "gen_effect")
+    let manifest_written = (try std.sys.Fs.exists(std.path.join(gen_effect_dir, ".surrealkit-emit.json"))).ok() == .Some(true)
+    let file_hash_pairs: Vec<(str, str)> = []
+    for entry in std.sys.Fs.list(gen_effect_dir)? {
+        if entry.name == ".surrealkit-emit.json" || entry.name.starts_with(".") {
+            continue
+        }
+        if entry.kind is .File {
+            let content = std.sys.Fs.read_text(std.path.join(gen_effect_dir, entry.name))?
+            file_hash_pairs.push((entry.name.clone(), sha256_hex_str(content)))
+        }
+    }
+    file_hash_pairs.sort_by { a, b => cmp_str(a.0, b.0) }
+    let file_hashes_jval: Vec<JVal> = []
+    for pair in file_hash_pairs {
+        file_hashes_jval.push(JVal.Object([
+            ("path", .Str(pair.0.clone())),
+            ("sha256", .Str(pair.1.clone())),
+        ]))
+    }
+
+    let blood_txt = std.sys.Fs.read_text(blood_out_file)?
+    let blood_emitted = blood_txt.contains("namespace e01_models")
+    let typed_tables: Vec<str> = []
+    if blood_txt.contains("pub struct Account") { typed_tables.push("account") }
+    if blood_txt.contains("pub struct Post") { typed_tables.push("post") }
+    typed_tables.sort_by { a, b => cmp_str(a, b) }
+    let typed_acc_fields: Vec<str> = []
+    for fname in ["bio", "handle", "score"] {
+        if blood_txt.contains(fname) { typed_acc_fields.push(fname.clone()) }
+    }
+    typed_acc_fields.sort_by { a, b => cmp_str(a, b) }
+    let typed_post_fields: Vec<str> = []
+    for fname in ["author", "title"] {
+        if blood_txt.contains(fname) { typed_post_fields.push(fname.clone()) }
+    }
+    typed_post_fields.sort_by { a, b => cmp_str(a, b) }
+    let typed_fn_double = blood_txt.contains("double_score")
+
+    // 3. Claret statements check (valid + invalid) & statements pin
+    let st_valid = run_status_cmd(
+        claret_cli_bin,
+        ["--root", proj_dir.clone(), "--json", "statements", "check", "--schema", schema_file.clone(), "--file", valid_file.clone()],
+        proj_dir,
+        [],
+    )?
+    let st_bad = run_status_cmd(
+        claret_cli_bin,
+        ["--root", proj_dir.clone(), "--json", "statements", "check", "--schema", schema_file.clone(), "--file", bad_file.clone()],
+        proj_dir,
+        [],
+    )?
+    let bad_codes: Vec<str> = []
+    let bad_has_line = false
+    let bad_all_have_col = false
+    let dynamic_throw_has_col = false
+    if (try parse_jval(st_bad.stdout.trim())) is .Ok(.Array(diags)) && !diags.is_empty() {
+        bad_has_line = true
+        bad_all_have_col = true
+        for d in diags {
+            let ln = jval_as_i64(jval_obj_get(d, "line") ?? .Null) ?? 0
+            let cl = jval_as_i64(jval_obj_get(d, "col") ?? .Null) ?? 0
+            if ln < 1 {
+                bad_has_line = false
+            }
+            if cl < 1 {
+                bad_all_have_col = false
+            }
+            if jval_as_str(jval_obj_get(d, "code") ?? .Null) is .Some(code_s) {
+                if code_s == "dynamicThrow" && cl >= 1 {
+                    dynamic_throw_has_col = true
+                }
+                if !vec_str_has(bad_codes, code_s) {
+                    bad_codes.push(move code_s)
+                }
+            }
+        }
+    }
+    bad_codes.sort_by { a, b => cmp_str(a, b) }
+
+    let pin_wr = run_status_cmd(
+        claret_cli_bin,
+        ["--root", proj_dir.clone(), "statements", "pin", "--dir", valid_dir.clone(), "--out", pins_dir.clone()],
+        proj_dir,
+        [],
+    )?
+    if exit_code_of(pin_wr.status) != 0 {
+        fail DiffError { message: "E01 claret statements pin failed: ${combined_output(pin_wr)}" }
+    }
+    let pin_chk_ok = run_status_cmd(
+        claret_cli_bin,
+        ["--root", proj_dir.clone(), "statements", "pin", "--dir", valid_dir.clone(), "--out", pins_dir.clone(), "--check"],
+        proj_dir,
+        [],
+    )?
+    let pinned_rel = "accounts/top_accounts.surql"
+    let pinned_full = std.path.join(pins_dir, pinned_rel)
+    let pinned_content = std.sys.Fs.read_text(pinned_full)?
+    let pin_sha = sha256_hex_str(pinned_content)
+    // Tamper 1 line -> --check MUST refuse!
+    std.sys.write_text(pinned_full, "${pinned_content}-- tamper\n")?
+    let pin_chk_tampered = run_status_cmd(
+        claret_cli_bin,
+        ["--root", proj_dir.clone(), "statements", "pin", "--dir", valid_dir.clone(), "--out", pins_dir.clone(), "--check"],
+        proj_dir,
+        [],
+    )?
+
+    let sorted_free = claret_free_params.clone()
+    sorted_free.sort_by { a, b => cmp_str(a, b) }
+
+    let shared = JVal.Object([
+        ("pin_clean_ok", .Bool(exit_code_of(pin_chk_ok.status) == 0)),
+        ("pin_path", .Str(pinned_rel)),
+        ("pin_sha256", .Str(move pin_sha)),
+        ("pin_tampered_refused", .Bool(exit_code_of(pin_chk_tampered.status) != 0)),
+        ("protocol1_exit", .Int(p1_exit)),
+        ("protocol1_file_hashes", .Array(move file_hashes_jval)),
+        ("semantic_digest", .Str(move semantic_digest)),
+        ("statements_invalid_codes", jval_str_arr(bad_codes)),
+        ("statements_invalid_dynamic_throw_has_col", .Bool(dynamic_throw_has_col)),
+        ("statements_invalid_has_line", .Bool(bad_has_line)),
+        ("statements_invalid_refused", .Bool(exit_code_of(st_bad.status) != 0)),
+        ("statements_valid_exit", .Int(exit_code_of(st_valid.status))),
+        ("statements_valid_free_params", jval_str_arr(sorted_free)),
+        ("typed_covers_account_fields", jval_str_arr(typed_acc_fields)),
+        ("typed_covers_fn_double_score", .Bool(typed_fn_double)),
+        ("typed_covers_post_fields", jval_str_arr(typed_post_fields)),
+        ("typed_covers_tables", jval_str_arr(typed_tables)),
+    ])
+    let divergence = JVal.Object([
+        ("claret_all_diags_have_line_col", .Bool(bad_has_line && bad_all_have_col)),
+        ("claret_emitter_manifest_written", .Bool(manifest_written)),
+        ("claret_static_provenance_adapter", .Str(move prov_adapter)),
+        ("claret_static_provenance_generator", .Str(move prov_gen)),
+        ("claret_static_provenance_mode", .Str(move prov_mode)),
+        ("native_blood_check_ok", .Bool(blood_check_ok)),
+        ("native_blood_module_emitted", .Bool(blood_emitted)),
+        ("native_target_language", .Str("blood")),
+    ])
+    let sc = RunnerScenario {
+        id: "E01",
+        groups: "K33, K34, K35",
+        title: "Protocol 1 emitter, typed module generation, authored .surql analysis & pinning",
+        expected_verdict: "DocumentedDivergence",
+        ok: true,
+        error: "",
+        shared: move shared,
+        divergence: move divergence,
+    }
+    (move sc, move raw_doc_path, move compat_doc_path, move valid_dir, move bad_dir)
+}
+
+priv fn check_bool_arr_field(obj: JVal, key: str, want: Vec<bool>) -> bool {
+    if jval_obj_get(obj, key) is .Some(.Array(items)) {
+        if items.len() != want.len() {
+            return false
+        }
+        for i in 0..items.len() {
+            if jval_as_bool(items[i]) != .Some(want[i]) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn verify_effect_shared_invariants(id: str, c_norm: JVal) -> (bool, str) {
+    if id == "E01" {
+        let dig = jval_as_str(jval_obj_get(c_norm, "semantic_digest") ?? .Null) ?? ""
+        let pin_sha = jval_as_str(jval_obj_get(c_norm, "pin_sha256") ?? .Null) ?? ""
+        let ok = dig.starts_with("sha256:")
+            && dig.len() == 71
+            && check_i64_field(c_norm, "protocol1_exit", 0)
+            && check_arr_len_field(c_norm, "protocol1_file_hashes", 7)
+            && check_str_arr_field(c_norm, "typed_covers_tables", ["account", "post"])
+            && check_str_arr_field(c_norm, "typed_covers_account_fields", ["bio", "handle", "score"])
+            && check_str_arr_field(c_norm, "typed_covers_post_fields", ["author", "title"])
+            && check_bool_field(c_norm, "typed_covers_fn_double_score", true)
+            && check_i64_field(c_norm, "statements_valid_exit", 0)
+            && check_str_arr_field(c_norm, "statements_valid_free_params", ["min_score"])
+            && check_bool_field(c_norm, "statements_invalid_refused", true)
+            && check_bool_field(c_norm, "statements_invalid_has_line", true)
+            && check_bool_field(c_norm, "statements_invalid_dynamic_throw_has_col", true)
+            && check_str_arr_field(c_norm, "statements_invalid_codes", ["dynamicThrow", "undeclaredField", "undeclaredTable"])
+            && check_str_field(c_norm, "pin_path", "accounts/top_accounts.surql")
+            && pin_sha.len() == 64
+            && check_bool_field(c_norm, "pin_clean_ok", true)
+            && check_bool_field(c_norm, "pin_tampered_refused", true)
+        return (ok, if ok { "" } else { "E01 ground-truth Protocol 1 / statements / pin invariants violated" })
+    }
+    if id == "E02" {
+        let sha = jval_as_str(jval_obj_get(c_norm, "crypto_sha256") ?? .Null) ?? ""
+        let ok = check_bool_field(c_norm, "record_exists_present", true)
+            && check_bool_field(c_norm, "record_exists_missing", false)
+            && check_str_field(c_norm, "record_id", "present")
+            && check_str_field(c_norm, "record_tb", "e02_item")
+            && check_str_field(c_norm, "record_table", "e02_item")
+            && check_bool_field(c_norm, "record_is_edge_normal", false)
+            && check_bool_field(c_norm, "record_is_edge_edge", true)
+            && check_bool_field(c_norm, "record_plain_string_rejected", true)
+            && check_str_field(c_norm, "string_uppercase", "ZOË-CLARET")
+            && check_str_arr_field(c_norm, "array_distinct", ["b", "a", "c"])
+            && check_i64_field(c_norm, "math_sum", 40)
+            && sha.len() == 64
+            && check_i64_field(c_norm, "vector_euclidean_scaled", 5000)
+            && check_i64_field(c_norm, "geo_distance_cm", 11119508)
+            && check_i64_field(c_norm, "time_year", 2026)
+            && check_i64_field(c_norm, "duration_mins", 150)
+            && check_bool_field(c_norm, "invalid_arg_rejected", true)
+        return (ok, if ok { "" } else { "E02 ground-truth record::* / multi-namespace function invariants violated" })
+    }
+    if id == "E03" {
+        let ok = check_bool_arr_field(c_norm, "pipeline_slot_ok", [true, false, true])
+            && check_str_arr_field(c_norm, "pipeline_persisted_titles", ["p0", "p2"])
+            && check_i64_field(c_norm, "bulk_total_items", 5)
+            && check_i64_field(c_norm, "bulk_chunk_count", 3)
+            && check_str_arr_field(c_norm, "bulk_observer_titles", ["b1", "b2", "b3", "b4", "b5"])
+            && check_str_arr_field(c_norm, "stream_decoded_titles", ["p0", "p2"])
+            && check_i64_arr_field(c_norm, "stream_decoded_scores", [10, 30])
+            && check_bool_field(c_norm, "stream_bad_decode_failed", true)
+            && check_bool_field(c_norm, "stream_bad_decode_row_persisted", true)
+            && check_str_arr_field(c_norm, "watch_initial_titles", ["w1"])
+            && check_str_arr_field(c_norm, "watch_updated_titles", ["w1", "w2"])
+            && check_i64_field(c_norm, "drift_clean_count", 0)
+            && check_i64_field(c_norm, "drift_mutated_count", 3)
+            && check_bool_field(c_norm, "drift_detected_missing_index", true)
+            && check_bool_field(c_norm, "drift_detected_relation_enforced", true)
+            && check_bool_field(c_norm, "drift_detected_missing_table", true)
+            && check_bool_field(c_norm, "verify_valid_ok", true)
+            && check_bool_field(c_norm, "verify_invalid_refused", true)
+        return (ok, if ok { "" } else { "E03 ground-truth pipeline/bulk/stream/watch_query/verify_drift/verify_statements invariants violated" })
+    }
+    (false, "unknown effect-surrealkit scenario id for shared invariants: $id")
+}
+
+priv fn verify_effect_divergence(id: str, claret_div: JVal, es_div: JVal) -> (bool, str, str) {
+    if id == "E01" {
+        let c_ok = check_str_field(claret_div, "native_target_language", "blood")
+            && check_bool_field(claret_div, "native_blood_module_emitted", true)
+            && check_bool_field(claret_div, "native_blood_check_ok", true)
+            && check_bool_field(claret_div, "claret_emitter_manifest_written", true)
+            && check_bool_field(claret_div, "claret_all_diags_have_line_col", true)
+            && check_str_field(claret_div, "claret_static_provenance_generator", "claret")
+            && check_str_field(claret_div, "claret_static_provenance_mode", "static")
+            && check_str_field(claret_div, "claret_static_provenance_adapter", "static-ddl")
+        let r_ok = check_str_field(es_div, "native_target_language", "typescript-effect-v4")
+            && check_bool_field(es_div, "raw_claret_provenance_rejected", true)
+            && check_bool_field(es_div, "protocol2_refused", true)
+        if c_ok && r_ok {
+            return (
+                true,
+                "",
+                "Claret drives real upstream effect-surrealkit via Protocol 1 producing 7 byte-identical Effect modules (SHA-256 matched), identical statements check codes (dynamicThrow/undeclaredField/undeclaredTable; Claret emits line:col for all three while effect-surrealkit emits line:col for dynamicThrow via analyzeSync and line for undeclaredField/undeclaredTable via schemaProblems), and byte-identical pinned .surql verification; documented divergence: K34 native Blood typed modules vs TypeScript Effect v4 schemas, and effect-surrealkit strictly requires SurrealKit closed provenance literals ('surrealkit'/'remote'|'embedded'/'structure-4.0') while semanticDigest matches byte-for-byte.",
+            )
+        }
+        return (false, "E01 target-language / provenance divergence invariant failed (c_ok=$c_ok, r_ok=$r_ok)", "")
+    }
+    (false, "unexpected effect-surrealkit DocumentedDivergence scenario id: $id", "")
+}
+
+priv fn evaluate_effect_scenarios(
+    claret_list: Vec<RunnerScenario>,
+    es_list: Vec<RunnerScenario>,
+) -> Vec<EvaluatedScenario> fails { DiffError } {
+    if claret_list.len() != 3 || es_list.len() != 3 {
+        fail DiffError { message: "expected 3 effect-surrealkit scenarios from both runners (got ${claret_list.len()} vs ${es_list.len()})" }
+    }
+    let opts = default_normalize_options()
+    let evaluated: Vec<EvaluatedScenario> = Vec.with_capacity(3)
+
+    for i in 0..claret_list.len() {
+        let c = claret_list[i]
+        let s = es_list[i]
+        if c.id != s.id {
+            fail DiffError { message: "effect-surrealkit scenario ordering mismatch: ${c.id} vs ${s.id}" }
+        }
+        let c_norm = normalize_json_value(c.shared, opts)
+        let s_norm = normalize_json_value(s.shared, opts)
+        let c_div_norm = normalize_json_value(c.divergence, opts)
+        let s_div_norm = normalize_json_value(s.divergence, opts)
+
+        if !c.ok || !s.ok {
+            let err_msg = ""
+            if !c.ok { err_msg.push("claret error: ${c.error}") }
+            if !s.ok {
+                if !err_msg.is_empty() { err_msg.push("; ") }
+                err_msg.push("effect-surrealkit error: ${s.error}")
+            }
+            evaluated.push(EvaluatedScenario {
+                id: c.id.clone(),
+                groups: c.groups.clone(),
+                title: c.title.clone(),
+                expected_verdict: c.expected_verdict.clone(),
+                actual_verdict: "Error",
+                mismatch_path: "$",
+                mismatch_detail: move err_msg,
+                note: "Runtime failure in live effect-surrealkit differential scenario",
+                claret_norm_shared: move c_norm,
+                surqlize_norm_shared: move s_norm,
+                claret_divergence: move c_div_norm,
+                surqlize_divergence: move s_div_norm,
+            })
+            continue
+        }
+
+        let cmp = compare_normalized_json(c_norm, s_norm, "$")
+        if !cmp.matched {
+            evaluated.push(EvaluatedScenario {
+                id: c.id.clone(),
+                groups: c.groups.clone(),
+                title: c.title.clone(),
+                expected_verdict: c.expected_verdict.clone(),
+                actual_verdict: "Mismatch",
+                mismatch_path: cmp.path,
+                mismatch_detail: cmp.detail,
+                note: "Unexpected behavioral difference vs effect-surrealkit 606b3a0",
+                claret_norm_shared: move c_norm,
+                surqlize_norm_shared: move s_norm,
+                claret_divergence: move c_div_norm,
+                surqlize_divergence: move s_div_norm,
+            })
+            continue
+        }
+
+        let (inv_ok, inv_err) = verify_effect_shared_invariants(c.id, c_norm)
+        if !inv_ok {
+            evaluated.push(EvaluatedScenario {
+                id: c.id.clone(),
+                groups: c.groups.clone(),
+                title: c.title.clone(),
+                expected_verdict: c.expected_verdict.clone(),
+                actual_verdict: "Mismatch",
+                mismatch_path: "$.shared_invariants",
+                mismatch_detail: move inv_err,
+                note: "Both runners agreed on a degenerate shared output violating ground-truth invariants",
+                claret_norm_shared: move c_norm,
+                surqlize_norm_shared: move s_norm,
+                claret_divergence: move c_div_norm,
+                surqlize_divergence: move s_div_norm,
+            })
+            continue
+        }
+
+        if c.expected_verdict == "DocumentedDivergence" {
+            let (div_ok, div_err, div_note) = verify_effect_divergence(c.id, c_div_norm, s_div_norm)
+            if div_ok {
+                evaluated.push(EvaluatedScenario {
+                    id: c.id.clone(),
+                    groups: c.groups.clone(),
+                    title: c.title.clone(),
+                    expected_verdict: c.expected_verdict.clone(),
+                    actual_verdict: "DocumentedDivergence",
+                    mismatch_path: "",
+                    mismatch_detail: "",
+                    note: move div_note,
+                    claret_norm_shared: move c_norm,
+                    surqlize_norm_shared: move s_norm,
+                    claret_divergence: move c_div_norm,
+                    surqlize_divergence: move s_div_norm,
+                })
+            } else {
+                evaluated.push(EvaluatedScenario {
+                    id: c.id.clone(),
+                    groups: c.groups.clone(),
+                    title: c.title.clone(),
+                    expected_verdict: c.expected_verdict.clone(),
+                    actual_verdict: "Mismatch",
+                    mismatch_path: "$.divergence",
+                    mismatch_detail: move div_err,
+                    note: "Documented effect-surrealkit divergence assertion did not hold",
+                    claret_norm_shared: move c_norm,
+                    surqlize_norm_shared: move s_norm,
+                    claret_divergence: move c_div_norm,
+                    surqlize_divergence: move s_div_norm,
+                })
+            }
+        } else {
+            let match_note = if c.id == "E03" {
+                "Normalized shared outputs match effect-surrealkit 606b3a0 identically on SurrealDB 4.1.5 (Claret verify_statements_live isolates via cancelled live 4.1.5 transactions [0 persisted rows asserted on observer] and execute_bulk uses per-chunk atomic transactions; effect-surrealkit verifyStatements runs against a discarded embedded @surrealdb/node mem:// engine and bulk uses sequential atomic:false chunks)"
+            } else {
+                "Normalized shared outputs match effect-surrealkit 606b3a0 identically on SurrealDB 4.1.5"
+            }
+            evaluated.push(EvaluatedScenario {
+                id: c.id.clone(),
+                groups: c.groups.clone(),
+                title: c.title.clone(),
+                expected_verdict: c.expected_verdict.clone(),
+                actual_verdict: "Match",
+                mismatch_path: "",
+                mismatch_detail: "",
+                note: move match_note,
+                claret_norm_shared: move c_norm,
+                surqlize_norm_shared: move s_norm,
+                claret_divergence: move c_div_norm,
+                surqlize_divergence: move s_div_norm,
+            })
+        }
+    }
+    evaluated
+}
+
+// ============================================================================
 // Markdown & JSON Reporting
 // ============================================================================
 
@@ -7865,6 +9943,10 @@ priv fn write_suite_json(mut b: std.bytes.Bytes, s: SuiteSummary) {
     b.push_i64(s.exit_code)
     b.push_str(",\"failed\":")
     b.push_u64(s.failed)
+    b.push_str(",\"files_failed\":")
+    b.push_u64(s.files_failed)
+    b.push_str(",\"files_passed\":")
+    b.push_u64(s.files_passed)
     b.push_str(",\"passed\":")
     b.push_u64(s.passed)
     b.push_str(",\"reason\":")
@@ -7935,17 +10017,21 @@ priv fn render_report_json(
     surqlize_commit: str,
     bun_version: str,
     sk: SurrealKitProbe,
+    es: EffectSurrealKitProbe,
     offline_rep: OfflineClaretReport,
     scenarios: Vec<EvaluatedScenario>,
     sk_scenarios: Vec<EvaluatedScenario>,
+    es_scenarios: Vec<EvaluatedScenario>,
     ref_suites_enabled: bool,
     unit_suite: SuiteSummary,
     integ_suite: SuiteSummary,
+    es_vitest_suite: SuiteSummary,
 ) -> str fails { std.json.Bad } {
     let (n_match, n_div, n_mis, n_err) = count_verdicts(scenarios)
     let (sk_match, sk_div, sk_mis, sk_err) = count_verdicts(sk_scenarios)
+    let (es_match, es_div, es_mis, es_err) = count_verdicts(es_scenarios)
 
-    let b = std.bytes.Bytes.with_capacity(24_576)
+    let b = std.bytes.Bytes.with_capacity(32_768)
     b.push_str("{")
     b.push_str("\"mode\":${json_quote(mode)}")
     b.push_str(",\"host\":${json_quote(host_uname)}")
@@ -7955,6 +10041,7 @@ priv fn render_report_json(
     b.push_str(",\"surqlize_commit\":${json_quote(surqlize_commit)}")
     b.push_str(",\"bun_version\":${json_quote(bun_version)}")
     b.push_str(",\"surrealkit\":{\"cargo_found\":${if sk.cargo_found { "true" } else { "false" }},\"commit\":${json_quote(sk.commit)},\"docker_image\":${json_quote(sk.docker_image)},\"docker_image_found\":${if sk.docker_image_found { "true" } else { "false" }},\"embedded_surrealdb\":${json_quote(sk.embedded_surrealdb)},\"reason\":${json_quote(sk.reason)},\"runner_mode\":${json_quote(sk.runner_mode)},\"status\":${json_quote(sk.status)},\"surrealkit_found\":${if sk.surrealkit_found { "true" } else { "false" }},\"surrealkit_version\":${json_quote(sk.surrealkit_version)}}")
+    b.push_str(",\"effect_surrealkit\":{\"bun_found\":${if es.bun_found { "true" } else { "false" }},\"commit\":${json_quote(es.commit)},\"node_found\":${if es.node_found { "true" } else { "false" }},\"pkg_found\":${if es.pkg_found { "true" } else { "false" }},\"reason\":${json_quote(es.reason)},\"status\":${json_quote(es.status)}}")
     b.push_str(",\"offline_claret_checks\":{\"checks\":[")
     for i in 0..offline_rep.checks.len() {
         if i > 0 { b.push_byte(',') }
@@ -7963,15 +10050,20 @@ priv fn render_report_json(
     b.push_str("],\"ok\":${if offline_rep.ok { "true" } else { "false" }}}")
     b.push_str(",\"summary\":{\"documented_divergence\":$n_div,\"error\":$n_err,\"match\":$n_match,\"mismatch\":$n_mis,\"total\":${scenarios.len()}}")
     b.push_str(",\"surrealkit_summary\":{\"documented_divergence\":$sk_div,\"error\":$sk_err,\"match\":$sk_match,\"mismatch\":$sk_mis,\"total\":${sk_scenarios.len()}}")
+    b.push_str(",\"effect_surrealkit_summary\":{\"documented_divergence\":$es_div,\"error\":$es_err,\"match\":$es_match,\"mismatch\":$es_mis,\"total\":${es_scenarios.len()}}")
     b.push_str(",\"scenarios\":")
     write_scenarios_array_json(mut b, scenarios, "surqlize")
     b.push_str(",\"surrealkit_scenarios\":")
     write_scenarios_array_json(mut b, sk_scenarios, "surrealkit")
+    b.push_str(",\"effect_surrealkit_scenarios\":")
+    write_scenarios_array_json(mut b, es_scenarios, "effect_surrealkit")
     b.push_str(",\"reference_suites\":{\"enabled\":${if ref_suites_enabled { "true" } else { "false" }},\"surqlize_unit\":")
     write_suite_json(mut b, unit_suite)
     b.push_str(",\"surqlize_integration\":")
     write_suite_json(mut b, integ_suite)
-    b.push_str(",\"surrealkit\":{\"passed\":${sk_match + sk_div},\"failed\":${sk_mis + sk_err},\"reason\":${json_quote(sk.reason)},\"status\":${json_quote(sk.status)}}}}")
+    b.push_str(",\"surrealkit\":{\"passed\":${sk_match + sk_div},\"failed\":${sk_mis + sk_err},\"reason\":${json_quote(sk.reason)},\"status\":${json_quote(sk.status)}},\"effect_surrealkit_vitest\":")
+    write_suite_json(mut b, es_vitest_suite)
+    b.push_str("}}")
 
     let raw = b.to_str() catch { std.Malformed { .. } => "{}" }
     "${std.json.format_pretty(raw)?}\n"
@@ -8001,6 +10093,8 @@ priv fn protected_secrets_list(live_password: str) -> Vec<str> {
 priv fn format_failure_details(
     scenarios: Vec<EvaluatedScenario>,
     sk_scenarios: Vec<EvaluatedScenario>,
+    es_scenarios: Vec<EvaluatedScenario>,
+    es_vitest_suite: SuiteSummary,
 ) -> (u64, str) {
     let failures: u64 = 0
     let out = ""
@@ -8020,6 +10114,20 @@ priv fn format_failure_details(
             )
         }
     }
+    for sc in es_scenarios {
+        if sc.actual_verdict != sc.expected_verdict {
+            failures += 1
+            out.push(
+                "EFFECT-SURREALKIT DIFFERENTIAL FAILURE [${sc.id}]: expected ${sc.expected_verdict}, got ${sc.actual_verdict} at ${sc.mismatch_path}: ${sc.mismatch_detail}\n",
+            )
+        }
+    }
+    if es_vitest_suite.status == "failed" {
+        failures += 1
+        out.push(
+            "EFFECT-SURREALKIT VITEST SUITE FAILURE: ${es_vitest_suite.reason}\n",
+        )
+    }
     (failures, move out)
 }
 
@@ -8031,12 +10139,15 @@ priv fn render_markdown_report(
     surqlize_commit: str,
     bun_version: str,
     sk: SurrealKitProbe,
+    es: EffectSurrealKitProbe,
     offline_rep: OfflineClaretReport,
     scenarios: Vec<EvaluatedScenario>,
     sk_scenarios: Vec<EvaluatedScenario>,
+    es_scenarios: Vec<EvaluatedScenario>,
     ref_suites_enabled: bool,
     unit_suite: SuiteSummary,
     integ_suite: SuiteSummary,
+    es_vitest_suite: SuiteSummary,
 ) -> str {
     let out = ""
     out.push("\n## Claret Side-by-Side Differential Comparison Report\n\n")
@@ -8048,6 +10159,7 @@ priv fn render_markdown_report(
     }
     out.push("- Reference Surqlize Effect: commit `${surqlize_commit}`, Bun `${bun_version}`\n")
     out.push("- Reference SurrealKit: commit `${sk.commit}` (embedded `${sk.embedded_surrealdb}`) — **${sk.status}** (${sk.reason})\n")
+    out.push("- Reference effect-surrealkit: commit `${es.commit}` — **${es.status}** (${es.reason})\n")
 
     if !offline_rep.checks.is_empty() {
         out.push("- Offline Claret checks (${offline_rep.checks.len()} passed): `${std.text.join(offline_rep.checks, ", ")}`\n")
@@ -8081,20 +10193,42 @@ priv fn render_markdown_report(
         }
     }
 
-    if ref_suites_enabled {
+    if !es_scenarios.is_empty() {
+        out.push("\n### Live `effect-surrealkit` Side-by-Side Scenarios (`E01–E03`)\n\n")
+        out.push("| ID | Groups | Expected | Actual | Notes |\n")
+        out.push("| --- | --- | --- | --- | --- |\n")
+        for sc in es_scenarios {
+            let note_col = if !sc.mismatch_detail.is_empty() {
+                "MISMATCH at `${sc.mismatch_path}`: ${sc.mismatch_detail}"
+            } else {
+                sc.note.clone()
+            }
+            out.push("| ${sc.id} | ${sc.groups} | ${sc.expected_verdict} | **${sc.actual_verdict}** | $note_col |\n")
+        }
+    }
+
+    if ref_suites_enabled || es_vitest_suite.status != "skipped" {
         let (sk_m, sk_d, sk_mis, sk_e) = count_verdicts(sk_scenarios)
         let sk_pass = sk_m + sk_d
         let sk_fail = sk_mis + sk_e
         let sk_exit_str = if sk_scenarios.is_empty() { "-" } else if sk_fail == 0 { "0" } else { "1" }
+        let es_vt_files = "${es_vitest_suite.files_passed}/${es_vitest_suite.files_passed + es_vitest_suite.files_failed}"
         out.push("\n### Upstream Reference Test Suites\n\n")
         out.push("| Suite | Status | Exit | Pass | Fail | Skip | Notes |\n")
         out.push("| --- | --- | ---: | ---: | ---: | ---: | --- |\n")
         out.push("| Surqlize `tests/unit/` | ${unit_suite.status} | ${unit_suite.exit_code} | ${unit_suite.passed} | ${unit_suite.failed} | ${unit_suite.skipped} | ${unit_suite.reason} |\n")
         out.push("| Surqlize `tests/integration/` (4.1.5) | ${integ_suite.status} | ${integ_suite.exit_code} | ${integ_suite.passed} | ${integ_suite.failed} | ${integ_suite.skipped} | ${integ_suite.reason} |\n")
         out.push("| SurrealKit (`${sk.commit}`, `S01–S10` live 4.1.5) | ${sk.status} | $sk_exit_str | $sk_pass | $sk_fail | 0 | ${sk.reason} |\n")
+        out.push("| `effect-surrealkit` (`${es.commit}`, 18 Vitest suites on 4.1.5) | ${es_vitest_suite.status} | ${es_vitest_suite.exit_code} | ${es_vitest_suite.passed} ($es_vt_files files) | ${es_vitest_suite.failed} | ${es_vitest_suite.skipped} | ${es_vitest_suite.reason} |\n")
         if !integ_suite.sample_failures.is_empty() {
             out.push("\nRepresentative upstream Surqlize `tests/integration/` failure lines on SurrealDB `4.1.5`:\n")
             for line in integ_suite.sample_failures {
+                out.push("- `$line`\n")
+            }
+        }
+        if !es_vitest_suite.sample_failures.is_empty() {
+            out.push("\nRepresentative upstream `effect-surrealkit` Vitest failure lines on SurrealDB `4.1.5`:\n")
+            for line in es_vitest_suite.sample_failures {
                 out.push("- `$line`\n")
             }
         }
@@ -8123,6 +10257,9 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig fails { DiffError } {
         } else if a == "--with-surrealkit" {
             cfg.with_surrealkit = true
             i += 1
+        } else if a == "--with-effect-surrealkit" {
+            cfg.with_effect_surrealkit = true
+            i += 1
         } else if a == "--json" {
             if i + 1 >= args.len() || args[i + 1].is_empty() {
                 fail DiffError { message: "--json requires an output file path" }
@@ -8130,7 +10267,7 @@ priv fn parse_cli_args(args: Vec<str>) -> CliConfig fails { DiffError } {
             cfg.json_out = .Some(args[i + 1].clone())
             i += 2
         } else {
-            fail DiffError { message: "unknown flag '$a' (expected --check, --offline, --with-ref-suites, --with-surrealkit, or --json <path>)" }
+            fail DiffError { message: "unknown flag '$a' (expected --check, --offline, --with-ref-suites, --with-surrealkit, --with-effect-surrealkit, or --json <path>)" }
         }
     }
     cfg
@@ -8167,6 +10304,7 @@ priv fn run_harness(cfg: CliConfig)
     let blood_version = try_capture("blood", ["--version"]) ?? "blood 0.0.28"
     let bun_version = try_capture("bun", ["--version"]) ?? "not found"
     let sk_probe = probe_surrealkit()
+    let es_probe = probe_effect_surrealkit()
 
     let surqlize_src = resolve_ref_dir("surqlize", "package.json")
     let surqlize_commit = match surqlize_src {
@@ -8216,6 +10354,7 @@ priv fn run_harness(cfg: CliConfig)
     let runner_src = claret_runner_part1()
     runner_src.push(claret_runner_part2())
     runner_src.push(claret_runner_part3())
+    runner_src.push(claret_runner_part4())
     std.sys.write_text(std.path.join(runner_dir, "main.blood"), runner_src)?
 
     std.sys.Stdio.write_out("==> compile native Blood Claret differential runner\n")?
@@ -8261,10 +10400,13 @@ priv fn run_harness(cfg: CliConfig)
             surqlize_commit,
             bun_version,
             sk_probe,
+            es_probe,
             off_rep,
             [],
             [],
+            [],
             false,
+            skip_s,
             skip_s,
             skip_s,
         )
@@ -8276,10 +10418,13 @@ priv fn run_harness(cfg: CliConfig)
             surqlize_commit,
             bun_version,
             sk_probe,
+            es_probe,
             off_rep,
             [],
             [],
+            [],
             false,
+            skip_s,
             skip_s,
             skip_s,
         )?
@@ -8443,26 +10588,32 @@ priv fn run_harness(cfg: CliConfig)
     let surqlize_scenarios = parse_runner_scenarios(std.sys.Fs.read_text(surqlize_out_path)?)?
     let evaluated = evaluate_scenarios(claret_scenarios, surqlize_scenarios)?
 
-    // 6b. Live side-by-side SurrealKit (S01-S10) when --with-surrealkit or --with-ref-suites with image/binary available.
+    // 6b. Build native Claret CLI binary once if either SurrealKit (S01-S10) or effect-surrealkit (E01-E03) runs.
     let want_surrealkit = cfg.with_surrealkit || (cfg.with_ref_suites && sk_probe.runner_mode != "none")
+    let want_effect_surrealkit = cfg.with_effect_surrealkit || (cfg.with_ref_suites && es_probe.status == "available")
+    let need_claret_cli = (want_surrealkit && sk_probe.runner_mode != "none")
+        || (want_effect_surrealkit && es_probe.status == "available")
+    let claret_cli_bin = td.join("claret")?
+    if need_claret_cli {
+        std.sys.Stdio.write_out("==> build native Claret CLI binary into TempDir\n")?
+        let cli_build = run_status_cmd(
+            "blood",
+            ["--frozen", "build", "claret_cli.main", "-o", claret_cli_bin.clone()],
+            "",
+            [],
+        )?
+        if cli_build.status != (std.sys.Exit.Code { code: 0 }) {
+            fail DiffError { message: "failed to build claret_cli.main:\n${combined_output(cli_build)}" }
+        }
+    }
+
+    // 6c. Live side-by-side SurrealKit (S01-S10) when --with-surrealkit or --with-ref-suites with image/binary available.
     let sk_evaluated: Vec<EvaluatedScenario> = []
     if want_surrealkit {
         if sk_probe.runner_mode == "none" {
             sk_probe.status = "skipped"
             std.sys.Stdio.write_out("==> skipping SurrealKit live scenarios S01-S10 (${sk_probe.reason})\n")?
         } else {
-            let claret_cli_bin = td.join("claret")?
-            std.sys.Stdio.write_out("==> build native Claret CLI binary into TempDir for S01-S10\n")?
-            let cli_build = run_status_cmd(
-                "blood",
-                ["--frozen", "build", "claret_cli.main", "-o", claret_cli_bin.clone()],
-                "",
-                [],
-            )?
-            if cli_build.status != (std.sys.Exit.Code { code: 0 }) {
-                fail DiffError { message: "failed to build claret_cli.main:\n${combined_output(cli_build)}" }
-            }
-
             // Use $HOME-rooted disposable dir for Docker/Colima virtiofs mounts; always remove via defer.
             let sk_work_root = if sk_probe.runner_mode == "docker" && !home.is_empty() {
                 std.path.join(home, ".claret_sk_diff_$run_id")
@@ -8475,7 +10626,7 @@ priv fn run_harness(cfg: CliConfig)
             }
 
             let sk_ctx = SkLiveCtx {
-                claret_bin: move claret_cli_bin,
+                claret_bin: claret_cli_bin.clone(),
                 runner_mode: sk_probe.runner_mode.clone(),
                 docker_image: sk_probe.docker_image.clone(),
                 surrealdb_cid: container_id.clone(),
@@ -8490,6 +10641,135 @@ priv fn run_harness(cfg: CliConfig)
             sk_evaluated = evaluate_surrealkit_scenarios(c_sk_list, r_sk_list)?
             let (_, _, sk_mis, sk_err) = count_verdicts(sk_evaluated)
             sk_probe.status = if sk_mis == 0 && sk_err == 0 { "ok" } else { "failed" }
+        }
+    }
+
+    // 6d. Live side-by-side effect-surrealkit (E01-E03 + 18 targeted Vitest suites) when --with-effect-surrealkit
+    //     or auto-enabled under --with-ref-suites. Degrades gracefully to explicit Skipped when offline cache/tools absent.
+    let es_evaluated: Vec<EvaluatedScenario> = []
+    let es_vitest_suite = skipped_suite("pass --with-effect-surrealkit or --with-ref-suites to run effect-surrealkit suites")
+    if want_effect_surrealkit {
+        let sk_ref_opt = resolve_ref_dir("surrealkit", "packages/effect-surrealkit/package.json")
+        if es_probe.status != "available" || sk_ref_opt.is_none() {
+            es_probe.status = "skipped"
+            es_vitest_suite = skipped_suite(es_probe.reason)
+            std.sys.Stdio.write_out("==> skipping effect-surrealkit suites (${es_probe.reason})\n")?
+        } else if sk_ref_opt is .Some(sk_ref_dir) {
+            let es_root = td.join("es_ref")?
+            let es_pkg_dir = std.path.join(es_root, "packages/effect-surrealkit")
+            let es_fixtures_dst = std.path.join(es_root, "crates/surrealkit/tests/fixtures")
+            let es_schema_dst = std.path.join(es_root, "crates/surrealkit/schema")
+
+            std.sys.Stdio.write_out("==> copy packages/effect-surrealkit + fixtures/schema to TempDir and run bun install --frozen-lockfile --offline\n")?
+            copy_tree_skip_vcs(std.path.join(sk_ref_dir, "packages/effect-surrealkit"), es_pkg_dir)?
+            copy_tree_skip_vcs(std.path.join(sk_ref_dir, "crates/surrealkit/tests/fixtures"), es_fixtures_dst)?
+            copy_tree_skip_vcs(std.path.join(sk_ref_dir, "crates/surrealkit/schema"), es_schema_dst)?
+
+            let es_inst = run_status_cmd("bun", ["install", "--frozen-lockfile", "--offline"], es_pkg_dir, [])?
+            if es_inst.status != (std.sys.Exit.Code { code: 0 }) {
+                let skip_reason = "bun install --frozen-lockfile --offline unavailable for packages/effect-surrealkit (offline cache missing or incomplete)"
+                es_probe.status = "skipped"
+                es_probe.reason = skip_reason.clone()
+                es_vitest_suite = skipped_suite(skip_reason)
+                std.sys.Stdio.write_out("==> skipping effect-surrealkit suites ($skip_reason)\n")?
+            } else {
+                let cli_js_file = std.path.join(es_pkg_dir, "dist/cli.js")
+                if (try std.sys.Fs.exists(cli_js_file)).ok() != .Some(true) {
+                    let es_build = run_status_cmd("bun", ["run", "build"], es_pkg_dir, [])?
+                    if es_build.status != (std.sys.Exit.Code { code: 0 }) {
+                        fail DiffError { message: "effect-surrealkit build failed in TempDir:\n${combined_output(es_build)}" }
+                    }
+                }
+
+                // Run all 18 targeted upstream effect-surrealkit Vitest suites against a dedicated 4.1.5 container.
+                es_vitest_suite = run_effect_surrealkit_vitest_suites(es_pkg_dir)?
+
+                // Execute Claret native E01_ANALYZE + E02 + E03 on dev_claret_smoke_<run_id>_e02..e03.
+                let claret_eff_out_path = td.join("claret-effect-diff.json")?
+                std.sys.Stdio.write_out("==> execute Claret native effect-surrealkit scenarios E01-E03 (${claret_prefix}_e02..e03)\n")?
+                let claret_eff_run = run_status_cmd(
+                    runner_bin,
+                    ["--mode", "effect", "--out", claret_eff_out_path.clone()],
+                    "",
+                    [
+                        ("SURREALDB_PORT", port.clone()),
+                        ("SURREALDB_USER", "root"),
+                        ("SURREALDB_PASSWORD", password.clone()),
+                        ("SURREALDB_NAMESPACE", ns_name.clone()),
+                        ("SURREALDB_PREFIX", claret_prefix.clone()),
+                    ],
+                )?
+                if claret_eff_run.status != (std.sys.Exit.Code { code: 0 }) {
+                    let out_text = combined_output(claret_eff_run)
+                    assert_no_leaked_secrets(out_text, protected_secrets)?
+                    fail DiffError { message: "Claret diff_runner (--mode effect) failed:\n$out_text" }
+                }
+                let claret_eff_raw = parse_runner_scenarios(std.sys.Fs.read_text(claret_eff_out_path)?)?
+                if claret_eff_raw.len() != 3 {
+                    fail DiffError { message: "expected 3 scenarios from diff_runner --mode effect, got ${claret_eff_raw.len()}" }
+                }
+                let claret_free_params: Vec<str> = []
+                if claret_eff_raw[0].ok {
+                    if jval_obj_get(claret_eff_raw[0].shared, "free_params") is .Some(.Array(fps)) {
+                        for fp in fps {
+                            if jval_as_str(fp) is .Some(s) { claret_free_params.push(move s) }
+                        }
+                    }
+                }
+
+                // Execute Claret CLI side of E01 (driving real upstream effect-surrealkit via Protocol 1!)
+                let e01_work_dir = td.join("e01_work")?
+                std.sys.Fs.make_dir_all(e01_work_dir)?
+                let (c_e01, raw_doc_path, compat_doc_path, valid_dir, bad_dir) = run_e01_claret_side(
+                    claret_cli_bin,
+                    es_pkg_dir,
+                    e01_work_dir,
+                    claret_free_params,
+                )?
+                if !claret_eff_raw[0].ok {
+                    c_e01.ok = false
+                    c_e01.error = "E01_ANALYZE failed: ${claret_eff_raw[0].error}"
+                }
+                let c_es_list: Vec<RunnerScenario> = [
+                    move c_e01,
+                    claret_eff_raw[1].clone(),
+                    claret_eff_raw[2].clone(),
+                ]
+
+                // Emit & run effect-surrealkit Node driver for E01-E03 on dev_claret_ref_<run_id>_e02..e03.
+                let es_driver_path = std.path.join(es_pkg_dir, "claret_effect_diff_driver.mjs")
+                let es_out_path = td.join("effect-surrealkit-diff.json")?
+                std.sys.write_text(es_driver_path, effect_surrealkit_driver_src())?
+                std.sys.Stdio.write_out("==> execute effect-surrealkit differential scenarios E01-E03 (${surqlize_prefix}_e02..e03)\n")?
+                let es_run = run_status_cmd(
+                    "node",
+                    ["claret_effect_diff_driver.mjs", "--out", es_out_path.clone()],
+                    es_pkg_dir,
+                    [
+                        ("SURREAL_URL", "ws://127.0.0.1:$port"),
+                        ("SURREAL_USER", "root"),
+                        ("SURREAL_PASS", password.clone()),
+                        ("SURREAL_NAMESPACE", ns_name.clone()),
+                        ("SURREAL_PREFIX", surqlize_prefix.clone()),
+                        ("E01_RAW_DOC", raw_doc_path),
+                        ("E01_COMPAT_DOC", compat_doc_path),
+                        ("E01_VALID_DIR", valid_dir),
+                        ("E01_BAD_DIR", bad_dir),
+                        ("E01_WORK_DIR", e01_work_dir),
+                    ],
+                )?
+                if es_run.status != (std.sys.Exit.Code { code: 0 }) {
+                    let out_text = combined_output(es_run)
+                    assert_no_leaked_secrets(out_text, protected_secrets)?
+                    fail DiffError { message: "effect-surrealkit differential driver failed:\n$out_text" }
+                }
+
+                let r_es_list = parse_runner_scenarios(std.sys.Fs.read_text(es_out_path)?)?
+                es_evaluated = evaluate_effect_scenarios(c_es_list, r_es_list)?
+                let (_, _, es_mis, es_err) = count_verdicts(es_evaluated)
+                es_probe.status = if es_mis == 0 && es_err == 0 && es_vitest_suite.status == "ok" { "ok" } else { "failed" }
+                es_probe.reason = "18 targeted Vitest suites (${es_vitest_suite.files_passed}/${es_vitest_suite.files_passed + es_vitest_suite.files_failed} files, ${es_vitest_suite.passed} pass, ${es_vitest_suite.failed} fail, ${es_vitest_suite.skipped} skip) + E01-E03 live side-by-side on SurrealDB 4.1.5"
+            }
         }
     }
 
@@ -8510,12 +10790,15 @@ priv fn run_harness(cfg: CliConfig)
         surqlize_commit,
         bun_version,
         sk_probe,
+        es_probe,
         empty_off,
         evaluated,
         sk_evaluated,
+        es_evaluated,
         cfg.with_ref_suites,
         unit_suite,
         integ_suite,
+        es_vitest_suite,
     )
     let json_body = render_report_json(
         "live",
@@ -8525,14 +10808,17 @@ priv fn run_harness(cfg: CliConfig)
         surqlize_commit,
         bun_version,
         sk_probe,
+        es_probe,
         empty_off,
         evaluated,
         sk_evaluated,
+        es_evaluated,
         cfg.with_ref_suites,
         unit_suite,
         integ_suite,
+        es_vitest_suite,
     )?
-    let (failures, stderr_failures) = format_failure_details(evaluated, sk_evaluated)
+    let (failures, stderr_failures) = format_failure_details(evaluated, sk_evaluated, es_evaluated, es_vitest_suite)
 
     // Verify markdown, JSON, and stderr failure detail buffers contain zero protected secrets BEFORE emitting anything.
     assert_no_leaked_secrets(md_body, protected_secrets)?
@@ -8552,14 +10838,17 @@ priv fn run_harness(cfg: CliConfig)
                 std.sys.Stdio.eprintln(line)
             }
         }
-        fail DiffError { message: "$failures differential scenario(s) failed parity check" }
+        fail DiffError { message: "$failures differential scenario(s) or reference suite(s) failed parity check" }
     }
 
-    if sk_evaluated.is_empty() {
-        std.sys.Stdio.write_out("\nok: compare_differential.blood completed (14/14 Surqlize scenarios verified on SurrealDB 4.1.5)\n")?
-    } else {
-        std.sys.Stdio.write_out("\nok: compare_differential.blood completed (14/14 Surqlize + ${sk_evaluated.len()}/10 SurrealKit scenarios verified on SurrealDB 4.1.5)\n")?
+    let summary_parts: Vec<str> = ["14/14 Surqlize"]
+    if !sk_evaluated.is_empty() {
+        summary_parts.push("${sk_evaluated.len()}/10 SurrealKit")
     }
+    if !es_evaluated.is_empty() {
+        summary_parts.push("${es_evaluated.len()}/3 effect-surrealkit + ${es_vitest_suite.files_passed}/18 Vitest suites")
+    }
+    std.sys.Stdio.write_out("\nok: compare_differential.blood completed (${std.text.join(summary_parts, " + ")} verified on SurrealDB 4.1.5)\n")?
 }
 
 pub fn main() -> u8 {

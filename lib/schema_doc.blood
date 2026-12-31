@@ -2450,12 +2450,87 @@ priv fn sdoc_after_header(tokens: Vec<SchemaToken>, def: SchemaDefinition) -> u6
     i
 }
 
-priv fn sdoc_slice_canon(stmt: str, tokens: Vec<SchemaToken>, start: u64, end: u64) -> str {
+priv fn sdoc_is_keyword_before_paren(word: str) -> bool {
+    let u = schema_upper(word)
+    u == "NOT" || u == "AND" || u == "OR" || u == "IN" || u == "IS"
+        || u == "IF" || u == "ELSE" || u == "THEN" || u == "WHERE"
+        || u == "RETURN" || u == "SELECT" || u == "FROM" || u == "ASSERT"
+        || u == "VALUE" || u == "DEFAULT" || u == "COMPUTED" || u == "WHEN"
+}
+
+priv fn sdoc_no_space_between(prev: SchemaToken, next: SchemaToken) -> bool {
+    let adjacent = prev.end == next.start
+    // Parameter sigil: $n, $this, $value, $`foo` (adjacent in source)
+    if prev.kind == .Symbol && prev.text == "$" && adjacent && (next.kind == .Word || next.kind == .Quoted) {
+        return true
+    }
+    // Namespace path separator `::` (lexed as "::" or two adjacent ":") and adjacent identifiers (fn::double_score, string::concat, time::now)
+    if adjacent && prev.kind == .Symbol && prev.text == ":" && next.kind == .Symbol && next.text == ":" {
+        return true
+    }
+    if adjacent && next.kind == .Symbol && (next.text == "::" || next.text == ":") && (prev.kind == .Word || prev.kind == .Quoted) {
+        return true
+    }
+    if adjacent && prev.kind == .Symbol && (prev.text == "::" || prev.text == ":") && (next.kind == .Word || next.kind == .Quoted) {
+        return true
+    }
+    // Member access `.` ($value.is_empty, $this.first_name)
+    if adjacent && ((next.kind == .Symbol && next.text == ".") || (prev.kind == .Symbol && prev.text == ".")) {
+        return true
+    }
+    // Opening delimiters: no space after `(` or `[`; no space before `(` after callable/ident/closing-delim
+    if prev.kind == .Symbol && (prev.text == "(" || prev.text == "[") {
+        return true
+    }
+    if next.kind == .Symbol && next.text == "(" {
+        if (prev.kind == .Word && !sdoc_is_keyword_before_paren(prev.text))
+            || prev.kind == .Quoted
+            || (prev.kind == .Symbol && (prev.text == ")" || prev.text == "]")) {
+            return true
+        }
+    }
+    // Closing delimiters & separators: no space before `)`, `]`, `,`, `;`
+    if next.kind == .Symbol && (next.text == ")" || next.text == "]" || next.text == "," || next.text == ";") {
+        return true
+    }
+    // Unary `!` before expression (`!$value.is_empty()`, never splitting `!=`)
+    if adjacent && prev.kind == .Symbol && prev.text == "!" && !(next.kind == .Symbol && next.text == "=") {
+        return true
+    }
+    // Compound two-char operators when adjacent in source: !=, <=, >=, ==, &&, ||, +=, -=, ->, <-, <~, ~>
+    if adjacent && prev.kind == .Symbol && next.kind == .Symbol {
+        let p = prev.text
+        let n = next.text
+        if (p == "!" || p == "<" || p == ">" || p == "=" || p == "+" || p == "-") && n == "=" { return true }
+        if (p == "&" && n == "&") || (p == "|" && n == "|") { return true }
+        if (p == "-" && n == ">") || (p == "<" && n == "-") || (p == "<" && n == "~") || (p == "~" && n == ">") { return true }
+    }
+    false
+}
+
+priv fn sdoc_format_canon_tokens(tokens: Vec<SchemaToken>, start: u64, end: u64) -> str {
     if start >= end || end > tokens.len() {
         return ""
     }
-    let raw: view str = stmt[tokens[start].start..tokens[end - 1].end]
-    diff_canonicalise_expr_tokens(raw.to_owned())
+    let out = std.bytes.Bytes.new()
+    for i in start..end {
+        if i > start && !sdoc_no_space_between(tokens[i - 1], tokens[i]) {
+            out.push_byte(32)
+        }
+        out.push_str(tokens[i].text)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sdoc_format_expr(expr: str) -> str {
+    match try schema_lex(expr) {
+        .Ok(tokens) => sdoc_format_canon_tokens(tokens, 0, tokens.len()),
+        .Err(_) => expr.trim(),
+    }
+}
+
+priv fn sdoc_slice_canon(_stmt: str, tokens: Vec<SchemaToken>, start: u64, end: u64) -> str {
+    sdoc_format_canon_tokens(tokens, start, end)
 }
 
 priv fn sdoc_skip_balanced(tokens: Vec<SchemaToken>, start: u64) -> u64 {
@@ -3259,7 +3334,7 @@ priv fn sdoc_parse_event_clauses(
                             SchemaError.Syntax { .. } | SchemaError.Duplicate { .. } | SchemaError.Unsupported { .. } => fail SchemaDocError { kind: .InvalidDocument },
                         }
                         for is_s in inner_stmts {
-                            then_list.push(diff_canonicalise_expr_tokens(is_s))
+                            then_list.push(sdoc_format_expr(is_s))
                         }
                     }
                     i = tend
@@ -4085,7 +4160,7 @@ priv fn sdoc_assemble_from_defs(
                     code: "field-computed-kind-undeclared",
                     table: .Some(def.scope.clone()),
                     field: .Some(path.clone()),
-                    source: diff_canonicalise_expr_tokens(def.computed_expr),
+                    source: sdoc_format_expr(def.computed_expr),
                     reason: "COMPUTED field has no TYPE clause",
                 })
             } else {
@@ -4106,7 +4181,7 @@ priv fn sdoc_assemble_from_defs(
             }
             let parsed_clauses = sdoc_parse_field_clauses(def.statement, tokens, body_start)?
             let computed: Option<str> = if def.computed {
-                .Some(diff_canonicalise_expr_tokens(def.computed_expr))
+                .Some(sdoc_format_expr(def.computed_expr))
             } else {
                 .None
             }

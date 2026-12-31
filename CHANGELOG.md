@@ -4,6 +4,19 @@ All notable changes to Claret are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with pre-release tags while Blood `0.0.28` crypto/TLS remain pre-alpha.
 
+## [0.1.0-alpha.2] - 2026-12-31
+
+### Added
+- **Closed all 7 remaining `effect-surrealkit` parity groups (`Q54`, `K33–K36`, `K43–K44` -> `0` `Ref Skipped` across all `135` groups):** Extended `scripts/blood/compare_differential.blood` with `-- --with-effect-surrealkit` running `18/18` upstream `effect-surrealkit` Vitest suites (`378` pass, `0` fail, `2` HTTP-only skips) plus `E01–E03` live side-by-side differential scenarios (including `claret typegen --from` driving upstream `effect-surrealkit` Protocol 1 emitter end-to-end across 7 byte-identical modules). Final 135-group tally: **`107` `Match`**, **`18` `DocumentedDivergence`**, **`0` `NativeVerified (Ref Skipped)`**, **`8` `External Host Verified`**, **`2` `Partial (Embedded Engine Open)`** = **`135/135`**.
+- **Full-stack Blood `0.0.28` example app & live loopback TypeScript host bridge (`examples/todo_app/`, `scripts/blood/verify_example_app.blood`):** End-to-end `todo_app` exercising `migrate_sync`, `SessionPool`, generated `todo_models`, transactional CRUD, `fn::open_task_count`, `LiveSubscription`, `StoreRegistry`, `Outbox`, and a loopback HTTP/1.1 JSON host bridge wired live to `@claret/adapters` (`PrincipalStore`, `OutboxManager` + `createIndexedDbOutboxStorage`, Svelte reactive stores, opt-in `--allow-fault-injection` `UnknownCommit` reconciliation, and cross-principal `403`/`404`/`409`/`413` enforcement).
+- **Live SurrealDB `4.1.5` GitHub Actions CI & Automated Multi-Platform Release Binaries:** Added a live SurrealDB `4.1.5` Docker CI job (`493/493` tests + 3-lifetime SurrealKV restart rehearsal + live `verify_example_app.blood`) to `.github/workflows/ci.yml` and added tag-triggered `.github/workflows/release.yml` building SHA-256 checksummed `claret` binaries for `linux-x86_64` and `macos-arm64`.
+
+### Fixed
+- **Byte-for-byte `S05` `DEFINE FUNCTION` `semanticDigest` parity (`lib/schema_doc.blood`):** Fixed canonical token spacing for SurrealQL `$param`, `ns::fn`, `.`, `()`, `[]`, unary `!`, and compound operators so `compile_schema_doc_v2_static` emits `{ RETURN $n * 2 }` and matches SurrealKit `606b3a0` byte-for-byte on both core and `DEFINE FUNCTION` `semanticDigest`.
+- **Deterministic mock server accept loops (`lib/client_tests.blood`):** Guarded mock `accept` loops with `std.sys.Poll`-gated stop checks and widened backup mock HTTP/2 flow-control windows (`H2_STREAM_WINDOW` / `H2_CONNECTION_WINDOW`).
+
+---
+
 ## [0.1.0-alpha.1] - 2026-12-31
 
 First tagged pre-release of **Claret**, a native Blood `0.0.28` client, typed ORM, schema/rollout toolkit, and MCP server for **SurrealDB `4.1.5`**, alongside verified external TypeScript/JS and Rust host adapters strictly outside `workspace.blood`.

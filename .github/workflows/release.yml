@@ -1,0 +1,202 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and attach binaries for (e.g. v0.1.0-alpha.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  build-binaries:
+    name: Build claret (${{ matrix.target }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            blood_archive: blood-0.0.28-linux-x86_64.tar.gz
+            blood_sha256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+          - target: macos-arm64
+            os: macos-15
+            blood_archive: blood-0.0.28-macos-arm64.tar.gz
+            blood_sha256: "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "invalid tag: $tag" >&2
+            exit 1
+          fi
+          printf 'name=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.tag.outputs.name }}
+          persist-credentials: false
+
+      - name: Verify Clang 16+
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
+
+      - name: Install verified Blood toolchain
+        shell: bash
+        env:
+          BLOOD_ARCHIVE: ${{ matrix.blood_archive }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${BLOOD_ARCHIVE}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          curl -fsSL "$url" -o "$tmp/$BLOOD_ARCHIVE"
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$BLOOD_SHA256" "$tmp/$BLOOD_ARCHIVE" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$BLOOD_SHA256" "$tmp/$BLOOD_ARCHIVE" | shasum -a 256 -c -
+          fi
+
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$BLOOD_ARCHIVE" -C "$HOME/.local/blood"
+          test -x "$HOME/.local/blood/blood"
+          test -s "$HOME/.local/blood/std-store/sysroot.k2"
+
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Fetch locked packages, check, lint, and build claret
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen lint
+          mkdir -p build
+          blood --frozen build claret_cli.main -o build/claret
+          ./build/claret --version
+          ./build/claret --help >/dev/null
+          ./build/claret check examples/schema.surql examples/select.surql
+
+      - name: Package release archive and SHA-256
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          pkg="claret-${TAG}-${TARGET}"
+          mkdir -p "dist/${pkg}"
+          install -m 0755 build/claret "dist/${pkg}/claret"
+          cp LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md "dist/${pkg}/"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
+          else
+            (cd dist && shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
+          fi
+          rm -rf "dist/${pkg}"
+          cat "dist/${pkg}.tar.gz.sha256"
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: claret-${{ matrix.target }}
+          path: dist/claret-*.tar.gz*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish checksummed assets to GitHub Release
+    needs: build-binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "invalid tag: $tag" >&2
+            exit 1
+          fi
+          printf 'name=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download built target artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble and verify combined SHA256SUMS
+        working-directory: release-assets
+        run: |
+          set -eu
+          LC_ALL=C cat claret-*.tar.gz.sha256 | LC_ALL=C sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Attach binaries and SHA256SUMS to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.name }}
+        working-directory: release-assets
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" claret-*.tar.gz SHA256SUMS --clobber
+          else
+            prerelease_flag=""
+            case "$TAG" in
+              *-*) prerelease_flag="--prerelease" ;;
+            esac
+            gh release create "$TAG" claret-*.tar.gz SHA256SUMS \
+              --title "Claret ${TAG}" \
+              --generate-notes \
+              $prerelease_flag
+          fi

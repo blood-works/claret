@@ -1,0 +1,772 @@
+namespace scripts_verify_example_app
+
+// Pinned SurrealDB 4.1.5 container digest (matches scripts/blood/live_smoke.blood).
+priv const SURREALDB_IMAGE: str = "surrealdb/surrealdb@sha256:e6be8b4861a993cf2a6214723540c090716efb95c205e8be10904d56327467dc"
+priv const EXPECTED_VERSION: str = "surrealdb-4.1.5"
+
+priv struct VerifyError {
+    message: str,
+}
+
+priv fn build_env(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let key = pair.0
+        let replaced = false
+        for ov in overrides {
+            if ov.0 == key {
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            entries.push("$key=${pair.1}")
+        }
+    }
+    for ov in overrides {
+        entries.push("${ov.0}=${ov.1}")
+    }
+    entries
+}
+
+priv fn copy_lib_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for entry in std.sys.Fs.list(src)? {
+        let from_path = std.path.join(src, entry.name)
+        let to_path = std.path.join(dst, entry.name)
+        match entry.kind {
+            .Dir => copy_lib_tree(from_path, to_path)?,
+            .File => {
+                if entry.name.ends_with("_tests.blood") {
+                    continue
+                }
+                let _ = std.sys.Fs.copy_file(from_path, to_path)?
+            },
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn copy_lib_only_lockfile(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_text(src)?
+    let lines = raw.lines()
+    let kept: Vec<str> = Vec.with_capacity(lines.len())
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if lines[i].trim() == "LockedDep {" {
+            let block: Vec<str> = [lines[i].clone()]
+            let drop_block = false
+            i += 1
+            while i < lines.len() {
+                let line = lines[i]
+                block.push(line.clone())
+                let trimmed = line.trim()
+                if trimmed == "name: \"watch\""
+                    || trimmed == "name: \"walk\""
+                    || trimmed == "name: \"git.config\""
+                    || trimmed == "name: \"mcp\""
+                    || trimmed == "name: \"mcp.stdio\""
+                    || trimmed == "name: \"jsonrpc\"" {
+                    drop_block = true
+                }
+                i += 1
+                if trimmed == "}" {
+                    break
+                }
+            }
+            if !drop_block {
+                kept.append_move(move block)
+            }
+        } else {
+            kept.push(lines[i].clone())
+            i += 1
+        }
+    }
+    std.sys.write_text(dst, "${std.text.join(kept, "\n")}\n")?
+}
+
+priv fn run_cmd(program: str, args: Vec<str>, cwd: str, overrides: Vec<(str, str)>) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if !cwd.is_empty() {
+        cmd.cwd = cwd.clone()
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if !overrides.is_empty() {
+        cmd.env = .Some(build_env(overrides))
+    }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn run_capture(program: str, args: Vec<str>, overrides: Vec<(str, str)>) -> str
+    needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if !overrides.is_empty() {
+        cmd.env = .Some(build_env(overrides))
+    }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout.trim()
+}
+
+priv fn scrub_secret(text: str, secret: str) -> str {
+    if secret.is_empty() {
+        text.clone()
+    } else {
+        text.replace(secret, "[REDACTED]")
+    }
+}
+
+priv fn combined_output(out: std.sys.Output) -> str {
+    let text = out.stdout.clone()
+    if !out.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with("\n") {
+            text.push("\n")
+        }
+        text.push(out.stderr)
+    }
+    text
+}
+
+priv fn probe_url(url: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    try run_capture("curl", ["-fsS", "--max-time", "2", url.clone()], [])
+}
+
+priv fn wait_url(url: str, attempts: u64) -> Option<str>
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    for _ in 0..attempts {
+        if probe_url(url) is .Some(v) {
+            return .Some(v)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+    }
+    .None
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(n)?
+    std.enc.hex_str(bytes)
+}
+
+priv fn parse_loopback_port(mapping: str) -> str fails { VerifyError } {
+    let lines = mapping.lines()
+    if lines.is_empty() {
+        fail VerifyError { message: "empty docker port mapping" }
+    }
+    let line = lines[0]
+    if !line.starts_with("127.0.0.1:") {
+        fail VerifyError { message: "container port is not bound to loopback 127.0.0.1" }
+    }
+    let parts = line.split(":")
+    if parts.len() != 2 || parts[1].is_empty() {
+        fail VerifyError { message: "unexpected docker port mapping" }
+    }
+    parts[1].clone()
+}
+
+priv fn pick_free_loopback_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0 },
+        std.sys.ListenOptions {},
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+priv fn verify_example_files_present() needs { std.sys.Fs } fails { VerifyError, std.sys.IoError } {
+    if !std.sys.Fs.exists("lib/package.blood")? || !std.sys.Fs.exists("package.lock")? {
+        fail VerifyError { message: "run verify_example_app.blood from the repository root" }
+    }
+    let required: Vec<str> = [
+        "examples/todo_app/schema.surql",
+        "examples/todo_app/app.blood",
+        "examples/todo_app/bridge_demo.ts",
+        "examples/todo_app/README.md",
+    ]
+    for path in required {
+        if !std.sys.Fs.exists(path)? {
+            fail VerifyError { message: "missing required example file: $path" }
+        }
+    }
+}
+
+priv fn verify_bridge_demo_ts(td_root: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { VerifyError, std.sys.IoError } {
+    let bundle_out = std.path.join(td_root, "bridge_demo_check.js")
+    let bun_out = run_cmd(
+        "bun",
+        ["build", "--no-bundle", "--target=bun", "examples/todo_app/bridge_demo.ts", "--outfile", bundle_out],
+        "",
+        [],
+    )?
+    if bun_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "bun build --no-bundle failed on examples/todo_app/bridge_demo.ts:\n${combined_output(bun_out)}" }
+    }
+    std.sys.Stdio.write_out("  PASS: bun build --no-bundle (examples/todo_app/bridge_demo.ts)\n")?
+
+    // Run strict tsc --noEmit whenever adapters/ts/node_modules/.bin/tsc is installed.
+    let local_tsc = "adapters/ts/node_modules/.bin/tsc"
+    if std.sys.Fs.exists(local_tsc)? {
+        let cwd_out = run_cmd("pwd", [], "", [])?
+        let repo_root = cwd_out.stdout.trim()
+        let types_dir_json = std.json.encode("$repo_root/adapters/ts/node_modules/@types")
+        let demo_file_json = std.json.encode("$repo_root/examples/todo_app/bridge_demo.ts")
+        let core_file_json = std.json.encode("$repo_root/adapters/ts/src/core.ts")
+        let svelte_file_json = std.json.encode("$repo_root/adapters/ts/src/svelte.ts")
+        let idb_file_json = std.json.encode("$repo_root/adapters/ts/src/indexeddb.ts")
+        let tsconfig_path = std.path.join(td_root, "tsconfig.bridge.json")
+        let tsconfig_json = """
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "typeRoots": [$types_dir_json],
+    "types": ["bun", "node"]
+  },
+  "files": [
+    $demo_file_json,
+    $core_file_json,
+    $svelte_file_json,
+    $idb_file_json
+  ]
+}
+"""
+        std.sys.write_text(tsconfig_path, tsconfig_json)?
+        let tsc_out = run_cmd(local_tsc, ["-p", tsconfig_path], "", [])?
+        if tsc_out.status != (std.sys.Exit.Code { code: 0 }) {
+            fail VerifyError { message: "tsc --noEmit failed on examples/todo_app/bridge_demo.ts:\n${combined_output(tsc_out)}" }
+        }
+        std.sys.Stdio.write_out("  PASS: tsc --noEmit (strict TS check on bridge_demo.ts)\n")?
+    } else {
+        std.sys.Stdio.write_out("  SKIP: tsc --noEmit (adapters/ts/node_modules/.bin/tsc absent)\n")?
+    }
+}
+
+priv fn generate_todo_models() -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { VerifyError, std.sys.IoError } {
+    let gen_out = if std.sys.Fs.exists("build/claret")? {
+        run_cmd(
+            "./build/claret",
+            ["typegen", "examples/todo_app/schema.surql", "blood", "--namespace", "todo_models"],
+            "",
+            [],
+        )?
+    } else {
+        run_cmd(
+            "blood",
+            ["--frozen", "run", "claret_cli.main", "--", "typegen", "examples/todo_app/schema.surql", "blood", "--namespace", "todo_models"],
+            "",
+            [],
+        )?
+    }
+    if gen_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "claret typegen failed on examples/todo_app/schema.surql:\n${combined_output(gen_out)}" }
+    }
+    if !gen_out.stdout.contains("namespace todo_models") || !gen_out.stdout.contains("pub struct TaskCreate") {
+        fail VerifyError { message: "generated todo_models output missing expected TaskCreate/namespace declarations" }
+    }
+    gen_out.stdout
+}
+
+priv fn prepare_and_check_workspace(
+    td_root: str,
+    store_dir: str,
+    build_binary: bool,
+) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { VerifyError, std.sys.IoError, std.Malformed } {
+    let lib_dst = std.path.join(td_root, "lib")
+    let app_dir = std.path.join(td_root, "todo_app")
+    std.sys.Fs.make_dir_all(app_dir)?
+
+    copy_lib_only_lockfile("package.lock", std.path.join(td_root, "package.lock"))?
+    if std.sys.Fs.exists("blood-lint.json")? {
+        let _ = std.sys.Fs.copy_file("blood-lint.json", std.path.join(td_root, "blood-lint.json"))?
+    }
+    copy_lib_tree("lib", lib_dst)?
+
+    std.sys.write_text(
+        std.path.join(td_root, "workspace.blood"),
+        r#"Workspace {
+    members: ["lib", "todo_app"]
+    toolchain: "0.0.28"
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
+"#,
+    )?
+    std.sys.write_text(
+        std.path.join(app_dir, "package.blood"),
+        r#"Package {
+    name: "todo_app"
+    deps: [
+        Dep { name: "claret", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
+"#,
+    )?
+
+    let models_src = generate_todo_models()?
+    std.sys.write_text(std.path.join(app_dir, "models.blood"), models_src)?
+    let _ = std.sys.Fs.copy_file("examples/todo_app/app.blood", std.path.join(app_dir, "app.blood"))?
+    std.sys.Stdio.write_out("  PASS: generated todo_models from examples/todo_app/schema.surql\n")?
+
+    let check_out = run_cmd(
+        "blood",
+        ["--db", store_dir.clone(), "--frozen", "check", "todo_app"],
+        td_root,
+        [],
+    )?
+    if check_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "blood --frozen check failed on todo_app:\n${combined_output(check_out)}" }
+    }
+    std.sys.Stdio.write_out("  PASS: blood --frozen check (todo_models + examples/todo_app/app.blood)\n")?
+
+    let lint_out = run_cmd(
+        "blood",
+        ["--db", store_dir.clone(), "--frozen", "lint", "todo_app/models.blood", "todo_app/app.blood"],
+        td_root,
+        [],
+    )?
+    let lint_text = combined_output(lint_out).trim()
+    if lint_out.status != (std.sys.Exit.Code { code: 0 }) || (lint_text != "" && lint_text != "ok: 0 lint findings") {
+        fail VerifyError { message: "blood --frozen lint reported findings:\n$lint_text" }
+    }
+    std.sys.Stdio.write_out("  PASS: blood --frozen lint (0 lint findings on todo_models + app.blood)\n")?
+
+    verify_bridge_demo_ts(td_root)?
+
+    if !build_binary {
+        return .None
+    }
+    let bin_path = std.path.join(td_root, "todo_app_bin")
+    let build_out = run_cmd(
+        "blood",
+        ["--db", store_dir.clone(), "--frozen", "build", "todo_app.main", "-o", bin_path.clone()],
+        td_root,
+        [],
+    )?
+    if build_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "blood --frozen build todo_app.main failed:\n${combined_output(build_out)}" }
+    }
+    std.sys.Stdio.write_out("  PASS: built native Blood todo_app binary\n")?
+    .Some(move bin_path)
+}
+
+priv fn drain_child_stderr(mut child: std.sys.IoChild) -> str {
+    let err_buf = std.bytes.Bytes.new()
+    for _ in 0..16 {
+        let n = child.read_stderr_within(mut err_buf, 10_000_000u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0 {
+            break
+        }
+    }
+    err_buf.to_str() ?? ""
+}
+
+priv fn verify_default_bridge_refuses_fault_injection(
+    bin_path: str,
+    bridge_port: u16,
+    bridge_env: Vec<(str, str)>,
+    secret_password: str,
+) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { VerifyError, std.sys.IoError } {
+    let port_str = "$bridge_port"
+    let cmd = std.sys.command(bin_path)
+    cmd.args = ["--bridge", port_str.clone(), "--schema", "examples/todo_app/schema.surql"]
+    cmd.env = .Some(build_env(bridge_env))
+
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        },
+    )?
+
+    let run_res: Result<(str, std.sys.Exit), VerifyError> = try {
+        let health_url = "http://127.0.0.1:$port_str/health"
+        let health_opt = wait_url(health_url, 40)
+        let .Some(health_body) = health_opt else {
+            let err_log = scrub_secret(drain_child_stderr(mut child), secret_password)
+            fail VerifyError { message: "default bridge failed /health probe on 127.0.0.1:$port_str ($err_log)" }
+        }
+        if !health_body.contains("\"ok\":true") || health_body.contains(secret_password) {
+            fail VerifyError { message: "unexpected or unredacted /health body on default bridge" }
+        }
+
+        let probe_payload = r#"{"op_id":"ungated_fault_1","principal_id":"account:alice","table":"task","record_id":"task:ungated","kind":"create","payload":{"title":"Should Refuse"},"clear_fields":[],"simulate_unknown_commit":true}"#
+        let probe_out = run_cmd(
+            "curl",
+            [
+                "-sS", "--max-time", "5",
+                "-w", "\n%{http_code}",
+                "-X", "POST",
+                "-H", "Content-Type: application/json",
+                "--data-raw", probe_payload,
+                "http://127.0.0.1:$port_str/api/outbox/dispatch",
+            ],
+            "",
+            [],
+        ) catch {
+            _ => fail VerifyError { message: "failed to probe default bridge fault gate" },
+        }
+        let probe_text = scrub_secret(probe_out.stdout.trim(), secret_password)
+        if !probe_text.ends_with("\n403") || !probe_text.contains("\"kind\":\"Denied\"") {
+            fail VerifyError { message: "default bridge failed to refuse simulate_unknown_commit with 403 Denied: $probe_text" }
+        }
+
+        let _ = run_cmd(
+            "curl",
+            ["-fsS", "--max-time", "5", "-X", "POST", "http://127.0.0.1:$port_str/api/shutdown"],
+            "",
+            [],
+        ) catch {
+            _ => fail VerifyError { message: "failed to shutdown default bridge" },
+        }
+
+        let exit_opt: Option<std.sys.Exit> = .None
+        for _ in 0..100 {
+            match try child.wait_within(50_000_000u64) {
+                .Ok(.Some(ex)) => {
+                    exit_opt = .Some(ex)
+                    break
+                },
+                .Ok(.None) => (),
+                .Err(_) => break,
+            }
+        }
+        let .Some(bridge_exit) = exit_opt else {
+            fail VerifyError { message: "default bridge did not exit cleanly after POST /api/shutdown" }
+        }
+        let bridge_stderr = drain_child_stderr(mut child)
+        if bridge_stderr.contains(secret_password) {
+            fail VerifyError { message: "default bridge leaked secret in stderr" }
+        }
+        (move probe_text, bridge_exit)
+    }
+
+    match move run_res {
+        .Ok((_, bridge_exit)) => {
+            let _ = std.sys.IoChild.close_exit(move child) catch {
+                std.sys.IoError { .. } => bridge_exit,
+            }
+            if bridge_exit != (std.sys.Exit.Code { code: 0 }) {
+                fail VerifyError { message: "default bridge exited non-zero after shutdown" }
+            }
+            std.sys.Stdio.write_out("  PASS: default bridge refuses simulate_unknown_commit with 403 Denied\n")?
+        },
+        .Err(err) => {
+            std.sys.IoChild.abort(move child)
+            fail err
+        },
+    }
+}
+
+priv fn run_live_bridge_and_ts_demo(
+    bin_path: str,
+    bridge_port: u16,
+    bridge_env: Vec<(str, str)>,
+    secret_password: str,
+) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { VerifyError, std.sys.IoError } {
+    let port_str = "$bridge_port"
+    let cmd = std.sys.command(bin_path)
+    cmd.args = ["--bridge", port_str.clone(), "--allow-fault-injection", "--schema", "examples/todo_app/schema.surql"]
+    cmd.env = .Some(build_env(bridge_env))
+
+    let child = std.sys.spawn_io(
+        cmd,
+        std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        },
+    )?
+
+    let run_res: Result<(str, std.sys.Exit), VerifyError> = try {
+        let health_url = "http://127.0.0.1:$port_str/health"
+        let health_opt = wait_url(health_url, 40)
+        let .Some(health_body) = health_opt else {
+            let err_log = scrub_secret(drain_child_stderr(mut child), secret_password)
+            fail VerifyError { message: "todo_app --bridge failed /health probe on 127.0.0.1:$port_str ($err_log)" }
+        }
+        if !health_body.contains("\"ok\":true") || health_body.contains(secret_password) {
+            fail VerifyError { message: "unexpected or unredacted /health body" }
+        }
+
+        let ts_out = run_cmd(
+            "bun",
+            ["examples/todo_app/bridge_demo.ts"],
+            "",
+            [("BRIDGE_PORT", port_str.clone())],
+        ) catch {
+            _ => fail VerifyError { message: "failed to spawn bun examples/todo_app/bridge_demo.ts" },
+        }
+        if ts_out.status != (std.sys.Exit.Code { code: 0 }) {
+            let err_log = scrub_secret(drain_child_stderr(mut child), secret_password)
+            let ts_text = scrub_secret(combined_output(ts_out), secret_password)
+            fail VerifyError { message: "bridge_demo.ts failed:\n$ts_text\nbridge stderr: $err_log" }
+        }
+        let ts_summary = ts_out.stdout.trim()
+        if !ts_summary.contains("\"ok\":true") || ts_summary.contains(secret_password) || ts_out.stderr.contains(secret_password) {
+            fail VerifyError { message: "bridge_demo.ts output invalid or unredacted" }
+        }
+
+        // Wait up to 5 seconds for todo_app --bridge to exit cleanly after POST /api/shutdown.
+        let exit_opt: Option<std.sys.Exit> = .None
+        for _ in 0..100 {
+            match try child.wait_within(50_000_000u64) {
+                .Ok(.Some(ex)) => {
+                    exit_opt = .Some(ex)
+                    break
+                },
+                .Ok(.None) => (),
+                .Err(_) => break,
+            }
+        }
+        let .Some(bridge_exit) = exit_opt else {
+            fail VerifyError { message: "todo_app --bridge did not exit cleanly after POST /api/shutdown" }
+        }
+        let bridge_stderr = drain_child_stderr(mut child)
+        if bridge_stderr.contains(secret_password) {
+            fail VerifyError { message: "todo_app --bridge leaked secret in stderr" }
+        }
+        (move ts_summary, bridge_exit)
+    }
+
+    match move run_res {
+        .Ok((ts_summary, bridge_exit)) => {
+            let _ = std.sys.IoChild.close_exit(move child) catch {
+                std.sys.IoError { .. } => bridge_exit,
+            }
+            if bridge_exit != (std.sys.Exit.Code { code: 0 }) {
+                fail VerifyError { message: "todo_app --bridge exited non-zero after shutdown" }
+            }
+            std.sys.Stdio.write_out("  PASS: bridge_demo.ts -> $ts_summary\n")?
+            std.sys.Stdio.write_out("  PASS: todo_app --bridge exited 0 cleanly after POST /api/shutdown\n")?
+        },
+        .Err(err) => {
+            std.sys.IoChild.abort(move child)
+            fail err
+        },
+    }
+}
+
+priv fn run_live_suite(bin_path: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock }
+    fails { VerifyError, std.sys.IoError, std.sys.Nonzero, std.os.Errno } {
+    let password = random_hex(24)?
+    let suffix = random_hex(6)?
+    let ns_name = "claret_local"
+    let demo_db = "dev_claret_smoke_demo_$suffix"
+    let bridge_db = "dev_claret_smoke_bridge_$suffix"
+
+    std.sys.Stdio.write_out("==> start disposable SurrealDB 4.1.5 container\n")?
+    let container_id = run_capture(
+        "docker",
+        [
+            "run", "--rm", "--detach", "--memory", "512m",
+            "--publish", "127.0.0.1::8000",
+            "--env", "SURREAL_USER",
+            "--env", "SURREAL_PASS",
+            SURREALDB_IMAGE,
+            "start", "--bind", "0.0.0.0:8000",
+            "--no-banner", "--log", "error",
+            "memory", "--deny-net",
+        ],
+        [("SURREAL_USER", "root"), ("SURREAL_PASS", password.clone())],
+    )?
+    if container_id.is_empty() {
+        fail VerifyError { message: "docker run returned empty container id" }
+    }
+    defer {
+        let stopped: Option<str> = try run_capture("docker", ["stop", container_id.clone()], [])
+        if stopped.is_none() {
+            let _: Option<str> = try run_capture("docker", ["rm", "-f", container_id.clone()], [])
+        }
+    }
+
+    let port_map = run_capture("docker", ["port", container_id.clone(), "8000/tcp"], [])?
+    let db_port = parse_loopback_port(port_map)?
+
+    let colima_forward = false
+    let home = std.sys.Env.var("HOME") ?? ""
+    let ssh_cfg = "$home/.colima/_lima/colima/ssh.config"
+    let ssh_sock = "$home/.colima/_lima/colima/ssh.sock"
+    defer {
+        if colima_forward {
+            let _: Option<str> = try run_capture(
+                "ssh",
+                [
+                    "-F", ssh_cfg.clone(),
+                    "-S", ssh_sock.clone(),
+                    "-O", "cancel",
+                    "-L", "127.0.0.1:$db_port:127.0.0.1:$db_port",
+                    "lima-colima",
+                ],
+                [],
+            )
+        }
+    }
+
+    let version_url = "http://127.0.0.1:$db_port/version"
+    let has_colima = !home.is_empty() && std.sys.Fs.exists(ssh_cfg)? && std.sys.Fs.exists(ssh_sock)?
+    let version = wait_url(version_url, if has_colima { 5 } else { 30 })
+    if version.is_none() && has_colima {
+        std.sys.Stdio.write_out("==> open temporary Colima loopback forward on 127.0.0.1:$db_port\n")?
+        let _ = run_capture(
+            "ssh",
+            [
+                "-F", ssh_cfg.clone(),
+                "-S", ssh_sock.clone(),
+                "-O", "forward",
+                "-L", "127.0.0.1:$db_port:127.0.0.1:$db_port",
+                "lima-colima",
+            ],
+            [],
+        )?
+        colima_forward = true
+        version = wait_url(version_url, 15)
+    }
+
+    let .Some(actual_version) = version else {
+        fail VerifyError { message: "SurrealDB /version probe failed on 127.0.0.1:$db_port" }
+    }
+    if actual_version != EXPECTED_VERSION {
+        fail VerifyError { message: "unexpected SurrealDB version: $actual_version (expected $EXPECTED_VERSION)" }
+    }
+    std.sys.Stdio.write_out("==> server verified: $actual_version on 127.0.0.1:$db_port\n")?
+
+    // 1. Run Mode 1: todo_app --demo against fresh dev_claret_smoke_demo_* DB.
+    std.sys.Stdio.write_out("==> run todo_app --demo (native Blood end-to-end)\n")?
+    let demo_env: Vec<(str, str)> = [
+        ("SURREALDB_PORT", db_port.clone()),
+        ("SURREALDB_USER", "root"),
+        ("SURREALDB_PASSWORD", password.clone()),
+        ("SURREALDB_NAMESPACE", ns_name.clone()),
+        ("SURREALDB_NAME", demo_db),
+    ]
+    let demo_out = run_cmd(
+        bin_path.clone(),
+        ["--demo", "--schema", "examples/todo_app/schema.surql"],
+        "",
+        demo_env,
+    )?
+    if demo_out.status != (std.sys.Exit.Code { code: 0 }) {
+        let scrubbed = scrub_secret(combined_output(demo_out), password)
+        fail VerifyError { message: "todo_app --demo failed:\n$scrubbed" }
+    }
+    let demo_summary = demo_out.stdout.trim()
+    if !demo_summary.contains("\"ok\":true") || demo_summary.contains(password) || demo_out.stderr.contains(password) {
+        fail VerifyError { message: "todo_app --demo output invalid or unredacted" }
+    }
+    std.sys.Stdio.write_out("  PASS: todo_app --demo -> $demo_summary\n")?
+
+    // 2. Verify default bridge refuses simulate_unknown_commit without --allow-fault-injection.
+    let gate_port = pick_free_loopback_port()?
+    let bridge_env: Vec<(str, str)> = [
+        ("SURREALDB_PORT", db_port.clone()),
+        ("SURREALDB_USER", "root"),
+        ("SURREALDB_PASSWORD", password.clone()),
+        ("SURREALDB_NAMESPACE", ns_name),
+        ("SURREALDB_NAME", bridge_db),
+    ]
+    std.sys.Stdio.write_out("==> verify default bridge fault-injection gate on 127.0.0.1:$gate_port\n")?
+    verify_default_bridge_refuses_fault_injection(bin_path.clone(), gate_port, bridge_env.clone(), password.clone())?
+
+    // 3. Run Mode 2: todo_app --bridge <free_port> --allow-fault-injection + bun examples/todo_app/bridge_demo.ts.
+    let bridge_port = pick_free_loopback_port()?
+    std.sys.Stdio.write_out("==> run todo_app --bridge $bridge_port --allow-fault-injection + bun examples/todo_app/bridge_demo.ts\n")?
+    run_live_bridge_and_ts_demo(bin_path, bridge_port, bridge_env, password)?
+}
+
+priv fn run_verify(check_only: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock }
+    fails { VerifyError, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.os.Errno } {
+    verify_example_files_present()?
+
+    let td = std.r#test.TempDir.with_prefix("claret_example_app_")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let root = td.path()
+    let store_dir = td.join("store")?
+    let bin_opt = prepare_and_check_workspace(root, store_dir, !check_only)?
+
+    if check_only {
+        std.sys.Stdio.write_out("ok: verify_example_app --check passed (0 lint findings)\n")?
+        return
+    }
+    let .Some(bin_path) = move bin_opt else {
+        fail VerifyError { message: "expected compiled todo_app binary path" }
+    }
+    run_live_suite(bin_path)?
+    std.sys.Stdio.write_out("ok: full-stack Blood example app + live TS bridge passed\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let check_only = false
+        if args.len() == 1 && args[0] == "--check" {
+            check_only = true
+        } else if !args.is_empty() {
+            std.sys.Stdio.eprintln("usage: blood run scripts/blood/verify_example_app.blood [-- --check]")
+            return 2
+        }
+        try {
+            run_verify(check_only)?
+            0
+        } catch {
+            VerifyError { message } => {
+                std.sys.Stdio.eprintln("verify_example_app failed: $message")
+                1
+            },
+            std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("verify_example_app subprocess exited non-zero")
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("verify_example_app I/O error on $path")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("verify_example_app invalid UTF-8")
+                1
+            },
+            std.os.Errno { .. } => {
+                std.sys.Stdio.eprintln("verify_example_app OS error")
+                1
+            },
+        }
+    }
+}

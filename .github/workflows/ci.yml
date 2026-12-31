@@ -122,6 +122,9 @@ jobs:
           bun run type-check
           bun test
 
+      - name: Verify full-stack example app offline (0 lint + strict tsc)
+        run: blood run scripts/blood/verify_example_app.blood -- --check
+
   adapters-rust:
     name: External Rust proc-macro adapter (adapters/rust)
     runs-on: ubuntu-24.04
@@ -135,3 +138,96 @@ jobs:
 
       - name: Run zero-dependency Rust proc-macro tests offline
         run: cargo test --manifest-path adapters/rust/Cargo.toml --offline --locked
+
+  live-surrealdb-4-1-5:
+    name: Live SurrealDB 4.1.5 (493 tests, SurrealKV & TS bridge)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Clang 16+
+        run: |
+          set -eu
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
+
+      - name: Install verified Blood toolchain
+        run: |
+          set -eu
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          curl -fsSL "$url" -o "$tmp/$archive"
+          printf '%s  %s\n' "$BLOOD_LINUX_X86_64_SHA256" "$tmp/$archive" | sha256sum -c -
+
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          test -x "$HOME/.local/blood/blood"
+          test -s "$HOME/.local/blood/std-store/sysroot.k2"
+
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Install verified Bun toolchain
+        run: |
+          set -eu
+          archive="bun-linux-x64.zip"
+          url="https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${archive}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          curl -fsSL "$url" -o "$tmp/$archive"
+          printf '%s  %s\n' "$BUN_LINUX_X64_SHA256" "$tmp/$archive" | sha256sum -c -
+
+          mkdir -p "$HOME/.local/bun"
+          unzip -q "$tmp/$archive" -d "$tmp/extract"
+          install -m 0755 "$tmp/extract/bun-linux-x64/bun" "$HOME/.local/bun/bun"
+
+          echo "$HOME/.local/bun" >> "$GITHUB_PATH"
+          "$HOME/.local/bun/bun" --version
+
+      - name: Fetch locked Blood packages and TS adapter deps
+        run: |
+          set -eu
+          blood pkg fetch
+          (cd adapters/ts && bun install --frozen-lockfile)
+
+      - name: Pull pinned SurrealDB 4.1.5 container image
+        run: |
+          set -eu
+          docker info >/dev/null
+          docker pull surrealdb/surrealdb@sha256:e6be8b4861a993cf2a6214723540c090716efb95c205e8be10904d56327467dc
+
+      - name: Run full live SurrealDB 4.1.5 smoke & integration suite (493/493)
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: blood run scripts/blood/live_smoke.blood
+
+      - name: Run 3-lifetime persistent SurrealKV restart rehearsal
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: blood run scripts/blood/live_persistent.blood
+
+      - name: Run full-stack Blood example app & live TS bridge on SurrealDB 4.1.5
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: blood run scripts/blood/verify_example_app.blood
+
+      - name: Verify zero residual Docker containers and volumes
+        run: |
+          set -eu
+          leftover_c="$(docker ps -a --filter ancestor=surrealdb/surrealdb -q)"
+          leftover_v="$(docker volume ls --filter label=claret.persistent=1 -q)"
+          test -z "$leftover_c"
+          test -z "$leftover_v"

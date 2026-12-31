@@ -951,17 +951,17 @@ test "Round 2 Fix 2: multi-clause DEFINE FIELD preserves prefix-started subseque
             let .Some(dc) = f.default_clause else { assert false; return }
             assert dc.expr == "0"
             let .Some(ac) = f.assert_clause else { assert false; return }
-            assert ac.expr == "( $$ value > 0 )"
+            assert ac.expr == "($$value > 0)"
             checked += 1
         }
         if f.path == ["score"] {
             let .Some(dc) = f.default_clause else { assert false; return }
             assert dc.expr == "0"
             let .Some(vc) = f.value_clause else { assert false; return }
-            assert vc.expr == "( $$ value + 1 )"
+            assert vc.expr == "($$value + 1)"
             assert vc.reads_input
             let .Some(ac) = f.assert_clause else { assert false; return }
-            assert ac.expr == "NOT ( $$ value < 0 )"
+            assert ac.expr == "NOT ($$value < 0)"
             checked += 1
         }
         if f.path == ["fallback_num"] {
@@ -973,23 +973,23 @@ test "Round 2 Fix 2: multi-clause DEFINE FIELD preserves prefix-started subseque
         }
         if f.path == ["tags"] {
             let .Some(dc) = f.default_clause else { assert false; return }
-            assert dc.expr == "[ 1 ]"
+            assert dc.expr == "[1]"
             let .Some(ac) = f.assert_clause else { assert false; return }
-            assert ac.expr == "! $$ value . is_empty ( )"
+            assert ac.expr == "!$$value.is_empty()"
             checked += 1
         }
         if f.path == ["cast_val"] {
             let .Some(vc) = f.value_clause else { assert false; return }
-            assert vc.expr == "< string > $$ value"
+            assert vc.expr == "< string > $$value"
             assert vc.reads_input
             let .Some(ac) = f.assert_clause else { assert false; return }
-            assert ac.expr == "$$ value ! = ''"
+            assert ac.expr == "$$value != ''"
             checked += 1
         }
         if f.path == ["comp_rel"] {
             let .Some(dc) = f.default_clause else { assert false; return }
             assert dc.expr == "0"
-            assert f.computed == .Some("< ~ wrote <- person")
+            assert f.computed == .Some("<~ wrote <- person")
             assert f.comment == .Some("links")
             checked += 1
         }
@@ -1026,7 +1026,21 @@ DEFINE FUNCTION OVERWRITE fn::account_tag($$email: string) -> string { RETURN st
     assert live_doc.functions.len() == 1
     assert live_doc.tables[0].permissions == static_doc.tables[0].permissions
     assert live_doc.functions[0].block == static_doc.functions[0].block
+    assert live_doc.functions[0].block == "{ RETURN string::lowercase($$email) }"
     assert live_doc.semantic_digest == static_doc.semantic_digest
+}
+
+test "S05 DEFINE FUNCTION static tokenizer emits SurrealDB 4 canonical param and namespace spacing" {
+    let sql = """
+DEFINE FUNCTION fn::double_score($$n: int) -> int { RETURN $$n * 2; };
+DEFINE FUNCTION fn::greet($$who: string) -> string { RETURN string::concat('hi ', $$who); };
+"""
+    let doc = compile_schema_doc_v2_static(["default"], [("schema/fn.surql", sql)], "4.1.5", false)?
+    assert doc.functions.len() == 2
+    assert doc.functions[0].name == "fn::double_score"
+    assert doc.functions[0].block == "{ RETURN $$n * 2 }"
+    assert doc.functions[1].name == "fn::greet"
+    assert doc.functions[1].block == "{ RETURN string::concat('hi ', $$who) }"
 }
 
 test "plan_and_sync_emitter_output_on_disk refuses root-only out_dir paths ('/' and '///')" {

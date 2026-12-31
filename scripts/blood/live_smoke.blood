@@ -156,8 +156,9 @@ priv fn run_smoke()
         }
     }
 
-    let version = wait_version(port, 4)
-    if version.is_none() && !home.is_empty() && std.sys.Fs.exists(ssh_cfg)? && std.sys.Fs.exists(ssh_sock)? {
+    let has_colima = !home.is_empty() && std.sys.Fs.exists(ssh_cfg)? && std.sys.Fs.exists(ssh_sock)?
+    let version = wait_version(port, if has_colima { 4 } else { 24 })
+    if version.is_none() && has_colima {
         std.sys.Stdio.write_out("==> open temporary Colima loopback forward on 127.0.0.1:$port\n")?
         let _ = run_capture(
             "ssh",

@@ -1,0 +1,1821 @@
+namespace todo_app
+
+priv const BRIDGE_MAX_BODY_BYTES: u64 = 262_144
+priv const DEFAULT_SCHEMA_PATH: str = "examples/todo_app/schema.surql"
+priv const DB_NAME_PREFIX: str = "dev_claret_smoke_"
+priv const MIGRATE_SCOPE: str = "todo_app"
+
+priv const ROUTE_HEALTH: u32 = 1
+priv const ROUTE_SNAPSHOT: u32 = 2
+priv const ROUTE_DISPATCH: u32 = 3
+priv const ROUTE_SHUTDOWN: u32 = 4
+
+priv struct AppError {
+    message: str,
+}
+
+priv struct DbEnv {
+    port: u16,
+    ns: str,
+    db: str,
+    user: str,
+    password: str,
+}
+
+@derive(Copy, Eq)
+priv enum RunMode {
+    Demo
+    Bridge { port: u16 }
+}
+
+priv struct CliConfig {
+    mode: RunMode,
+    schema_path: str,
+    allow_fault_injection: bool = false,
+}
+
+@derive(std.Json)
+priv struct DemoSummary {
+    ok: bool,
+    db: str,
+    schema_applied: u64,
+    schema_idempotent: bool,
+    pool_resets_ok: u64,
+    alice_open_tasks: i64,
+    bob_open_tasks: i64,
+    live_created_seen: bool,
+    live_updated_seen: bool,
+    principal_isolation_verified: bool,
+    unknown_commit_suspended: bool,
+    reconciled_committed: u64,
+}
+
+@derive(std.Json, Eq)
+priv struct TaskDto {
+    id: str,
+    owner: str,
+    title: str,
+    notes: Option<str>,
+    done: bool,
+    priority: i64,
+    created_by: str,
+    summary: str,
+}
+
+@derive(std.Json)
+priv struct DbErrorDto {
+    kind: str,
+    phase: str,
+    write_state: str,
+    statement_index: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct HealthResponse {
+    ok: bool,
+    db: str,
+}
+
+@derive(std.Json)
+priv struct SnapshotSuccessResponse {
+    status: str,
+    data: Vec<TaskDto>,
+    stale: bool,
+    revision: u64,
+}
+
+@derive(std.Json)
+priv struct SnapshotErrorResponse {
+    status: str,
+    error: DbErrorDto,
+    stale: bool,
+    revision: u64,
+}
+
+@derive(Copy, std.Json)
+priv struct DispatchOkResponse {
+    ok: bool,
+    revision: u64,
+}
+
+@derive(std.Json)
+priv struct DispatchErrResponse {
+    ok: bool,
+    error: DbErrorDto,
+}
+
+@derive(Copy, std.Json)
+priv struct ShutdownResponse {
+    ok: bool,
+}
+
+priv struct CommittedOpRecord {
+    principal_id: str,
+    revision: u64,
+}
+
+priv struct BridgeState {
+    db_name: str,
+    ns_name: str,
+    user: str,
+    password: str,
+    allow_fault_injection: bool = false,
+    revision: u64 = 0,
+    committed_ops: std.BTreeMap<str, CommittedOpRecord> = std.BTreeMap.new(),
+    store_registry: claret.StoreRegistry = claret.StoreRegistry.new(),
+    outbox: claret.Outbox = claret.Outbox.new(),
+    outbox_storage: claret.OutboxStorageMem = claret.OutboxStorageMem.new(),
+}
+
+priv struct BridgeStop {
+    flag: std.sync.Atomic<bool>,
+}
+
+priv fn bridge_stop_new() -> std.sync.Shared<BridgeStop> {
+    std.sync.Shared.new(BridgeStop { flag: std.sync.Atomic.new(false) })
+}
+
+priv fn bridge_stop_set(h: std.sync.Shared<BridgeStop>) {
+    std.sync.Shared.with(h) { st =>
+        st.flag.store(true, .Release)
+    }
+}
+
+priv fn bridge_stop_is_set(h: std.sync.Shared<BridgeStop>) -> bool {
+    std.sync.Shared.with(h) { st =>
+        st.flag.load(.Acquire)
+    }
+}
+
+priv fn release_bridge_stop(move h: std.sync.Shared<BridgeStop>) {
+    std.sync.Shared.release_with(move h) { move _st => () }
+}
+
+priv struct BridgePool {
+    pool: claret.SessionPool,
+}
+
+priv fn bridge_pool_share(h: std.sync.Shared<std.sync.Mutex<BridgePool>>) -> claret.SessionPool {
+    std.sync.Shared.with_mutex(h) { mut bp =>
+        bp.pool.share()
+    }
+}
+
+priv fn close_bridge_pool_shared(move h: std.sync.Shared<std.sync.Mutex<BridgePool>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sync.Shared.release_mutex_with(move h) { move bp =>
+        let BridgePool { pool } = move bp
+        claret.SessionPool.close(move pool)
+    }
+}
+
+priv fn valid_slug(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_op_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == ':'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_port(raw: str) -> u16 fails { AppError } {
+    let n = std.num.parse_u64(raw) catch {
+        _ => fail AppError { message: "invalid TCP port" },
+    }
+    if n == 0 || n > 65535 {
+        fail AppError { message: "TCP port out of range (1..=65535)" }
+    }
+    n.to_u16()
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> CliConfig fails { AppError } {
+    let mode = RunMode.Demo
+    let schema_path = DEFAULT_SCHEMA_PATH
+    let allow_fault_injection = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--demo" {
+            mode = .Demo
+            i += 1
+        } else if arg == "--bridge" {
+            if i + 1 >= args.len() {
+                fail AppError { message: "--bridge requires a port argument" }
+            }
+            let port = parse_port(args[i + 1])?
+            mode = .Bridge { port }
+            i += 2
+        } else if arg == "--schema" {
+            if i + 1 >= args.len() {
+                fail AppError { message: "--schema requires a file path" }
+            }
+            schema_path = args[i + 1].clone()
+            i += 2
+        } else if arg == "--allow-fault-injection" {
+            allow_fault_injection = true
+            i += 1
+        } else {
+            fail AppError { message: "unknown argument (expected --demo, --bridge <port>, --schema <path>, or --allow-fault-injection)" }
+        }
+    }
+    CliConfig { mode, schema_path: move schema_path, allow_fault_injection }
+}
+
+priv fn require_env(name: str) -> str needs { std.sys.Env } fails { AppError } {
+    let .Some(val) = std.sys.Env.var(name) else {
+        fail AppError { message: "missing required environment variable $name" }
+    }
+    if val.is_empty() {
+        fail AppError { message: "empty required environment variable $name" }
+    }
+    val
+}
+
+priv fn load_db_env() -> DbEnv needs { std.sys.Env } fails { AppError } {
+    let port = parse_port(require_env("SURREALDB_PORT")?)?
+    let ns = require_env("SURREALDB_NAMESPACE")?
+    let db = require_env("SURREALDB_NAME")?
+    if !db.starts_with(DB_NAME_PREFIX) {
+        fail AppError { message: "SURREALDB_NAME must start with $DB_NAME_PREFIX" }
+    }
+    let user = require_env("SURREALDB_USER")?
+    let password = require_env("SURREALDB_PASSWORD")?
+    DbEnv {
+        port,
+        ns: move ns,
+        db: move db,
+        user: move user,
+        password: move password,
+    }
+}
+
+priv fn error_kind_str(k: claret.ErrorKind) -> str {
+    match k {
+        .InvalidInput => "InvalidInput",
+        .InvalidResponse => "InvalidResponse",
+        .Denied => "Denied",
+        .Cancelled => "Cancelled",
+        .Timeout => "Timeout",
+        .Unavailable => "Unavailable",
+        .Conflict => "Conflict",
+        .UnknownCommit => "UnknownCommit",
+        .NotFound => "NotFound",
+        .AlreadyExists => "AlreadyExists",
+        .StatementFailed => "StatementFailed",
+        .Failed => "Failed",
+    }
+}
+
+priv fn phase_str(p: claret.Phase) -> str {
+    match p {
+        .Build => "Build",
+        .Validate => "Validate",
+        .Open => "Open",
+        .Auth => "Auth",
+        .Use => "Use",
+        .SessionVar => "SessionVar",
+        .Reset => "Reset",
+        .Query => "Query",
+        .Decode => "Decode",
+        .Begin => "Begin",
+        .Commit => "Commit",
+        .Cancel => "Cancel",
+        .Close => "Close",
+    }
+}
+
+priv fn write_state_str(ws: claret.WriteState) -> str {
+    match ws {
+        .None => "None",
+        .InOpenTransaction => "InOpenTransaction",
+        .Committed => "Committed",
+        .Unknown => "Unknown",
+    }
+}
+
+priv fn db_error_to_dto(err: claret.DbError) -> DbErrorDto {
+    DbErrorDto {
+        kind: error_kind_str(err.kind),
+        phase: phase_str(err.phase),
+        write_state: write_state_str(err.write_state),
+        statement_index: err.statement_index,
+    }
+}
+
+priv fn http_status_for_db_error(err: claret.DbError) -> u16 {
+    match err.kind {
+        .InvalidInput => 400,
+        .Denied => 403,
+        .NotFound => 404,
+        .AlreadyExists | .Conflict => 409,
+        .UnknownCommit | .Unavailable | .Timeout | .Cancelled => 503,
+        .InvalidResponse | .StatementFailed | .Failed => 500,
+    }
+}
+
+priv fn format_record_id(rid: claret.RecordId) -> str {
+    let key_text: str = match rid.key() {
+        .Str(s) => s,
+        .Int(n) => "$n",
+        .Uuid(u) => u.to_str(),
+        _ => "unknown",
+    }
+    "${rid.table()}:$key_text"
+}
+
+priv fn task_to_dto(t: todo_models.Task) -> TaskDto {
+    TaskDto {
+        id: format_record_id(t.id.record_id()),
+        owner: format_record_id(t.owner.record_id()),
+        title: t.title.clone(),
+        notes: t.notes.clone(),
+        done: t.done,
+        priority: t.priority,
+        created_by: t.created_by.clone(),
+        summary: t.summary.clone(),
+    }
+}
+
+priv fn parse_account_principal(raw: str) -> (str, claret.Ref<todo_models.AccountTable>) fails { claret.DbError } {
+    if !raw.starts_with("account:") {
+        fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+    let slug_view: view str = raw[8..raw.len()]
+    let slug = slug_view.to_owned()
+    if !valid_slug(slug) {
+        fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+    let acc_ref = claret.Ref.text<todo_models.AccountTable>(slug) catch {
+        _ => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+    }
+    (raw.clone(), move acc_ref)
+}
+
+priv fn parse_task_record_id(raw: str) -> claret.Ref<todo_models.TaskTable> fails { claret.DbError } {
+    if !raw.starts_with("task:") {
+        fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+    let slug_view: view str = raw[5..raw.len()]
+    let slug = slug_view.to_owned()
+    if !valid_slug(slug) {
+        fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+    claret.Ref.text<todo_models.TaskTable>(slug) catch {
+        _ => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+    }
+}
+
+priv fn migration_error_kind_str(k: claret.MigrationErrorKind) -> str {
+    match k {
+        .InvalidInput => "InvalidInput",
+        .RedactedInput => "RedactedInput",
+        .Unobservable => "Unobservable",
+        .DriftDetected => "DriftDetected",
+        .RevisionConflict => "RevisionConflict",
+        .ActiveRolloutExists => "ActiveRolloutExists",
+        .NoActiveRollout => "NoActiveRollout",
+        .TerminalRollout => "TerminalRollout",
+        .TamperedManifest => "TamperedManifest",
+        .UnconfirmedDestructive => "UnconfirmedDestructive",
+        .UnrestorableRollback => "UnrestorableRollback",
+        .AssertionFailed => "AssertionFailed",
+        .MigrationTimeout => "MigrationTimeout",
+        .UnknownCommit => "UnknownCommit",
+        .Denied => "Denied",
+        .Unavailable => "Unavailable",
+    }
+}
+
+priv fn apply_schema_sync(env: DbEnv, schema_path: str) -> (u64, bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { AppError } {
+    let schema_sql = std.sys.Fs.read_text(schema_path) catch {
+        _ => fail AppError { message: "failed to read schema file" },
+    }
+    let desired = claret.schema_snapshot(schema_sql) catch {
+        _ => fail AppError { message: "failed to parse schema.surql snapshot" },
+    }
+    let sess = claret.connect_local(.{
+        port: env.port,
+        ns: env.ns.clone(),
+        db: env.db.clone(),
+        user: env.user.clone(),
+        password: env.password.clone(),
+    }) catch {
+        err => fail AppError { message: "schema sync connect failed (${error_kind_str(err.kind)})" },
+    }
+    let handle = claret.LiveSessionHandle.new(move sess)
+    provide { claret.QueryExecutor.LiveSession(claret.LiveSessionHandle.into_handle(move handle)) } {
+        let _ = claret.migrate_setup(MIGRATE_SCOPE) catch {
+            err => fail AppError { message: "migrate_setup failed (${migration_error_kind_str(err.kind)})" },
+        }
+        let (rev1, applied1) = claret.migrate_sync(
+            MIGRATE_SCOPE,
+            desired,
+            claret.SyncOptions { allow_modified: true, prune: false },
+        ) catch {
+            err => fail AppError { message: "initial migrate_sync failed (${migration_error_kind_str(err.kind)})" },
+        }
+        let (rev2, applied2) = claret.migrate_sync(
+            MIGRATE_SCOPE,
+            desired,
+            claret.SyncOptions { allow_modified: true, prune: false },
+        ) catch {
+            err => fail AppError { message: "second migrate_sync failed (${migration_error_kind_str(err.kind)})" },
+        }
+        let idempotent = rev2 == rev1 && applied2 == 0
+        (applied1, idempotent)
+    }
+}
+
+priv fn auth_for_env(env: DbEnv) -> claret.AuthSpec {
+    claret.AuthSpec.root(env.user, env.password)
+}
+
+priv fn scope_for_env(env: DbEnv) -> claret.ScopeSelection {
+    claret.ScopeSelection {
+        ns: .Some(env.ns.clone()),
+        db: .Some(env.db.clone()),
+    }
+}
+
+priv fn unwrap_statement_rows(values: Vec<claret.Value>) -> Vec<claret.Value> fails { claret.DbError } {
+    if values.len() != 1 {
+        fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+    }
+    match values[0] {
+        .None => [],
+        .Array(items) => items.clone(),
+        other => [other.clone()],
+    }
+}
+
+priv fn decode_tasks(rows: Vec<claret.Value>) -> Vec<todo_models.Task> fails { claret.DbError } {
+    let out: Vec<todo_models.Task> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let t = claret.Value.decode_value<todo_models.Task>(row) catch {
+            _ => fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None },
+        }
+        out.push(move t)
+    }
+    out
+}
+
+priv fn build_owner_tasks_select(owner_ref: claret.Ref<todo_models.AccountTable>) -> claret.Statement fails { claret.DbError } {
+    claret.TypedSelect.from_table<todo_models.TaskTable, todo_models.Task>()
+        .where(todo_models.TaskTable.owner().eq(owner_ref))
+        .order_by(todo_models.TaskTable.id().asc())
+        .build() catch {
+        _ => fail claret.DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+}
+
+priv fn seed_demo_accounts(
+    pool: claret.SessionPool,
+    env: DbEnv,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { AppError } {
+    let alice_ref = claret.Ref.text<todo_models.AccountTable>("alice") catch {
+        _ => fail AppError { message: "invalid alice ref" },
+    }
+    let bob_ref = claret.Ref.text<todo_models.AccountTable>("bob") catch {
+        _ => fail AppError { message: "invalid bob ref" },
+    }
+    let orm = todo_models.orm() catch {
+        _ => fail AppError { message: "failed to construct todo_models.orm()" },
+    }
+    let upsert_alice = claret.TypedWrite.upsert_record<todo_models.AccountTable, todo_models.Account, todo_models.AccountCreate>(
+        alice_ref,
+        todo_models.AccountCreate {
+            handle: "alice",
+            display_name: "Alice Example",
+        },
+    ).build_validated(orm) catch {
+        _ => fail AppError { message: "failed to build alice upsert" },
+    }
+    let upsert_bob = claret.TypedWrite.upsert_record<todo_models.AccountTable, todo_models.Account, todo_models.AccountCreate>(
+        bob_ref,
+        todo_models.AccountCreate {
+            handle: "bob",
+            display_name: "Bob Example",
+        },
+    ).build_validated(orm) catch {
+        _ => fail AppError { message: "failed to build bob upsert" },
+    }
+    pool.with_session(
+        .Some(auth_for_env(env)),
+        scope_for_env(env),
+        claret.RequestOptions {},
+        { mut s =>
+            try {
+                let _ = s.execute(upsert_alice)?
+                let _ = s.execute(upsert_bob)?
+            }
+        },
+    ) catch {
+        err => fail AppError { message: "seed accounts failed (${error_kind_str(err.kind)})" },
+    }
+}
+
+priv fn exercise_demo_live_watch(
+    pool: claret.SessionPool,
+    env: DbEnv,
+    alice_ref: claret.Ref<todo_models.AccountTable>,
+) -> (bool, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks }
+    fails { AppError } {
+    let orm = todo_models.orm() catch {
+        _ => fail AppError { message: "failed to build orm for live watch" },
+    }
+    let live_task_ref = claret.Ref.text<todo_models.TaskTable>("live_1") catch {
+        _ => fail AppError { message: "invalid live task ref" },
+    }
+    let create_live = orm.build_create(
+        "task",
+        todo_models.TaskCreate {
+            id: .Some(live_task_ref.clone()),
+            owner: alice_ref.clone(),
+            title: "Live Watch Task",
+            notes: .Some("Observed via gRPC Subscribe"),
+            done: .Present(false),
+            priority: .Present(2),
+        },
+    ) catch {
+        _ => fail AppError { message: "failed to build live create statement" },
+    }
+    let update_live = claret.TypedWrite.update_record<todo_models.TaskTable, todo_models.Task>(live_task_ref.clone())
+        .set([todo_models.TaskTable.done().set(true)])
+        .build() catch {
+        _ => fail AppError { message: "failed to build live update statement" },
+    }
+
+    let control = claret.connect_local(.{
+        port: env.port,
+        ns: env.ns.clone(),
+        db: env.db.clone(),
+        user: env.user.clone(),
+        password: env.password.clone(),
+    }) catch {
+        err => fail AppError { message: "live control connect failed (${error_kind_str(err.kind)})" },
+    }
+    defer claret.Session.close(move control)
+
+    let cancel_src = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel_src)
+    let cancel_tok = cancel_src.token()
+
+    let created_seen = false
+    let updated_seen = false
+    {
+        let live_sub = claret.LiveSubscription.subscribe(
+            mut control,
+            claret.LiveQuery.table("task"),
+            claret.LiveQueueConfig { auto_reconnect: false },
+            claret.RequestOptions { timeout_ms: .Some(5_000), cancel: .Some(cancel_tok) },
+        ) catch {
+            err => fail AppError { message: "live subscribe failed (${error_kind_str(err.kind)})" },
+        }
+        defer {
+            let _ = try claret.LiveSubscription.kill(move live_sub, mut control)
+        }
+
+        // Perform real Create + Update on a separate pooled session while live subscription is active.
+        pool.with_session(
+            .Some(auth_for_env(env)),
+            scope_for_env(env),
+            claret.RequestOptions {},
+            { mut writer =>
+                try {
+                    let _ = writer.execute(create_live)?
+                    let _ = writer.execute(update_live)?
+                }
+            },
+        ) catch {
+            err => fail AppError { message: "live writer mutations failed (${error_kind_str(err.kind)})" },
+        }
+
+        // Guard recv loop with a 5-second timeout cancellation task so it can never hang.
+        let done_flag = std.sync.WaitFlag.new()
+        defer done_flag.close()
+        scope {
+            let timer = fork {
+                let fired = done_flag.wait_cancel(.Some(5_000_000_000u64))
+                if !fired {
+                    cancel_src.cancel()
+                }
+            }
+            defer {
+                done_flag.notify_all()
+                std.tasks.Task.join_ok(move timer)
+            }
+
+            let step: u64 = 0
+            while step < 16 && (!created_seen || !updated_seen) {
+                step += 1
+                let ev_opt = live_sub.next_typed<todo_models.Task>() catch {
+                    err => fail AppError { message: "live next_typed failed (${error_kind_str(err.kind)})" },
+                }
+                let .Some(ev) = move ev_opt else { break }
+                if ev is .Message(msg) {
+                    if msg.record is .Some(task_row) {
+                        if task_row.id == live_task_ref {
+                            if msg.action == .Created && !task_row.done && task_row.summary == "Live Watch Task:open" {
+                                created_seen = true
+                            }
+                            if msg.action == .Updated && task_row.done && task_row.summary == "Live Watch Task:done" {
+                                updated_seen = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (created_seen, updated_seen)
+}
+
+priv fn exercise_demo_store_and_outbox(
+    alice_stmt: claret.Statement,
+    bob_stmt: claret.Statement,
+    alice_rows: Vec<claret.Value>,
+    bob_rows: Vec<claret.Value>,
+    task_a1_ref: claret.Ref<todo_models.TaskTable>,
+    task_b1_ref: claret.Ref<todo_models.TaskTable>,
+) -> (bool, bool, u64) fails { AppError } {
+    let registry = claret.StoreRegistry.new()
+    let alice_key = claret.make_store_key("account:alice", .Direct, alice_stmt) catch {
+        _ => fail AppError { message: "make_store_key alice failed" },
+    }
+    let bob_key = claret.make_store_key("account:bob", .Direct, bob_stmt) catch {
+        _ => fail AppError { message: "make_store_key bob failed" },
+    }
+    let _ = registry.get_or_create(alice_key) catch {
+        _ => fail AppError { message: "registry.get_or_create alice failed" },
+    }
+    let _ = registry.get_or_create(bob_key) catch {
+        _ => fail AppError { message: "registry.get_or_create bob failed" },
+    }
+    let _ = registry.with_store(alice_key, { mut st =>
+        let _ = st.begin_initial_fetch()
+        st.complete_initial_fetch_values(alice_rows)
+    })
+    let _ = registry.with_store(bob_key, { mut st =>
+        let _ = st.begin_initial_fetch()
+        st.complete_initial_fetch_values(bob_rows)
+    })
+
+    // Principal isolation: Bob MUST be refused access to Alice's snapshot.
+    let cross_res = try registry.get_snapshot_for_principal("account:bob", alice_key)
+    let isolation_ok = cross_res == .Err(claret.StoreError { kind: .PrincipalMismatch })
+
+    // Outbox principal isolation + UnknownCommit -> NeedsReconciliation safety (zero blind retries).
+    let outbox = claret.Outbox.new()
+    let storage = claret.OutboxStorageMem.new()
+    let alice_op = claret.PendingWrite {
+        op_id: "demo_op_alice_1",
+        principal_id: "account:alice",
+        table: "task",
+        record_id: .Some(task_a1_ref.record_id()),
+        kind: .Update,
+        payload: .Object([("done", .Bool(true))]),
+    }
+    let bob_op = claret.PendingWrite {
+        op_id: "demo_op_bob_1",
+        principal_id: "account:bob",
+        table: "task",
+        record_id: .Some(task_b1_ref.record_id()),
+        kind: .Update,
+        payload: .Object([("done", .Bool(true))]),
+    }
+    let _ = outbox.enqueue_with_mem(mut storage, alice_op) catch {
+        _ => fail AppError { message: "outbox enqueue alice failed" },
+    }
+    let _ = outbox.enqueue_with_mem(mut storage, bob_op) catch {
+        _ => fail AppError { message: "outbox enqueue bob failed" },
+    }
+    let drained_alice = outbox.drain_for_principal_with_mem(mut storage, "account:alice") catch {
+        _ => fail AppError { message: "outbox drain alice failed" },
+    }
+    if drained_alice.len() != 1 || drained_alice[0].op_id != "demo_op_alice_1" {
+        fail AppError { message: "outbox drain did not isolate alice ops" }
+    }
+
+    let unk = claret.DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+    let outcome = outbox.on_dispatch_result_with_mem(mut storage, "demo_op_alice_1", .Err(unk)) catch {
+        _ => fail AppError { message: "outbox on_dispatch_result failed" },
+    }
+    let suspended_ok = outcome is .SuspendedForReconciliation { .. }
+        && outbox.needs_reconciliation().len() == 1
+    let retry_batch = outbox.drain_for_principal_with_mem(mut storage, "account:alice") catch {
+        _ => fail AppError { message: "outbox second drain failed" },
+    }
+    if !retry_batch.is_empty() {
+        fail AppError { message: "outbox blindly retried UnknownCommit write" }
+    }
+    let dispatchable_res = try outbox.verify_dispatchable("account:alice", "demo_op_alice_1")
+    let blocked_replay = dispatchable_res == .Err(claret.StoreError { kind: .UnknownCommitSuspended })
+
+    let reconciled = outbox.reconcile_resolved_with_mem(mut storage, "demo_op_alice_1", true) catch {
+        _ => fail AppError { message: "outbox reconcile_resolved failed" },
+    }
+    if !reconciled || !outbox.needs_reconciliation().is_empty() {
+        fail AppError { message: "outbox reconciliation did not clear pending op" }
+    }
+    registry.dispose_all()
+    (isolation_ok, suspended_ok && blocked_replay, outbox.reconciled_committed_count())
+}
+
+priv fn run_demo(env: DbEnv, schema_path: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+    fails { AppError } {
+    // 1. Apply schema.surql via claret.migrate_sync and verify idempotent second sync is a no-op.
+    let (schema_applied, schema_idempotent) = apply_schema_sync(env, schema_path)?
+    if schema_applied == 0 || !schema_idempotent {
+        fail AppError { message: "schema sync failed idempotency check" }
+    }
+
+    // 2. Open reset-verified SessionPool with defer cleanup.
+    let pool = claret.SessionPool.new(
+        claret.EndpointConfig.local(env.port),
+        claret.PoolMode.ResetOnRelease,
+        claret.SessionPoolConfig { max_size: 4 },
+    ) catch {
+        err => fail AppError { message: "SessionPool.new failed (${error_kind_str(err.kind)})" },
+    }
+    defer claret.SessionPool.close(move pool)
+
+    let orm = todo_models.orm() catch {
+        _ => fail AppError { message: "todo_models.orm() failed" },
+    }
+    let alice_ref = claret.Ref.text<todo_models.AccountTable>("alice") catch {
+        _ => fail AppError { message: "invalid alice ref" },
+    }
+    let bob_ref = claret.Ref.text<todo_models.AccountTable>("bob") catch {
+        _ => fail AppError { message: "invalid bob ref" },
+    }
+    let task_a1_ref = claret.Ref.text<todo_models.TaskTable>("a1") catch {
+        _ => fail AppError { message: "invalid a1 ref" },
+    }
+    let task_a2_ref = claret.Ref.text<todo_models.TaskTable>("a2") catch {
+        _ => fail AppError { message: "invalid a2 ref" },
+    }
+    let task_b1_ref = claret.Ref.text<todo_models.TaskTable>("b1") catch {
+        _ => fail AppError { message: "invalid b1 ref" },
+    }
+
+    // Build all typed statements before acquiring the pooled session.
+    let create_alice = orm.build_create(
+        "account",
+        todo_models.AccountCreate {
+            id: .Some(alice_ref.clone()),
+            handle: "alice",
+            display_name: "Alice Example",
+        },
+    ) catch {
+        _ => fail AppError { message: "build_create alice failed" },
+    }
+    let create_bob = orm.build_create(
+        "account",
+        todo_models.AccountCreate {
+            id: .Some(bob_ref.clone()),
+            handle: "bob",
+            display_name: "Bob Example",
+        },
+    ) catch {
+        _ => fail AppError { message: "build_create bob failed" },
+    }
+    let create_a1 = orm.build_create(
+        "task",
+        todo_models.TaskCreate {
+            id: .Some(task_a1_ref.clone()),
+            owner: alice_ref.clone(),
+            title: "Ship Blood SDK",
+            notes: .Some("Verify live gRPC"),
+            done: .Present(false),
+            priority: .Present(2),
+        },
+    ) catch {
+        _ => fail AppError { message: "build_create a1 failed" },
+    }
+    let create_a2 = orm.build_create(
+        "task",
+        todo_models.TaskCreate {
+            id: .Some(task_a2_ref.clone()),
+            owner: alice_ref.clone(),
+            title: "Write Bridge",
+            done: .Present(false),
+            priority: .Present(1),
+        },
+    ) catch {
+        _ => fail AppError { message: "build_create a2 failed" },
+    }
+    let create_b1 = orm.build_create(
+        "task",
+        todo_models.TaskCreate {
+            id: .Some(task_b1_ref.clone()),
+            owner: bob_ref.clone(),
+            title: "Bob Private Task",
+            done: .Present(false),
+            priority: .Present(3),
+        },
+    ) catch {
+        _ => fail AppError { message: "build_create b1 failed" },
+    }
+    let patch_a2 = orm.build_update(
+        task_a2_ref.record_id(),
+        todo_models.TaskPatch {
+            notes: .Present("Loopback HTTP/1.1"),
+            priority: .Some(3),
+        },
+    ) catch {
+        _ => fail AppError { message: "build_update a2 failed" },
+    }
+    let mark_a2_done = claret.TypedWrite.update_record<todo_models.TaskTable, todo_models.Task>(task_a2_ref.clone())
+        .set([todo_models.TaskTable.done().set(true)])
+        .build() catch {
+        _ => fail AppError { message: "TypedWrite a2 done failed" },
+    }
+    let alice_select = build_owner_tasks_select(alice_ref) catch {
+        _ => fail AppError { message: "build alice select failed" },
+    }
+    let bob_select = build_owner_tasks_select(bob_ref) catch {
+        _ => fail AppError { message: "build bob select failed" },
+    }
+    let fn_alice_stmt = claret.evaluate(todo_models.fn_open_task_count(alice_ref) catch {
+        _ => fail AppError { message: "fn_open_task_count call build failed" },
+    })
+
+    // 3. Execute transactional writes, typed select/write, and typed function calls.
+    let (alice_open, bob_open, alice_rows, bob_rows) = pool.with_session(
+        .Some(auth_for_env(env)),
+        scope_for_env(env),
+        claret.RequestOptions {},
+        { mut session =>
+            try {
+                let _ = session.transaction(claret.RequestOptions {}, { mut s, tx =>
+                    try {
+                        let _ = s.scope_execute(tx, create_alice)?
+                        let _ = s.scope_execute(tx, create_bob)?
+                        let _ = s.scope_execute(tx, create_a1)?
+                        let _ = s.scope_execute(tx, create_a2)?
+                        let _ = s.scope_execute(tx, create_b1)?
+                        let _ = s.scope_execute(tx, patch_a2)?
+                    }
+                })?
+
+                let before_done_rows = unwrap_statement_rows(session.execute(alice_select)?)?
+                let before_tasks = decode_tasks(before_done_rows)?
+                if before_tasks.len() != 2 {
+                    fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+                }
+                if before_tasks[0].created_by != "app" || before_tasks[0].summary != "Ship Blood SDK:open" {
+                    fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+                }
+
+                let updated_a2_vals = unwrap_statement_rows(session.execute(mark_a2_done)?)?
+                let updated_a2_tasks = decode_tasks(updated_a2_vals)?
+                if updated_a2_tasks.len() != 1 || updated_a2_tasks[0].summary != "Write Bridge:done" {
+                    fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+                }
+
+                let alice_open_expr = session.fetch_value<i64>(fn_alice_stmt)?
+                let alice_open_rpc = session.run_function_typed<i64>(
+                    "fn::open_task_count",
+                    [claret.ToValue.to_value(alice_ref.clone())],
+                    false,
+                )?
+                if alice_open_expr != 1 || alice_open_rpc != 1 {
+                    fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+                }
+                let bob_open_rpc = session.run_function_typed<i64>(
+                    "fn::open_task_count",
+                    [claret.ToValue.to_value(bob_ref.clone())],
+                    false,
+                )?
+                if bob_open_rpc != 1 {
+                    fail claret.DbError { kind: .InvalidResponse, phase: .Decode, write_state: .None }
+                }
+
+                let final_alice_rows = unwrap_statement_rows(session.execute(alice_select)?)?
+                let final_bob_rows = unwrap_statement_rows(session.execute(bob_select)?)?
+                (alice_open_rpc, bob_open_rpc, move final_alice_rows, move final_bob_rows)
+            }
+        },
+    ) catch {
+        err => fail AppError { message: "demo DB workflow failed (${error_kind_str(err.kind)} in ${phase_str(err.phase)})" },
+    }
+
+    // 4. Exercise live subscription (Created + Updated) with defer LiveSubscription.kill.
+    let (live_created, live_updated) = exercise_demo_live_watch(pool, env, alice_ref)?
+    if !live_created || !live_updated {
+        fail AppError { message: "did not observe both Created and Updated live events" }
+    }
+
+    // 5. Exercise StoreRegistry / QueryStore + Outbox (principal isolation & UnknownCommit safety).
+    let (isolation_ok, unknown_commit_suspended, reconciled_committed) = exercise_demo_store_and_outbox(
+        alice_select,
+        bob_select,
+        alice_rows,
+        bob_rows,
+        task_a1_ref,
+        task_b1_ref,
+    )?
+    if !isolation_ok || !unknown_commit_suspended || reconciled_committed != 1 {
+        fail AppError { message: "store/outbox verification checks failed" }
+    }
+
+    let stats = pool.stats()
+    if stats.resets_ok == 0 {
+        fail AppError { message: "expected at least one verified ResetOnRelease pool reset" }
+    }
+
+    // 6. Print strictly redacted JSON summary on stdout.
+    let summary = DemoSummary {
+        ok: true,
+        db: env.db.clone(),
+        schema_applied,
+        schema_idempotent,
+        pool_resets_ok: stats.resets_ok,
+        alice_open_tasks: alice_open,
+        bob_open_tasks: bob_open,
+        live_created_seen: live_created,
+        live_updated_seen: live_updated,
+        principal_isolation_verified: isolation_ok,
+        unknown_commit_suspended,
+        reconciled_committed,
+    }
+    let out_json = std.json.encode(summary)
+    std.sys.Stdio.write_out("$out_json\n") catch {
+        _ => fail AppError { message: "failed to write demo summary" },
+    }
+}
+
+// ============================================================================
+// Mode 2: Loopback HTTP/1.1 JSON Host Bridge (`127.0.0.1` only)
+// ============================================================================
+
+priv struct ParsedDispatch {
+    op_id: str,
+    principal_id: str,
+    owner_ref: claret.Ref<todo_models.AccountTable>,
+    table: str,
+    record_id: Option<claret.Ref<todo_models.TaskTable>>,
+    kind: claret.WriteOpKind,
+    title: Option<str>,
+    notes_present: bool,
+    notes_value: Option<str>,
+    done: Option<bool>,
+    priority: Option<i64>,
+    clear_fields: Vec<str>,
+    simulate_unknown_commit: bool,
+}
+
+priv fn bridge_parse_dispatch_json(body: [u8]) -> ParsedDispatch fails { claret.DbError } {
+    if body.len == 0 || body.len > BRIDGE_MAX_BODY_BYTES {
+        fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+    let root = std.json.Value.parse_bytes(body) catch {
+        _ => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+    }
+    if !root.is_object() {
+        fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+    let op_id = match root.get_view("op_id") {
+        .Some(v) => match v.as_str() {
+            .Some(s) if valid_op_id(s) => s,
+            _ => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+        },
+        .None => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+    }
+    let raw_principal = match root.get_view("principal_id") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+        },
+        .None => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+    }
+    let (principal_id, owner_ref) = parse_account_principal(raw_principal)?
+
+    let table = match root.get_view("table") {
+        .Some(v) => match v.as_str() {
+            .Some(s) if s == "task" => s,
+            _ => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+        },
+        .None => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+    }
+
+    let kind: claret.WriteOpKind = match root.get_view("kind") {
+        .Some(v) => match v.as_str() {
+            .Some("create") => .Create,
+            .Some("update") => .Update,
+            .Some("delete") => .Delete,
+            _ => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+        },
+        .None => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+    }
+
+    let record_id: Option<claret.Ref<todo_models.TaskTable>> = match root.get_view("record_id") {
+        .None => .None,
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            let .Some(rid_str) = v.as_str() else {
+                fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+            }
+            .Some(parse_task_record_id(rid_str)?)
+        },
+    }
+    if (kind == .Update || kind == .Delete) && record_id.is_none() {
+        fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+
+    let clear_fields: Vec<str> = []
+    if root.get_view("clear_fields") is .Some(cf_val) {
+        if !cf_val.is_null() {
+            if !cf_val.is_array() {
+                fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+            }
+            for i in 0..cf_val.len() {
+                let .Some(item_v) = cf_val.at_view(i) else {
+                    fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+                }
+                let .Some(field_name) = item_v.as_str() else {
+                    fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+                }
+                // Only optional mutable fields (currently `notes`) may be cleared on `task`.
+                if field_name != "notes" {
+                    fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+                }
+                clear_fields.push(move field_name)
+            }
+        }
+    }
+    if !clear_fields.is_empty() && kind != .Update {
+        fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+    }
+
+    let simulate_unknown_commit = match root.get_view("simulate_unknown_commit") {
+        .None => false,
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+        },
+    }
+
+    let title: Option<str> = .None
+    let notes_present = false
+    let notes_value: Option<str> = .None
+    let done: Option<bool> = .None
+    let priority: Option<i64> = .None
+
+    if kind != .Delete {
+        let .Some(payload_view) = root.get_view("payload") else {
+            fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+        }
+        let payload_owned = payload_view.to_owned()
+        let .Object { keys, values } = move payload_owned else {
+            fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+        }
+        let klen = std.buf.len(keys)
+        let vlen = std.buf.len(values)
+        let n = if klen < vlen { klen } else { vlen }
+        for i in 0..n {
+            let k = std.buf.get(keys, i)
+            let v = std.buf.get(values, i)
+            if k == "owner" {
+                let .Some(owner_str) = v.as_str() else {
+                    fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+                }
+                if owner_str != principal_id {
+                    fail claret.DbError { kind: .Denied, phase: .Validate, write_state: .None }
+                }
+            } else if k == "title" {
+                let .Some(t_str) = v.as_str() else {
+                    fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+                }
+                if t_str.is_empty() || t_str.len() > 256 {
+                    fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+                }
+                title = .Some(move t_str)
+            } else if k == "notes" {
+                notes_present = true
+                if v.is_null() {
+                    notes_value = .None
+                } else {
+                    let .Some(n_str) = v.as_str() else {
+                        fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+                    }
+                    if n_str.len() > 2_048 {
+                        fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+                    }
+                    notes_value = .Some(move n_str)
+                }
+            } else if k == "done" {
+                let .Some(d_bool) = v.as_bool() else {
+                    fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+                }
+                done = .Some(d_bool)
+            } else if k == "priority" {
+                let .Some(p_i64) = v.as_i64() else {
+                    fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+                }
+                priority = .Some(p_i64)
+            } else {
+                // Unknown or read-only field (`id`, `created_by`, `summary`, etc.) refused.
+                fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+            }
+        }
+        if kind == .Create && title.is_none() {
+            fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+        }
+    }
+
+    ParsedDispatch {
+        op_id: move op_id,
+        principal_id: move principal_id,
+        owner_ref: move owner_ref,
+        table: move table,
+        record_id: move record_id,
+        kind,
+        title: move title,
+        notes_present,
+        notes_value: move notes_value,
+        done,
+        priority,
+        clear_fields: move clear_fields,
+        simulate_unknown_commit,
+    }
+}
+
+priv fn bridge_dispatch_to_pending_write(req: ParsedDispatch) -> claret.PendingWrite {
+    let payload: claret.Value = if req.kind == .Delete {
+        .None
+    } else {
+        let pairs: Vec<(str, claret.Value)> = []
+        pairs.push(("owner", claret.ToValue.to_value(req.owner_ref.clone())))
+        if req.title is .Some(t) {
+            pairs.push(("title", .Str(t.clone())))
+        }
+        if req.notes_present {
+            match req.notes_value {
+                .Some(n) => pairs.push(("notes", .Str(n.clone()))),
+                .None => pairs.push(("notes", .None)),
+            }
+        }
+        if req.done is .Some(d) {
+            pairs.push(("done", .Bool(d)))
+        }
+        if req.priority is .Some(p) {
+            pairs.push(("priority", .Int(p)))
+        }
+        .Object(move pairs)
+    }
+    let rid_opt: Option<claret.RecordId> = match req.record_id {
+        .Some(r) => .Some(r.record_id()),
+        .None => .None,
+    }
+    claret.PendingWrite {
+        op_id: req.op_id.clone(),
+        principal_id: req.principal_id.clone(),
+        table: req.table.clone(),
+        record_id: move rid_opt,
+        kind: req.kind,
+        payload: move payload,
+        clear_fields: req.clear_fields.clone(),
+    }
+}
+
+priv fn bridge_build_write_statement(req: ParsedDispatch) -> claret.Statement fails { claret.DbError } {
+    let orm = todo_models.orm() catch {
+        _ => fail claret.DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+    }
+    match req.kind {
+        .Create => {
+            let .Some(title) = req.title else {
+                fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+            }
+            let done_fp: claret.FieldPresence<bool> = match req.done {
+                .Some(b) => .Present(b),
+                .None => .Absent,
+            }
+            let prio_fp: claret.FieldPresence<i64> = match req.priority {
+                .Some(p) => .Present(p),
+                .None => .Absent,
+            }
+            let create_in = todo_models.TaskCreate {
+                id: req.record_id.clone(),
+                owner: req.owner_ref.clone(),
+                title: title.clone(),
+                notes: req.notes_value.clone(),
+                done: done_fp,
+                priority: prio_fp,
+                created_by: .Absent,
+            }
+            orm.build_create("task", create_in) catch {
+                _ => fail claret.DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+            }
+        },
+        .Update => {
+            let .Some(task_ref) = req.record_id else {
+                fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+            }
+            let clear_notes = false
+            for cf in req.clear_fields {
+                if cf == "notes" {
+                    clear_notes = true
+                }
+            }
+            let notes_fp: claret.FieldPresence<str> = if clear_notes {
+                .None
+            } else if req.notes_present {
+                match req.notes_value {
+                    .Some(s) => .Present(s.clone()),
+                    .None => .None,
+                }
+            } else {
+                .Absent
+            }
+            let patch = todo_models.TaskPatch {
+                owner: .None,
+                title: req.title.clone(),
+                notes: move notes_fp,
+                done: req.done,
+                priority: req.priority,
+            }
+            claret.TypedWrite.update_record<todo_models.TaskTable, todo_models.Task>(task_ref.clone())
+                .where(todo_models.TaskTable.owner().eq(req.owner_ref.clone()))
+                .patch_input(patch)
+                .build_validated(orm) catch {
+                _ => fail claret.DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+            }
+        },
+        .Delete => {
+            let .Some(task_ref) = req.record_id else {
+                fail claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
+            }
+            claret.TypedWrite.delete_record<todo_models.TaskTable, todo_models.Task>(task_ref.clone())
+                .where(todo_models.TaskTable.owner().eq(req.owner_ref.clone()))
+                .returning(.Before)
+                .build() catch {
+                _ => fail claret.DbError { kind: .InvalidInput, phase: .Build, write_state: .None },
+            }
+        },
+    }
+}
+
+priv fn bridge_handle_health(state: std.sync.Shared<std.sync.Mutex<BridgeState>>) -> http.Response {
+    let db = std.sync.Shared.with_mutex(state) { mut st =>
+        st.db_name.clone()
+    }
+    http.Response.json(200, HealthResponse { ok: true, db: move db })
+}
+
+priv fn bridge_handle_snapshot(
+    pool_box: std.sync.Shared<std.sync.Mutex<BridgePool>>,
+    state: std.sync.Shared<std.sync.Mutex<BridgeState>>,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks } {
+    let query_str = std.text.from_utf8_slice(req.query()) catch {
+        _ => return http.Response.json(
+            400,
+            SnapshotErrorResponse {
+                status: "error",
+                error: db_error_to_dto(claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }),
+                stale: true,
+                revision: 0,
+            },
+        ),
+    }
+    let pairs = http.parse_query_pairs(query_str) catch {
+        _ => return http.Response.json(
+            400,
+            SnapshotErrorResponse {
+                status: "error",
+                error: db_error_to_dto(claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }),
+                stale: true,
+                revision: 0,
+            },
+        ),
+    }
+    let principal_opt: Option<str> = .None
+    let table_opt: Option<str> = .None
+    for pair in pairs {
+        if pair.0 == "principal" {
+            principal_opt = .Some(pair.1.clone())
+        } else if pair.0 == "table" {
+            table_opt = .Some(pair.1.clone())
+        }
+    }
+    let .Some(raw_principal) = move principal_opt else {
+        return http.Response.json(
+            400,
+            SnapshotErrorResponse {
+                status: "error",
+                error: db_error_to_dto(claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }),
+                stale: true,
+                revision: 0,
+            },
+        )
+    }
+    let .Some(table_name) = move table_opt else {
+        return http.Response.json(
+            400,
+            SnapshotErrorResponse {
+                status: "error",
+                error: db_error_to_dto(claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }),
+                stale: true,
+                revision: 0,
+            },
+        )
+    }
+    if table_name != "task" {
+        return http.Response.json(
+            400,
+            SnapshotErrorResponse {
+                status: "error",
+                error: db_error_to_dto(claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }),
+                stale: true,
+                revision: 0,
+            },
+        )
+    }
+    let parsed_principal = try parse_account_principal(raw_principal)
+    let (principal_id, owner_ref) = match move parsed_principal {
+        .Ok(p) => p,
+        .Err(err) => return http.Response.json(
+            http_status_for_db_error(err),
+            SnapshotErrorResponse {
+                status: "error",
+                error: db_error_to_dto(err),
+                stale: true,
+                revision: 0,
+            },
+        ),
+    }
+
+    let stmt_res = try build_owner_tasks_select(owner_ref)
+    let stmt = match move stmt_res {
+        .Ok(st) => st,
+        .Err(err) => return http.Response.json(
+            http_status_for_db_error(err),
+            SnapshotErrorResponse {
+                status: "error",
+                error: db_error_to_dto(err),
+                stale: true,
+                revision: 0,
+            },
+        ),
+    }
+    let key_res = try claret.make_store_key(principal_id, .Direct, stmt)
+    let store_key = match move key_res {
+        .Ok(k) => k,
+        .Err(_) => return http.Response.json(
+            400,
+            SnapshotErrorResponse {
+                status: "error",
+                error: db_error_to_dto(claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }),
+                stale: true,
+                revision: 0,
+            },
+        ),
+    }
+
+    let prep_res: Result<(claret.AuthSpec, claret.ScopeSelection), claret.StoreError> =
+        std.sync.Shared.with_mutex(state) { mut st =>
+            try {
+                let _ = st.store_registry.get_or_create(store_key)?
+                (
+                    claret.AuthSpec.root(st.user, st.password),
+                    claret.ScopeSelection { ns: .Some(st.ns_name.clone()), db: .Some(st.db_name.clone()) },
+                )
+            }
+        }
+    let (auth, scope) = match move prep_res {
+        .Ok(pair) => pair,
+        .Err(_) => return http.Response.json(
+            400,
+            SnapshotErrorResponse {
+                status: "error",
+                error: db_error_to_dto(claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }),
+                stale: true,
+                revision: 0,
+            },
+        ),
+    }
+
+    let pool = bridge_pool_share(pool_box)
+    defer claret.SessionPool.release(move pool)
+    let query_res: Result<Vec<claret.Value>, claret.DbError> = try pool.with_session(
+        .Some(auth),
+        scope,
+        claret.RequestOptions {},
+        { mut s => try { unwrap_statement_rows(s.execute(stmt)?)? } },
+    )
+
+    match move query_res {
+        .Ok(raw_rows) => {
+            let decoded_res = try decode_tasks(raw_rows)
+            match move decoded_res {
+                .Ok(tasks) => {
+                    let dtos: Vec<TaskDto> = Vec.with_capacity(tasks.len())
+                    for t in tasks {
+                        dtos.push(task_to_dto(t))
+                    }
+                    let rev = std.sync.Shared.with_mutex(state) { mut st =>
+                        let _ = st.store_registry.with_store(store_key, { mut qs =>
+                            let _ = qs.begin_refresh()
+                            qs.complete_refresh_values(raw_rows)
+                        })
+                        match (try st.store_registry.get_snapshot_for_principal(principal_id, store_key)).ok() ?? .None {
+                            .Some(snap) => snap.revision(),
+                            .None => 1,
+                        }
+                    }
+                    http.Response.json(
+                        200,
+                        SnapshotSuccessResponse {
+                            status: "success",
+                            data: move dtos,
+                            stale: false,
+                            revision: rev,
+                        },
+                    )
+                },
+                .Err(err) => {
+                    let rev = std.sync.Shared.with_mutex(state) { mut st =>
+                        let _ = st.store_registry.with_store(store_key, { mut qs =>
+                            qs.fail_refresh(err)
+                        })
+                        match (try st.store_registry.get_snapshot_for_principal(principal_id, store_key)).ok() ?? .None {
+                            .Some(snap) => snap.revision(),
+                            .None => 0,
+                        }
+                    }
+                    http.Response.json(
+                        http_status_for_db_error(err),
+                        SnapshotErrorResponse {
+                            status: "error",
+                            error: db_error_to_dto(err),
+                            stale: true,
+                            revision: rev,
+                        },
+                    )
+                },
+            }
+        },
+        .Err(err) => {
+            let rev = std.sync.Shared.with_mutex(state) { mut st =>
+                let _ = st.store_registry.with_store(store_key, { mut qs =>
+                    qs.fail_refresh(err)
+                })
+                match (try st.store_registry.get_snapshot_for_principal(principal_id, store_key)).ok() ?? .None {
+                    .Some(snap) => snap.revision(),
+                    .None => 0,
+                }
+            }
+            http.Response.json(
+                http_status_for_db_error(err),
+                SnapshotErrorResponse {
+                    status: "error",
+                    error: db_error_to_dto(err),
+                    stale: true,
+                    revision: rev,
+                },
+            )
+        },
+    }
+}
+
+priv enum PreDispatchOutcome {
+    AlreadyCommitted { revision: u64 }
+    Proceed { auth: claret.AuthSpec, scope: claret.ScopeSelection }
+    Rejected { err: claret.DbError }
+}
+
+priv fn bridge_handle_dispatch(
+    pool_box: std.sync.Shared<std.sync.Mutex<BridgePool>>,
+    state: std.sync.Shared<std.sync.Mutex<BridgeState>>,
+    req: http.Request,
+) -> http.Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } {
+    let parsed_res = try bridge_parse_dispatch_json(req.body_bytes())
+    let parsed = match move parsed_res {
+        .Ok(p) => p,
+        .Err(err) => return http.Response.json(
+            http_status_for_db_error(err),
+            DispatchErrResponse { ok: false, error: db_error_to_dto(err) },
+        ),
+    }
+
+    let stmt_res = try bridge_build_write_statement(parsed)
+    let stmt = match move stmt_res {
+        .Ok(s) => s,
+        .Err(err) => return http.Response.json(
+            http_status_for_db_error(err),
+            DispatchErrResponse { ok: false, error: db_error_to_dto(err) },
+        ),
+    }
+
+    let pw = bridge_dispatch_to_pending_write(parsed)
+    let op_id = parsed.op_id.clone()
+    let principal_id = parsed.principal_id.clone()
+    let want_fault = parsed.simulate_unknown_commit
+    let pre = std.sync.Shared.with_mutex(state) { mut st =>
+        if want_fault && !st.allow_fault_injection {
+            PreDispatchOutcome.Rejected {
+                err: claret.DbError { kind: .Denied, phase: .Validate, write_state: .None },
+            }
+        } else if st.committed_ops.get_view(op_id) is .Some(prev) {
+            if prev.principal_id != principal_id {
+                PreDispatchOutcome.Rejected {
+                    err: claret.DbError { kind: .Denied, phase: .Validate, write_state: .None },
+                }
+            } else {
+                PreDispatchOutcome.AlreadyCommitted { revision: prev.revision }
+            }
+        } else {
+            let verify_res = try st.outbox.verify_dispatchable(principal_id, op_id)
+            match move verify_res {
+                .Err(claret.StoreError { kind: .PrincipalMismatch }) => PreDispatchOutcome.Rejected {
+                    err: claret.DbError { kind: .Denied, phase: .Validate, write_state: .None },
+                },
+                .Err(claret.StoreError { kind: .UnknownCommitSuspended }) => PreDispatchOutcome.Rejected {
+                    err: claret.DbError { kind: .Conflict, phase: .Validate, write_state: .Unknown },
+                },
+                .Err(_) => PreDispatchOutcome.Rejected {
+                    err: claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+                },
+                .Ok(_) => {
+                    let enq_res = try st.outbox.enqueue_with_mem(mut st.outbox_storage, pw)
+                    match move enq_res {
+                        .Err(claret.StoreError { kind: .InvalidOverlay }) => PreDispatchOutcome.Rejected {
+                            err: claret.DbError { kind: .Conflict, phase: .Validate, write_state: .Unknown },
+                        },
+                        .Err(_) => PreDispatchOutcome.Rejected {
+                            err: claret.DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
+                        },
+                        .Ok(_) => {
+                            let drain_res = try st.outbox.drain_for_principal_with_mem(mut st.outbox_storage, principal_id)
+                            match move drain_res {
+                                .Ok(_) => PreDispatchOutcome.Proceed {
+                                    auth: claret.AuthSpec.root(st.user, st.password),
+                                    scope: claret.ScopeSelection { ns: .Some(st.ns_name.clone()), db: .Some(st.db_name.clone()) },
+                                },
+                                .Err(_) => PreDispatchOutcome.Rejected {
+                                    err: claret.DbError { kind: .Unavailable, phase: .Validate, write_state: .None },
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    let (auth, scope) = match move pre {
+        .AlreadyCommitted { revision } => return http.Response.json(200, DispatchOkResponse { ok: true, revision }),
+        .Rejected { err } => return http.Response.json(
+            http_status_for_db_error(err),
+            DispatchErrResponse { ok: false, error: db_error_to_dto(err) },
+        ),
+        .Proceed { auth, scope } => (move auth, move scope),
+    }
+
+    let pool = bridge_pool_share(pool_box)
+    defer claret.SessionPool.release(move pool)
+    let kind = parsed.kind
+    let exec_res: Result<Vec<claret.Value>, claret.DbError> = try pool.with_session(
+        .Some(auth),
+        scope,
+        claret.RequestOptions {},
+        { mut s =>
+            try {
+                let rows = unwrap_statement_rows(s.execute(stmt)?)?
+                if (kind == .Update || kind == .Delete) && rows.is_empty() {
+                    fail claret.DbError { kind: .NotFound, phase: .Query, write_state: .None }
+                }
+                rows
+            }
+        },
+    )
+
+    match move exec_res {
+        .Ok(rows) => {
+            if parsed.simulate_unknown_commit {
+                let unk = claret.DbError { kind: .UnknownCommit, phase: .Commit, write_state: .Unknown }
+                let outbox_ok = std.sync.Shared.with_mutex(state) { mut st =>
+                    (try st.outbox.on_dispatch_result_with_mem(mut st.outbox_storage, op_id, .Err(unk))).is_ok()
+                }
+                if !outbox_ok {
+                    std.sys.Stdio.eprintln("todo_app bridge: failed to record UnknownCommit state in outbox")
+                }
+                return http.Response.json(
+                    503,
+                    DispatchErrResponse { ok: false, error: db_error_to_dto(unk) },
+                )
+            }
+            let first_val: claret.Value = if rows.is_empty() { .None } else { rows[0].clone() }
+            let (rev, outbox_ok) = std.sync.Shared.with_mutex(state) { mut st =>
+                let recorded = (try st.outbox.on_dispatch_result_with_mem(mut st.outbox_storage, op_id, .Ok(first_val))).is_ok()
+                st.revision += 1
+                let next_rev = st.revision
+                st.committed_ops.insert(
+                    op_id.clone(),
+                    CommittedOpRecord { principal_id: principal_id.clone(), revision: next_rev },
+                )
+                (next_rev, recorded)
+            }
+            if !outbox_ok {
+                std.sys.Stdio.eprintln("todo_app bridge: failed to commit outbox state transition")
+            }
+            http.Response.json(200, DispatchOkResponse { ok: true, revision: rev })
+        },
+        .Err(err) => {
+            let outbox_ok = std.sync.Shared.with_mutex(state) { mut st =>
+                (try st.outbox.on_dispatch_result_with_mem(mut st.outbox_storage, op_id, .Err(err))).is_ok()
+            }
+            if !outbox_ok {
+                std.sys.Stdio.eprintln("todo_app bridge: failed to record failed outbox transition")
+            }
+            http.Response.json(
+                http_status_for_db_error(err),
+                DispatchErrResponse { ok: false, error: db_error_to_dto(err) },
+            )
+        },
+    }
+}
+
+priv fn bridge_handle_shutdown(stop_flag: std.sync.Shared<BridgeStop>) -> http.Response {
+    bridge_stop_set(stop_flag)
+    http.Response.json(200, ShutdownResponse { ok: true }).with_header("Connection", "close")
+}
+
+priv layer BridgeApp(
+    move pool_box: std.sync.Shared<std.sync.Mutex<BridgePool>>,
+    move state: std.sync.Shared<std.sync.Mutex<BridgeState>>,
+    move stop_flag: std.sync.Shared<BridgeStop>,
+): http.App
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } {
+    defer close_bridge_pool_shared(move pool_box)
+    defer release_bridge_stop(move stop_flag)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", ROUTE_HEALTH, http.RoutePolicy { max_body: .Some(0) })?
+        b.add(.Get, "/api/snapshot", ROUTE_SNAPSHOT, http.RoutePolicy { max_body: .Some(0) })?
+        b.add(.Post, "/api/outbox/dispatch", ROUTE_DISPATCH, http.RoutePolicy { max_body: .Some(BRIDGE_MAX_BODY_BYTES) })?
+        b.add(.Post, "/api/shutdown", ROUTE_SHUTDOWN, http.RoutePolicy { max_body: .Some(0) })?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(resp) {
+            return resp
+        }
+        match req.route_id() {
+            ROUTE_HEALTH => bridge_handle_health(state),
+            ROUTE_SNAPSHOT => bridge_handle_snapshot(pool_box, state, req),
+            ROUTE_DISPATCH => bridge_handle_dispatch(pool_box, state, req),
+            ROUTE_SHUTDOWN => bridge_handle_shutdown(stop_flag),
+            _ => http.Response.status(404),
+        }
+    }
+}
+
+priv fn run_bridge(env: DbEnv, schema_path: str, port: u16, allow_fault_injection: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { AppError } {
+    // 1. Apply schema.surql idempotently so bridge works on a fresh disposable DB.
+    let (_, schema_idempotent) = apply_schema_sync(env, schema_path)?
+    if !schema_idempotent {
+        fail AppError { message: "bridge schema sync failed idempotency check" }
+    }
+
+    // 2. Open reset-verified SessionPool and seed alice/bob accounts.
+    let pool = claret.SessionPool.new(
+        claret.EndpointConfig.local(env.port),
+        claret.PoolMode.ResetOnRelease,
+        claret.SessionPoolConfig { max_size: 4 },
+    ) catch {
+        err => fail AppError { message: "SessionPool.new failed (${error_kind_str(err.kind)})" },
+    }
+    let seed_res = try seed_demo_accounts(pool, env)
+    if seed_res is .Err(err) {
+        claret.SessionPool.close(move pool)
+        fail err
+    }
+
+    // 3. Bind strictly to loopback 127.0.0.1.
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port },
+        std.sys.ListenOptions {},
+    ) catch {
+        _ => {
+            claret.SessionPool.close(move pool)
+            fail AppError { message: "failed to bind loopback listener on 127.0.0.1:$port" }
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        _ => {
+            claret.SessionPool.close(move pool)
+            fail AppError { message: "failed to read bound listener port" }
+        },
+    }
+
+    let sigs = std.sys.Signals.open([.Int, .Term]) catch {
+        _ => {
+            claret.SessionPool.close(move pool)
+            fail AppError { message: "failed to open signal watcher" }
+        },
+    }
+    defer {
+        let _ = try std.sys.Signals.close(move sigs)
+    }
+
+    let fault_enabled = allow_fault_injection
+        || std.sys.Env.var("CLARET_BRIDGE_ALLOW_FAULT_INJECTION") == .Some("1")
+    let pool_box = std.sync.Shared.new_mutex(BridgePool { pool: move pool })
+    let shared_state = std.sync.Shared.new_mutex(BridgeState {
+        db_name: env.db.clone(),
+        ns_name: env.ns.clone(),
+        user: env.user.clone(),
+        password: env.password.clone(),
+        allow_fault_injection: fault_enabled,
+    })
+    let stop_flag = bridge_stop_new()
+    let stop_tick = stop_flag.share()
+    defer release_bridge_stop(move stop_tick)
+
+    std.sys.Stdio.eprintln("claret todo_app bridge listening on http://127.0.0.1:$bound_port (db=${env.db})")
+
+    provide { BridgeApp(move pool_box, move shared_state, move stop_flag) } {
+        http.serve_on_signals(
+            listener,
+            sigs,
+            http.ServeOptions {
+                addr: http.LOOPBACK,
+                config: http.Config { max_body: BRIDGE_MAX_BODY_BYTES },
+                max_conns: 64,
+                tick_ms: .None,
+                drain_ms: 1_000,
+            },
+            |_ms| -> http.TickAction {
+                if bridge_stop_is_set(stop_tick) {
+                    http.TickAction.Stop
+                } else {
+                    http.TickAction.Continue
+                }
+            },
+        ) catch {
+            _ => fail AppError { message: "HTTP bridge server terminated with error" },
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let cli = parse_cli_args(std.os.args())?
+            let env = load_db_env()?
+            match cli.mode {
+                .Demo => run_demo(env, cli.schema_path)?,
+                .Bridge { port } => run_bridge(env, cli.schema_path, port, cli.allow_fault_injection)?,
+            }
+            0
+        } catch {
+            AppError { message } => {
+                std.sys.Stdio.eprintln("todo_app error: $message")
+                1
+            },
+        }
+    }
+}

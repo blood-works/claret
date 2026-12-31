@@ -157,8 +157,9 @@ priv fn run_phase(
         }
     }
 
-    let version = wait_version(port, 8)
-    if version.is_none() && !home.is_empty() && std.sys.Fs.exists(ssh_cfg)? && std.sys.Fs.exists(ssh_sock)? {
+    let has_colima = !home.is_empty() && std.sys.Fs.exists(ssh_cfg)? && std.sys.Fs.exists(ssh_sock)?
+    let version = wait_version(port, if has_colima { 8 } else { 32 })
+    if version.is_none() && has_colima {
         std.sys.Stdio.write_out("==> phase $phase: open temporary Colima loopback forward on 127.0.0.1:$port\n")?
         let _ = run_capture(
             "ssh",
