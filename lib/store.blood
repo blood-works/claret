@@ -79,7 +79,7 @@ priv fn store_canonical_rid_key(rid: RecordId) -> str {
     let v: Value = .RecordId(rid.clone())
     match try value_to_proto(v) {
         .Ok(pv) => {
-            let wire = surrealdb.protocol.v1.Value.encode(pv)
+            let wire = claret.proto.surrealdb.protocol.v1.Value.encode(pv)
             std.enc.hex_str(wire.view_of())
         },
         .Err(_) => "${rid.table()}:${format_record_key(rid.key())}",
@@ -134,7 +134,7 @@ pub fn make_store_key(principal_id: str, mode: RefreshMode, stmt: Statement) -> 
         let pv = value_to_proto(val) catch {
             _ => fail StoreError { kind: .InvalidKey },
         }
-        let wire = surrealdb.protocol.v1.Value.encode(pv)
+        let wire = claret.proto.surrealdb.protocol.v1.Value.encode(pv)
         buf.push_u64_be(k.len())
         buf.push_str(k)
         buf.push_u64_be(wire.len())
@@ -1402,7 +1402,7 @@ priv fn store_encode_value_b64(v: Value) -> str fails { StoreError } {
     let pv = value_to_proto(v) catch {
         _ => fail StoreError { kind: .InvalidOverlay },
     }
-    let wire = surrealdb.protocol.v1.Value.encode(pv)
+    let wire = claret.proto.surrealdb.protocol.v1.Value.encode(pv)
     std.enc.base64_str(wire.view_of(), .Standard)
 }
 
@@ -1410,7 +1410,7 @@ priv fn store_decode_value_b64(b64: str) -> Value fails { StoreError } {
     let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
         _ => fail StoreError { kind: .IoFailure },
     }
-    let pv = surrealdb.protocol.v1.Value.decode(raw.view_of(), proto.Options {}) catch {
+    let pv = claret.proto.surrealdb.protocol.v1.Value.decode(raw.view_of(), proto.Options {}) catch {
         _ => fail StoreError { kind: .IoFailure },
     }
     value_from_proto(pv) catch {

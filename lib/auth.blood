@@ -220,7 +220,7 @@ priv fn validate_optional_access(access: Option<str>, phase: Phase) fails { DbEr
     }
 }
 
-priv fn validate_record_vars(vars: Map<str, Value>, phase: Phase) -> surrealdb.protocol.v1.Variables fails { DbError } {
+priv fn validate_record_vars(vars: Map<str, Value>, phase: Phase) -> claret.proto.surrealdb.protocol.v1.Variables fails { DbError } {
     statement_to_variables(Statement { sql: "", vars: vars.clone(), writes: false }) catch {
         _ => fail DbError { kind: .InvalidInput, phase, write_state: .None },
     }
@@ -272,12 +272,12 @@ priv fn record_creds_to_proto(
     access: str,
     vars: Map<str, Value>,
     phase: Phase,
-) -> surrealdb.protocol.rpc.v1.RecordCredentials fails { DbError } {
+) -> claret.proto.surrealdb.protocol.rpc.v1.RecordCredentials fails { DbError } {
     if ns.is_empty() || db.is_empty() || access.is_empty() {
         fail DbError { kind: .InvalidInput, phase, write_state: .None }
     }
     let proto_vars = validate_record_vars(vars, phase)?
-    surrealdb.protocol.rpc.v1.RecordCredentials {
+    claret.proto.surrealdb.protocol.rpc.v1.RecordCredentials {
         r#namespace: ns.clone(),
         database: db.clone(),
         access: access.clone(),
@@ -288,15 +288,15 @@ priv fn record_creds_to_proto(
 priv fn auth_spec_to_access_method(
     auth: AuthSpec,
     phase: Phase,
-) -> surrealdb.protocol.rpc.v1.AccessMethod fails { DbError } {
+) -> claret.proto.surrealdb.protocol.rpc.v1.AccessMethod fails { DbError } {
     match auth {
         .Root { username, password } => {
             if username.is_empty() {
                 fail DbError { kind: .InvalidInput, phase, write_state: .None }
             }
             let pw = validate_non_empty_utf8(password, phase)?
-            surrealdb.protocol.rpc.v1.AccessMethod {
-                method: .Some(.User(surrealdb.protocol.rpc.v1.UserCredentials {
+            claret.proto.surrealdb.protocol.rpc.v1.AccessMethod {
+                method: .Some(.User(claret.proto.surrealdb.protocol.rpc.v1.UserCredentials {
                     username: username.clone(),
                     password: move pw,
                 })),
@@ -308,8 +308,8 @@ priv fn auth_spec_to_access_method(
             }
             validate_optional_access(access, phase)?
             let pw = validate_non_empty_utf8(password, phase)?
-            surrealdb.protocol.rpc.v1.AccessMethod {
-                method: .Some(.User(surrealdb.protocol.rpc.v1.UserCredentials {
+            claret.proto.surrealdb.protocol.rpc.v1.AccessMethod {
+                method: .Some(.User(claret.proto.surrealdb.protocol.rpc.v1.UserCredentials {
                     r#namespace: ns.clone(),
                     username: username.clone(),
                     password: move pw,
@@ -323,8 +323,8 @@ priv fn auth_spec_to_access_method(
             }
             validate_optional_access(access, phase)?
             let pw = validate_non_empty_utf8(password, phase)?
-            surrealdb.protocol.rpc.v1.AccessMethod {
-                method: .Some(.User(surrealdb.protocol.rpc.v1.UserCredentials {
+            claret.proto.surrealdb.protocol.rpc.v1.AccessMethod {
+                method: .Some(.User(claret.proto.surrealdb.protocol.rpc.v1.UserCredentials {
                     r#namespace: ns.clone(),
                     database: db.clone(),
                     username: username.clone(),
@@ -335,7 +335,7 @@ priv fn auth_spec_to_access_method(
         },
         .Record { ns, db, access, vars } => {
             let rc = record_creds_to_proto(ns, db, access, vars, phase)?
-            surrealdb.protocol.rpc.v1.AccessMethod {
+            claret.proto.surrealdb.protocol.rpc.v1.AccessMethod {
                 method: .Some(.Record(move rc)),
             }
         },
@@ -344,8 +344,8 @@ priv fn auth_spec_to_access_method(
                 fail DbError { kind: .InvalidInput, phase, write_state: .None }
             }
             let k = validate_non_empty_utf8(key, phase)?
-            surrealdb.protocol.rpc.v1.AccessMethod {
-                method: .Some(.Bearer(surrealdb.protocol.rpc.v1.BearerCredentials {
+            claret.proto.surrealdb.protocol.rpc.v1.AccessMethod {
+                method: .Some(.Bearer(claret.proto.surrealdb.protocol.rpc.v1.BearerCredentials {
                     r#namespace: ns.clone(),
                     database: db.clone(),
                     access: access.clone(),
@@ -370,7 +370,7 @@ priv fn token_pair_access_and_refresh(pair: TokenPair, phase: Phase) -> (str, st
     (move access, move refresh)
 }
 
-priv fn proto_datetime_opt(dt: Option<surrealdb.protocol.v1.Datetime>) -> Option<Datetime> fails { ValueError } {
+priv fn proto_datetime_opt(dt: Option<claret.proto.surrealdb.protocol.v1.Datetime>) -> Option<Datetime> fails { ValueError } {
     match dt {
         .None => .None,
         .Some(d) => {
@@ -382,7 +382,7 @@ priv fn proto_datetime_opt(dt: Option<surrealdb.protocol.v1.Datetime>) -> Option
     }
 }
 
-priv fn token_pair_from_proto(tokens: surrealdb.protocol.rpc.v1.Tokens) -> TokenPair fails { ValueError } {
+priv fn token_pair_from_proto(tokens: claret.proto.surrealdb.protocol.rpc.v1.Tokens) -> TokenPair fails { ValueError } {
     if tokens.access.is_empty() {
         fail .UnsetOneof
     }

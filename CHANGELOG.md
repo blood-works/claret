@@ -4,6 +4,14 @@ All notable changes to Claret are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with pre-release tags while Blood `0.0.28` crypto/TLS remain pre-alpha.
 
+## [0.1.0-alpha.4] - 2027-01-01
+
+### Fixed
+- **End-to-end external Blood package compatibility (`lib/package.blood`, `lib/proto/`, `scripts/blood/proto_gen/main.blood`, `blood-lint.json`):**
+  - Declared explicit `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` and `test_caps` on `lib/package.blood` (and restored `members: ["lib", "cli"]` in `workspace.blood` so `cli`'s `watch -> walk` `.Env`/FFI workspace grant stays cleanly isolated from `claret`'s zero-FFI `caps` ceiling).
+  - Namespaced generated Protobuf/gRPC modules under `claret.proto.surrealdb.protocol.*` (keeping gRPC wire service names and HTTP/2 `:path` strings intact at `/surrealdb.protocol.rpc.v1.SurrealDBService/...`) so Blood `0.0.28` external-package namespace isolation accepts `claret` as a fetched dependency (`blood pkg add github:ivkit/claret@v0.1.0-alpha.4 --path lib`).
+  - Updated `README.md` with the exact verified `blood pkg add` and `Dep` / `Grant` manifest snippet.
+
 ## [0.1.0-alpha.3] - 2027-01-01
 
 ### Changed

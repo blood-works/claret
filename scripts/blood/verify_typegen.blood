@@ -349,7 +349,7 @@ priv fn copy_lib_only_lockfile(src: str, dst: str) needs { std.sys.Fs } fails { 
 priv fn run_verify()
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { VerifyError, std.sys.IoError, std.Malformed } {
-    if !std.sys.Fs.exists("package.blood")? || !std.sys.Fs.exists("package.lock")? {
+    if !std.sys.Fs.exists("lib/package.blood")? || !std.sys.Fs.exists("package.lock")? {
         fail VerifyError { message: "run verify_typegen.blood from the repository root" }
     }
 
@@ -367,13 +367,12 @@ priv fn run_verify()
     if std.sys.Fs.exists("blood-lint.json")? {
         let _ = std.sys.Fs.copy_file("blood-lint.json", td.join("blood-lint.json")?)?
     }
-    let _ = std.sys.Fs.copy_file("package.blood", td.join("package.blood")?)?
     copy_lib_tree("lib", lib_dst)?
 
     std.sys.write_text(
         td.join("workspace.blood")?,
         r#"Workspace {
-    members: [".", "fixture"]
+    members: ["lib", "fixture"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

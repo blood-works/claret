@@ -905,8 +905,8 @@ priv fn fam_grpc_frame(wire: Vec<u8>) -> Vec<u8> {
     }
 }
 
-priv fn fam_proto_uuid(seed: u8) -> surrealdb.protocol.v1.Uuid {
-    surrealdb.protocol.v1.Uuid {
+priv fn fam_proto_uuid(seed: u8) -> claret.proto.surrealdb.protocol.v1.Uuid {
+    claret.proto.surrealdb.protocol.v1.Uuid {
         bytes: [seed, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, seed],
     }
 }
@@ -1009,26 +1009,26 @@ priv fn fam_mock_serve_one_inner(
         let path = head.path
 
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
-            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
+            let resp = claret.proto.surrealdb.protocol.rpc.v1.AttachSessionResponse {
                 session: .Some(fam_proto_uuid(seed)),
             }
-            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(claret.proto.surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
         } else if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
-            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(claret.proto.surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
         } else if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin" {
-            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(surrealdb.protocol.rpc.v1.SigninResponse.encode(.{})))
+            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(claret.proto.surrealdb.protocol.rpc.v1.SigninResponse.encode(.{})))
         } else if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Use" {
-            let resp = surrealdb.protocol.rpc.v1.UseResponse { r#namespace: "ns", database: "db" }
-            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(surrealdb.protocol.rpc.v1.UseResponse.encode(resp)))
+            let resp = claret.proto.surrealdb.protocol.rpc.v1.UseResponse { r#namespace: "ns", database: "db" }
+            fam_mock_respond_ok(mut socket, stream, fam_grpc_frame(claret.proto.surrealdb.protocol.rpc.v1.UseResponse.encode(resp)))
         } else if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Subscribe" {
             let lqid = fam_proto_uuid(88)
             if hold_open {
                 let _ = try socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
-                let begin_wire = fam_grpc_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                let begin_wire = fam_grpc_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                         subscription_id: .Some(fam_proto_uuid(89)),
                         live_query_id: .Some(lqid.clone()),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
                     })),
                 }))
                 let _ = try socket.send_data(stream, begin_wire.view_of(), false)
@@ -1041,54 +1041,54 @@ priv fn fam_mock_serve_one_inner(
                 continue
             }
             let body: Vec<u8> = []
-            body.append_move(fam_grpc_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+            body.append_move(fam_grpc_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                     subscription_id: .Some(fam_proto_uuid(89)),
                     live_query_id: .Some(lqid.clone()),
-                    cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                    cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
                 })),
             })))
             for idx in 0..notif_count {
                 let key_s = "${idx + 2}"
-                body.append_move(fam_grpc_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                body.append_move(fam_grpc_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                         live_query_id: .Some(lqid.clone()),
                         action: .Created,
-                        record_id: .Some(surrealdb.protocol.v1.RecordId {
+                        record_id: .Some(claret.proto.surrealdb.protocol.v1.RecordId {
                             table: "item",
-                            id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .Some(.r#String(key_s.clone())) }),
+                            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey { id: .Some(.r#String(key_s.clone())) }),
                         }),
-                        value: .Some(surrealdb.protocol.v1.Value {
-                            value: .Some(.Object(surrealdb.protocol.v1.Object {
+                        value: .Some(claret.proto.surrealdb.protocol.v1.Value {
+                            value: .Some(.Object(claret.proto.surrealdb.protocol.v1.Object {
                                 items: [
-                                    surrealdb.protocol.v1.KeyValue {
+                                    claret.proto.surrealdb.protocol.v1.KeyValue {
                                         key: "id",
-                                        value: .Some(surrealdb.protocol.v1.Value {
-                                            value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+                                        value: .Some(claret.proto.surrealdb.protocol.v1.Value {
+                                            value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
                                                 table: "item",
-                                                id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .Some(.r#String(move key_s)) }),
+                                                id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey { id: .Some(.r#String(move key_s)) }),
                                             })),
                                         }),
                                     },
-                                    surrealdb.protocol.v1.KeyValue {
+                                    claret.proto.surrealdb.protocol.v1.KeyValue {
                                         key: "name",
-                                        value: .Some(surrealdb.protocol.v1.Value { value: .Some(.r#String("two")) }),
+                                        value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.r#String("two")) }),
                                     },
-                                    surrealdb.protocol.v1.KeyValue {
+                                    claret.proto.surrealdb.protocol.v1.KeyValue {
                                         key: "score",
-                                        value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(20)) }),
+                                        value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(20)) }),
                                     },
                                 ],
                             })),
                         }),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: idx + 2, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: idx + 2, sequence: 0 }),
                     })),
                 })))
             }
-            body.append_move(fam_grpc_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+            body.append_move(fam_grpc_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                     reason: .Killed,
-                    cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: notif_count + 2, sequence: 0 }),
+                    cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: notif_count + 2, sequence: 0 }),
                 })),
             })))
             fam_mock_respond_ok(mut socket, stream, move body)

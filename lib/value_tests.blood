@@ -30,8 +30,8 @@ priv fn dec(s: str) -> decimal.Decimal fails { DecodeError } {
 
 priv fn assert_proto_round_trip(v: Value) fails { ValueError, proto.Error } {
     let pv = value_to_proto(v)?
-    let wire = surrealdb.protocol.v1.Value.encode(pv)
-    let decoded_pv = surrealdb.protocol.v1.Value.decode(wire.view_of(), proto.Options {})?
+    let wire = claret.proto.surrealdb.protocol.v1.Value.encode(pv)
+    let decoded_pv = claret.proto.surrealdb.protocol.v1.Value.decode(wire.view_of(), proto.Options {})?
     let round_tripped = value_from_proto(decoded_pv)?
     assert round_tripped == v
 }
@@ -477,65 +477,65 @@ test "checked domain constructors and std.time conversions" {
 
 test "value_from_proto and value_to_proto reject malformed wire inputs, unset oneofs, and depth > 64" {
     // Unset Value.value oneof MUST fail
-    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .None })) is .Err(.UnsetOneof)
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .None })) is .Err(.UnsetOneof)
 
     // Malformed Decimal and BigDecimal on wire MUST fail
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Decimal(surrealdb.protocol.v1.Decimal { value: "not-a-num" })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Decimal(claret.proto.surrealdb.protocol.v1.Decimal { value: "not-a-num" })),
     })) is .Err(.InvalidDecimal)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Bigdecimal(surrealdb.protocol.v1.BigDecimal { value: "1e5" })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Bigdecimal(claret.proto.surrealdb.protocol.v1.BigDecimal { value: "1e5" })),
     })) is .Err(.InvalidDecimal)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Bigdecimal(surrealdb.protocol.v1.BigDecimal { value: repeat_char("1", 4_097) })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Bigdecimal(claret.proto.surrealdb.protocol.v1.BigDecimal { value: repeat_char("1", 4_097) })),
     })) is .Err(.InvalidDecimal)
 
     // Non-finite Point, unset Geometry, missing Polygon.exterior MUST fail on both decode and encode
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Geometry(surrealdb.protocol.v1.Geometry { geometry: .None })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Geometry(claret.proto.surrealdb.protocol.v1.Geometry { geometry: .None })),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Geometry(surrealdb.protocol.v1.Geometry {
-            geometry: .Some(.Point(surrealdb.protocol.v1.Point { x: std.f64.INFINITY, y: 0.0 })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Geometry(claret.proto.surrealdb.protocol.v1.Geometry {
+            geometry: .Some(.Point(claret.proto.surrealdb.protocol.v1.Point { x: std.f64.INFINITY, y: 0.0 })),
         })),
     })) is .Err(.InvalidGeometry)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Geometry(surrealdb.protocol.v1.Geometry {
-            geometry: .Some(.Polygon(surrealdb.protocol.v1.Polygon { exterior: .None, interiors: [] })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Geometry(claret.proto.surrealdb.protocol.v1.Geometry {
+            geometry: .Some(.Polygon(claret.proto.surrealdb.protocol.v1.Polygon { exterior: .None, interiors: [] })),
         })),
     })) is .Err(.UnsetOneof)
     assert (try value_to_proto(.Geometry(.Point(Point { x: std.f64.NAN, y: 0.0 })))) is .Err(.InvalidGeometry)
 
     // Object with unset KeyValue.value or nested unset oneof MUST fail
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Object(surrealdb.protocol.v1.Object {
-            items: [surrealdb.protocol.v1.KeyValue { key: "k", value: .None }],
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Object(claret.proto.surrealdb.protocol.v1.Object {
+            items: [claret.proto.surrealdb.protocol.v1.KeyValue { key: "k", value: .None }],
         })),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Object(surrealdb.protocol.v1.Object {
-            items: [surrealdb.protocol.v1.KeyValue {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Object(claret.proto.surrealdb.protocol.v1.Object {
+            items: [claret.proto.surrealdb.protocol.v1.KeyValue {
                 key: "k",
-                value: .Some(surrealdb.protocol.v1.Value { value: .None }),
+                value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .None }),
             }],
         })),
     })) is .Err(.UnsetOneof)
 
     // Duplicate keys in proto Object MUST fail
-    let dup_obj = surrealdb.protocol.v1.Value {
-        value: .Some(.Object(surrealdb.protocol.v1.Object {
+    let dup_obj = claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Object(claret.proto.surrealdb.protocol.v1.Object {
             items: [
-                surrealdb.protocol.v1.KeyValue {
+                claret.proto.surrealdb.protocol.v1.KeyValue {
                     key: "a",
-                    value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }),
+                    value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }),
                 },
-                surrealdb.protocol.v1.KeyValue {
+                claret.proto.surrealdb.protocol.v1.KeyValue {
                     key: "b",
-                    value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(2)) }),
+                    value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(2)) }),
                 },
-                surrealdb.protocol.v1.KeyValue {
+                claret.proto.surrealdb.protocol.v1.KeyValue {
                     key: "a",
-                    value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(3)) }),
+                    value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(3)) }),
                 },
             ],
         })),
@@ -543,56 +543,56 @@ test "value_from_proto and value_to_proto reject malformed wire inputs, unset on
     assert (try value_from_proto(dup_obj)) is .Err(.DuplicateKey)
 
     // Invalid UUID length and temporal ranges from wire MUST fail
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Uuid(surrealdb.protocol.v1.Uuid { bytes: [1, 2, 3] })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Uuid(claret.proto.surrealdb.protocol.v1.Uuid { bytes: [1, 2, 3] })),
     })) is .Err(.InvalidUuid)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Datetime(surrealdb.protocol.v1.Datetime { seconds: 0, nanos: 1_000_000_000 })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Datetime(claret.proto.surrealdb.protocol.v1.Datetime { seconds: 0, nanos: 1_000_000_000 })),
     })) is .Err(.InvalidNanos)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Duration(surrealdb.protocol.v1.Duration { seconds: 0, nanos: 1_000_000_000 })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Duration(claret.proto.surrealdb.protocol.v1.Duration { seconds: 0, nanos: 1_000_000_000 })),
     })) is .Err(.InvalidNanos)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Timestamp(surrealdb.protocol.v1.Timestamp { seconds: 0, nanos: 1_000_000_000 })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Timestamp(claret.proto.surrealdb.protocol.v1.Timestamp { seconds: 0, nanos: 1_000_000_000 })),
     })) is .Err(.InvalidNanos)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Date(surrealdb.protocol.v1.PlainDate { days: -96_465_293 })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Date(claret.proto.surrealdb.protocol.v1.PlainDate { days: -96_465_293 })),
     })) is .Err(.InvalidNumberRange)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Time(surrealdb.protocol.v1.PlainTime { nanos: 86_400_000_000_001 })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Time(claret.proto.surrealdb.protocol.v1.PlainTime { nanos: 86_400_000_000_001 })),
     })) is .Err(.InvalidNumberRange)
 
     // RecordId with unset id, unset RecordIdKey.id, invalid-length Uuid, or duplicate object key MUST fail
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId { table: "person", id: .None })),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId { table: "person", id: .None })),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "person",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .None }),
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey { id: .None }),
         })),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "person",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey {
-                id: .Some(.Uuid(surrealdb.protocol.v1.Uuid { bytes: [1, 2, 3, 4] })),
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Uuid(claret.proto.surrealdb.protocol.v1.Uuid { bytes: [1, 2, 3, 4] })),
             }),
         })),
     })) is .Err(.InvalidUuid)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "event",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey {
-                id: .Some(.Object(surrealdb.protocol.v1.Object {
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Object(claret.proto.surrealdb.protocol.v1.Object {
                     items: [
-                        surrealdb.protocol.v1.KeyValue {
+                        claret.proto.surrealdb.protocol.v1.KeyValue {
                             key: "k",
-                            value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }),
+                            value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }),
                         },
-                        surrealdb.protocol.v1.KeyValue {
+                        claret.proto.surrealdb.protocol.v1.KeyValue {
                             key: "k",
-                            value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(2)) }),
+                            value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(2)) }),
                         },
                     ],
                 })),
@@ -601,142 +601,142 @@ test "value_from_proto and value_to_proto reject malformed wire inputs, unset on
     })) is .Err(.DuplicateKey)
 
     // Non-finite Float64 inside RecordIdKey MUST fail symmetrically with RecordId.new and encode
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "t",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .Some(.Float64(std.f64.NAN)) }),
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey { id: .Some(.Float64(std.f64.NAN)) }),
         })),
     })) is .Err(.InvalidNumberRange)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "t",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .Some(.Float64(std.f64.INFINITY)) }),
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey { id: .Some(.Float64(std.f64.INFINITY)) }),
         })),
     })) is .Err(.InvalidNumberRange)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "t",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey { id: .Some(.Float64(-std.f64.INFINITY)) }),
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey { id: .Some(.Float64(-std.f64.INFINITY)) }),
         })),
     })) is .Err(.InvalidNumberRange)
 
     // Unset Value inside Array or Set MUST fail
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Array(surrealdb.protocol.v1.Array {
-            values: [surrealdb.protocol.v1.Value { value: .None }],
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Array(claret.proto.surrealdb.protocol.v1.Array {
+            values: [claret.proto.surrealdb.protocol.v1.Value { value: .None }],
         })),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Set(surrealdb.protocol.v1.Set {
-            values: [surrealdb.protocol.v1.Value { value: .None }],
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Set(claret.proto.surrealdb.protocol.v1.Set {
+            values: [claret.proto.surrealdb.protocol.v1.Value { value: .None }],
         })),
     })) is .Err(.UnsetOneof)
 
     // Sized numbers: out-of-range and inexact F16 MUST fail; NaN and +/-Inf F16 are representable
-    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.I8(128)) })) is .Err(.InvalidNumberRange)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.I8(-129)) })) is .Err(.InvalidNumberRange)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.U8(256)) })) is .Err(.InvalidNumberRange)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.I16(32768)) })) is .Err(.InvalidNumberRange)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.U16(65536)) })) is .Err(.InvalidNumberRange)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(0.1f32)) })) is .Err(.InvalidNumberRange)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(65536.0f32)) })) is .Err(.InvalidNumberRange)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(-65536.0f32)) })) is .Err(.InvalidNumberRange)
-    let f16_nan = value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(std.f32.NAN)) })?
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.I8(128)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.I8(-129)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.U8(256)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.I16(32768)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.U16(65536)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.F16(0.1f32)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.F16(65536.0f32)) })) is .Err(.InvalidNumberRange)
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.F16(-65536.0f32)) })) is .Err(.InvalidNumberRange)
+    let f16_nan = value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.F16(std.f32.NAN)) })?
     assert f16_nan is .F16(h) && h.is_nan()
-    assert value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(std.f32.INFINITY)) })? == .F16(Float16.from_bits(0x7c00u16))
-    assert value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.F16(-std.f32.INFINITY)) })? == .F16(Float16.from_bits(0xfc00u16))
+    assert value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.F16(std.f32.INFINITY)) })? == .F16(Float16.from_bits(0x7c00u16))
+    assert value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.F16(-std.f32.INFINITY)) })? == .F16(Float16.from_bits(0xfc00u16))
 
     // StringRecordId wire decode -> Value.Unsupported { kind_tag: "string_record_id" }
-    let srid = value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.StringRecordId("person:ada")) })?
+    let srid = value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.StringRecordId("person:ada")) })?
     assert srid == .Unsupported { kind_tag: "string_record_id" }
 
     // Unset Range and RecordIdKeyRange oneofs (start/end missing, unset, and unset inner bound) MUST fail
-    let unbounded_v = surrealdb.protocol.v1.ValueBound {
-        bound: .Some(.Unbounded(surrealdb.protocol.v1.NullValue {})),
+    let unbounded_v = claret.proto.surrealdb.protocol.v1.ValueBound {
+        bound: .Some(.Unbounded(claret.proto.surrealdb.protocol.v1.NullValue {})),
     }
-    let unset_v = surrealdb.protocol.v1.ValueBound { bound: .None }
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range { start: .None, end: .Some(Box.new(unbounded_v.clone())) }))),
+    let unset_v = claret.proto.surrealdb.protocol.v1.ValueBound { bound: .None }
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.Range { start: .None, end: .Some(Box.new(unbounded_v.clone())) }))),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range { start: .Some(Box.new(unbounded_v.clone())), end: .None }))),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.Range { start: .Some(Box.new(unbounded_v.clone())), end: .None }))),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.Range {
             start: .Some(Box.new(unset_v.clone())),
             end: .Some(Box.new(unbounded_v.clone())),
         }))),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.Range {
             start: .Some(Box.new(unbounded_v.clone())),
             end: .Some(Box.new(unset_v)),
         }))),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range {
-            start: .Some(Box.new(surrealdb.protocol.v1.ValueBound {
-                bound: .Some(.Inclusive(Box.new(surrealdb.protocol.v1.Value { value: .None }))),
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.Range {
+            start: .Some(Box.new(claret.proto.surrealdb.protocol.v1.ValueBound {
+                bound: .Some(.Inclusive(Box.new(claret.proto.surrealdb.protocol.v1.Value { value: .None }))),
             })),
             end: .Some(Box.new(unbounded_v)),
         }))),
     })) is .Err(.UnsetOneof)
 
-    let unbounded_rk = surrealdb.protocol.v1.RecordIdKeyBound {
-        bound: .Some(.Unbounded(surrealdb.protocol.v1.NullValue {})),
+    let unbounded_rk = claret.proto.surrealdb.protocol.v1.RecordIdKeyBound {
+        bound: .Some(.Unbounded(claret.proto.surrealdb.protocol.v1.NullValue {})),
     }
-    let unset_rk = surrealdb.protocol.v1.RecordIdKeyBound { bound: .None }
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    let unset_rk = claret.proto.surrealdb.protocol.v1.RecordIdKeyBound { bound: .None }
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "t",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey {
-                id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKeyRange {
                     start: .None,
                     end: .Some(Box.new(unbounded_rk.clone())),
                 }))),
             }),
         })),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "t",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey {
-                id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKeyRange {
                     start: .Some(Box.new(unbounded_rk.clone())),
                     end: .None,
                 }))),
             }),
         })),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "t",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey {
-                id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKeyRange {
                     start: .Some(Box.new(unset_rk.clone())),
                     end: .Some(Box.new(unbounded_rk.clone())),
                 }))),
             }),
         })),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "t",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey {
-                id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKeyRange {
                     start: .Some(Box.new(unbounded_rk.clone())),
                     end: .Some(Box.new(unset_rk)),
                 }))),
             }),
         })),
     })) is .Err(.UnsetOneof)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "t",
-            id: .Some(surrealdb.protocol.v1.RecordIdKey {
-                id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
-                    start: .Some(Box.new(surrealdb.protocol.v1.RecordIdKeyBound {
-                        bound: .Some(.Exclusive(Box.new(surrealdb.protocol.v1.RecordIdKey { id: .None }))),
+            id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey {
+                id: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKeyRange {
+                    start: .Some(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKeyBound {
+                        bound: .Some(.Exclusive(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKey { id: .None }))),
                     })),
                     end: .Some(Box.new(unbounded_rk)),
                 }))),
@@ -749,12 +749,12 @@ test "value_from_proto and value_to_proto reject malformed wire inputs, unset on
     let deep_geom = Geometry.Point(Point.new(0.0, 0.0)?)
     let deep_range = Value.Int(1)
     let deep_rk_range = RecordKey.Int(1)
-    let deep_pv = surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }
-    let deep_pg = surrealdb.protocol.v1.Geometry {
-        geometry: .Some(.Point(surrealdb.protocol.v1.Point { x: 0.0, y: 0.0 })),
+    let deep_pv = claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }
+    let deep_pg = claret.proto.surrealdb.protocol.v1.Geometry {
+        geometry: .Some(.Point(claret.proto.surrealdb.protocol.v1.Point { x: 0.0, y: 0.0 })),
     }
-    let deep_pr = surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }
-    let deep_prk = surrealdb.protocol.v1.RecordIdKey { id: .Some(.Int64(1)) }
+    let deep_pr = claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }
+    let deep_prk = claret.proto.surrealdb.protocol.v1.RecordIdKey { id: .Some(.Int64(1)) }
     for _ in 0..65 {
         deep_arr = Value.Array([move deep_arr])
         deep_geom = Geometry.Collection([move deep_geom])
@@ -766,29 +766,29 @@ test "value_from_proto and value_to_proto reject malformed wire inputs, unset on
             start: .Inclusive(Box.new(move deep_rk_range)),
             end: .Unbounded,
         }))
-        deep_pv = surrealdb.protocol.v1.Value {
-            value: .Some(.Array(surrealdb.protocol.v1.Array { values: [move deep_pv] })),
+        deep_pv = claret.proto.surrealdb.protocol.v1.Value {
+            value: .Some(.Array(claret.proto.surrealdb.protocol.v1.Array { values: [move deep_pv] })),
         }
-        deep_pg = surrealdb.protocol.v1.Geometry {
-            geometry: .Some(.Collection(surrealdb.protocol.v1.GeometryCollection { geometries: [move deep_pg] })),
+        deep_pg = claret.proto.surrealdb.protocol.v1.Geometry {
+            geometry: .Some(.Collection(claret.proto.surrealdb.protocol.v1.GeometryCollection { geometries: [move deep_pg] })),
         }
-        deep_pr = surrealdb.protocol.v1.Value {
-            value: .Some(.Range(Box.new(surrealdb.protocol.v1.Range {
-                start: .Some(Box.new(surrealdb.protocol.v1.ValueBound {
+        deep_pr = claret.proto.surrealdb.protocol.v1.Value {
+            value: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.Range {
+                start: .Some(Box.new(claret.proto.surrealdb.protocol.v1.ValueBound {
                     bound: .Some(.Inclusive(Box.new(move deep_pr))),
                 })),
-                end: .Some(Box.new(surrealdb.protocol.v1.ValueBound {
-                    bound: .Some(.Unbounded(surrealdb.protocol.v1.NullValue {})),
+                end: .Some(Box.new(claret.proto.surrealdb.protocol.v1.ValueBound {
+                    bound: .Some(.Unbounded(claret.proto.surrealdb.protocol.v1.NullValue {})),
                 })),
             }))),
         }
-        deep_prk = surrealdb.protocol.v1.RecordIdKey {
-            id: .Some(.Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
-                start: .Some(Box.new(surrealdb.protocol.v1.RecordIdKeyBound {
+        deep_prk = claret.proto.surrealdb.protocol.v1.RecordIdKey {
+            id: .Some(.Range(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKeyRange {
+                start: .Some(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKeyBound {
                     bound: .Some(.Inclusive(Box.new(move deep_prk))),
                 })),
-                end: .Some(Box.new(surrealdb.protocol.v1.RecordIdKeyBound {
-                    bound: .Some(.Unbounded(surrealdb.protocol.v1.NullValue {})),
+                end: .Some(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKeyBound {
+                    bound: .Some(.Unbounded(claret.proto.surrealdb.protocol.v1.NullValue {})),
                 })),
             }))),
         }
@@ -796,12 +796,12 @@ test "value_from_proto and value_to_proto reject malformed wire inputs, unset on
     assert (try value_to_proto(deep_arr)) is .Err(.NestingTooDeep)
     assert (try value_from_proto(deep_pv)) is .Err(.NestingTooDeep)
     assert (try value_to_proto(.Geometry(deep_geom))) is .Err(.NestingTooDeep)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value { value: .Some(.Geometry(deep_pg)) })) is .Err(.NestingTooDeep)
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Geometry(deep_pg)) })) is .Err(.NestingTooDeep)
     assert (try value_to_proto(deep_range)) is .Err(.NestingTooDeep)
     assert (try value_from_proto(deep_pr)) is .Err(.NestingTooDeep)
     assert (try value_to_proto(.RecordId(RecordId { table: "t", key: move deep_rk_range }))) is .Err(.NestingTooDeep)
-    assert (try value_from_proto(surrealdb.protocol.v1.Value {
-        value: .Some(.RecordId(surrealdb.protocol.v1.RecordId {
+    assert (try value_from_proto(claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
             table: "t",
             id: .Some(move deep_prk),
         })),

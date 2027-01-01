@@ -50,13 +50,36 @@ You need **Blood 0.0.28**, **Clang 16+**, and **Git**.
 
 ### Add `claret` as a Blood package
 
-Preview the exact capability flags and transitive `Grant` entries for your workspace before editing manifests:
+Add `claret` directly from GitHub (`lib/` contains the pure-Blood library manifest with explicit `caps`, zero FFI, and zero `.Env`/`.Stdio` requirements). Preview the required flags and transitive `Grant` entries first:
 
 ```sh
-blood pkg add github:blood-works/claret@v0.1.0-alpha.3 --dry-run
+blood pkg add github:ivkit/claret@v0.1.0-alpha.4 --path lib --dry-run
 ```
 
-Then add any printed `Grant` entries to your `workspace.blood` (or standalone `package.blood`), re-run `blood pkg add` with the printed `--caps` flags, and lock and verify your workspace:
+Or add the `Dep` and transitive `.Blood` `Grant` entries to your `package.blood` (or `grants` in `workspace.blood`):
+
+```blood
+Package {
+    name: "my_app"
+    toolchain: "0.0.28"
+    deps: [
+        Dep {
+            name: "claret"
+            source: .Git { url: "https://github.com/ivkit/claret.git", tag: "v0.1.0-alpha.4", path: "lib" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+    grants: [
+        Grant { via: ["claret", "grpc"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["claret", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["claret", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["claret", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["claret", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
+```
+
+Then lock and verify your workspace:
 
 ```sh
 blood pkg lock
@@ -65,14 +88,14 @@ blood test
 ```
 
 > [!TIP]
-> `claret` declares its own `package.blood` at the repository root (`src: "lib"`, `version: "0.1.0"`) alongside `workspace.blood` (`members: [".", "cli"]`). External consumers pull only the pure-Blood `claret` library (`lib/`) — never `claret_cli`, `pkg/watch`, `pkg/mcp`, or any FFI.
+> Because `claret` (`lib/package.blood`) and `claret_cli` (`cli/package.blood`) are separate workspace members, downstream consumers pulling `--path lib` get only the pure-Blood `claret` library — never `claret_cli`, `pkg/watch`, `pkg/mcp`, or any FFI.
 
 ### Build the `claret` CLI from source
 
 Clone the repository and build the native `claret` executable (the first `blood pkg fetch` needs access to the official Blood repository):
 
 ```sh
-git clone https://github.com/blood-works/claret.git
+git clone https://github.com/ivkit/claret.git
 cd claret
 blood pkg fetch
 mkdir -p build
@@ -80,7 +103,7 @@ blood --frozen build claret_cli.main -o build/claret
 ./build/claret --help
 ```
 
-Prebuilt SHA-256 checksummed binaries for `macos-arm64` and `linux-x86_64` are also attached to tagged [GitHub Releases](https://github.com/blood-works/claret/releases).
+Prebuilt SHA-256 checksummed binaries for `macos-arm64` and `linux-x86_64` are also attached to tagged [GitHub Releases](https://github.com/ivkit/claret/releases).
 
 ---
 
@@ -338,7 +361,7 @@ Pinned on **Blood `0.0.28`** (`Apple M5 Pro`, `Darwin 25.5.0`, `arm64`, `Apple c
 
 | Package | Manifest | Direct `.Blood` dependencies | Host capabilities | FFI |
 | --- | --- | --- | --- | --- |
-| `claret` (library) | [`package.blood`](package.blood) (`src: "lib"`) | `grpc`, `http`, `tls`, `proto`, `pool`, `decimal`, `toml`, `regex` | `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler` (transitive `http` grants: `schedule`, `tls.io`) | **None** |
+| `claret` (library) | [`lib/package.blood`](lib/package.blood) | `grpc`, `http`, `tls`, `proto`, `pool`, `decimal`, `toml`, `regex` | `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler` (transitive `http` grants: `schedule`, `tls.io`) | **None** |
 | `claret_cli` (CLI + MCP) | [`cli/package.blood`](cli/package.blood) | `claret`, `http`, `grpc`, `tls`, `decimal`, `watch`, `jsonrpc`, `mcp`, `mcp.stdio` | Above + `.Env`, `.Stdio` | `watch` / `walk` only |
 
 ### Safety invariants & current limitations

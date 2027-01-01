@@ -342,7 +342,7 @@ priv fn mock_decode_single(body: Vec<u8>) -> Vec<u8> {
 }
 
 priv fn assert_mock_tx_context(
-    ctx_opt: Option<surrealdb.protocol.rpc.v1.RequestContext>,
+    ctx_opt: Option<claret.proto.surrealdb.protocol.rpc.v1.RequestContext>,
     session_id: Vec<u8>,
     last_tx_id: Vec<u8>,
 ) {
@@ -412,22 +412,22 @@ priv fn serve_one_mock_conn_inner(
         let path = head.path
 
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
-            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
-                session: .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
+            let resp = claret.proto.surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(claret.proto.surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
             }
-            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            mock_respond_ok(mut socket, stream, mock_frame_single(claret.proto.surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin" {
-            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.SigninResponse.encode(.{})))
+            mock_respond_ok(mut socket, stream, mock_frame_single(claret.proto.surrealdb.protocol.rpc.v1.SigninResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Use" {
-            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.UseResponse.encode(.{})))
+            mock_respond_ok(mut socket, stream, mock_frame_single(claret.proto.surrealdb.protocol.rpc.v1.UseResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
-            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            mock_respond_ok(mut socket, stream, mock_frame_single(claret.proto.surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/BeginTransaction" {
@@ -438,15 +438,15 @@ priv fn serve_one_mock_conn_inner(
             if cancel_on_begin is .Some(tok) {
                 tok.cancel()
             }
-            let resp = surrealdb.protocol.rpc.v1.BeginTransactionResponse {
-                transaction: .Some(surrealdb.protocol.v1.Uuid { bytes: move tx_id }),
+            let resp = claret.proto.surrealdb.protocol.rpc.v1.BeginTransactionResponse {
+                transaction: .Some(claret.proto.surrealdb.protocol.v1.Uuid { bytes: move tx_id }),
             }
-            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.BeginTransactionResponse.encode(resp)))
+            mock_respond_ok(mut socket, stream, mock_frame_single(claret.proto.surrealdb.protocol.rpc.v1.BeginTransactionResponse.encode(resp)))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CommitTransaction" {
             let raw = mock_decode_single(message.body)
-            let req = surrealdb.protocol.rpc.v1.CommitTransactionRequest.decode(raw.view_of(), opts) catch {
+            let req = claret.proto.surrealdb.protocol.rpc.v1.CommitTransactionRequest.decode(raw.view_of(), opts) catch {
                 proto.Error { .. } => {
                     assert false
                     mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad commit request"))
@@ -463,12 +463,12 @@ priv fn serve_one_mock_conn_inner(
             if mode == 2 {
                 break
             }
-            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.CommitTransactionResponse.encode(.{})))
+            mock_respond_ok(mut socket, stream, mock_frame_single(claret.proto.surrealdb.protocol.rpc.v1.CommitTransactionResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CancelTransaction" {
             let raw = mock_decode_single(message.body)
-            let req = surrealdb.protocol.rpc.v1.CancelTransactionRequest.decode(raw.view_of(), opts) catch {
+            let req = claret.proto.surrealdb.protocol.rpc.v1.CancelTransactionRequest.decode(raw.view_of(), opts) catch {
                 proto.Error { .. } => {
                     assert false
                     mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad cancel request"))
@@ -482,12 +482,12 @@ priv fn serve_one_mock_conn_inner(
                 mock_respond_status(mut socket, stream, grpc.Status.unavailable("cancel rejected"))
                 continue
             }
-            mock_respond_ok(mut socket, stream, mock_frame_single(surrealdb.protocol.rpc.v1.CancelTransactionResponse.encode(.{})))
+            mock_respond_ok(mut socket, stream, mock_frame_single(claret.proto.surrealdb.protocol.rpc.v1.CancelTransactionResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Query" {
             let raw = mock_decode_single(message.body)
-            let req = surrealdb.protocol.rpc.v1.QueryRequest.decode(raw.view_of(), opts) catch {
+            let req = claret.proto.surrealdb.protocol.rpc.v1.QueryRequest.decode(raw.view_of(), opts) catch {
                 proto.Error { .. } => {
                     mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad query request"))
                     continue
@@ -525,52 +525,52 @@ priv fn serve_one_mock_conn_inner(
                 break
             }
             let row_val = if mode == 1 {
-                surrealdb.protocol.v1.Value {
-                    value: .Some(.Object(surrealdb.protocol.v1.Object {
+                claret.proto.surrealdb.protocol.v1.Value {
+                    value: .Some(.Object(claret.proto.surrealdb.protocol.v1.Object {
                         items: [
-                            surrealdb.protocol.v1.KeyValue {
+                            claret.proto.surrealdb.protocol.v1.KeyValue {
                                 key: "wrong",
-                                value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }),
+                                value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(1)) }),
                             },
                         ],
                     })),
                 }
             } else {
-                surrealdb.protocol.v1.Value {
-                    value: .Some(.Object(surrealdb.protocol.v1.Object {
+                claret.proto.surrealdb.protocol.v1.Value {
+                    value: .Some(.Object(claret.proto.surrealdb.protocol.v1.Object {
                         items: [
-                            surrealdb.protocol.v1.KeyValue {
+                            claret.proto.surrealdb.protocol.v1.KeyValue {
                                 key: "count",
-                                value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(7)) }),
+                                value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(7)) }),
                             },
-                            surrealdb.protocol.v1.KeyValue {
+                            claret.proto.surrealdb.protocol.v1.KeyValue {
                                 key: "name",
-                                value: .Some(surrealdb.protocol.v1.Value { value: .Some(.r#String("ada")) }),
+                                value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.r#String("ada")) }),
                             },
                         ],
                     })),
                 }
             }
-            let begin_f = surrealdb.protocol.rpc.v1.QueryResponse {
-                frame: .Some(.Begin(surrealdb.protocol.rpc.v1.QueryBegin { statement_count: 1 })),
+            let begin_f = claret.proto.surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.QueryBegin { statement_count: 1 })),
             }
-            let batch_f = surrealdb.protocol.rpc.v1.QueryResponse {
-                frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+            let batch_f = claret.proto.surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Batch(claret.proto.surrealdb.protocol.rpc.v1.QueryBatchFrame {
                     query_index: 0,
                     batch_index: 0,
                     kind: .Single,
-                    payload: .Some(.Values(surrealdb.protocol.rpc.v1.ValueBatch {
+                    payload: .Some(.Values(claret.proto.surrealdb.protocol.rpc.v1.ValueBatch {
                         values: [move row_val],
                     })),
                 })),
             }
-            let end_f = surrealdb.protocol.rpc.v1.QueryResponse {
-                frame: .Some(.End(surrealdb.protocol.rpc.v1.QueryEnd { result_count: 1 })),
+            let end_f = claret.proto.surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.QueryEnd { result_count: 1 })),
             }
             let body: Vec<u8> = []
-            body.append_move(mock_frame_single(surrealdb.protocol.rpc.v1.QueryResponse.encode(begin_f)))
-            body.append_move(mock_frame_single(surrealdb.protocol.rpc.v1.QueryResponse.encode(batch_f)))
-            body.append_move(mock_frame_single(surrealdb.protocol.rpc.v1.QueryResponse.encode(end_f)))
+            body.append_move(mock_frame_single(claret.proto.surrealdb.protocol.rpc.v1.QueryResponse.encode(begin_f)))
+            body.append_move(mock_frame_single(claret.proto.surrealdb.protocol.rpc.v1.QueryResponse.encode(batch_f)))
+            body.append_move(mock_frame_single(claret.proto.surrealdb.protocol.rpc.v1.QueryResponse.encode(end_f)))
             mock_respond_ok(mut socket, stream, move body)
             continue
         }

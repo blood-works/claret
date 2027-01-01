@@ -41,8 +41,8 @@ priv fn live_test_uuid(seed: u8) -> Uuid {
     }
 }
 
-priv fn live_test_proto_uuid(seed: u8) -> surrealdb.protocol.v1.Uuid {
-    surrealdb.protocol.v1.Uuid {
+priv fn live_test_proto_uuid(seed: u8) -> claret.proto.surrealdb.protocol.v1.Uuid {
+    claret.proto.surrealdb.protocol.v1.Uuid {
         bytes: [
             seed, 1, 2, 3, 4, 5, 6, 7,
             8, 9, 10, 11, 12, 13, 14, seed,
@@ -50,26 +50,26 @@ priv fn live_test_proto_uuid(seed: u8) -> surrealdb.protocol.v1.Uuid {
     }
 }
 
-priv fn live_test_proto_record_id(table: str, key: str) -> surrealdb.protocol.v1.RecordId {
-    surrealdb.protocol.v1.RecordId {
+priv fn live_test_proto_record_id(table: str, key: str) -> claret.proto.surrealdb.protocol.v1.RecordId {
+    claret.proto.surrealdb.protocol.v1.RecordId {
         table: table.clone(),
-        id: .Some(surrealdb.protocol.v1.RecordIdKey {
+        id: .Some(claret.proto.surrealdb.protocol.v1.RecordIdKey {
             id: .Some(.r#String(key.clone())),
         }),
     }
 }
 
-priv fn live_test_proto_user_value(name: str, age: i64) -> surrealdb.protocol.v1.Value {
-    surrealdb.protocol.v1.Value {
-        value: .Some(.Object(surrealdb.protocol.v1.Object {
+priv fn live_test_proto_user_value(name: str, age: i64) -> claret.proto.surrealdb.protocol.v1.Value {
+    claret.proto.surrealdb.protocol.v1.Value {
+        value: .Some(.Object(claret.proto.surrealdb.protocol.v1.Object {
             items: [
-                surrealdb.protocol.v1.KeyValue {
+                claret.proto.surrealdb.protocol.v1.KeyValue {
                     key: "age",
-                    value: .Some(surrealdb.protocol.v1.Value { value: .Some(.Int64(age)) }),
+                    value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(age)) }),
                 },
-                surrealdb.protocol.v1.KeyValue {
+                claret.proto.surrealdb.protocol.v1.KeyValue {
                     key: "name",
-                    value: .Some(surrealdb.protocol.v1.Value { value: .Some(.r#String(name.clone())) }),
+                    value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.r#String(name.clone())) }),
                 },
             ],
         })),
@@ -116,9 +116,9 @@ priv fn sub_mock_respond_status(
 priv fn sub_mock_send_frame(
     mut socket: http.H2Socket,
     stream: u32,
-    resp: surrealdb.protocol.rpc.v1.SubscribeResponse,
+    resp: claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let framed = live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(resp))
+    let framed = live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(resp))
     let _ = try socket.send_data(stream, framed.view_of(), false)
     let _ = try socket.flush(std.sys.Clock.now() + 1_000_000_000u64)
 }
@@ -321,38 +321,38 @@ priv fn sub_mock_serve_conn_inner(
                 defer wf.close()
                 let _ = wf.wait_timeout(delay_ms * 1_000_000u64)
             }
-            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
-                session: .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
+            let resp = claret.proto.surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(claret.proto.surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
             }
-            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
-            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Health" {
             std.sync.Shared.with_mutex(state.capture) { mut c => c.health_count += 1 }
-            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.HealthResponse.encode(.{})))
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.HealthResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Signin" {
             std.sync.Shared.with_mutex(state.capture) { mut c => c.signin_count += 1 }
-            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.SigninResponse.encode(.{})))
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SigninResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Authenticate" {
             std.sync.Shared.with_mutex(state.capture) { mut c => c.authenticate_count += 1 }
-            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.AuthenticateResponse.encode(.{})))
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.AuthenticateResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/RevokeTokens" {
-            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.RevokeTokensResponse.encode(.{})))
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.RevokeTokensResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Use" {
             let raw = live_test_decode_req(message.body)
-            let req = surrealdb.protocol.rpc.v1.UseRequest.decode(raw.view_of(), opts) catch {
+            let req = claret.proto.surrealdb.protocol.rpc.v1.UseRequest.decode(raw.view_of(), opts) catch {
                 proto.Error { .. } => {
                     sub_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad use"))
                     continue
@@ -370,56 +370,56 @@ priv fn sub_mock_serve_conn_inner(
                 c.use_ns = ns.clone()
                 c.use_db = db.clone()
             }
-            let resp = surrealdb.protocol.rpc.v1.UseResponse { r#namespace: move ns, database: move db }
-            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.UseResponse.encode(resp)))
+            let resp = claret.proto.surrealdb.protocol.rpc.v1.UseResponse { r#namespace: move ns, database: move db }
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.UseResponse.encode(resp)))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/GetCapabilities" {
             let cm = state.caps_mode.load(.SeqCst)
-            let lq: Option<surrealdb.protocol.rpc.v1.LiveQueryCapabilities> = if cm == 1 {
-                .Some(surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
+            let lq: Option<claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCapabilities> = if cm == 1 {
+                .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
                     delivery: .AtLeastOnce,
                     resumable: true,
                     multiple_subscribers: true,
-                    retention: .Some(surrealdb.protocol.v1.Duration { seconds: 300, nanos: 0 }),
+                    retention: .Some(claret.proto.surrealdb.protocol.v1.Duration { seconds: 300, nanos: 0 }),
                 })
             } else if cm == 2 {
-                .Some(surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
+                .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
                     delivery: .AtMostOnce,
                     resumable: false,
                     multiple_subscribers: false,
                     retention: .None,
                 })
             } else if cm == 3 {
-                .Some(surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
+                .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
                     delivery: .Unknown(77),
                     resumable: false,
                     multiple_subscribers: false,
-                    retention: .Some(surrealdb.protocol.v1.Duration { seconds: -5, nanos: 0 }),
+                    retention: .Some(claret.proto.surrealdb.protocol.v1.Duration { seconds: -5, nanos: 0 }),
                 })
             } else if cm == 4 {
-                .Some(surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
+                .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCapabilities {
                     delivery: .Unknown(77),
                     resumable: false,
                     multiple_subscribers: true,
-                    retention: .Some(surrealdb.protocol.v1.Duration { seconds: 60, nanos: 0 }),
+                    retention: .Some(claret.proto.surrealdb.protocol.v1.Duration { seconds: 60, nanos: 0 }),
                 })
             } else {
                 .None
             }
-            let resp = surrealdb.protocol.rpc.v1.GetCapabilitiesResponse {
-                capabilities: .Some(surrealdb.protocol.rpc.v1.ServerCapabilities {
+            let resp = claret.proto.surrealdb.protocol.rpc.v1.GetCapabilitiesResponse {
+                capabilities: .Some(claret.proto.surrealdb.protocol.rpc.v1.ServerCapabilities {
                     server_version: "4.1.5",
                     capabilities: ["SESSIONS", "LIVE_QUERIES"],
                     live_queries: move lq,
                 }),
             }
-            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.GetCapabilitiesResponse.encode(resp)))
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.GetCapabilitiesResponse.encode(resp)))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Kill" {
             let raw = live_test_decode_req(message.body)
-            let req = surrealdb.protocol.rpc.v1.KillRequest.decode(raw.view_of(), opts) catch {
+            let req = claret.proto.surrealdb.protocol.rpc.v1.KillRequest.decode(raw.view_of(), opts) catch {
                 proto.Error { .. } => {
                     sub_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad kill"))
                     continue
@@ -446,12 +446,12 @@ priv fn sub_mock_serve_conn_inner(
                 sub_mock_respond_status(mut socket, stream, grpc.Status.permission_denied("kill denied"))
                 continue
             }
-            sub_mock_respond_ok(mut socket, stream, live_test_frame(surrealdb.protocol.rpc.v1.KillResponse.encode(.{})))
+            sub_mock_respond_ok(mut socket, stream, live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.KillResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Subscribe" {
             let raw = live_test_decode_req(message.body)
-            let req = surrealdb.protocol.rpc.v1.SubscribeRequest.decode(raw.view_of(), opts) catch {
+            let req = claret.proto.surrealdb.protocol.rpc.v1.SubscribeRequest.decode(raw.view_of(), opts) catch {
                 proto.Error { .. } => {
                     sub_mock_respond_status(mut socket, stream, grpc.Status.invalid_argument("bad subscribe"))
                     continue
@@ -489,64 +489,64 @@ priv fn sub_mock_serve_conn_inner(
                 // Begin -> Created -> dup Created -> Updated -> Deleted -> Unsupported -> End(Killed)
                 let lqid = live_test_proto_uuid(70)
                 let body: Vec<u8> = []
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                         subscription_id: .Some(live_test_proto_uuid(71)),
                         live_query_id: .Some(lqid.clone()),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
                     })),
                 })))
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                         live_query_id: .Some(lqid.clone()),
                         action: .Created,
                         record_id: .Some(live_test_proto_record_id("user", "u1")),
                         value: .Some(live_test_proto_user_value("Ada", 36)),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
                     })),
                 })))
                 // Duplicate cursor under at-least-once must be deduped!
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                         live_query_id: .Some(lqid.clone()),
                         action: .Created,
                         record_id: .Some(live_test_proto_record_id("user", "u1")),
                         value: .Some(live_test_proto_user_value("Ada", 36)),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
                     })),
                 })))
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                         live_query_id: .Some(lqid.clone()),
                         action: .Updated,
                         record_id: .Some(live_test_proto_record_id("user", "u1")),
                         value: .Some(live_test_proto_user_value("Ada", 37)),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 12, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 12, sequence: 0 }),
                     })),
                 })))
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                         live_query_id: .Some(lqid.clone()),
                         action: .Deleted,
                         record_id: .Some(live_test_proto_record_id("user", "u1")),
                         value: .None,
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 13, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 13, sequence: 0 }),
                     })),
                 })))
                 // Unsupported wire value (`StringRecordId`) must be explicitly refused by next_typed<T>
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                         live_query_id: .Some(lqid.clone()),
                         action: .Updated,
                         record_id: .Some(live_test_proto_record_id("user", "u2")),
-                        value: .Some(surrealdb.protocol.v1.Value { value: .Some(.StringRecordId("user:u2")) }),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 14, sequence: 0 }),
+                        value: .Some(claret.proto.surrealdb.protocol.v1.Value { value: .Some(.StringRecordId("user:u2")) }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 14, sequence: 0 }),
                     })),
                 })))
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                         reason: .Killed,
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 14, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 14, sequence: 0 }),
                     })),
                 })))
                 sub_mock_respond_ok(mut socket, stream, move body)
@@ -559,27 +559,27 @@ priv fn sub_mock_serve_conn_inner(
                 let tbl = if is_alpha { "alpha" } else { "beta" }
                 let _ = try socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
                 sub_mock_send_frame(mut socket, stream, .{
-                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                         subscription_id: .Some(live_test_proto_uuid(if is_alpha { 83 } else { 84 })),
                         live_query_id: .Some(lqid.clone()),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
                     })),
                 })
                 if is_alpha { state.alpha_ready.notify_all() } else { state.beta_ready.notify_all() }
                 let _ = state.release_streams.wait_timeout(2_000_000_000u64)
                 sub_mock_send_frame(mut socket, stream, .{
-                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                    frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                         live_query_id: .Some(lqid.clone()),
                         action: .Created,
                         record_id: .Some(live_test_proto_record_id(tbl, "r1")),
                         value: .Some(live_test_proto_user_value(tbl, if is_alpha { 1 } else { 2 })),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 2, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 2, sequence: 0 }),
                     })),
                 })
                 sub_mock_send_frame(mut socket, stream, .{
-                    frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                         reason: .Killed,
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 2, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 2, sequence: 0 }),
                     })),
                 })
                 sub_mock_finish_ok(mut socket, stream)
@@ -590,10 +590,10 @@ priv fn sub_mock_serve_conn_inner(
                 let lqid = live_test_proto_uuid(91)
                 let _ = try socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
                 sub_mock_send_frame(mut socket, stream, .{
-                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                         subscription_id: .Some(live_test_proto_uuid(92)),
                         live_query_id: .Some(lqid.clone()),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
                     })),
                 })
                 state.entered_idle_stream.notify_all()
@@ -602,9 +602,9 @@ priv fn sub_mock_serve_conn_inner(
                 while !stop.load(.Acquire) {
                     if state.kill_received.wait_timeout(10_000_000u64) {
                         sub_mock_send_frame(mut socket, stream, .{
-                            frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                            frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                                 reason: .Killed,
-                                cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                                cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
                             })),
                         })
                         sub_mock_finish_ok(mut socket, stream)
@@ -619,52 +619,52 @@ priv fn sub_mock_serve_conn_inner(
                 if seq == 0 {
                     let lqid = live_test_proto_uuid(101)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(102)),
                             live_query_id: .Some(lqid.clone()),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                             live_query_id: .Some(lqid.clone()),
                             action: .Created,
                             record_id: .Some(live_test_proto_record_id("item", "i1")),
                             value: .Some(live_test_proto_user_value("before", 1)),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                             reason: .NodeReassigned,
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
                         })),
                     })))
                     sub_mock_respond_ok(mut socket, stream, move body)
                 } else {
                     let lqid = live_test_proto_uuid(103)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(104)),
                             live_query_id: .Some(lqid.clone()),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                             live_query_id: .Some(lqid.clone()),
                             action: .Updated,
                             record_id: .Some(live_test_proto_record_id("item", "i1")),
                             value: .Some(live_test_proto_user_value("after", 2)),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 12, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 12, sequence: 0 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                             reason: .Killed,
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 12, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 12, sequence: 0 }),
                         })),
                     })))
                     sub_mock_respond_ok(mut socket, stream, move body)
@@ -676,43 +676,43 @@ priv fn sub_mock_serve_conn_inner(
                 if seq == 0 {
                     let lqid = live_test_proto_uuid(111)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(112)),
                             live_query_id: .Some(lqid.clone()),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 5, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 5, sequence: 0 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                             reason: .CursorTooOld,
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 5, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 5, sequence: 0 }),
                         })),
                     })))
                     sub_mock_respond_ok(mut socket, stream, move body)
                 } else {
                     let lqid = live_test_proto_uuid(113)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(114)),
                             live_query_id: .Some(lqid.clone()),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 20, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 20, sequence: 0 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                             live_query_id: .Some(lqid.clone()),
                             action: .Created,
                             record_id: .Some(live_test_proto_record_id("item", "fresh")),
                             value: .Some(live_test_proto_user_value("fresh", 9)),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 21, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 21, sequence: 0 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                             reason: .Killed,
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 21, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 21, sequence: 0 }),
                         })),
                     })))
                     sub_mock_respond_ok(mut socket, stream, move body)
@@ -723,15 +723,15 @@ priv fn sub_mock_serve_conn_inner(
                 // Mid-stream SurrealError(NotAllowed) -> PermissionDenied without blind retry!
                 let lqid = live_test_proto_uuid(121)
                 let body: Vec<u8> = []
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                         subscription_id: .Some(live_test_proto_uuid(122)),
                         live_query_id: .Some(lqid.clone()),
-                        cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
+                        cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 1, sequence: 0 }),
                     })),
                 })))
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Error(surrealdb.protocol.v1.SurrealError {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Error(claret.proto.surrealdb.protocol.v1.SurrealError {
                         kind: .NotAllowed,
                         message: "revoked",
                     })),
@@ -744,14 +744,14 @@ priv fn sub_mock_serve_conn_inner(
                 if seq == 0 {
                     let lqid = live_test_proto_uuid(125)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(126)),
                             live_query_id: .Some(lqid.clone()),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .NodeReassigned })),
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .NodeReassigned })),
                     })))
                     sub_mock_respond_ok(mut socket, stream, move body)
                 } else {
@@ -764,14 +764,14 @@ priv fn sub_mock_serve_conn_inner(
                 if seq == 0 {
                     let lqid = live_test_proto_uuid(131)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(132)),
                             live_query_id: .Some(lqid.clone()),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .ServerShutdown })),
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .ServerShutdown })),
                     })))
                     sub_mock_respond_ok(mut socket, stream, move body)
                 } else {
@@ -786,22 +786,22 @@ priv fn sub_mock_serve_conn_inner(
                     _ => live_test_proto_uuid(141),
                 }
                 let body: Vec<u8> = []
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                         subscription_id: .Some(live_test_proto_uuid(142)),
                         live_query_id: .Some(lqid.clone()),
                     })),
                 })))
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                         live_query_id: .Some(lqid.clone()),
                         action: .Created,
                         record_id: .Some(live_test_proto_record_id("note", "n1")),
                         value: .Some(live_test_proto_user_value("attached", 42)),
                     })),
                 })))
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .Killed })),
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .Killed })),
                 })))
                 sub_mock_respond_ok(mut socket, stream, move body)
                 continue
@@ -813,58 +813,58 @@ priv fn sub_mock_serve_conn_inner(
                 if seq == 0 {
                     let lqid = live_test_proto_uuid(151)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(152)),
                             live_query_id: .Some(lqid.clone()),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                             live_query_id: .Some(lqid.clone()),
                             action: .Created,
                             record_id: .Some(live_test_proto_record_id("item", "fb1")),
                             value: .Some(live_test_proto_user_value("first", 1)),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                             reason: .NodeReassigned,
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 2 }),
                         })),
                     })))
                     sub_mock_respond_ok(mut socket, stream, move body)
                 } else if seq == 1 {
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .CursorTooOld })),
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd { reason: .CursorTooOld })),
                     })))
                     sub_mock_respond_ok(mut socket, stream, move body)
                 } else {
                     let lqid = live_test_proto_uuid(153)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(154)),
                             live_query_id: .Some(lqid.clone()),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 30, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 30, sequence: 0 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                             live_query_id: .Some(lqid.clone()),
                             action: .Updated,
                             record_id: .Some(live_test_proto_record_id("item", "fb1")),
                             value: .Some(live_test_proto_user_value("fallback_ok", 2)),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 31, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 31, sequence: 0 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                             reason: .Killed,
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 31, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 31, sequence: 0 }),
                         })),
                     })))
                     sub_mock_respond_ok(mut socket, stream, move body)
@@ -878,41 +878,41 @@ priv fn sub_mock_serve_conn_inner(
                 if seq == 0 {
                     let lqid = live_test_proto_uuid(171)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(172)),
                             live_query_id: .Some(lqid.clone()),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 10, sequence: 0 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Notification(surrealdb.protocol.rpc.v1.Notification {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Notification(claret.proto.surrealdb.protocol.rpc.v1.Notification {
                             live_query_id: .Some(lqid.clone()),
                             action: .Created,
                             record_id: .Some(live_test_proto_record_id("item", "c1")),
                             value: .Some(live_test_proto_user_value("before_clear", 1)),
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                             reason: .CursorTooOld,
-                            cursor: .Some(surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
+                            cursor: .Some(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor { versionstamp: 11, sequence: 0 }),
                         })),
                     })))
                     sub_mock_respond_ok(mut socket, stream, move body)
                 } else if seq == 1 {
                     let lqid = live_test_proto_uuid(173)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(174)),
                             live_query_id: .Some(lqid.clone()),
                             cursor: .None,
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                             reason: .NodeReassigned,
                             cursor: .None,
                         })),
@@ -921,15 +921,15 @@ priv fn sub_mock_serve_conn_inner(
                 } else {
                     let lqid = live_test_proto_uuid(175)
                     let body: Vec<u8> = []
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                             subscription_id: .Some(live_test_proto_uuid(176)),
                             live_query_id: .Some(lqid.clone()),
                             cursor: .None,
                         })),
                     })))
-                    body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                        frame: .Some(.End(surrealdb.protocol.rpc.v1.SubscribeEnd {
+                    body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                        frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.SubscribeEnd {
                             reason: .Killed,
                             cursor: .None,
                         })),
@@ -945,8 +945,8 @@ priv fn sub_mock_serve_conn_inner(
                 let _ = wf.wait_timeout(55_000_000u64)
                 let lqid = live_test_proto_uuid(161)
                 let body: Vec<u8> = []
-                body.append_move(live_test_frame(surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
-                    frame: .Some(.Begin(surrealdb.protocol.rpc.v1.SubscribeBegin {
+                body.append_move(live_test_frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse.encode(.{
+                    frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.SubscribeBegin {
                         subscription_id: .Some(live_test_proto_uuid(162)),
                         live_query_id: .Some(lqid.clone()),
                     })),

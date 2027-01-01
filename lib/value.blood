@@ -1454,25 +1454,25 @@ pub fn Value.decode<T: std.Json>(v: Value) -> T fails { std.json.Bad } {
     std.json.decode<T>(Value.to_json(v).encode())?
 }
 
-priv fn object_to_proto_depth(pairs: Vec<(str, Value)>, depth: u64) -> surrealdb.protocol.v1.Object fails { ValueError } {
+priv fn object_to_proto_depth(pairs: Vec<(str, Value)>, depth: u64) -> claret.proto.surrealdb.protocol.v1.Object fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
     let sorted = pairs.clone()
     sorted.sort_by { a, b => std.text.cmp(a.0, b.0) }
-    let items: Vec<surrealdb.protocol.v1.KeyValue> = []
+    let items: Vec<claret.proto.surrealdb.protocol.v1.KeyValue> = []
     for i in 0..sorted.len() {
         if i > 0 && sorted[i].0 == sorted[i - 1].0 {
             fail .DuplicateKey
         }
         let pv = value_to_proto_depth(sorted[i].1, depth + 1)?
-        items.push(surrealdb.protocol.v1.KeyValue {
+        items.push(claret.proto.surrealdb.protocol.v1.KeyValue {
             key: sorted[i].0.clone(),
             value: .Some(move pv),
         })
     }
-    surrealdb.protocol.v1.Object { items: move items }
+    claret.proto.surrealdb.protocol.v1.Object { items: move items }
 }
 
-priv fn object_from_proto_depth(obj: surrealdb.protocol.v1.Object, depth: u64) -> Vec<(str, Value)> fails { ValueError } {
+priv fn object_from_proto_depth(obj: claret.proto.surrealdb.protocol.v1.Object, depth: u64) -> Vec<(str, Value)> fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
     let pairs: Vec<(str, Value)> = []
     for kv in obj.items {
@@ -1492,16 +1492,16 @@ priv fn object_from_proto_depth(obj: surrealdb.protocol.v1.Object, depth: u64) -
     pairs
 }
 
-priv fn array_to_proto_depth(xs: Vec<Value>, depth: u64) -> surrealdb.protocol.v1.Array fails { ValueError } {
+priv fn array_to_proto_depth(xs: Vec<Value>, depth: u64) -> claret.proto.surrealdb.protocol.v1.Array fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
-    let values: Vec<surrealdb.protocol.v1.Value> = []
+    let values: Vec<claret.proto.surrealdb.protocol.v1.Value> = []
     for item in xs {
         values.push(value_to_proto_depth(item, depth + 1)?)
     }
-    surrealdb.protocol.v1.Array { values: move values }
+    claret.proto.surrealdb.protocol.v1.Array { values: move values }
 }
 
-priv fn array_from_proto_depth(arr: surrealdb.protocol.v1.Array, depth: u64) -> Vec<Value> fails { ValueError } {
+priv fn array_from_proto_depth(arr: claret.proto.surrealdb.protocol.v1.Array, depth: u64) -> Vec<Value> fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
     let values: Vec<Value> = []
     for item in arr.values {
@@ -1510,36 +1510,36 @@ priv fn array_from_proto_depth(arr: surrealdb.protocol.v1.Array, depth: u64) -> 
     values
 }
 
-priv fn point_to_proto(p: Point) -> surrealdb.protocol.v1.Point fails { ValueError } {
+priv fn point_to_proto(p: Point) -> claret.proto.surrealdb.protocol.v1.Point fails { ValueError } {
     if !point_is_finite(p) { fail .InvalidGeometry }
-    surrealdb.protocol.v1.Point { x: p.x, y: p.y }
+    claret.proto.surrealdb.protocol.v1.Point { x: p.x, y: p.y }
 }
 
-priv fn point_from_proto(p: surrealdb.protocol.v1.Point) -> Point fails { ValueError } {
+priv fn point_from_proto(p: claret.proto.surrealdb.protocol.v1.Point) -> Point fails { ValueError } {
     if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { fail .InvalidGeometry }
     Point { x: p.x, y: p.y }
 }
 
-priv fn line_to_proto(pts: Vec<Point>) -> surrealdb.protocol.v1.Line fails { ValueError } {
-    let out: Vec<surrealdb.protocol.v1.Point> = []
+priv fn line_to_proto(pts: Vec<Point>) -> claret.proto.surrealdb.protocol.v1.Line fails { ValueError } {
+    let out: Vec<claret.proto.surrealdb.protocol.v1.Point> = []
     for p in pts { out.push(point_to_proto(p)?) }
-    surrealdb.protocol.v1.Line { points: move out }
+    claret.proto.surrealdb.protocol.v1.Line { points: move out }
 }
 
-priv fn line_from_proto(line: surrealdb.protocol.v1.Line) -> Vec<Point> fails { ValueError } {
+priv fn line_from_proto(line: claret.proto.surrealdb.protocol.v1.Line) -> Vec<Point> fails { ValueError } {
     let out: Vec<Point> = []
     for p in line.points { out.push(point_from_proto(p)?) }
     out
 }
 
-priv fn polygon_to_proto(poly: GeoPolygon) -> surrealdb.protocol.v1.Polygon fails { ValueError } {
+priv fn polygon_to_proto(poly: GeoPolygon) -> claret.proto.surrealdb.protocol.v1.Polygon fails { ValueError } {
     let ext = line_to_proto(poly.exterior)?
-    let ints: Vec<surrealdb.protocol.v1.Line> = []
+    let ints: Vec<claret.proto.surrealdb.protocol.v1.Line> = []
     for hole in poly.interiors { ints.push(line_to_proto(hole)?) }
-    surrealdb.protocol.v1.Polygon { exterior: .Some(move ext), interiors: move ints }
+    claret.proto.surrealdb.protocol.v1.Polygon { exterior: .Some(move ext), interiors: move ints }
 }
 
-priv fn polygon_from_proto(poly: surrealdb.protocol.v1.Polygon) -> GeoPolygon fails { ValueError } {
+priv fn polygon_from_proto(poly: claret.proto.surrealdb.protocol.v1.Polygon) -> GeoPolygon fails { ValueError } {
     let .Some(ext) = poly.exterior else { fail .UnsetOneof }
     let exterior = line_from_proto(ext)?
     let interiors: Vec<Vec<Point>> = []
@@ -1547,37 +1547,37 @@ priv fn polygon_from_proto(poly: surrealdb.protocol.v1.Polygon) -> GeoPolygon fa
     GeoPolygon { exterior: move exterior, interiors: move interiors }
 }
 
-priv fn geometry_to_proto_depth(g: Geometry, depth: u64) -> surrealdb.protocol.v1.Geometry fails { ValueError } {
+priv fn geometry_to_proto_depth(g: Geometry, depth: u64) -> claret.proto.surrealdb.protocol.v1.Geometry fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
-    let inner: surrealdb.protocol.v1.Geometry_Geometry = match g {
+    let inner: claret.proto.surrealdb.protocol.v1.Geometry_Geometry = match g {
         .Point(p) => .Point(point_to_proto(p)?),
         .Line(pts) => .Line(line_to_proto(pts)?),
         .Polygon(poly) => .Polygon(polygon_to_proto(poly)?),
         .MultiPoint(pts) => {
-            let out: Vec<surrealdb.protocol.v1.Point> = []
+            let out: Vec<claret.proto.surrealdb.protocol.v1.Point> = []
             for p in pts { out.push(point_to_proto(p)?) }
-            .MultiPoint(surrealdb.protocol.v1.MultiPoint { points: move out })
+            .MultiPoint(claret.proto.surrealdb.protocol.v1.MultiPoint { points: move out })
         },
         .MultiLine(lines) => {
-            let out: Vec<surrealdb.protocol.v1.Line> = []
+            let out: Vec<claret.proto.surrealdb.protocol.v1.Line> = []
             for line in lines { out.push(line_to_proto(line)?) }
-            .MultiLine(surrealdb.protocol.v1.MultiLine { lines: move out })
+            .MultiLine(claret.proto.surrealdb.protocol.v1.MultiLine { lines: move out })
         },
         .MultiPolygon(polys) => {
-            let out: Vec<surrealdb.protocol.v1.Polygon> = []
+            let out: Vec<claret.proto.surrealdb.protocol.v1.Polygon> = []
             for poly in polys { out.push(polygon_to_proto(poly)?) }
-            .MultiPolygon(surrealdb.protocol.v1.MultiPolygon { polygons: move out })
+            .MultiPolygon(claret.proto.surrealdb.protocol.v1.MultiPolygon { polygons: move out })
         },
         .Collection(gs) => {
-            let out: Vec<surrealdb.protocol.v1.Geometry> = []
+            let out: Vec<claret.proto.surrealdb.protocol.v1.Geometry> = []
             for item in gs { out.push(geometry_to_proto_depth(item, depth + 1)?) }
-            .Collection(surrealdb.protocol.v1.GeometryCollection { geometries: move out })
+            .Collection(claret.proto.surrealdb.protocol.v1.GeometryCollection { geometries: move out })
         },
     }
-    surrealdb.protocol.v1.Geometry { geometry: .Some(move inner) }
+    claret.proto.surrealdb.protocol.v1.Geometry { geometry: .Some(move inner) }
 }
 
-priv fn geometry_from_proto_depth(g: surrealdb.protocol.v1.Geometry, depth: u64) -> Geometry fails { ValueError } {
+priv fn geometry_from_proto_depth(g: claret.proto.surrealdb.protocol.v1.Geometry, depth: u64) -> Geometry fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
     match g.geometry {
         .None => fail .UnsetOneof,
@@ -1607,18 +1607,18 @@ priv fn geometry_from_proto_depth(g: surrealdb.protocol.v1.Geometry, depth: u64)
     }
 }
 
-priv fn value_bound_to_proto_depth(bound: ValueBound, depth: u64) -> surrealdb.protocol.v1.ValueBound fails { ValueError } {
+priv fn value_bound_to_proto_depth(bound: ValueBound, depth: u64) -> claret.proto.surrealdb.protocol.v1.ValueBound fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
-    let inner: surrealdb.protocol.v1.ValueBound_Bound = match bound {
+    let inner: claret.proto.surrealdb.protocol.v1.ValueBound_Bound = match bound {
         .Inclusive(v) => .Inclusive(Box.new(value_to_proto_depth(v, depth + 1)?)),
         .Exclusive(v) => .Exclusive(Box.new(value_to_proto_depth(v, depth + 1)?)),
-        .Unbounded => .Unbounded(surrealdb.protocol.v1.NullValue {}),
+        .Unbounded => .Unbounded(claret.proto.surrealdb.protocol.v1.NullValue {}),
     }
-    surrealdb.protocol.v1.ValueBound { bound: .Some(move inner) }
+    claret.proto.surrealdb.protocol.v1.ValueBound { bound: .Some(move inner) }
 }
 
 priv fn value_bound_from_proto_depth(
-    bound: Option<Box<surrealdb.protocol.v1.ValueBound>>,
+    bound: Option<Box<claret.proto.surrealdb.protocol.v1.ValueBound>>,
     depth: u64,
 ) -> ValueBound fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
@@ -1631,18 +1631,18 @@ priv fn value_bound_from_proto_depth(
     }
 }
 
-priv fn record_key_bound_to_proto_depth(bound: RecordKeyBound, depth: u64) -> surrealdb.protocol.v1.RecordIdKeyBound fails { ValueError } {
+priv fn record_key_bound_to_proto_depth(bound: RecordKeyBound, depth: u64) -> claret.proto.surrealdb.protocol.v1.RecordIdKeyBound fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
-    let inner: surrealdb.protocol.v1.RecordIdKeyBound_Bound = match bound {
+    let inner: claret.proto.surrealdb.protocol.v1.RecordIdKeyBound_Bound = match bound {
         .Inclusive(rk) => .Inclusive(Box.new(record_id_key_to_proto_depth(rk.view(), depth + 1)?)),
         .Exclusive(rk) => .Exclusive(Box.new(record_id_key_to_proto_depth(rk.view(), depth + 1)?)),
-        .Unbounded => .Unbounded(surrealdb.protocol.v1.NullValue {}),
+        .Unbounded => .Unbounded(claret.proto.surrealdb.protocol.v1.NullValue {}),
     }
-    surrealdb.protocol.v1.RecordIdKeyBound { bound: .Some(move inner) }
+    claret.proto.surrealdb.protocol.v1.RecordIdKeyBound { bound: .Some(move inner) }
 }
 
 priv fn record_key_bound_from_proto_depth(
-    bound: Option<Box<surrealdb.protocol.v1.RecordIdKeyBound>>,
+    bound: Option<Box<claret.proto.surrealdb.protocol.v1.RecordIdKeyBound>>,
     depth: u64,
 ) -> RecordKeyBound fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
@@ -1655,14 +1655,14 @@ priv fn record_key_bound_from_proto_depth(
     }
 }
 
-priv fn record_id_key_to_proto_depth(key: RecordKey, depth: u64) -> surrealdb.protocol.v1.RecordIdKey fails { ValueError } {
+priv fn record_id_key_to_proto_depth(key: RecordKey, depth: u64) -> claret.proto.surrealdb.protocol.v1.RecordIdKey fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
-    let id: surrealdb.protocol.v1.RecordIdKey_Id = match key {
+    let id: claret.proto.surrealdb.protocol.v1.RecordIdKey_Id = match key {
         .Int(n) => .Int64(n),
         .Str(s) => .r#String(s.clone()),
         .Uuid(u) => {
             if u.bytes.len() != 16 { fail .InvalidUuid }
-            .Uuid(surrealdb.protocol.v1.Uuid { bytes: u.bytes.clone() })
+            .Uuid(claret.proto.surrealdb.protocol.v1.Uuid { bytes: u.bytes.clone() })
         },
         .Array(xs) => .Array(array_to_proto_depth(xs, depth)?),
         .Object(pairs) => .Object(object_to_proto_depth(pairs, depth)?),
@@ -1670,21 +1670,21 @@ priv fn record_id_key_to_proto_depth(key: RecordKey, depth: u64) -> surrealdb.pr
             if !std.f64.is_finite(x) { fail .InvalidNumberRange }
             .Float64(x)
         },
-        .Decimal(d) => .Decimal(surrealdb.protocol.v1.Decimal { value: d.to_str() }),
+        .Decimal(d) => .Decimal(claret.proto.surrealdb.protocol.v1.Decimal { value: d.to_str() }),
         .Range(r) => {
             let rv = r.view()
             let start = record_key_bound_to_proto_depth(rv.start, depth)?
             let end = record_key_bound_to_proto_depth(rv.end, depth)?
-            .Range(Box.new(surrealdb.protocol.v1.RecordIdKeyRange {
+            .Range(Box.new(claret.proto.surrealdb.protocol.v1.RecordIdKeyRange {
                 start: .Some(Box.new(move start)),
                 end: .Some(Box.new(move end)),
             }))
         },
     }
-    surrealdb.protocol.v1.RecordIdKey { id: .Some(move id) }
+    claret.proto.surrealdb.protocol.v1.RecordIdKey { id: .Some(move id) }
 }
 
-priv fn record_id_key_from_proto_depth(rk: surrealdb.protocol.v1.RecordIdKey, depth: u64) -> RecordKey fails { ValueError } {
+priv fn record_id_key_from_proto_depth(rk: claret.proto.surrealdb.protocol.v1.RecordIdKey, depth: u64) -> RecordKey fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
     match rk.id {
         .None => fail .UnsetOneof,
@@ -1715,11 +1715,11 @@ priv fn record_id_key_from_proto_depth(rk: surrealdb.protocol.v1.RecordIdKey, de
     }
 }
 
-priv fn value_to_proto_depth(v: Value, depth: u64) -> surrealdb.protocol.v1.Value fails { ValueError } {
+priv fn value_to_proto_depth(v: Value, depth: u64) -> claret.proto.surrealdb.protocol.v1.Value fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
-    let inner: surrealdb.protocol.v1.Value_Value = match v {
-        .None => .None(surrealdb.protocol.v1.NoneValue {}),
-        .Null => .Null(surrealdb.protocol.v1.NullValue {}),
+    let inner: claret.proto.surrealdb.protocol.v1.Value_Value = match v {
+        .None => .None(claret.proto.surrealdb.protocol.v1.NoneValue {}),
+        .Null => .Null(claret.proto.surrealdb.protocol.v1.NullValue {}),
         .Bool(b) => .Bool(b),
         .I8(n) => .I8(n.to_i32()),
         .U8(n) => .U8(n.to_u32()),
@@ -1732,50 +1732,50 @@ priv fn value_to_proto_depth(v: Value, depth: u64) -> surrealdb.protocol.v1.Valu
         .F16(h) => .F16(h.to_f32()),
         .F32(x) => .F32(x),
         .Float(x) => .Float64(x),
-        .Decimal(d) => .Decimal(surrealdb.protocol.v1.Decimal { value: d.to_str() }),
-        .BigDecimal(b) => .Bigdecimal(surrealdb.protocol.v1.BigDecimal { value: b.as_str() }),
+        .Decimal(d) => .Decimal(claret.proto.surrealdb.protocol.v1.Decimal { value: d.to_str() }),
+        .BigDecimal(b) => .Bigdecimal(claret.proto.surrealdb.protocol.v1.BigDecimal { value: b.as_str() }),
         .Str(s) => .r#String(s.clone()),
         .Bytes(bs) => .Bytes(bs.clone()),
         .Uuid(bs) => {
             if bs.len() != 16 { fail .InvalidUuid }
-            .Uuid(surrealdb.protocol.v1.Uuid { bytes: bs.clone() })
+            .Uuid(claret.proto.surrealdb.protocol.v1.Uuid { bytes: bs.clone() })
         },
         .Datetime { seconds, nanos } => {
             if nanos >= 1_000_000_000 { fail .InvalidNanos }
-            .Datetime(surrealdb.protocol.v1.Datetime { seconds, nanos })
+            .Datetime(claret.proto.surrealdb.protocol.v1.Datetime { seconds, nanos })
         },
         .Duration { seconds, nanos } => {
             if nanos >= 1_000_000_000 { fail .InvalidNanos }
-            .Duration(surrealdb.protocol.v1.Duration { seconds, nanos })
+            .Duration(claret.proto.surrealdb.protocol.v1.Duration { seconds, nanos })
         },
         .PlainDate { days } => {
             if days < MIN_PLAIN_DATE_DAYS || days > MAX_PLAIN_DATE_DAYS { fail .InvalidNumberRange }
-            .Date(surrealdb.protocol.v1.PlainDate { days })
+            .Date(claret.proto.surrealdb.protocol.v1.PlainDate { days })
         },
         .PlainTime { nanos } => {
             if nanos > MAX_PLAIN_TIME_NANOS { fail .InvalidNumberRange }
-            .Time(surrealdb.protocol.v1.PlainTime { nanos })
+            .Time(claret.proto.surrealdb.protocol.v1.PlainTime { nanos })
         },
         .NaiveTimestamp { seconds, nanos } => {
             if nanos >= 1_000_000_000 { fail .InvalidNanos }
-            .Timestamp(surrealdb.protocol.v1.Timestamp { seconds, nanos })
+            .Timestamp(claret.proto.surrealdb.protocol.v1.Timestamp { seconds, nanos })
         },
-        .Interval { months, days, micros } => .Interval(surrealdb.protocol.v1.Interval { months, days, micros }),
+        .Interval { months, days, micros } => .Interval(claret.proto.surrealdb.protocol.v1.Interval { months, days, micros }),
         .Geometry(g) => .Geometry(geometry_to_proto_depth(g, depth)?),
         .Table(t) => .Table(t.clone()),
         .RecordId(rid) => {
             if rid.table.is_empty() { fail .InvalidRecordKey }
             let rk = record_id_key_to_proto_depth(rid.key, depth + 1)?
-            .RecordId(surrealdb.protocol.v1.RecordId {
+            .RecordId(claret.proto.surrealdb.protocol.v1.RecordId {
                 table: rid.table.clone(),
                 id: .Some(move rk),
             })
         },
-        .File(f) => .File(surrealdb.protocol.v1.File { bucket: f.bucket.clone(), key: f.key.clone() }),
+        .File(f) => .File(claret.proto.surrealdb.protocol.v1.File { bucket: f.bucket.clone(), key: f.key.clone() }),
         .Range(r) => {
             let start = value_bound_to_proto_depth(r.start.view(), depth)?
             let end = value_bound_to_proto_depth(r.end.view(), depth)?
-            .Range(Box.new(surrealdb.protocol.v1.Range {
+            .Range(Box.new(claret.proto.surrealdb.protocol.v1.Range {
                 start: .Some(Box.new(move start)),
                 end: .Some(Box.new(move end)),
             }))
@@ -1783,19 +1783,19 @@ priv fn value_to_proto_depth(v: Value, depth: u64) -> surrealdb.protocol.v1.Valu
         .Regex(p) => .Regex(p.clone()),
         .Array(xs) => .Array(array_to_proto_depth(xs, depth)?),
         .Set(xs) => {
-            let values: Vec<surrealdb.protocol.v1.Value> = []
+            let values: Vec<claret.proto.surrealdb.protocol.v1.Value> = []
             for item in xs {
                 values.push(value_to_proto_depth(item, depth + 1)?)
             }
-            .Set(surrealdb.protocol.v1.Set { values: move values })
+            .Set(claret.proto.surrealdb.protocol.v1.Set { values: move values })
         },
         .Object(pairs) => .Object(object_to_proto_depth(pairs, depth)?),
         .Unsupported { .. } => fail .UnsupportedValue,
     }
-    surrealdb.protocol.v1.Value { value: .Some(move inner) }
+    claret.proto.surrealdb.protocol.v1.Value { value: .Some(move inner) }
 }
 
-priv fn value_from_proto_depth(pv: surrealdb.protocol.v1.Value, depth: u64) -> Value fails { ValueError } {
+priv fn value_from_proto_depth(pv: claret.proto.surrealdb.protocol.v1.Value, depth: u64) -> Value fails { ValueError } {
     if depth > MAX_VALUE_DEPTH { fail .NestingTooDeep }
     match pv.value {
         .None => fail .UnsetOneof,
@@ -1901,10 +1901,10 @@ priv fn value_from_proto_depth(pv: surrealdb.protocol.v1.Value, depth: u64) -> V
     }
 }
 
-priv fn value_to_proto(v: Value) -> surrealdb.protocol.v1.Value fails { ValueError } {
+priv fn value_to_proto(v: Value) -> claret.proto.surrealdb.protocol.v1.Value fails { ValueError } {
     value_to_proto_depth(v, 0)?
 }
 
-priv fn value_from_proto(pv: surrealdb.protocol.v1.Value) -> Value fails { ValueError } {
+priv fn value_from_proto(pv: claret.proto.surrealdb.protocol.v1.Value) -> Value fails { ValueError } {
     value_from_proto_depth(pv, 0)?
 }

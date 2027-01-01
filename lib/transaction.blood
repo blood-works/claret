@@ -126,7 +126,7 @@ priv fn merge_scope_options(base: RequestOptions, override_opts: RequestOptions)
 }
 
 priv fn unmasked_commit_rpc(
-    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    mut client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
     session_id: Vec<u8>,
     tx_id: Vec<u8>,
     timeout_ms: u64,
@@ -135,7 +135,7 @@ priv fn unmasked_commit_rpc(
     let out: Result<(), grpc.Status> = .Err(grpc.Status.internal("uninitialized"))
     {
         defer {
-            let req = surrealdb.protocol.rpc.v1.CommitTransactionRequest {
+            let req = claret.proto.surrealdb.protocol.rpc.v1.CommitTransactionRequest {
                 context: .Some(session_context(session_id, .Some(tx_id.clone()))),
             }
             let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
@@ -153,7 +153,7 @@ priv fn unmasked_commit_rpc(
 }
 
 priv fn unmasked_cancel_rpc(
-    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    mut client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
     session_id: Vec<u8>,
     tx_id: Vec<u8>,
     timeout_ms: u64,
@@ -162,7 +162,7 @@ priv fn unmasked_cancel_rpc(
     let out: Result<(), grpc.Status> = .Err(grpc.Status.internal("uninitialized"))
     {
         defer {
-            let req = surrealdb.protocol.rpc.v1.CancelTransactionRequest {
+            let req = claret.proto.surrealdb.protocol.rpc.v1.CancelTransactionRequest {
                 context: .Some(session_context(session_id, .Some(tx_id.clone()))),
             }
             let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
@@ -180,17 +180,17 @@ priv fn unmasked_cancel_rpc(
 }
 
 priv fn session_begin_rpc(
-    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
-    req: surrealdb.protocol.rpc.v1.BeginTransactionRequest,
+    mut client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    req: claret.proto.surrealdb.protocol.rpc.v1.BeginTransactionRequest,
     move call_opts: grpc.CallOptions,
     options: RequestOptions,
-) -> surrealdb.protocol.rpc.v1.BeginTransactionResponse
+) -> claret.proto.surrealdb.protocol.rpc.v1.BeginTransactionResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
     fails { grpc.Status } {
     match options.cancel {
         .Some(tok) if !std.tasks.scope_watches(tok) => {
             let done = std.sync.Atomic.new(false)
-            let resp_out: Option<surrealdb.protocol.rpc.v1.BeginTransactionResponse> = .None
+            let resp_out: Option<claret.proto.surrealdb.protocol.rpc.v1.BeginTransactionResponse> = .None
             let err_out: Option<grpc.Status> = scope {
                 let inner_tok = std.tasks.scope_token()
                 let watcher = fork {
@@ -250,7 +250,7 @@ pub fn Session.begin(
     if s.broken {
         fail DbError { kind: .Unavailable, phase: .Begin, write_state: .None }
     }
-    let req = surrealdb.protocol.rpc.v1.BeginTransactionRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.BeginTransactionRequest {
         context: .Some(session_context(s.session_id, .None)),
     }
     let timeout_ms = options.timeout_ms ?? s.timeout_ms

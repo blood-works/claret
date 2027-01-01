@@ -39,21 +39,21 @@ priv fn statement_valid_var_name(name: str) -> bool {
     true
 }
 
-priv fn statement_to_variables(st: Statement) -> surrealdb.protocol.v1.Variables fails { ValueError } {
+priv fn statement_to_variables(st: Statement) -> claret.proto.surrealdb.protocol.v1.Variables fails { ValueError } {
     let keys: Vec<str> = []
     for k in st.vars.keys_view() {
         if !statement_valid_var_name(k) { fail .InvalidVariableName }
         keys.push(k.clone())
     }
     keys.sort_by { a, b => std.text.cmp(a, b) }
-    let items: Vec<surrealdb.protocol.v1.KeyValue> = []
+    let items: Vec<claret.proto.surrealdb.protocol.v1.KeyValue> = []
     for k in keys {
         let val = st.vars.get(k) catch { NotFound { .. } => fail ValueError.InvalidVariableName }
         let pv = value_to_proto(val)?
-        items.push(surrealdb.protocol.v1.KeyValue {
+        items.push(claret.proto.surrealdb.protocol.v1.KeyValue {
             key: k.clone(),
             value: .Some(move pv),
         })
     }
-    surrealdb.protocol.v1.Variables { variables: move items }
+    claret.proto.surrealdb.protocol.v1.Variables { variables: move items }
 }

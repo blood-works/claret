@@ -920,58 +920,58 @@ priv fn live_mock_serve_one_inner(
 
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/AttachSession" {
             let _ = counts.attach.fetch_add(1, .SeqCst)
-            let resp = surrealdb.protocol.rpc.v1.AttachSessionResponse {
-                session: .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
+            let resp = claret.proto.surrealdb.protocol.rpc.v1.AttachSessionResponse {
+                session: .Some(claret.proto.surrealdb.protocol.v1.Uuid { bytes: session_id.clone() }),
             }
-            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(claret.proto.surrealdb.protocol.rpc.v1.AttachSessionResponse.encode(resp)))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/BeginTransaction" {
             let _ = counts.begin.fetch_add(1, .SeqCst)
             tx_seq += 1
-            let resp = surrealdb.protocol.rpc.v1.BeginTransactionResponse {
-                transaction: .Some(surrealdb.protocol.v1.Uuid { bytes: live_mock_uuid(100 + tx_seq) }),
+            let resp = claret.proto.surrealdb.protocol.rpc.v1.BeginTransactionResponse {
+                transaction: .Some(claret.proto.surrealdb.protocol.v1.Uuid { bytes: live_mock_uuid(100 + tx_seq) }),
             }
-            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.BeginTransactionResponse.encode(resp)))
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(claret.proto.surrealdb.protocol.rpc.v1.BeginTransactionResponse.encode(resp)))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CommitTransaction" {
             let _ = counts.commit.fetch_add(1, .SeqCst)
-            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.CommitTransactionResponse.encode(.{})))
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(claret.proto.surrealdb.protocol.rpc.v1.CommitTransactionResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/CancelTransaction" {
             let _ = counts.cancel.fetch_add(1, .SeqCst)
-            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.CancelTransactionResponse.encode(.{})))
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(claret.proto.surrealdb.protocol.rpc.v1.CancelTransactionResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/DetachSession" {
             let _ = counts.detach.fetch_add(1, .SeqCst)
-            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
+            pool_mock_respond_ok(mut socket, stream, pool_mock_frame(claret.proto.surrealdb.protocol.rpc.v1.DetachSessionResponse.encode(.{})))
             continue
         }
         if path == "/surrealdb.protocol.rpc.v1.SurrealDBService/Query" {
             let _ = counts.query.fetch_add(1, .SeqCst)
-            let begin_f = surrealdb.protocol.rpc.v1.QueryResponse {
-                frame: .Some(.Begin(surrealdb.protocol.rpc.v1.QueryBegin { statement_count: 1 })),
+            let begin_f = claret.proto.surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.QueryBegin { statement_count: 1 })),
             }
-            let batch_f = surrealdb.protocol.rpc.v1.QueryResponse {
-                frame: .Some(.Batch(surrealdb.protocol.rpc.v1.QueryBatchFrame {
+            let batch_f = claret.proto.surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.Batch(claret.proto.surrealdb.protocol.rpc.v1.QueryBatchFrame {
                     query_index: 0,
                     batch_index: 0,
                     kind: .Single,
-                    payload: .Some(.Values(surrealdb.protocol.rpc.v1.ValueBatch {
-                        values: [surrealdb.protocol.v1.Value { value: .Some(.Int64(99)) }],
+                    payload: .Some(.Values(claret.proto.surrealdb.protocol.rpc.v1.ValueBatch {
+                        values: [claret.proto.surrealdb.protocol.v1.Value { value: .Some(.Int64(99)) }],
                     })),
                 })),
             }
-            let end_f = surrealdb.protocol.rpc.v1.QueryResponse {
-                frame: .Some(.End(surrealdb.protocol.rpc.v1.QueryEnd { result_count: 1 })),
+            let end_f = claret.proto.surrealdb.protocol.rpc.v1.QueryResponse {
+                frame: .Some(.End(claret.proto.surrealdb.protocol.rpc.v1.QueryEnd { result_count: 1 })),
             }
             let body: Vec<u8> = []
-            body.append_move(pool_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(begin_f)))
-            body.append_move(pool_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(batch_f)))
-            body.append_move(pool_mock_frame(surrealdb.protocol.rpc.v1.QueryResponse.encode(end_f)))
+            body.append_move(pool_mock_frame(claret.proto.surrealdb.protocol.rpc.v1.QueryResponse.encode(begin_f)))
+            body.append_move(pool_mock_frame(claret.proto.surrealdb.protocol.rpc.v1.QueryResponse.encode(batch_f)))
+            body.append_move(pool_mock_frame(claret.proto.surrealdb.protocol.rpc.v1.QueryResponse.encode(end_f)))
             pool_mock_respond_ok(mut socket, stream, move body)
             continue
         }

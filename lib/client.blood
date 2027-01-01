@@ -267,7 +267,7 @@ priv struct ActiveTx {
 
 pub struct Session {
     priv endpoint: EndpointConfig,
-    priv client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    priv client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
     priv session_id: Vec<u8>,
     priv broken: bool = false,
     priv active_tx: Option<ActiveTx> = .None,
@@ -379,17 +379,17 @@ priv fn validate_scope_selection(scope: ScopeSelection, phase: Phase) fails { Db
 priv fn scope_change_to_proto(
     sc: ScopeChange,
     phase: Phase,
-) -> Option<surrealdb.protocol.rpc.v1.NullableString> fails { DbError } {
+) -> Option<claret.proto.surrealdb.protocol.rpc.v1.NullableString> fails { DbError } {
     match sc {
         .Keep => .None,
-        .Clear => .Some(surrealdb.protocol.rpc.v1.NullableString {
-            value: .Some(.Null(surrealdb.protocol.v1.NullValue {})),
+        .Clear => .Some(claret.proto.surrealdb.protocol.rpc.v1.NullableString {
+            value: .Some(.Null(claret.proto.surrealdb.protocol.v1.NullValue {})),
         }),
         .Set(x) => {
             if x.is_empty() {
                 fail DbError { kind: .InvalidInput, phase, write_state: .None }
             }
-            .Some(surrealdb.protocol.rpc.v1.NullableString {
+            .Some(claret.proto.surrealdb.protocol.rpc.v1.NullableString {
                 value: .Some(.Some(x.clone())),
             })
         },
@@ -424,23 +424,23 @@ pub struct LocalConfig {
 priv fn session_context(
     session_id: Vec<u8>,
     tx_id: Option<Vec<u8>>,
-) -> surrealdb.protocol.rpc.v1.RequestContext {
-    let session: Option<surrealdb.protocol.v1.Uuid> = if session_id.len() == 16 {
-        .Some(surrealdb.protocol.v1.Uuid { bytes: session_id.clone() })
+) -> claret.proto.surrealdb.protocol.rpc.v1.RequestContext {
+    let session: Option<claret.proto.surrealdb.protocol.v1.Uuid> = if session_id.len() == 16 {
+        .Some(claret.proto.surrealdb.protocol.v1.Uuid { bytes: session_id.clone() })
     } else {
         .None
     }
-    let transaction: Option<surrealdb.protocol.v1.Uuid> = match tx_id {
-        .Some(id) if id.len() == 16 => .Some(surrealdb.protocol.v1.Uuid { bytes: id.clone() }),
+    let transaction: Option<claret.proto.surrealdb.protocol.v1.Uuid> = match tx_id {
+        .Some(id) if id.len() == 16 => .Some(claret.proto.surrealdb.protocol.v1.Uuid { bytes: id.clone() }),
         _ => .None,
     }
-    surrealdb.protocol.rpc.v1.RequestContext {
+    claret.proto.surrealdb.protocol.rpc.v1.RequestContext {
         session: move session,
         transaction: move transaction,
     }
 }
 
-priv fn classify_surreal_error_depth(err: surrealdb.protocol.v1.SurrealError, depth: u64) -> (ErrorKind, bool) {
+priv fn classify_surreal_error_depth(err: claret.proto.surrealdb.protocol.v1.SurrealError, depth: u64) -> (ErrorKind, bool) {
     if err.retry.is_some() {
         return (.Conflict, false)
     }
@@ -475,7 +475,7 @@ priv fn classify_surreal_error_depth(err: surrealdb.protocol.v1.SurrealError, de
     }
 }
 
-priv fn classify_surreal_error(err: surrealdb.protocol.v1.SurrealError) -> (ErrorKind, bool) {
+priv fn classify_surreal_error(err: claret.proto.surrealdb.protocol.v1.SurrealError) -> (ErrorKind, bool) {
     classify_surreal_error_depth(err, 0)
 }
 
@@ -572,7 +572,7 @@ priv struct SlotState {
 priv const MAX_QUERY_STATEMENTS: u64 = 65_536
 
 priv fn assemble_query_report(
-    frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse>,
+    frames: Vec<claret.proto.surrealdb.protocol.rpc.v1.QueryResponse>,
     writes: bool,
     in_transaction: bool,
     expected_slots: Option<u64>,
@@ -1038,43 +1038,43 @@ priv fn check_pre_cancel(options: RequestOptions, phase: Phase) needs { std.task
 }
 
 priv enum UnaryRpc {
-    AttachSession(surrealdb.protocol.rpc.v1.AttachSessionRequest)
-    GetCapabilities(surrealdb.protocol.rpc.v1.GetCapabilitiesRequest)
-    Health(surrealdb.protocol.rpc.v1.HealthRequest)
-    Use(surrealdb.protocol.rpc.v1.UseRequest)
-    SetVariable(surrealdb.protocol.rpc.v1.SetVariableRequest)
-    UnsetVariable(surrealdb.protocol.rpc.v1.UnsetVariableRequest)
-    ResetSession(surrealdb.protocol.rpc.v1.ResetSessionRequest)
-    Signin(surrealdb.protocol.rpc.v1.SigninRequest)
-    Signup(surrealdb.protocol.rpc.v1.SignupRequest)
-    Authenticate(surrealdb.protocol.rpc.v1.AuthenticateRequest)
-    RefreshTokens(surrealdb.protocol.rpc.v1.RefreshTokensRequest)
-    RevokeTokens(surrealdb.protocol.rpc.v1.RevokeTokensRequest)
-    Invalidate(surrealdb.protocol.rpc.v1.InvalidateRequest)
-    Run(surrealdb.protocol.rpc.v1.RunRequest)
-    Kill(surrealdb.protocol.rpc.v1.KillRequest)
+    AttachSession(claret.proto.surrealdb.protocol.rpc.v1.AttachSessionRequest)
+    GetCapabilities(claret.proto.surrealdb.protocol.rpc.v1.GetCapabilitiesRequest)
+    Health(claret.proto.surrealdb.protocol.rpc.v1.HealthRequest)
+    Use(claret.proto.surrealdb.protocol.rpc.v1.UseRequest)
+    SetVariable(claret.proto.surrealdb.protocol.rpc.v1.SetVariableRequest)
+    UnsetVariable(claret.proto.surrealdb.protocol.rpc.v1.UnsetVariableRequest)
+    ResetSession(claret.proto.surrealdb.protocol.rpc.v1.ResetSessionRequest)
+    Signin(claret.proto.surrealdb.protocol.rpc.v1.SigninRequest)
+    Signup(claret.proto.surrealdb.protocol.rpc.v1.SignupRequest)
+    Authenticate(claret.proto.surrealdb.protocol.rpc.v1.AuthenticateRequest)
+    RefreshTokens(claret.proto.surrealdb.protocol.rpc.v1.RefreshTokensRequest)
+    RevokeTokens(claret.proto.surrealdb.protocol.rpc.v1.RevokeTokensRequest)
+    Invalidate(claret.proto.surrealdb.protocol.rpc.v1.InvalidateRequest)
+    Run(claret.proto.surrealdb.protocol.rpc.v1.RunRequest)
+    Kill(claret.proto.surrealdb.protocol.rpc.v1.KillRequest)
 }
 
 priv enum UnaryResp {
-    AttachSession(surrealdb.protocol.rpc.v1.AttachSessionResponse)
-    GetCapabilities(surrealdb.protocol.rpc.v1.GetCapabilitiesResponse)
-    Health(surrealdb.protocol.rpc.v1.HealthResponse)
-    Use(surrealdb.protocol.rpc.v1.UseResponse)
-    SetVariable(surrealdb.protocol.rpc.v1.SetVariableResponse)
-    UnsetVariable(surrealdb.protocol.rpc.v1.UnsetVariableResponse)
-    ResetSession(surrealdb.protocol.rpc.v1.ResetSessionResponse)
-    Signin(surrealdb.protocol.rpc.v1.SigninResponse)
-    Signup(surrealdb.protocol.rpc.v1.SignupResponse)
-    Authenticate(surrealdb.protocol.rpc.v1.AuthenticateResponse)
-    RefreshTokens(surrealdb.protocol.rpc.v1.RefreshTokensResponse)
-    RevokeTokens(surrealdb.protocol.rpc.v1.RevokeTokensResponse)
-    Invalidate(surrealdb.protocol.rpc.v1.InvalidateResponse)
-    Run(surrealdb.protocol.rpc.v1.RunResponse)
-    Kill(surrealdb.protocol.rpc.v1.KillResponse)
+    AttachSession(claret.proto.surrealdb.protocol.rpc.v1.AttachSessionResponse)
+    GetCapabilities(claret.proto.surrealdb.protocol.rpc.v1.GetCapabilitiesResponse)
+    Health(claret.proto.surrealdb.protocol.rpc.v1.HealthResponse)
+    Use(claret.proto.surrealdb.protocol.rpc.v1.UseResponse)
+    SetVariable(claret.proto.surrealdb.protocol.rpc.v1.SetVariableResponse)
+    UnsetVariable(claret.proto.surrealdb.protocol.rpc.v1.UnsetVariableResponse)
+    ResetSession(claret.proto.surrealdb.protocol.rpc.v1.ResetSessionResponse)
+    Signin(claret.proto.surrealdb.protocol.rpc.v1.SigninResponse)
+    Signup(claret.proto.surrealdb.protocol.rpc.v1.SignupResponse)
+    Authenticate(claret.proto.surrealdb.protocol.rpc.v1.AuthenticateResponse)
+    RefreshTokens(claret.proto.surrealdb.protocol.rpc.v1.RefreshTokensResponse)
+    RevokeTokens(claret.proto.surrealdb.protocol.rpc.v1.RevokeTokensResponse)
+    Invalidate(claret.proto.surrealdb.protocol.rpc.v1.InvalidateResponse)
+    Run(claret.proto.surrealdb.protocol.rpc.v1.RunResponse)
+    Kill(claret.proto.surrealdb.protocol.rpc.v1.KillResponse)
 }
 
 priv fn session_unary_send(
-    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    mut client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
     req: UnaryRpc,
     move call_opts: grpc.CallOptions,
 ) -> UnaryResp
@@ -1102,7 +1102,7 @@ priv fn session_unary_send(
 }
 
 priv fn session_unary_cancel_watch(
-    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    mut client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
     req: UnaryRpc,
     timeout_ms: u64,
     options: RequestOptions,
@@ -1170,7 +1170,7 @@ priv fn step_deadline_options(
 priv fn open_client_for_endpoint(
     endpoint: EndpointConfig,
     connect_timeout_override_ms: Option<u64> = .None,
-) -> surrealdb.protocol.rpc.v1.SurrealDBServiceClient
+) -> claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
     fails { DbError } {
     validate_endpoint(endpoint)?
@@ -1200,7 +1200,7 @@ priv fn open_client_for_endpoint(
             },
         }
     }
-    surrealdb.protocol.rpc.v1.SurrealDBServiceClient.new(move channel)
+    claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient.new(move channel)
 }
 
 pub fn Session.connect(
@@ -1235,7 +1235,7 @@ pub fn Session.connect(
     let timeout_ms = attach_opts.timeout_ms ?? endpoint.connect_timeout_ms
     let raw_resp = session_unary_cancel_watch(
         mut s.client,
-        .AttachSession(surrealdb.protocol.rpc.v1.AttachSessionRequest {}),
+        .AttachSession(claret.proto.surrealdb.protocol.rpc.v1.AttachSessionRequest {}),
         timeout_ms,
         attach_opts,
     ) catch {
@@ -1414,7 +1414,7 @@ pub fn connect_local(move config: LocalConfig) -> Session
     errdefer s.close()
 
     let attach_resp = provide { tls.Disabled } {
-        s.client.attach_session(surrealdb.protocol.rpc.v1.AttachSessionRequest {}) catch {
+        s.client.attach_session(claret.proto.surrealdb.protocol.rpc.v1.AttachSessionRequest {}) catch {
             st => {
                 let (err, quarantine) = classify_grpc_status(st, .Open, false, false)
                 if quarantine { s.broken = true }
@@ -1432,10 +1432,10 @@ pub fn connect_local(move config: LocalConfig) -> Session
     }
     s.session_id = sid.bytes.clone()
 
-    let signin_req = surrealdb.protocol.rpc.v1.SigninRequest {
+    let signin_req = claret.proto.surrealdb.protocol.rpc.v1.SigninRequest {
         context: .Some(session_context(s.session_id, .None)),
-        access_method: .Some(surrealdb.protocol.rpc.v1.AccessMethod {
-            method: .Some(.User(surrealdb.protocol.rpc.v1.UserCredentials {
+        access_method: .Some(claret.proto.surrealdb.protocol.rpc.v1.AccessMethod {
+            method: .Some(.User(claret.proto.surrealdb.protocol.rpc.v1.UserCredentials {
                 username: user.clone(),
                 password: password.clone(),
             })),
@@ -1452,12 +1452,12 @@ pub fn connect_local(move config: LocalConfig) -> Session
     }
     s.auth_spec = .Some(AuthSpec.root(user, password))
 
-    let use_req = surrealdb.protocol.rpc.v1.UseRequest {
+    let use_req = claret.proto.surrealdb.protocol.rpc.v1.UseRequest {
         context: .Some(session_context(s.session_id, .None)),
-        r#namespace: .Some(surrealdb.protocol.rpc.v1.NullableString {
+        r#namespace: .Some(claret.proto.surrealdb.protocol.rpc.v1.NullableString {
             value: .Some(.Some(ns.clone())),
         }),
-        database: .Some(surrealdb.protocol.rpc.v1.NullableString {
+        database: .Some(claret.proto.surrealdb.protocol.rpc.v1.NullableString {
             value: .Some(.Some(db.clone())),
         }),
     }
@@ -1477,7 +1477,7 @@ pub fn connect_local(move config: LocalConfig) -> Session
 }
 
 priv fn live_query_caps_from_proto(
-    raw: Option<surrealdb.protocol.rpc.v1.LiveQueryCapabilities>,
+    raw: Option<claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCapabilities>,
 ) -> Option<LiveQueryCaps> fails { DbError } {
     let .Some(lq) = raw else { return .None }
     let delivery: LiveDeliveryMode = match lq.delivery {
@@ -1514,12 +1514,12 @@ pub fn Session.capabilities(
         fail DbError { kind: .Unavailable, phase: .Open, write_state: .None }
     }
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.GetCapabilitiesRequest {
-        context: .Some(surrealdb.protocol.rpc.v1.RequestContext {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.GetCapabilitiesRequest {
+        context: .Some(claret.proto.surrealdb.protocol.rpc.v1.RequestContext {
             session: .None,
             transaction: .None,
         }),
-        client: .Some(surrealdb.protocol.rpc.v1.ClientInfo {
+        client: .Some(claret.proto.surrealdb.protocol.rpc.v1.ClientInfo {
             name: "claret",
             version: "0.1.0",
             platform: "blood/0.0.28",
@@ -1568,8 +1568,8 @@ pub fn Session.health(
         fail DbError { kind: .Unavailable, phase: .Open, write_state: .None }
     }
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.HealthRequest {
-        context: .Some(surrealdb.protocol.rpc.v1.RequestContext {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.HealthRequest {
+        context: .Some(claret.proto.surrealdb.protocol.rpc.v1.RequestContext {
             session: .None,
             transaction: .None,
         }),
@@ -1600,7 +1600,7 @@ pub fn Session.use_scope(
     }
     s.dirty_state = true
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.UseRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.UseRequest {
         context: .Some(session_context(s.session_id, .None)),
         r#namespace: move ns_proto,
         database: move db_proto,
@@ -1652,7 +1652,7 @@ pub fn Session.set_var(
     }
     s.dirty_state = true
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.SetVariableRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.SetVariableRequest {
         context: .Some(session_context(s.session_id, .None)),
         name: name.clone(),
         value: .Some(move proto_val),
@@ -1694,7 +1694,7 @@ pub fn Session.unset_var(
     }
     s.dirty_state = true
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.UnsetVariableRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.UnsetVariableRequest {
         context: .Some(session_context(s.session_id, .None)),
         name: name.clone(),
     }
@@ -1719,7 +1719,7 @@ pub fn Session.reset(
         fail DbError { kind: .Unavailable, phase: .Reset, write_state: .None }
     }
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.ResetSessionRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.ResetSessionRequest {
         context: .Some(session_context(s.session_id, .None)),
     }
     let _ = session_unary_cancel_watch(mut s.client, .ResetSession(req), timeout_ms, options) catch {
@@ -1746,7 +1746,7 @@ priv fn session_reset_unmasked(mut s: Session, timeout_ms: u64) -> bool
     let out: Result<(), grpc.Status> = .Err(grpc.Status.internal("uninitialized"))
     {
         defer {
-            let req = surrealdb.protocol.rpc.v1.ResetSessionRequest {
+            let req = claret.proto.surrealdb.protocol.rpc.v1.ResetSessionRequest {
                 context: .Some(session_context(s.session_id, .None)),
             }
             let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
@@ -1793,7 +1793,7 @@ pub fn Session.signin(
     wipe_rotated_tokens(mut s)
     wipe_session_auth(mut s)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.SigninRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.SigninRequest {
         context: .Some(session_context(s.session_id, .None)),
         access_method: .Some(move access_method),
     }
@@ -1841,7 +1841,7 @@ pub fn Session.signup(
     wipe_rotated_tokens(mut s)
     wipe_session_auth(mut s)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.SignupRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.SignupRequest {
         context: .Some(session_context(s.session_id, .None)),
         credentials: .Some(move creds),
     }
@@ -1891,7 +1891,7 @@ pub fn Session.authenticate(
     wipe_rotated_tokens(mut s)
     wipe_session_auth(mut s)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.AuthenticateRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.AuthenticateRequest {
         context: .Some(session_context(s.session_id, .None)),
         token: token.clone(),
     }
@@ -1953,7 +1953,7 @@ pub fn Session.refresh_tokens(
     wipe_rotated_tokens(mut s)
     wipe_session_auth(mut s)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.RefreshTokensRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.RefreshTokensRequest {
         context: .Some(session_context(s.session_id, .None)),
         refresh: move refresh,
         access: move access,
@@ -2027,7 +2027,7 @@ pub fn Session.revoke_tokens(
     }
     let matches_rotated = token_pair_matches_any(s.rotated_tokens, access, refresh)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.RevokeTokensRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.RevokeTokensRequest {
         context: .Some(session_context(s.session_id, .None)),
         access: move access_str,
         refresh: move refresh_str,
@@ -2070,7 +2070,7 @@ pub fn Session.invalidate(
     wipe_rotated_tokens(mut s)
     wipe_session_auth(mut s)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.InvalidateRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.InvalidateRequest {
         context: .Some(session_context(s.session_id, .None)),
     }
     let _ = session_unary_cancel_watch(mut s.client, .Invalidate(req), timeout_ms, options) catch {
@@ -2122,7 +2122,7 @@ pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys
     defer {
         provide { tls.Disabled } {
             if !broken && session_id.len() == 16 {
-                let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
+                let req = claret.proto.surrealdb.protocol.rpc.v1.DetachSessionRequest {
                     context: .Some(session_context(session_id, .None)),
                 }
                 let opts = grpc.CallOptions.default().with_timeout_ms(2000)
@@ -2162,28 +2162,28 @@ pub fn Session.close_and_detach(
                 if timeout_ms == 0 || session_id.len() != 16 {
                     client.close()
                 } else if !broken {
-                    let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
+                    let req = claret.proto.surrealdb.protocol.rpc.v1.DetachSessionRequest {
                         context: .Some(session_context(session_id, .None)),
                     }
                     let opts = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
-                    let res: Result<surrealdb.protocol.rpc.v1.DetachSessionResponse, grpc.Status> =
+                    let res: Result<claret.proto.surrealdb.protocol.rpc.v1.DetachSessionResponse, grpc.Status> =
                         try client.detach_session_with(req, move opts)
                     detached = res.is_ok()
                     client.close()
                 } else {
                     client.close()
                     let deadline = add_ms_deadline(std.sys.Clock.now(), timeout_ms)
-                    let ctrl_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceClient, DbError> =
+                    let ctrl_res: Result<claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient, DbError> =
                         try open_client_for_endpoint(endpoint, .Some(timeout_ms))
                     match move ctrl_res {
                         .Ok(ctrl) => {
                             let rem = remaining_ms(deadline, std.sys.Clock.now())
                             if rem > 0 {
-                                let req = surrealdb.protocol.rpc.v1.DetachSessionRequest {
+                                let req = claret.proto.surrealdb.protocol.rpc.v1.DetachSessionRequest {
                                     context: .Some(session_context(session_id, .None)),
                                 }
                                 let opts = grpc.CallOptions.default().with_timeout_ms(rem)
-                                let res: Result<surrealdb.protocol.rpc.v1.DetachSessionResponse, grpc.Status> =
+                                let res: Result<claret.proto.surrealdb.protocol.rpc.v1.DetachSessionResponse, grpc.Status> =
                                     try ctrl.detach_session_with(req, move opts)
                                 detached = res.is_ok()
                             }
@@ -2199,16 +2199,16 @@ pub fn Session.close_and_detach(
 }
 
 priv fn session_query_collect_frames(
-    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
-    req: surrealdb.protocol.rpc.v1.QueryRequest,
+    mut client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    req: claret.proto.surrealdb.protocol.rpc.v1.QueryRequest,
     move call_opts: grpc.CallOptions,
-) -> Vec<surrealdb.protocol.rpc.v1.QueryResponse>
+) -> Vec<claret.proto.surrealdb.protocol.rpc.v1.QueryResponse>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { grpc.Status } {
     provide { tls.Disabled } {
         let stream = client.query_with(req, move call_opts)?
         defer stream.close(mut client)
-        let frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = []
+        let frames: Vec<claret.proto.surrealdb.protocol.rpc.v1.QueryResponse> = []
         loop {
             match stream.recv(mut client)? {
                 .Some(frame) => frames.push(move frame),
@@ -2247,7 +2247,7 @@ priv fn session_query_stream(
     if sql_mutates_session_scope(st.sql) {
         s.dirty_state = true
     }
-    let req = surrealdb.protocol.rpc.v1.QueryRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.QueryRequest {
         context: .Some(session_context(s.session_id, tx_id)),
         query: st.sql.clone(),
         variables: .Some(move vars),
@@ -2265,7 +2265,7 @@ priv fn session_query_stream(
         _ => .None,
     }
 
-    let frames: Vec<surrealdb.protocol.rpc.v1.QueryResponse> = []
+    let frames: Vec<claret.proto.surrealdb.protocol.rpc.v1.QueryResponse> = []
     let rpc_err: Option<grpc.Status> = if watch_a.is_some() || watch_b.is_some() {
         let done = std.sync.Atomic.new(false)
         scope {
@@ -2423,11 +2423,11 @@ pub fn Session.batch(
 priv fn validate_run_args(
     name: str,
     args: Vec<Value>,
-) -> Vec<surrealdb.protocol.v1.Value> fails { DbError } {
+) -> Vec<claret.proto.surrealdb.protocol.v1.Value> fails { DbError } {
     if name.trim().is_empty() {
         fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
     }
-    let out: Vec<surrealdb.protocol.v1.Value> = Vec.with_capacity(args.len())
+    let out: Vec<claret.proto.surrealdb.protocol.v1.Value> = Vec.with_capacity(args.len())
     for arg in args {
         if Value.contains_unsupported(arg) || Value.contains_non_finite_float(arg) {
             fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
@@ -2498,7 +2498,7 @@ pub fn Session.run_function(
     }
     let effective_may_write = effective_run_may_write(name, may_write)
     let timeout_ms = options.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.RunRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.RunRequest {
         context: .Some(session_context(s.session_id, .None)),
         name: name.clone(),
         version: version.clone(),
@@ -2578,18 +2578,18 @@ priv const IMPORT_SURQL_CHUNK_BYTES: u64 = 262_144
 
 priv enum ExportCollectErr {
     Grpc(grpc.Status)
-    Surreal(surrealdb.protocol.v1.SurrealError)
+    Surreal(claret.proto.surrealdb.protocol.v1.SurrealError)
     Oversized
     InvalidUtf8
     Protocol
 }
 
-priv fn build_export_config(opts: ExportOptions) -> surrealdb.protocol.rpc.v1.ExportConfig fails { DbError } {
+priv fn build_export_config(opts: ExportOptions) -> claret.proto.surrealdb.protocol.rpc.v1.ExportConfig fails { DbError } {
     if opts.max_bytes == 0 {
         fail DbError { kind: .InvalidInput, phase: .Build, write_state: .None }
     }
-    let tables_sel: surrealdb.protocol.rpc.v1.ExportConfig_Tables_Selection = if opts.tables.is_empty() {
-        .All(surrealdb.protocol.v1.NullValue {})
+    let tables_sel: claret.proto.surrealdb.protocol.rpc.v1.ExportConfig_Tables_Selection = if opts.tables.is_empty() {
+        .All(claret.proto.surrealdb.protocol.v1.NullValue {})
     } else {
         let names: Vec<str> = Vec.with_capacity(opts.tables.len())
         for t in opts.tables {
@@ -2598,15 +2598,15 @@ priv fn build_export_config(opts: ExportOptions) -> surrealdb.protocol.rpc.v1.Ex
             }
             names.push(t.clone())
         }
-        .Selected(surrealdb.protocol.rpc.v1.ExportConfig_SelectedTables { tables: move names })
+        .Selected(claret.proto.surrealdb.protocol.rpc.v1.ExportConfig_SelectedTables { tables: move names })
     }
-    surrealdb.protocol.rpc.v1.ExportConfig {
+    claret.proto.surrealdb.protocol.rpc.v1.ExportConfig {
         users: opts.users,
         accesses: opts.accesses,
         params: opts.params,
         functions: opts.functions,
         analyzers: opts.analyzers,
-        tables: .Some(surrealdb.protocol.rpc.v1.ExportConfig_Tables {
+        tables: .Some(claret.proto.surrealdb.protocol.rpc.v1.ExportConfig_Tables {
             selection: .Some(move tables_sel),
         }),
         versions: opts.versions,
@@ -2620,8 +2620,8 @@ priv fn build_export_config(opts: ExportOptions) -> surrealdb.protocol.rpc.v1.Ex
 }
 
 priv fn session_export_collect(
-    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
-    req: surrealdb.protocol.rpc.v1.ExportSurqlRequest,
+    mut client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    req: claret.proto.surrealdb.protocol.rpc.v1.ExportSurqlRequest,
     move call_opts: grpc.CallOptions,
     max_bytes: u64,
 ) -> Result<str, ExportCollectErr>
@@ -2632,13 +2632,13 @@ priv fn session_export_collect(
 }
 
 priv fn session_export_collect_inner(
-    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
-    req: surrealdb.protocol.rpc.v1.ExportSurqlRequest,
+    mut client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    req: claret.proto.surrealdb.protocol.rpc.v1.ExportSurqlRequest,
     move call_opts: grpc.CallOptions,
     max_bytes: u64,
 ) -> Result<str, ExportCollectErr>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let stream_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceExportSurqlStream, grpc.Status> =
+    let stream_res: Result<claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceExportSurqlStream, grpc.Status> =
         try client.export_surql_with(req, move call_opts)
     let stream = match move stream_res {
         .Ok(st) => st,
@@ -2650,10 +2650,10 @@ priv fn session_export_collect_inner(
     let hasher = std.hash.Blake3.new()
     let total_bytes: u64 = 0
     let seen_trailer = false
-    let stream_err: Option<surrealdb.protocol.v1.SurrealError> = .None
+    let stream_err: Option<claret.proto.surrealdb.protocol.v1.SurrealError> = .None
 
     loop {
-        let frame_res: Result<Option<surrealdb.protocol.rpc.v1.ExportSurqlResponse>, grpc.Status> =
+        let frame_res: Result<Option<claret.proto.surrealdb.protocol.rpc.v1.ExportSurqlResponse>, grpc.Status> =
             try stream.recv(mut client)
         let frame_opt = match move frame_res {
             .Ok(opt) => opt,
@@ -2730,7 +2730,7 @@ pub fn Session.export_surql(
         fail DbError { kind: .Unavailable, phase: .Query, write_state: .None }
     }
 
-    let req = surrealdb.protocol.rpc.v1.ExportSurqlRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.ExportSurqlRequest {
         context: .Some(session_context(s.session_id, .None)),
         config: .Some(move cfg),
     }
@@ -2800,7 +2800,7 @@ pub fn Session.export_surql(
 }
 
 priv fn session_import_send(
-    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    mut client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
     session_id: Vec<u8>,
     surql: str,
     move call_opts: grpc.CallOptions,
@@ -2813,7 +2813,7 @@ priv fn session_import_send(
 }
 
 priv fn session_import_send_inner(
-    mut client: surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
+    mut client: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient,
     session_id: Vec<u8>,
     surql: str,
     move call_opts: grpc.CallOptions,
@@ -2823,8 +2823,8 @@ priv fn session_import_send_inner(
     let call = client.import_surql_with(move call_opts)?
     defer call.close(mut client)
 
-    let begin = surrealdb.protocol.rpc.v1.ImportSurqlRequest {
-        frame: .Some(.Begin(surrealdb.protocol.rpc.v1.ImportSurqlBegin {
+    let begin = claret.proto.surrealdb.protocol.rpc.v1.ImportSurqlRequest {
+        frame: .Some(.Begin(claret.proto.surrealdb.protocol.rpc.v1.ImportSurqlBegin {
             context: .Some(session_context(session_id, .None)),
         })),
     }
@@ -2843,8 +2843,8 @@ priv fn session_import_send_inner(
         let chunk_len = if rem > IMPORT_SURQL_CHUNK_BYTES { IMPORT_SURQL_CHUNK_BYTES } else { rem }
         let chunk_vec = raw_bytes.slice(offset, offset + chunk_len)
         hasher.update(chunk_vec.view_of())
-        let chunk_req = surrealdb.protocol.rpc.v1.ImportSurqlRequest {
-            frame: .Some(.Chunk(surrealdb.protocol.rpc.v1.DataChunk {
+        let chunk_req = claret.proto.surrealdb.protocol.rpc.v1.ImportSurqlRequest {
+            frame: .Some(.Chunk(claret.proto.surrealdb.protocol.rpc.v1.DataChunk {
                 data: move chunk_vec,
             })),
         }
@@ -2852,8 +2852,8 @@ priv fn session_import_send_inner(
         offset += chunk_len
     }
 
-    let trailer = surrealdb.protocol.rpc.v1.ImportSurqlRequest {
-        frame: .Some(.Trailer(surrealdb.protocol.rpc.v1.DataTrailer {
+    let trailer = claret.proto.surrealdb.protocol.rpc.v1.ImportSurqlRequest {
+        frame: .Some(.Trailer(claret.proto.surrealdb.protocol.rpc.v1.DataTrailer {
             bytes: total_bytes,
             blake3: std.enc.hex_32(hasher.finish()),
         })),
@@ -2962,9 +2962,9 @@ pub fn Session.kill_live_query(
         fail DbError { kind: .Unavailable, phase: .Cancel, write_state: .None }
     }
     let timeout_ms = opts.timeout_ms ?? s.timeout_ms
-    let req = surrealdb.protocol.rpc.v1.KillRequest {
+    let req = claret.proto.surrealdb.protocol.rpc.v1.KillRequest {
         context: .Some(session_context(s.session_id, .None)),
-        live_query_id: .Some(surrealdb.protocol.v1.Uuid { bytes: move raw_id }),
+        live_query_id: .Some(claret.proto.surrealdb.protocol.v1.Uuid { bytes: move raw_id }),
     }
     let _ = session_unary_cancel_watch(mut s.client, .Kill(req), timeout_ms, opts) catch {
         st => {
@@ -2979,7 +2979,7 @@ priv fn open_live_client_for_endpoint(
     endpoint: EndpointConfig,
     connect_timeout_override_ms: Option<u64>,
     max_queued_messages: u64,
-) -> surrealdb.protocol.rpc.v1.SurrealDBServiceClient
+) -> claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
     fails { DbError } {
     validate_endpoint(endpoint)?
@@ -3010,7 +3010,7 @@ priv fn open_live_client_for_endpoint(
             },
         }
     }
-    surrealdb.protocol.rpc.v1.SurrealDBServiceClient.new(move channel)
+    claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient.new(move channel)
 }
 
 priv fn session_open_live_session(
@@ -3057,7 +3057,7 @@ priv fn session_open_live_session(
     let timeout_ms = attach_opts.timeout_ms ?? endpoint.connect_timeout_ms
     let raw_resp = session_unary_cancel_watch(
         mut s.client,
-        .AttachSession(surrealdb.protocol.rpc.v1.AttachSessionRequest {}),
+        .AttachSession(claret.proto.surrealdb.protocol.rpc.v1.AttachSessionRequest {}),
         timeout_ms,
         attach_opts,
     ) catch {
@@ -3125,15 +3125,15 @@ priv fn session_raw_id(s: Session) -> Vec<u8> {
     s.session_id.clone()
 }
 
-priv fn session_live_request_context(s: Session) -> surrealdb.protocol.rpc.v1.RequestContext {
+priv fn session_live_request_context(s: Session) -> claret.proto.surrealdb.protocol.rpc.v1.RequestContext {
     session_context(s.session_id, .None)
 }
 
 priv fn session_open_live_stream(
     mut s: Session,
-    req: surrealdb.protocol.rpc.v1.SubscribeRequest,
+    req: claret.proto.surrealdb.protocol.rpc.v1.SubscribeRequest,
     move call_opts: grpc.CallOptions,
-) -> surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream
+) -> claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { grpc.Status } {
     provide { tls.Disabled } {
@@ -3143,8 +3143,8 @@ priv fn session_open_live_stream(
 
 priv fn session_live_stream_recv(
     mut s: Session,
-    mut stream: surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
-) -> Option<surrealdb.protocol.rpc.v1.SubscribeResponse>
+    mut stream: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
+) -> Option<claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { grpc.Status } {
     provide { tls.Disabled } {
@@ -3154,7 +3154,7 @@ priv fn session_live_stream_recv(
 
 priv fn session_live_stream_cancel_and_close(
     mut s: Session,
-    mut stream: surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
+    mut stream: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     provide { tls.Disabled } {
         if !s.broken && s.client.channel.failure().is_none() {
@@ -3182,12 +3182,12 @@ priv fn session_kill_live_query_unmasked(
         defer {
             provide { tls.Disabled } {
                 if !control.broken && control.client.channel.failure().is_none() {
-                    let req = surrealdb.protocol.rpc.v1.KillRequest {
+                    let req = claret.proto.surrealdb.protocol.rpc.v1.KillRequest {
                         context: .Some(session_context(control.session_id, .None)),
-                        live_query_id: .Some(surrealdb.protocol.v1.Uuid { bytes: raw_id.clone() }),
+                        live_query_id: .Some(claret.proto.surrealdb.protocol.v1.Uuid { bytes: raw_id.clone() }),
                     }
                     let call_opts = grpc.CallOptions.default().with_timeout_ms(eff_timeout)
-                    let res: Result<surrealdb.protocol.rpc.v1.KillResponse, grpc.Status> =
+                    let res: Result<claret.proto.surrealdb.protocol.rpc.v1.KillResponse, grpc.Status> =
                         try control.client.kill_with(req, move call_opts)
                     match move res {
                         .Ok(_) => { out = .Ok(()) },
@@ -3200,16 +3200,16 @@ priv fn session_kill_live_query_unmasked(
                         },
                     }
                 } else {
-                    let ctrl_res: Result<surrealdb.protocol.rpc.v1.SurrealDBServiceClient, DbError> =
+                    let ctrl_res: Result<claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceClient, DbError> =
                         try open_client_for_endpoint(fallback_endpoint, .Some(eff_timeout))
                     match move ctrl_res {
                         .Ok(ctrl) => {
-                            let req = surrealdb.protocol.rpc.v1.KillRequest {
+                            let req = claret.proto.surrealdb.protocol.rpc.v1.KillRequest {
                                 context: .Some(session_context(fallback_session_id, .None)),
-                                live_query_id: .Some(surrealdb.protocol.v1.Uuid { bytes: raw_id.clone() }),
+                                live_query_id: .Some(claret.proto.surrealdb.protocol.v1.Uuid { bytes: raw_id.clone() }),
                             }
                             let call_opts = grpc.CallOptions.default().with_timeout_ms(eff_timeout)
-                            let res: Result<surrealdb.protocol.rpc.v1.KillResponse, grpc.Status> =
+                            let res: Result<claret.proto.surrealdb.protocol.rpc.v1.KillResponse, grpc.Status> =
                                 try ctrl.kill_with(req, move call_opts)
                             ctrl.close()
                             match move res {

@@ -524,7 +524,7 @@ pub fn LiveQueue.drain_events<T: std.Storable>(mut q: LiveQueue<T>) -> Vec<LiveE
 // Wire conversions & typed decoding
 // ---------------------------------------------------------------------------
 
-priv fn live_close_reason_from_proto(reason: surrealdb.protocol.rpc.v1.SubscribeEndReason) -> LiveCloseReason {
+priv fn live_close_reason_from_proto(reason: claret.proto.surrealdb.protocol.rpc.v1.SubscribeEndReason) -> LiveCloseReason {
     match reason {
         .Killed => .Killed,
         .SessionClosed => .SessionClosed,
@@ -535,15 +535,15 @@ priv fn live_close_reason_from_proto(reason: surrealdb.protocol.rpc.v1.Subscribe
     }
 }
 
-priv fn live_cursor_from_proto(raw: Option<surrealdb.protocol.rpc.v1.LiveQueryCursor>) -> Option<LiveCursor> {
+priv fn live_cursor_from_proto(raw: Option<claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor>) -> Option<LiveCursor> {
     match raw {
         .Some(c) => .Some(LiveCursor { versionstamp: c.versionstamp, sequence: c.sequence }),
         .None => .None,
     }
 }
 
-priv fn live_cursor_to_proto(c: LiveCursor) -> surrealdb.protocol.rpc.v1.LiveQueryCursor {
-    surrealdb.protocol.rpc.v1.LiveQueryCursor {
+priv fn live_cursor_to_proto(c: LiveCursor) -> claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor {
+    claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor {
         versionstamp: c.versionstamp,
         sequence: c.sequence,
     }
@@ -554,7 +554,7 @@ priv fn live_cursor_lte(a: LiveCursor, b: LiveCursor) -> bool {
 }
 
 priv fn live_record_id_from_proto(
-    raw: Option<surrealdb.protocol.v1.RecordId>,
+    raw: Option<claret.proto.surrealdb.protocol.v1.RecordId>,
 ) -> Option<RecordId> fails { DbError } {
     let .Some(prid) = raw else { return .None }
     if prid.table.is_empty() {
@@ -573,7 +573,7 @@ priv fn live_record_id_from_proto(
 }
 
 priv fn live_message_from_notification(
-    notif: surrealdb.protocol.rpc.v1.Notification,
+    notif: claret.proto.surrealdb.protocol.rpc.v1.Notification,
     fallback_id: Uuid,
 ) -> LiveMessage<Value> fails { DbError } {
     let action: LiveAction = match notif.action {
@@ -662,13 +662,13 @@ priv enum LiveRegistrationSource {
 
 priv struct LiveHandshakeResult {
     session: Session,
-    stream: surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
+    stream: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
     live_query_id: Uuid,
     cursor: Option<LiveCursor>,
 }
 
 priv enum LiveRecvOutcome {
-    Frame(surrealdb.protocol.rpc.v1.SubscribeResponse)
+    Frame(claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse)
     Eof
     Grpc(grpc.Status)
     TimedOut
@@ -683,7 +683,7 @@ priv const LIVE_EXTERNAL_CANCEL_MAX_SLICE_NS: u64 = 50_000_000u64
 
 priv fn live_stream_recv_watched(
     mut session: Session,
-    mut stream: surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
+    mut stream: claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream,
     cancel: Option<std.tasks.CancelToken>,
     deadline_ns: Option<u64>,
 ) -> LiveRecvOutcome
@@ -693,7 +693,7 @@ priv fn live_stream_recv_watched(
         _ => .None,
     }
     if watch_tok.is_none() && deadline_ns.is_none() {
-        let res: Result<Option<surrealdb.protocol.rpc.v1.SubscribeResponse>, grpc.Status> = try {
+        let res: Result<Option<claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse>, grpc.Status> = try {
             .Ok(session_live_stream_recv(mut session, mut stream)?)
         } catch { st => .Err(st) }
         return match move res {
@@ -766,7 +766,7 @@ priv fn live_stream_recv_watched(
                 }
             }
         }
-        let res: Result<Option<surrealdb.protocol.rpc.v1.SubscribeResponse>, grpc.Status> = try {
+        let res: Result<Option<claret.proto.surrealdb.protocol.rpc.v1.SubscribeResponse>, grpc.Status> = try {
             .Ok(session_live_stream_recv(mut session, mut stream)?)
         } catch { st => .Err(st) }
         done_flag.notify_all()
@@ -895,13 +895,13 @@ priv fn live_build_subscribe_request(
     session: Session,
     reg: LiveRegistrationSource,
     resume_from: Option<LiveCursor>,
-) -> surrealdb.protocol.rpc.v1.SubscribeRequest fails { DbError } {
-    let target: surrealdb.protocol.rpc.v1.SubscribeRequest_SubscribeTo = match reg {
+) -> claret.proto.surrealdb.protocol.rpc.v1.SubscribeRequest fails { DbError } {
+    let target: claret.proto.surrealdb.protocol.rpc.v1.SubscribeRequest_SubscribeTo = match reg {
         .Query(st) => {
             let vars = statement_to_variables(st) catch {
                 _ => fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None },
             }
-            .Query(surrealdb.protocol.rpc.v1.LiveQueryRegistration {
+            .Query(claret.proto.surrealdb.protocol.rpc.v1.LiveQueryRegistration {
                 query: st.sql.clone(),
                 variables: .Some(move vars),
             })
@@ -911,14 +911,14 @@ priv fn live_build_subscribe_request(
             if raw.len() != 16 {
                 fail DbError { kind: .InvalidInput, phase: .Validate, write_state: .None }
             }
-            .LiveQueryId(surrealdb.protocol.v1.Uuid { bytes: move raw })
+            .LiveQueryId(claret.proto.surrealdb.protocol.v1.Uuid { bytes: move raw })
         },
     }
-    let proto_resume: Option<surrealdb.protocol.rpc.v1.LiveQueryCursor> = match resume_from {
+    let proto_resume: Option<claret.proto.surrealdb.protocol.rpc.v1.LiveQueryCursor> = match resume_from {
         .Some(c) => .Some(live_cursor_to_proto(c)),
         .None => .None,
     }
-    surrealdb.protocol.rpc.v1.SubscribeRequest {
+    claret.proto.surrealdb.protocol.rpc.v1.SubscribeRequest {
         context: .Some(session_live_request_context(session)),
         subscribe_to: .Some(move target),
         resume_from: move proto_resume,
@@ -1053,7 +1053,7 @@ priv fn live_channel_queue_limit(cap: u64) -> u64 {
 /// Linear handle owning a dedicated forked `Session` and active gRPC `Subscribe` stream.
 pub linear struct LiveSubscription {
     priv session: Session,
-    priv stream: Option<surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream>,
+    priv stream: Option<claret.proto.surrealdb.protocol.rpc.v1.SurrealDBServiceSubscribeStream>,
     priv live_query_id: Uuid,
     priv cursor: Option<LiveCursor> = .None,
     priv last_notification_cursor: Option<LiveCursor> = .None,

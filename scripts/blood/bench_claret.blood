@@ -789,9 +789,9 @@ priv fn temp_lib_proto_hook_source() -> str {
 /// Temp-workspace benchmark hook exposing Claret's exact internal Value <-> proto wire round-trip.
 pub fn bench_proto_roundtrip_wire(v: Value) -> (u64, Value) fails { ValueError, proto.Error } {
     let pv = value_to_proto(v)?
-    let wire = surrealdb.protocol.v1.Value.encode(pv)
+    let wire = claret.proto.surrealdb.protocol.v1.Value.encode(pv)
     let wire_len = wire.len()
-    let decoded_pv = surrealdb.protocol.v1.Value.decode(wire.view_of(), proto.Options {})?
+    let decoded_pv = claret.proto.surrealdb.protocol.v1.Value.decode(wire.view_of(), proto.Options {})?
     let roundtripped = value_from_proto(decoded_pv)?
     (wire_len, move roundtripped)
 }
@@ -2457,7 +2457,7 @@ priv fn run_suite(cfg: CliConfig)
         return
     }
 
-    if !std.sys.Fs.exists("package.blood")? || !std.sys.Fs.exists("package.lock")? {
+    if !std.sys.Fs.exists("lib/package.blood")? || !std.sys.Fs.exists("package.lock")? {
         fail BenchError { message: "run bench_claret.blood from the Claret repository root" }
     }
 
@@ -2477,14 +2477,13 @@ priv fn run_suite(cfg: CliConfig)
 
     std.sys.Fs.make_dir_all(runner_dir)?
     copy_lib_only_lockfile("package.lock", td.join("package.lock")?)?
-    let _ = std.sys.Fs.copy_file("package.blood", td.join("package.blood")?)?
     copy_lib_tree("lib", lib_dst)?
     std.sys.write_text(std.path.join(lib_dst, "bench_proto_hook.blood"), temp_lib_proto_hook_source())?
 
     std.sys.write_text(
         td.join("workspace.blood")?,
         r#"Workspace {
-    members: [".", "bench_runner"]
+    members: ["lib", "bench_runner"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

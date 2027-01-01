@@ -426,7 +426,7 @@ priv fn session_restore_pinned(
     let auth_out: Result<(), grpc.Status> = .Err(grpc.Status.internal("uninitialized"))
     {
         defer {
-            let req = surrealdb.protocol.rpc.v1.SigninRequest {
+            let req = claret.proto.surrealdb.protocol.rpc.v1.SigninRequest {
                 context: .Some(session_context(s.session_id, .None)),
                 access_method: .Some(move access_method),
             }
@@ -472,11 +472,11 @@ priv fn session_restore_pinned(
                 return false
             },
         }
-        let use_out: Result<surrealdb.protocol.rpc.v1.UseResponse, grpc.Status> =
+        let use_out: Result<claret.proto.surrealdb.protocol.rpc.v1.UseResponse, grpc.Status> =
             .Err(grpc.Status.internal("uninitialized"))
         {
             defer {
-                let req = surrealdb.protocol.rpc.v1.UseRequest {
+                let req = claret.proto.surrealdb.protocol.rpc.v1.UseRequest {
                     context: .Some(session_context(s.session_id, .None)),
                     r#namespace: move ns_proto,
                     database: move db_proto,
