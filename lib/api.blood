@@ -324,7 +324,7 @@ priv fn api_validate_endpoint(cfg: EndpointConfig) fails { ApiError } {
     if cfg.port == 0 {
         fail ApiError { kind: .InvalidRequest }
     }
-    if cfg.host != "127.0.0.1" && cfg.host != "localhost" {
+    if !endpoint_host_allowed(cfg.host, cfg.allow_private_network) {
         fail ApiError { kind: .InvalidRequest }
     }
     if cfg.connect_timeout_ms == 0 || cfg.default_timeout_ms == 0 {
@@ -1076,7 +1076,7 @@ pub fn ApiClient.call_value_live(
 ) -> ApiResponse<Value>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { ApiError } {
-    provide { http.DnsLookup, tls.Disabled } {
+    provide { ClaretDnsLookup(c.endpoint.allow_private_network), tls.Disabled } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             c.call_value(method, path, body, extra_headers)?
         }
@@ -1092,7 +1092,7 @@ pub fn ApiClient.call_typed_live<Req: ToValue, Res: FromValue>(
 ) -> ApiResponse<Res>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { ApiError } {
-    provide { http.DnsLookup, tls.Disabled } {
+    provide { ClaretDnsLookup(c.endpoint.allow_private_network), tls.Disabled } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             c.call_typed<Req, Res>(method, path, body, extra_headers)?
         }
@@ -1106,7 +1106,7 @@ pub fn ApiClient.get_live<Res: FromValue>(
 ) -> ApiResponse<Res>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { ApiError } {
-    provide { http.DnsLookup, tls.Disabled } {
+    provide { ClaretDnsLookup(c.endpoint.allow_private_network), tls.Disabled } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             c.get<Res>(path, extra_headers)?
         }
@@ -1121,7 +1121,7 @@ pub fn ApiClient.post_live<Req: ToValue, Res: FromValue>(
 ) -> ApiResponse<Res>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { ApiError } {
-    provide { http.DnsLookup, tls.Disabled } {
+    provide { ClaretDnsLookup(c.endpoint.allow_private_network), tls.Disabled } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             c.post<Req, Res>(path, body, extra_headers)?
         }
@@ -1136,7 +1136,7 @@ pub fn ApiClient.put_live<Req: ToValue, Res: FromValue>(
 ) -> ApiResponse<Res>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { ApiError } {
-    provide { http.DnsLookup, tls.Disabled } {
+    provide { ClaretDnsLookup(c.endpoint.allow_private_network), tls.Disabled } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             c.put<Req, Res>(path, body, extra_headers)?
         }
@@ -1151,7 +1151,7 @@ pub fn ApiClient.patch_live<Req: ToValue, Res: FromValue>(
 ) -> ApiResponse<Res>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { ApiError } {
-    provide { http.DnsLookup, tls.Disabled } {
+    provide { ClaretDnsLookup(c.endpoint.allow_private_network), tls.Disabled } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             c.patch<Req, Res>(path, body, extra_headers)?
         }
@@ -1165,7 +1165,7 @@ pub fn ApiClient.delete_live<Res: FromValue>(
 ) -> ApiResponse<Res>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { ApiError } {
-    provide { http.DnsLookup, tls.Disabled } {
+    provide { ClaretDnsLookup(c.endpoint.allow_private_network), tls.Disabled } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             c.delete<Res>(path, extra_headers)?
         }
@@ -1179,7 +1179,7 @@ pub fn ApiClient.trace_live<Res: FromValue>(
 ) -> ApiResponse<Res>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { ApiError } {
-    provide { http.DnsLookup, tls.Disabled } {
+    provide { ClaretDnsLookup(c.endpoint.allow_private_network), tls.Disabled } {
         provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
             c.trace<Res>(path, extra_headers)?
         }

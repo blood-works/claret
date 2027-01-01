@@ -326,10 +326,19 @@ test "ApiClient.new validates loopback endpoint, ns/db segments, limits, credent
         db: "db-2",
     }, eps)?
     let _ = c2
+    let c3 = ApiClient.new(ApiClientConfig {
+        endpoint: EndpointConfig.private("surrealdb.railway.internal", 8000),
+        ns: "ns_1",
+        db: "db-2",
+    }, eps)?
+    let _ = c3
 
-    // Non-loopback hosts, zero port, zero timeouts, tiny max_message_bytes, and zero response limit fail.
+    // Non-loopback hosts without opt-in, public/IMDS hosts even with opt-in, zero port, zero timeouts, tiny max_message_bytes, and zero response limit fail.
     let bad_configs: Vec<ApiClientConfig> = [
         ApiClientConfig { endpoint: EndpointConfig { host: "10.0.0.1", port: 8000 }, ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig { host: "surrealdb.railway.internal", port: 8000 }, ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.private("example.com", 8000), ns: "n", db: "d" },
+        ApiClientConfig { endpoint: EndpointConfig.private("169.254.169.254", 8000), ns: "n", db: "d" },
         ApiClientConfig { endpoint: EndpointConfig { host: "example.com", port: 8000 }, ns: "n", db: "d" },
         ApiClientConfig { endpoint: EndpointConfig { host: "", port: 8000 }, ns: "n", db: "d" },
         ApiClientConfig { endpoint: EndpointConfig { host: "127.0.0.2", port: 8000 }, ns: "n", db: "d" },

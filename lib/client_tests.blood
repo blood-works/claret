@@ -1879,7 +1879,7 @@ test "EndpointConfig validates loopback host, port, timeouts, and message limits
             EndpointConfig { port: 8000, max_message_bytes: .Some(512) },
         ]
         for cfg in bad {
-            assert (try validate_endpoint(cfg.clone())) == .Err(expected)
+            assert (try validate_endpoint(cfg)) == .Err(expected)
             let res = try Session.connect(cfg, RequestOptions {})
             match move res {
                 .Ok(s) => { s.close(); assert false },
@@ -1887,6 +1887,133 @@ test "EndpointConfig validates loopback host, port, timeouts, and message limits
             }
         }
     }
+}
+
+test "EndpointConfig.private accepts explicit private-network hosts and rejects public or malformed hosts at Phase.Open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ep = EndpointConfig.private("surrealdb.railway.internal", 8000)
+        assert ep.host == "surrealdb.railway.internal"
+        assert ep.port == 8000
+        assert ep.allow_private_network
+        assert !EndpointConfig.local(8000).allow_private_network
+
+        let valid_private: Vec<str> = [
+            "surrealdb.railway.internal",
+            "my-surreal-db.railway.internal",
+            "SURREALDB.RAILWAY.INTERNAL",
+            "surrealdb",
+            "db-primary",
+            "db.internal",
+            "host.docker.internal",
+            "surrealdb.default.svc.cluster.local",
+            "db.local",
+            "db.localhost",
+            "db.home.arpa",
+            "db.lan",
+            "db.private",
+            "db.localdomain",
+            "db.corp",
+            "db.intranet",
+            "surreal.tail1234.ts.net",
+            "localhost",
+            "127.0.0.1",
+            "127.0.0.2",
+            "10.0.0.5",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "[::1]",
+            "[fd12::1]",
+            "[fc00::1]",
+            "[fe80::1]",
+        ]
+        for h in valid_private {
+            assert is_private_network_host(h)
+            validate_endpoint(EndpointConfig.private(h, 8000))?
+        }
+
+        // Default EndpointConfig (allow_private_network: false) still refuses private non-loopback hosts.
+        let expected = DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
+        for h in ["surrealdb.railway.internal", "surrealdb", "10.0.0.5", "127.0.0.2", "[::1]", "[fd12::1]"] {
+            assert (try validate_endpoint(EndpointConfig { host: h.clone(), port: 8000 })) == .Err(expected)
+        }
+
+        // Explicit private opt-in still rejects public hosts, public IPs, IMDS, non-unicast, and hostile strings.
+        let rejected_private: Vec<str> = [
+            "",
+            "example.com",
+            "surreal.cloud",
+            "railway.app",
+            "surrealdb.railway.internal.evil.com",
+            "railway.internal.com",
+            ".railway.internal",
+            "surrealdb.railway.internal.",
+            "bad..railway.internal",
+            "-bad.railway.internal",
+            "bad-.railway.internal",
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "100.63.0.1",
+            "100.128.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "2130706433",
+            "127.1",
+            "0177.0.0.1",
+            "fd12::1",
+            "::1",
+            "[2606:4700:4700::1111]",
+            "[::]",
+            "[ff02::1]",
+            "[fe80::1%eth0]",
+            "[::ffff:8.8.8.8]",
+            "[::ffff:169.254.169.254]",
+            "surrealdb.railway.internal:8000",
+            "user@surrealdb.railway.internal",
+            "surrealdb.railway.internal/path",
+            "surrealdb.railway.internal?x=1",
+            "surrealdb.railway.internal\r\n",
+        ]
+        for h in rejected_private {
+            assert !is_private_network_host(h)
+            let cfg = EndpointConfig.private(h, 8000)
+            assert (try validate_endpoint(cfg)) == .Err(expected)
+            let res = try Session.connect(cfg, RequestOptions {})
+            match move res {
+                .Ok(s) => { s.close(); assert false },
+                .Err(e) => assert e == expected,
+            }
+        }
+    }
+}
+
+test "resolved DNS filter enforces loopback/private IP policies and prioritizes IPv4 for dual-stack hosts" {
+    // Loopback-only mode accepts only 127.0.0.1 and ::1 (IPv4 ordered first).
+    let lb = filter_resolved_endpoint_addrs("localhost", ["::1", "127.0.0.1"], false)?
+    assert lb == ["127.0.0.1", "::1"]
+    assert (try filter_resolved_endpoint_addrs("localhost", ["10.0.0.5"], false)).is_err()
+    assert (try filter_resolved_endpoint_addrs("localhost", ["93.184.216.34"], false)).is_err()
+
+    // Private-network mode accepts dual-stack Railway (fd12::1 + 10.0.0.5) with IPv4 prioritized first.
+    let dual = filter_resolved_endpoint_addrs("surrealdb.railway.internal", ["fd12::1", "10.0.0.5"], true)?
+    assert dual == ["10.0.0.5", "fd12::1"]
+
+    // Private IPv6-only passes policy filter (for future IPv6 dialer support).
+    let v6 = filter_resolved_endpoint_addrs("surrealdb.railway.internal", ["fd12::1"], true)?
+    assert v6 == ["fd12::1"]
+
+    // Private-network mode rejects any public IP, IMDS, unspecified, multicast, or IPv4-mapped public IP.
+    assert (try filter_resolved_endpoint_addrs("surrealdb.railway.internal", ["10.0.0.5", "93.184.216.34"], true)).is_err()
+    assert (try filter_resolved_endpoint_addrs("surrealdb.railway.internal", ["169.254.169.254"], true)).is_err()
+    assert (try filter_resolved_endpoint_addrs("surrealdb.railway.internal", ["0.0.0.0"], true)).is_err()
+    assert (try filter_resolved_endpoint_addrs("surrealdb.railway.internal", ["::ffff:8.8.8.8"], true)).is_err()
+    assert (try filter_resolved_endpoint_addrs("surrealdb.railway.internal", [], true)).is_err()
 }
 
 test "AuthSpec validates fields and Record.vars at Phase.Auth and wipe zeroizes internal secret bytes" {

@@ -2468,6 +2468,59 @@ test "M5 Final Review fixes: mcp stdout JSON-RPC purity under --json/env, --allo
     }
 }
 
+test "CLI --allow-private-network flag and CLARET_ALLOW_PRIVATE_NETWORK=1 opt into private-network hosts while blocking public hosts" {
+    let parsed_default = parse_global_flags(["--host", "http://surrealdb.railway.internal:8000", "status"])?
+    assert !parsed_default.allow_private_network
+
+    // Without opt-in, Railway internal host fails closed.
+    let base_env: Vec<(str, str)> = [
+        ("SURREALDB_NAMESPACE", "ns"),
+        ("SURREALDB_NAME", "dev_test"),
+        ("SURREALDB_USER", "root"),
+        ("SURREALDB_PASSWORD", "pw"),
+    ]
+    assert (try resolve_live_conn_from_env(parsed_default, .None, base_env, false)).is_err()
+
+    // With --allow-private-network flag, Railway internal host succeeds.
+    let parsed_flag = parse_global_flags([
+        "--allow-private-network",
+        "--host", "http://surrealdb.railway.internal:8000",
+        "status",
+    ])?
+    assert parsed_flag.allow_private_network
+    let conn_flag = resolve_live_conn_from_env(parsed_flag, .None, base_env, false)?
+    defer wipe_live_conn(mut conn_flag)
+    assert conn_flag.host == "surrealdb.railway.internal"
+    assert conn_flag.port == 8000
+    assert conn_flag.allow_private_network
+    let ep_flag = live_conn_endpoint(conn_flag)
+    assert ep_flag.host == "surrealdb.railway.internal"
+    assert ep_flag.port == 8000
+    assert ep_flag.allow_private_network
+
+    // With CLARET_ALLOW_PRIVATE_NETWORK=1 env var, bracketed private IPv6 host:port parses cleanly.
+    let env_opt_in: Vec<(str, str)> = [
+        ("SURREALDB_HOST", "http://[fd12::1]:8001"),
+        ("SURREALDB_NAMESPACE", "ns"),
+        ("SURREALDB_NAME", "dev_test"),
+        ("SURREALDB_USER", "root"),
+        ("SURREALDB_PASSWORD", "pw"),
+        ("CLARET_ALLOW_PRIVATE_NETWORK", "1"),
+    ]
+    let conn_env = resolve_live_conn_from_env(ParsedGlobalFlags {}, .None, env_opt_in, false)?
+    defer wipe_live_conn(mut conn_env)
+    assert conn_env.host == "[fd12::1]"
+    assert conn_env.port == 8001
+    assert conn_env.allow_private_network
+
+    // Public hosts and IMDS stay refused even with --allow-private-network.
+    for bad_host in ["http://example.com:8000", "http://169.254.169.254:8000", "http://8.8.8.8:8000"] {
+        let bad_flags = parse_global_flags(["--allow-private-network", "--host", bad_host.clone(), "status"])?
+        assert (try resolve_live_conn_from_env(bad_flags, .None, base_env, false)).is_err()
+    }
+}
+
+
 
 
 

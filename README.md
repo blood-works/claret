@@ -53,7 +53,7 @@ You need **Blood 0.0.28**, **Clang 16+**, and **Git**.
 Add `claret` directly from GitHub (`lib/` contains the pure-Blood library manifest with explicit `caps`, zero FFI, and zero `.Env`/`.Stdio` requirements). Preview the required flags and transitive `Grant` entries first:
 
 ```sh
-blood pkg add github:ivkit/claret@v0.1.0-alpha.4 --path lib --dry-run
+blood pkg add github:ivkit/claret@v0.1.0-alpha.5 --path lib --dry-run
 ```
 
 Or add the `Dep` and transitive `.Blood` `Grant` entries to your `package.blood` (or `grants` in `workspace.blood`):
@@ -65,7 +65,7 @@ Package {
     deps: [
         Dep {
             name: "claret"
-            source: .Git { url: "https://github.com/ivkit/claret.git", tag: "v0.1.0-alpha.4", path: "lib" }
+            source: .Git { url: "https://github.com/ivkit/claret.git", tag: "v0.1.0-alpha.5", path: "lib" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
     ]
@@ -366,7 +366,7 @@ Pinned on **Blood `0.0.28`** (`Apple M5 Pro`, `Darwin 25.5.0`, `arm64`, `Apple c
 
 ### Safety invariants & current limitations
 
-- **Pre-alpha TLS & crypto:** Blood `0.0.28` cryptography and TLS are unaudited. Keep Claret on local loopback (`127.0.0.1`) development databases and fictional data.
+- **Pre-alpha TLS & crypto (loopback default + private-mesh opt-in):** Blood `0.0.28` cryptography and TLS are unaudited, so `EndpointConfig` and the CLI default to loopback-only (`127.0.0.1` / `localhost`). To connect to a separate SurrealDB service over a trusted private mesh (such as Railway `*.railway.internal`, Docker Compose, Kubernetes `*.svc.cluster.local`, Tailscale `*.ts.net`, or RFC 1918 / CGNAT / ULA private IPs), opt in explicitly with `claret.EndpointConfig.private("surrealdb.railway.internal", 8000)` (or `--allow-private-network` / `CLARET_ALLOW_PRIVATE_NETWORK=1` in the CLI). Claret still rejects public hostnames/IPs and cloud IMDS (`169.254.0.0/16`) both before and after DNS resolution. *(Note: Blood `0.0.28`'s `pkg/http` TCP dialer currently dials IPv4 only; on dual-stack Railway environments Claret automatically prioritizes resolved IPv4 private addresses ahead of IPv6.)*
 - **Database name safeguards:** `cli/main.blood` refuses live `query` calls unless `SURREALDB_NAME` starts with `dev_`; the integration fixture requires `dev_claret_smoke_`.
 - **Write-outcome safety:** `Statement` constructed by hand defaults to `writes = true`. If a write or `COMMIT` returns `DbError { kind: .UnknownCommit, write_state: .Unknown }`, reconcile from a fresh session (`migrate_reconcile_unknown` / `Outbox.reconcile_resolved`) before retrying.
 - **Open scope boundaries:**

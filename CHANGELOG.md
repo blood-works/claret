@@ -4,6 +4,19 @@ All notable changes to Claret are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with pre-release tags while Blood `0.0.28` crypto/TLS remain pre-alpha.
 
+## [0.1.0-alpha.5] - 2027-01-01
+
+### Added
+- **Explicit private-network host opt-in for Railway & private meshes (`lib/client.blood`, `lib/api.blood`, `cli/main.blood`):**
+  - Added `EndpointConfig.allow_private_network: bool = false`, `EndpointConfig.private(host, port)`, and `pub fn claret.is_private_network_host(host: str) -> bool` while keeping loopback-only (`127.0.0.1` / `localhost`) as the safe default.
+  - Accepts explicit private-use DNS suffixes (`*.railway.internal`, `*.internal`, `*.svc.cluster.local`, `*.local`, `*.localhost`, `*.home.arpa`, `*.lan`, `*.private`, `*.localdomain`, `*.corp`, `*.intranet`, `*.ts.net`), single-label container/service names (`surrealdb`), private/loopback IPv4 (`127/8`, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`), and bracketed private/loopback IPv6 (`[::1]`, `fc00::/7`, `fe80::/10`), while failing closed on public hosts/IPs, cloud IMDS (`169.254.0.0/16`), non-unicast addresses, zone IDs, and malformed/hostile strings at `Phase.Open`.
+  - Added post-DNS `ClaretDnsLookup` across `Session`, `LiveSubscription`, and `ApiClient.*_live` to refuse any resolved public/IMDS IP before TCP dial and prioritize resolved IPv4 addresses ahead of IPv6 for dual-stack Railway environments on Blood `0.0.28`'s IPv4 dialer.
+  - Added CLI `--allow-private-network` flag, `CLARET_ALLOW_PRIVATE_NETWORK=1` env opt-in, and bracketed IPv6 `host:port` parsing in `cli/main.blood`.
+- **Native external Blood package consumer verification (`scripts/blood/verify_package_consumer.blood`):** Added standalone Blood verification (wired into `verify_offline.blood` and GitHub Actions CI) asserting `blood pkg add --path lib --dry-run`, `blood pkg lock`, `blood --frozen check`, `blood --frozen lint`, and `blood --frozen run` from a fresh external consumer.
+
+### Fixed
+- **Updated `blood.so` README badge & Example 3 typo (`README.md`):** Pointed the `blood.so` badge to the live `ivkit--claret` listing and fixed `Direction.Out` → `Direction.Outgoing` in Example 3.
+
 ## [0.1.0-alpha.4] - 2027-01-01
 
 ### Fixed

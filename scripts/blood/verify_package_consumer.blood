@@ -134,7 +134,13 @@ pub fn main() fails { claret.QueryError, claret.SchemaError, std.sys.IoError } {
         let knows = claret.Traversal.begin().then(.Outgoing, "knows", "person")?
         let hops = claret.evaluate(claret.recurse(knows, 2, 2)?)
         let snap = claret.schema_review_snapshot("DEFINE TABLE person SCHEMAFULL;")?
-        if !ranked.sql.is_empty() && !hops.sql.is_empty() && !snap.entities.is_empty() {
+        let ep = claret.EndpointConfig.private("surrealdb.railway.internal", 8000)
+        if !ranked.sql.is_empty()
+            && !hops.sql.is_empty()
+            && !snap.entities.is_empty()
+            && ep.allow_private_network
+            && claret.is_private_network_host(ep.host)
+            && !claret.is_private_network_host("example.com") {
             std.sys.Stdio.write_out("${q.sql}\n")?
         }
     }

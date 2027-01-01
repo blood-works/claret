@@ -191,7 +191,12 @@ pub fn Statement.bind_json(move st: Statement, name: str, raw_json: str) -> Stat
     st
 }
 
-/// Loopback-safe local TCP endpoint configuration for SurrealDB gRPC connections.
+/// TCP endpoint configuration for SurrealDB gRPC connections.
+/// Defaults to loopback-only (`127.0.0.1` or `localhost`) because Blood `0.0.28`
+/// cleartext gRPC has no TLS. Set `allow_private_network: true` (or use
+/// `EndpointConfig.private(host, port)`) to allow explicit private-network hosts
+/// such as Railway (`*.railway.internal`), Docker/K8s service names, or RFC 1918 /
+/// CGNAT / ULA private addresses on trusted private meshes.
 @derive(Eq)
 pub struct EndpointConfig {
     host: str = "127.0.0.1",
@@ -199,12 +204,21 @@ pub struct EndpointConfig {
     connect_timeout_ms: u64 = 5_000,
     default_timeout_ms: u64 = 15_000,
     max_message_bytes: Option<u64> = .None,
+    allow_private_network: bool = false,
 }
 
 pub fn EndpointConfig.local(port: u16) -> EndpointConfig {
     EndpointConfig {
         host: "127.0.0.1",
         port,
+    }
+}
+
+pub fn EndpointConfig.private(host: str, port: u16) -> EndpointConfig {
+    EndpointConfig {
+        host: host.clone(),
+        port,
+        allow_private_network: true,
     }
 }
 
@@ -346,11 +360,200 @@ priv fn session_mark_broken(mut s: Session) {
     s.broken = true
 }
 
+priv fn is_loopback_ip(ip: http.Ip) -> bool {
+    match ip {
+        .V4 { addr } => (addr >> 24) == 127,
+        .V6 { hi, lo } => hi == 0 && lo == 1,
+    }
+}
+
+priv fn is_private_unicast_ip(ip: http.Ip) -> bool {
+    match ip {
+        .V4 { addr } => {
+            let o0: u32 = addr >> 24
+            let o1: u32 = (addr >> 16) & 255
+            o0 == 127
+                || o0 == 10
+                || (o0 == 172 && o1 >= 16 && o1 <= 31)
+                || (o0 == 192 && o1 == 168)
+                || (o0 == 100 && o1 >= 64 && o1 <= 127)
+        },
+        .V6 { hi, lo } => {
+            (hi == 0 && lo == 1)
+                || (hi >> 57) == 0x7e
+                || (hi >> 54) == 0x3fa
+        },
+    }
+}
+
+priv fn is_valid_dns_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 63 {
+        return false
+    }
+    if label.byte(0) == '-' || label.byte(label.len() - 1) == '-' {
+        return false
+    }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn label_all_digits(label: str) -> bool {
+    if label.is_empty() {
+        return false
+    }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `host` is an explicit private-network or loopback target
+/// (private/loopback IPv4, bracketed private/loopback IPv6, single-label service
+/// name such as `surrealdb`, or private-use DNS suffix such as `*.railway.internal`,
+/// `*.internal`, `*.svc.cluster.local`, `*.local`, `*.localhost`, `*.home.arpa`,
+/// `*.lan`, `*.private`, `*.localdomain`, `*.corp`, `*.intranet`, or `*.ts.net`).
+/// Rejects public hosts, public IPs, cloud IMDS (`169.254.0.0/16`), unspecified/multicast
+/// addresses, zone IDs, and authority/path delimiters.
+pub fn is_private_network_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false
+    }
+    if host.byte(0) == '[' {
+        if host.len() < 4 || host.byte(host.len() - 1) != ']' {
+            return false
+        }
+        let inner_view: view str = host[1..(host.len() - 1)]
+        let inner = inner_view.to_owned()
+        if inner.contains("%") {
+            return false
+        }
+        return match http.parse_ip(inner) {
+            .Some(ip) => match ip {
+                .V6 { .. } => is_private_unicast_ip(ip),
+                .V4 { .. } => false,
+            },
+            .None => false,
+        }
+    }
+    if http.parse_ip(host) is .Some(ip) {
+        return match ip {
+            .V4 { .. } => is_private_unicast_ip(ip),
+            .V6 { .. } => false,
+        }
+    }
+    let lower = std.text.ascii_lower_str(host)
+    if lower.byte(0) == '.' || lower.byte(lower.len() - 1) == '.' {
+        return false
+    }
+    let labels = lower.split(".")
+    if labels.is_empty() {
+        return false
+    }
+    for label in labels {
+        if !is_valid_dns_label(label) {
+            return false
+        }
+    }
+    if label_all_digits(labels[labels.len() - 1]) {
+        return false
+    }
+    if labels.len() == 1 {
+        return true
+    }
+    let last = labels[labels.len() - 1]
+    if last == "internal"
+        || last == "local"
+        || last == "localhost"
+        || last == "lan"
+        || last == "private"
+        || last == "localdomain"
+        || last == "corp"
+        || last == "intranet" {
+        return true
+    }
+    if labels.len() >= 3 {
+        let prev = labels[labels.len() - 2]
+        if (prev == "home" && last == "arpa") || (prev == "ts" && last == "net") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn endpoint_host_allowed(host: str, allow_private_network: bool) -> bool {
+    if allow_private_network {
+        is_private_network_host(host)
+    } else {
+        host == "127.0.0.1" || host == "localhost"
+    }
+}
+
+priv fn filter_resolved_endpoint_addrs(
+    host: str,
+    addrs: Vec<str>,
+    allow_private_network: bool,
+) -> Vec<str> fails { http.FetchError } {
+    if addrs.is_empty() {
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+    let v4_addrs: Vec<str> = []
+    let v6_addrs: Vec<str> = []
+    for addr in addrs {
+        let .Some(ip) = http.parse_ip(addr) else {
+            fail http.FetchError.BadAddress { addr: addr.clone() }
+        }
+        let allowed = if allow_private_network {
+            is_private_unicast_ip(ip)
+        } else {
+            is_loopback_ip(ip)
+        }
+        if !allowed {
+            fail http.FetchError.PrivateAddress { host: host.clone(), addr: addr.clone() }
+        }
+        match ip {
+            .V4 { .. } => v4_addrs.push(addr.clone()),
+            .V6 { .. } => v6_addrs.push(addr.clone()),
+        }
+    }
+    for v6 in v6_addrs {
+        v4_addrs.push(v6.clone())
+    }
+    v4_addrs
+}
+
+priv layer ClaretDnsLookup(allow_private_network: bool): http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let bare: str = if host.len() > 2 && host.byte(0) == '[' && host.byte(host.len() - 1) == ']' {
+            let v: view str = host[1..(host.len() - 1)]
+            v.to_owned()
+        } else {
+            host.clone()
+        }
+        let raw_addrs: Vec<str> = if http.parse_ip(bare) is .Some(_) {
+            [move bare]
+        } else {
+            try { std.sys.Dns.resolve(host)? } catch {
+                _ => fail http.FetchError.NoAddress { host: host.clone() },
+            }
+        }
+        filter_resolved_endpoint_addrs(host, raw_addrs, allow_private_network)?
+    }
+}
+
 priv fn validate_endpoint(cfg: EndpointConfig) fails { DbError } {
     if cfg.port == 0 {
         fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
     }
-    if cfg.host != "127.0.0.1" && cfg.host != "localhost" {
+    if !endpoint_host_allowed(cfg.host, cfg.allow_private_network) {
         fail DbError { kind: .InvalidInput, phase: .Open, write_state: .None }
     }
     if cfg.connect_timeout_ms == 0 || cfg.default_timeout_ms == 0 {
@@ -1192,7 +1395,7 @@ priv fn open_client_for_endpoint(
         }),
         .None => chan_cfg,
     }
-    let channel = provide { http.DnsLookup, tls.Disabled } {
+    let channel = provide { ClaretDnsLookup(endpoint.allow_private_network), tls.Disabled } {
         grpc.Channel.open(move chan_cfg) catch {
             st => {
                 let (err, _) = classify_grpc_status(st, .Open, false, false)
@@ -3002,7 +3205,7 @@ priv fn open_live_client_for_endpoint(
         }),
         .None => chan_cfg,
     }
-    let channel = provide { http.DnsLookup, tls.Disabled } {
+    let channel = provide { ClaretDnsLookup(endpoint.allow_private_network), tls.Disabled } {
         grpc.Channel.open(move chan_cfg) catch {
             st => {
                 let (err, _) = classify_grpc_status(st, .Open, false, false)
