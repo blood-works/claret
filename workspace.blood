@@ -1,5 +1,5 @@
 Workspace {
-    members: ["lib", "cli"]
+    members: [".", "cli"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

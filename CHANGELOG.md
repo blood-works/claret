@@ -4,6 +4,15 @@ All notable changes to Claret are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with pre-release tags while Blood `0.0.28` crypto/TLS remain pre-alpha.
 
+## [0.1.0-alpha.3] - 2027-01-01
+
+### Changed
+- **Root library manifest (`package.blood`, `workspace.blood`):** Moved the `claret` library manifest from `lib/package.blood` to the repository root (`package.blood` with `src: "lib"`, `workspace.blood` `members: [".", "cli"]`) so downstream projects can add `github:blood-works/claret@v0.1.0-alpha.3` directly without `--path lib` and ecosystem directories (including `blood.so`) can index Claret's version and direct `.Blood` dependencies from the root manifest. Updated `scripts/blood/{verify_typegen,verify_example_app,bench_claret,compare_differential}.blood` to copy the root `package.blood`.
+- **Overhauled `README.md`:** Added `blood.so` / toolchain / license badges, package installation instructions (`blood pkg add`, `blood pkg lock`, `blood check`, `blood test`), five end-to-end Blood `0.0.28` examples (lossless queries, phantom-typed ORM + `SessionPool` + transactions, `ObjectFilter` + 23 function namespaces + graph traversals, `LiveSubscription` + `Outbox`, and durable rollouts), CLI & MCP usage, pinned Blood `0.0.28` benchmark highlights, capability/safety matrix, and explicit `SPDX-License-Identifier: MIT OR Apache-2.0` licensing details.
+
+### Fixed
+- **Canonical Apache-2.0 license text (`LICENSE-APACHE`):** Replaced paraphrased/duplicated clauses in `LICENSE-APACHE` with verbatim canonical Apache License 2.0 text so GitHub's Licensee detects `Apache-2.0` cleanly instead of `NOASSERTION` while preserving Claret's dual `MIT OR Apache-2.0` license.
+
 ## [0.1.0-alpha.2] - 2026-12-31
 
 ### Added

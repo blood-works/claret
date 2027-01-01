@@ -1,6 +1,8 @@
+/// Claret: native Blood client, typed ORM, and schema/rollout toolkit for SurrealDB 4.
 Package {
     name: "claret"
     version: "0.1.0"
+    src: "lib"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

@@ -10296,7 +10296,7 @@ priv fn run_harness(cfg: CliConfig)
     // Always verify normalizer/comparator invariants before running differential scenarios.
     run_self_checks()?
 
-    if !std.sys.Fs.exists("lib/package.blood")? || !std.sys.Fs.exists("package.lock")? {
+    if !std.sys.Fs.exists("package.blood")? || !std.sys.Fs.exists("package.lock")? {
         fail DiffError { message: "run compare_differential.blood from the Claret repository root" }
     }
 
@@ -10325,12 +10325,13 @@ priv fn run_harness(cfg: CliConfig)
 
     std.sys.Fs.make_dir_all(runner_dir)?
     copy_lib_only_lockfile("package.lock", td.join("package.lock")?)?
+    let _ = std.sys.Fs.copy_file("package.blood", td.join("package.blood")?)?
     copy_lib_tree("lib", lib_dst)?
 
     std.sys.write_text(
         td.join("workspace.blood")?,
         r#"Workspace {
-    members: ["lib", "diff_runner"]
+    members: [".", "diff_runner"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

@@ -180,7 +180,7 @@ priv fn pick_free_loopback_port() -> u16 needs { std.sys.Net } fails { std.sys.I
 }
 
 priv fn verify_example_files_present() needs { std.sys.Fs } fails { VerifyError, std.sys.IoError } {
-    if !std.sys.Fs.exists("lib/package.blood")? || !std.sys.Fs.exists("package.lock")? {
+    if !std.sys.Fs.exists("package.blood")? || !std.sys.Fs.exists("package.lock")? {
         fail VerifyError { message: "run verify_example_app.blood from the repository root" }
     }
     let required: Vec<str> = [
@@ -302,12 +302,13 @@ priv fn prepare_and_check_workspace(
     if std.sys.Fs.exists("blood-lint.json")? {
         let _ = std.sys.Fs.copy_file("blood-lint.json", std.path.join(td_root, "blood-lint.json"))?
     }
+    let _ = std.sys.Fs.copy_file("package.blood", std.path.join(td_root, "package.blood"))?
     copy_lib_tree("lib", lib_dst)?
 
     std.sys.write_text(
         std.path.join(td_root, "workspace.blood"),
         r#"Workspace {
-    members: ["lib", "todo_app"]
+    members: [".", "todo_app"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
