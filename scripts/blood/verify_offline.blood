@@ -55,6 +55,7 @@ pub fn main() -> u8 {
             run_step("blood --frozen build claret_cli.main", "blood", ["--frozen", "build", "claret_cli.main", "-o", "build/claret"], [])?
             run_step("verify compiled Blood typegen & negative fixtures", "blood", ["run", "scripts/blood/verify_typegen.blood"], [])?
             run_step("verify claret plan preview safety", "blood", ["run", "scripts/blood/verify_preview.blood"], [])?
+            run_step("verify external Blood package consumer", "blood", ["run", "scripts/blood/verify_package_consumer.blood"], [])?
             run_step("claret --help", "./build/claret", ["--help"], [])?
             std.sys.Stdio.write_out("ok: offline verification passed\n")?
             0

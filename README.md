@@ -5,7 +5,7 @@
 </h1>
 
 <p align="center">
-  <a href="https://blood.so/project/blood-works--claret/?utm_source=github&utm_medium=badge"><img src="https://blood.so/badges/blood-works--claret.svg" alt="Listed on blood.so"></a>
+  <a href="https://blood.so/project/ivkit--claret/?utm_source=github&utm_medium=badge"><img src="https://blood.so/badges/ivkit--claret.svg" alt="Listed on blood.so"></a>
   <img src="https://img.shields.io/badge/Blood-0.0.28-9b111e" alt="Blood 0.0.28">
   <img src="https://img.shields.io/badge/SurrealDB-4.1.5-ff00a0" alt="SurrealDB 4.1.5">
   <a href="#license"><img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
@@ -239,7 +239,7 @@ let ranked = claret.select("article")?
     .build()?
 
 // Bounded recursive graph traversal and shortest-path query
-let knows = claret.Traversal.begin().then(.Out, "knows", "person")?
+let knows = claret.Traversal.begin().then(.Outgoing, "knows", "person")?
 let two_hops = claret.evaluate(claret.recurse(knows.clone(), 2, 2)?)
 let path = claret.evaluate(claret.shortest(knows, claret.record("person", "ada")?, true)?)
 ```

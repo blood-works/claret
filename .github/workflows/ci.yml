@@ -95,6 +95,7 @@ jobs:
           ./build/claret check examples/schema.surql examples/select.surql
           blood run scripts/blood/verify_typegen.blood
           blood run scripts/blood/verify_preview.blood
+          blood run scripts/blood/verify_package_consumer.blood
 
       - name: Install verified Bun toolchain
         run: |

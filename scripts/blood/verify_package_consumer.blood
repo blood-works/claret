@@ -1,0 +1,286 @@
+namespace scripts_verify_package_consumer
+
+priv struct VerifyError {
+    message: str,
+}
+
+priv fn build_env(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let key = pair.0
+        let replaced = false
+        for ov in overrides {
+            if ov.0 == key {
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            entries.push("$key=${pair.1}")
+        }
+    }
+    for ov in overrides {
+        entries.push("${ov.0}=${ov.1}")
+    }
+    entries
+}
+
+priv fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for entry in std.sys.Fs.list(src)? {
+        let from_path = std.path.join(src, entry.name)
+        let to_path = std.path.join(dst, entry.name)
+        match entry.kind {
+            .Dir => copy_tree(from_path, to_path)?,
+            .File => {
+                let _ = std.sys.Fs.copy_file(from_path, to_path)?
+            },
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn run_cmd(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env_overrides: Vec<(str, str)>,
+) -> std.sys.Output
+    needs { std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    if !env_overrides.is_empty() {
+        cmd.env = .Some(build_env(env_overrides))
+    }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn combined_output(out: std.sys.Output) -> str {
+    let text = out.stdout.clone()
+    if !out.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with("\n") {
+            text.push("\n")
+        }
+        text.push(out.stderr)
+    }
+    text
+}
+
+priv fn parse_check_only(args: Vec<str>) -> bool fails { VerifyError } {
+    let check_only = false
+    for arg in args {
+        if arg == "--" {
+            continue
+        } else if arg == "--check" {
+            check_only = true
+        } else {
+            fail VerifyError { message: "unknown flag: $arg (expected --check)" }
+        }
+    }
+    check_only
+}
+
+priv fn verify_manifest_and_namespaces()
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { VerifyError, std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("lib/package.blood")? || !std.sys.Fs.exists("package.lock")? {
+        fail VerifyError { message: "run verify_package_consumer.blood from the repository root" }
+    }
+    let manifest = std.sys.Fs.read_text("lib/package.blood")?
+    if !manifest.contains("name: \"claret\"") {
+        fail VerifyError { message: "lib/package.blood must declare name: \"claret\"" }
+    }
+    if !manifest.contains("caps: [") {
+        fail VerifyError { message: "lib/package.blood must declare explicit caps ceiling for external fetching" }
+    }
+    let proto_files: Vec<str> = [
+        "lib/proto/surrealdb/protocol/rpc/v1/common.pb.blood",
+        "lib/proto/surrealdb/protocol/rpc/v1/rpc.pb.blood",
+        "lib/proto/surrealdb/protocol/rpc/v1/rpc.grpc.blood",
+        "lib/proto/surrealdb/protocol/v1/error.pb.blood",
+        "lib/proto/surrealdb/protocol/v1/value.pb.blood",
+    ]
+    for path in proto_files {
+        let text = std.sys.Fs.read_text(path)?
+        if text.contains("\nnamespace surrealdb.") || text.starts_with("namespace surrealdb.") {
+            fail VerifyError { message: "$path declares namespace outside claret.* (breaks external package loading)" }
+        }
+        if !text.contains("namespace claret.proto.surrealdb.protocol.") {
+            fail VerifyError { message: "$path missing claret.proto.surrealdb.protocol.* namespace" }
+        }
+    }
+    std.sys.Stdio.write_out("  PASS: lib/package.blood explicit caps & claret.proto.* namespaces\n")?
+}
+
+priv fn consumer_main_source() -> str {
+    r#"namespace external_consumer
+
+pub fn main() fails { claret.QueryError, claret.SchemaError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let name = claret.field<str>("name")?
+        let q = claret.select("person")?
+            .where(name.eq("Ada"))
+            .project([name.erase()])
+            .build()?
+        let ranked = claret.select("article")?
+            .where_object(claret.ObjectFilter.gte("score", 5i64))?
+            .project([claret.fn_string_uppercase(name).erase()])
+            .limit(5)
+            .build()?
+        let knows = claret.Traversal.begin().then(.Outgoing, "knows", "person")?
+        let hops = claret.evaluate(claret.recurse(knows, 2, 2)?)
+        let snap = claret.schema_review_snapshot("DEFINE TABLE person SCHEMAFULL;")?
+        if !ranked.sql.is_empty() && !hops.sql.is_empty() && !snap.entities.is_empty() {
+            std.sys.Stdio.write_out("${q.sql}\n")?
+        }
+    }
+}
+"#
+}
+
+priv fn run_consumer_verification()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { VerifyError, std.sys.IoError, std.Malformed } {
+    verify_manifest_and_namespaces()?
+
+    let td = std.r#test.TempDir.with_prefix("claret_pkg_consumer_")?
+    defer std.r#test.TempDir.close_quiet(move td)
+
+    let repo_dir = td.join("claret")?
+    let lib_dst = std.path.join(repo_dir, "lib")
+    let dryrun_dir = td.join("dryrun_app")?
+    let consumer_dir = td.join("external_consumer")?
+    let store_dir = td.join("store")?
+
+    // 1. Copy full lib/ tree (including tests) into a local git fixture repo tagged v0.1.0-local.
+    copy_tree("lib", lib_dst)?
+    let git_steps: Vec<Vec<str>> = [
+        ["init", "-q"],
+        ["config", "user.name", "Claret CI"],
+        ["config", "user.email", "ci@example.com"],
+        ["add", "."],
+        ["commit", "-qm", "fixture release"],
+        ["tag", "v0.1.0-local"],
+    ]
+    for step in git_steps {
+        let out = run_cmd("git", step, repo_dir, [])?
+        if out.status != (std.sys.Exit.Code { code: 0 }) {
+            fail VerifyError { message: "git fixture setup failed:\n${combined_output(out)}" }
+        }
+    }
+
+    let local_env: Vec<(str, str)> = [("BLOOD_PKG_ALLOW_LOCAL", "1")]
+    let repo_url = "file://$repo_dir"
+
+    // 2. Verify `blood pkg add --path lib --dry-run` exits 3 with authority approval prompt (never caps ceiling error).
+    std.sys.Fs.make_dir_all(dryrun_dir)?
+    std.sys.write_text(
+        std.path.join(dryrun_dir, "package.blood"),
+        "Package {\n    name: \"dryrun_app\"\n    toolchain: \"0.0.28\"\n}\n",
+    )?
+    let dry_out = run_cmd(
+        "blood",
+        ["pkg", "add", repo_url.clone(), "--tag", "v0.1.0-local", "--path", "lib", "--name", "claret", "--dry-run"],
+        dryrun_dir,
+        local_env.clone(),
+    )?
+    let dry_text = combined_output(dry_out)
+    if dry_out.status != (std.sys.Exit.Code { code: 3 }) {
+        fail VerifyError { message: "blood pkg add --dry-run expected exit 3 (authority approval), got:\n$dry_text" }
+    }
+    if dry_text.contains("exceeds own caps ceiling")
+        || !dry_text.contains("--caps Clock,Fs,Net,Process,Random,Scheduler")
+        || !dry_text.contains("via: [\"claret\", \"grpc\"]") {
+        fail VerifyError { message: "unexpected blood pkg add --dry-run output:\n$dry_text" }
+    }
+    std.sys.Stdio.write_out("  PASS: blood pkg add --path lib --dry-run reports exact caps & grants\n")?
+
+    // 3. Scaffold external consumer matching the README Dep + Grant snippet, lock, check, lint, and run.
+    std.sys.Fs.make_dir_all(consumer_dir)?
+    let pkg_manifest = """
+Package {
+    name: "external_consumer"
+    entry: "external_consumer.main"
+    toolchain: "0.0.28"
+    deps: [
+        Dep {
+            name: "claret"
+            source: .Git { url: "$repo_url", tag: "v0.1.0-local", path: "lib" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+    grants: [
+        Grant { via: ["claret", "grpc"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["claret", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["claret", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["claret", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["claret", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}
+"""
+    std.sys.write_text(std.path.join(consumer_dir, "package.blood"), pkg_manifest)?
+    std.sys.write_text(std.path.join(consumer_dir, "main.blood"), consumer_main_source())?
+
+    let lock_out = run_cmd("blood", ["pkg", "lock"], consumer_dir, local_env.clone())?
+    if lock_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "external consumer blood pkg lock failed:\n${combined_output(lock_out)}" }
+    }
+    std.sys.Stdio.write_out("  PASS: external consumer blood pkg lock\n")?
+
+    let check_out = run_cmd("blood", ["--db", store_dir.clone(), "--frozen", "check"], consumer_dir, local_env.clone())?
+    if check_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "external consumer blood check failed:\n${combined_output(check_out)}" }
+    }
+    std.sys.Stdio.write_out("  PASS: external consumer blood --frozen check\n")?
+
+    let lint_out = run_cmd("blood", ["--db", store_dir.clone(), "--frozen", "lint"], consumer_dir, local_env.clone())?
+    if lint_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "external consumer blood lint failed:\n${combined_output(lint_out)}" }
+    }
+    std.sys.Stdio.write_out("  PASS: external consumer blood --frozen lint\n")?
+
+    let run_out = run_cmd("blood", ["--db", store_dir, "--frozen", "run"], consumer_dir, local_env)?
+    if run_out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail VerifyError { message: "external consumer blood run failed:\n${combined_output(run_out)}" }
+    }
+    let expected_sql = "SELECT `name` FROM `person` WHERE (`name` = $$q0)"
+    if run_out.stdout.trim() != expected_sql {
+        fail VerifyError {
+            message: "external consumer stdout mismatch: expected '$expected_sql', got '${run_out.stdout.trim()}'",
+        }
+    }
+    std.sys.Stdio.write_out("  PASS: external consumer blood --frozen run -> $expected_sql\n")?
+    std.sys.Stdio.write_out("ok: external Blood package consumer verified\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let check_only = parse_check_only(std.os.args())?
+            if check_only {
+                verify_manifest_and_namespaces()?
+                std.sys.Stdio.write_out("ok: verify_package_consumer.blood ready\n")?
+            } else {
+                run_consumer_verification()?
+            }
+            0
+        } catch {
+            VerifyError { message } => {
+                std.sys.Stdio.eprintln("verify_package_consumer: $message")
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("verify_package_consumer: I/O error ($path)")
+                1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("verify_package_consumer: invalid UTF-8 at byte $at")
+                1
+            },
+        }
+    }
+}
