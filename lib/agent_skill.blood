@@ -1,0 +1,113 @@
+namespace claret
+
+priv const SKILL_LIMIT: u64 = 262144
+priv const SKILL_MARK: str = "\n<!-- claret-managed:sha256="
+
+// Hash the exact source bytes including the final newline. Any local edit,
+// including one to the marker, makes this a user-owned file on the next run.
+priv fn skill_document(source: str) -> str {
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(source)))
+    "$source$SKILL_MARK$digest -->\n"
+}
+
+priv fn skill_managed(text: str) -> bool {
+    let .Ok(parts) = try std.text.rsplit_once(text, SKILL_MARK) else { return false }
+    !parts.before.is_empty() && skill_document(parts.before) == text
+}
+
+// Resolve only the nearest workspace or repository boundary. With no boundary,
+// only the caller's chosen directory can receive files. Never adopt a random
+// ancestor solely because it contains agent settings.
+priv fn skill_project(root: str, home: str) -> Option<str>
+    needs { std.sys.Fs } fails { ProjectError } {
+    if !std.path.is_abs(home) { return .None }
+    let .Ok(user_dir) = try std.sys.Fs.resolve(home) else { return .None }
+    let (clean, start) = project_validate_dir_root(root)?
+    let absolute = if std.path.is_abs(clean) {
+        clean.clone()
+    } else {
+        let cwd = std.sys.Fs.resolve(".") catch { e => fail project_map_io_error(e) }
+        std.path.join(cwd, clean)
+    }
+    // Refuse an intermediate link as well as a symlinked root. macOS aliases
+    // /tmp and /var to /private, so compare against their canonical roots.
+    let path = std.path.normalize(absolute)
+    if path != start && !((path.starts_with("/tmp/") || path.starts_with("/var/")) && start == "/private$path") {
+        fail ProjectError { kind: .InvalidPath }
+    }
+    if start == user_dir || start == "/" { return .None }
+    let current = start.clone()
+    for _ in 0..PROJECT_MAX_DISCOVER_DEPTH {
+        if current == user_dir || current == "/" { break }
+        if project_fs_lstat_opt(std.path.join(current, "workspace.blood"))? is .Some(workspace) {
+            if workspace.kind != .File { return .None }
+            return .Some(move current)
+        }
+        if project_fs_lstat_opt(std.path.join(current, ".git"))? is .Some(repo) {
+            if repo.kind != .Dir && repo.kind != .File { return .None }
+            return .Some(move current)
+        }
+        let .Ok(parent) = try std.path.parent(current) else { break }
+        if parent == current { break }
+        current = move parent
+    }
+    .Some(move start)
+}
+
+priv fn skill_detect(root: str, directories: Vec<str>, files: Vec<str>) -> bool
+    needs { std.sys.Fs } fails { ProjectError } {
+    for name in directories {
+        if project_fs_lstat_opt(std.path.join(root, name))? is .Some(st) && st.kind == .Dir { return true }
+    }
+    for name in files {
+        if project_fs_lstat_opt(std.path.join(root, name))? is .Some(st) && st.kind == .File { return true }
+    }
+    false
+}
+
+priv fn skill_put(root: str, rel: str, text: str) -> str
+    needs { std.sys.Fs } fails { ProjectError } {
+    // Preflight every component before reading. Unsafe targets must not stop a
+    // separate, safe harness from receiving its own copy.
+    scaffold_preflight_dest(root, root, rel, true) catch {
+        e => {
+            if e.kind == .InvalidPath { return "skipped $rel" }
+            fail e
+        }
+    }
+    let path = std.path.join(root, rel)
+    if project_fs_lstat_opt(path)? is .Some(st) {
+        if st.nlink != 1 || st.len > SKILL_LIMIT { return "preserved $rel" }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, SKILL_LIMIT) catch {
+            e => fail project_map_io_error(e)
+        }
+        let .Ok(existing) = try bytes.to_str() else { return "preserved $rel" }
+        if existing == text { return "unchanged $rel" }
+        if !skill_managed(existing) { return "preserved $rel" }
+        let _ = apply_init_scaffold_on_disk(root, [(rel.clone(), text.clone())], true)?
+        return "updated $rel"
+    }
+    scaffold_ensure_parent_dirs(root, root, rel)?
+    scaffold_preflight_dest(root, root, rel, false)?
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail project_map_io_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of()) catch { e => fail project_map_io_error(e) }
+    "installed $rel"
+}
+
+/// Install only in detected project harnesses. The CLI supplies HOME explicitly
+/// so this helper needs no environment access and cannot target a user profile.
+pub fn install_agent_skill(root: str, home: str) -> Vec<str>
+    needs { std.sys.Fs } fails { ProjectError } {
+    let .Some(project) = skill_project(root, home)? else { return ["skipped outside project"] }
+    let shared = skill_detect(project, [".agents", ".codex", ".gemini", ".opencode"],
+        ["AGENTS.md", "GEMINI.md", "opencode.json", "opencode.jsonc"])?
+    let claude = skill_detect(project, [".claude"], ["CLAUDE.md"])?
+    if !shared && !claude { return ["skipped no supported project harness"] }
+    let text = skill_document(agent_skill_source())
+    if text.len() > SKILL_LIMIT { fail ProjectError { kind: .InvalidConfig } }
+    let lines: Vec<str> = []
+    if shared { lines.push(skill_put(project, ".agents/skills/claret/SKILL.md", text)?) }
+    if claude { lines.push(skill_put(project, ".claude/skills/claret/SKILL.md", text)?) }
+    move lines
+}

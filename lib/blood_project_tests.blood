@@ -1,0 +1,30 @@
+namespace claret
+
+test "native package plan has importable clients and no runtime credentials" {
+    let files = blood_package_files("company.graph", "../../vendor/claret/lib")?
+    assert files.len() == 6
+    assert files[4].0 == "database/rollouts/README.md"
+    assert files[5].0 == "database/queries/README.md"
+    assert files[0].1.contains("name: \"company.graph\"")
+    assert files[0].1.contains("path: \"../../vendor/claret/lib\"")
+    assert files[3].1.contains("namespace company.graph")
+    assert files[3].1.contains("pub fn ExampleClient.select()")
+    assert files[3].1.contains("pub fn ExampleClient.create(")
+    assert files[3].1.contains("pub fn orm()")
+    assert files[3].1 == blood_client_source("company.graph", files[1].1)?
+    for file in files { assert !file.1.contains("PASSWORD") }
+}
+
+test "native package plan refuses unsafe dependency paths and namespace injection" {
+    for path in ["", "/tmp/lib", "../", "a//b", "x/../lib", "../x\" }", "a\nb", "$$HOME/lib"] {
+        assert (try blood_package_files("ok", path)).is_err()
+    }
+    for name in ["bad..name", "bad\"name", "bad\nname", "type.fn"] {
+        assert (try blood_package_files(name, "lib")).is_err()
+    }
+}
+
+test "embedded queries quote literals and preserve dollar bindings as data" {
+    assert blood_literal("SELECT * FROM $$table;\n")? == "\"SELECT * FROM $$$$table;\""
+    assert (try blood_literal("  \n")).is_err()
+}

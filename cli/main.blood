@@ -1449,6 +1449,15 @@ priv fn resolve_actor_list(
 priv fn format_help_text(invoked: str, subcmds: Vec<str>) -> str {
     if !subcmds.is_empty() && !subcmds[0].starts_with("-") {
         let sub = subcmds[0]
+        if sub == "init" {
+            return "Usage: $invoked init [--no-skills] [--minimal | --blood NAMESPACE [--claret-path RELATIVE_PATH]]\n\n--blood creates a native package. Default library path: ../../vendor/claret/lib.\nInstalls the Claret skill for detected project agents unless --no-skills is set.\n"
+        }
+        if sub == "skills" {
+            return "Usage: $invoked skills install\n\nInstall or refresh the Claret skill for detected project agents. Preserves custom files.\n"
+        }
+        if sub == "generate" {
+            return "Usage: $invoked generate [--check]\n\nGenerate a native Blood client from database/schema and database/queries in the current package. No connection required.\n"
+        }
         return "Usage: $invoked $sub [OPTIONS]\n\nRun `$invoked --help` for all commands.\n"
     }
     let body = """
@@ -1457,7 +1466,9 @@ Schema migrations, seed data, typegen and tests
 Usage: $invoked [OPTIONS] <COMMAND>
 
 Commands:
-  init        Scaffold a new project from a template
+  init        Scaffold a project or native package (--blood NAMESPACE)
+  skills      Install or refresh project agent instructions (skills install)
+  generate    Refresh a native Blood client offline (--check for CI)
   setup       Redefine Claret metadata tables
   sync        Apply schema folder to the database (--watch supported)
   seed        Run new or changed seed files
@@ -1488,17 +1499,31 @@ Options:
 // ============================================================================
 
 priv fn cmd_init(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
     fails { CliFailure } {
+    let blood_name: Option<str> = .None
+    let library: Option<str> = .None
     let from_path: Option<str> = .None
     let features: Vec<str> = []
     let minimal = false
+    let install_skills = true
     let use_defaults = false
     let force = false
     let i: u64 = 1u64
     while i < g.rest.len() {
         let tok = g.rest[i]
-        if tok == "--minimal" {
+        if tok == "--no-skills" {
+            install_skills = false
+            i += 1
+        } else if tok == "--blood" {
+            if blood_name.is_some() { fail usage_fail("duplicate --blood", invoked, "init") }
+            blood_name = .Some(next_flag_val(g.rest, i, "--blood", invoked)?)
+            i += 2
+        } else if tok == "--claret-path" {
+            if library.is_some() { fail usage_fail("duplicate --claret-path", invoked, "init") }
+            library = .Some(next_flag_val(g.rest, i, "--claret-path", invoked)?)
+            i += 2
+        } else if tok == "--minimal" {
             minimal = true
             i += 1
         } else if tok == "--yes" || tok == "-y" {
@@ -1529,6 +1554,13 @@ priv fn cmd_init(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
         }
     }
 
+    if library.is_some() && blood_name.is_none() { fail usage_fail("--claret-path requires --blood", invoked, "init") }
+    if blood_name.is_some() {
+        if force || from_path.is_some() || g.folder.is_some() || !features.is_empty() || use_defaults {
+            fail usage_fail("--blood requires the standard layout and refuses --force or templates", invoked, "init")
+        }
+        minimal = true
+    }
     let root = effective_project_root(g)
     let folder_rel = match g.folder {
         .Some(f) => {
@@ -1560,17 +1592,34 @@ priv fn cmd_init(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
     let planned = claret.plan_init_scaffold(folder_rel, manifest, opts) catch {
         e => fail exec_fail(format_project_error(e)),
     }
+    if blood_name is .Some(name) {
+        plan_blood_package(mut planned, name, library ?? "../../vendor/claret/lib")?
+    }
     let written = claret.apply_init_scaffold_on_disk(root, planned, force) catch {
         e => fail exec_fail(format_project_error(e)),
     }
+    let skills: Vec<str> = []
+    if install_skills {
+        let result = try project_skills(root)
+        match move result {
+            .Ok(lines) => { skills = move lines },
+            .Err(_) => { skills.push("skipped skill installation. Check permissions and run claret skills install") },
+        }
+    } else { skills.push("skipped --no-skills") }
     if json_mode {
-        std.sys.Stdio.write_out("{\"command\":\"init\",\"created\":${std.json.encode(written)}}\n") catch {
+        std.sys.Stdio.write_out("{\"command\":\"init\",\"created\":${std.json.encode(written)},\"skills\":${std.json.encode(skills)}}\n") catch {
             std.sys.IoError { .. } => fail exec_fail("output error"),
         }
     } else {
         for p in written {
             emit_progress("created $p", false) catch {
                 std.sys.IoError { .. } => fail exec_fail("output error"),
+            }
+        }
+        report_skill_lines(skills)?
+        if blood_name.is_some() {
+            emit_progress("Edit database/schema/v1.surql, then run claret generate. Register this package and the Claret library in workspace.blood.", false) catch {
+                _ => fail exec_fail("output error"),
             }
         }
     }
@@ -5696,6 +5745,8 @@ priv fn run_cli_inner(args: Vec<str>, invoked: str, json_mode: bool)
         },
         "query" => cmd_query(g, invoked)?,
         "init" => cmd_init(g, invoked, effective_json)?,
+        "skills" => cmd_skills(g, invoked, effective_json)?,
+        "generate" => cmd_generate(g, invoked, effective_json)?,
         "setup" => cmd_setup(g, invoked, effective_json)?,
         "sync" => cmd_sync(g, invoked, effective_json)?,
         "seed" => cmd_seed(g, invoked, effective_json)?,

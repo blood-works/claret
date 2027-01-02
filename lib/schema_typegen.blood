@@ -8,6 +8,8 @@ pub struct TypegenOptions {
     namespace_name: str = "surreal_models",
     strict_unknown_fields: bool = true,
     emit_orm: bool = true,
+    /// Emit per-table typed query builders alongside the Blood models.
+    blood_client: bool = false,
 }
 
 @derive(std.Json)
@@ -2036,6 +2038,53 @@ priv fn typegen_emit_functions_and_orm(
     out
 }
 
+// Allocate clients after the existing model names so opting in cannot rename
+// a row, accessor, external marker or auxiliary type (e.g. a "user_client" table).
+priv fn typegen_emit_client(ctx: TypegenCtx, table: TableSchema, naming: TableNaming, client: str) -> str {
+    let marker = naming.marker_type
+    let row = naming.row_type
+    let input = naming.create_type
+    let select = "claret.TypedSelect<$marker, $row>"
+    let write = "claret.TypedWrite<$marker, $row>"
+    let id = "claret.Ref<$marker>"
+    let out = "@derive(Copy, Eq)\npub struct $client {}\n\n"
+    out.push("pub fn ${client}.select() -> $select {\n")
+    out.push("    claret.TypedSelect.from_table<$marker, $row>()\n}\n\n")
+    out.push("pub fn ${client}.by_id(id: $id) -> $select {\n")
+    out.push("    ${client}.select().where(${marker}.id().eq(id)).limit(1)\n}\n\n")
+    if table.kind is .Relation {
+        // RELATE has dedicated endpoints. Never quietly discard conflicting
+        // record inputs, or issue CREATE against a relation-only table.
+        let from_type = "claret.RecordId"
+        let to_type = "claret.RecordId"
+        let from_arg = "source"
+        let to_arg = "target"
+        let sources = typegen_unique_targets(table.in_tables)
+        let targets = typegen_unique_targets(table.out_tables)
+        if sources.len() == 1 && ctx.marker_map.get_view(sources[0]) is .Some(m) {
+            from_type = "claret.Ref<${m.to_owned()}>"
+            from_arg = "source.record_id()"
+        }
+        if targets.len() == 1 && ctx.marker_map.get_view(targets[0]) is .Some(m) {
+            to_type = "claret.Ref<${m.to_owned()}>"
+            to_arg = "target.record_id()"
+        }
+        out.push("pub fn ${client}.relate(schema: claret.Orm, source: $from_type, target: $to_type, input: $input) -> claret.Statement fails { claret.OrmBuildError } {\n")
+        out.push("    if input.id.is_some() || input.r#in.is_some() || input.out.is_some() { fail .Query(.InvalidClause) }\n")
+        out.push("    schema.build_relate($from_arg, ${typegen_blood_str(table.name)}, $to_arg, .Some(claret.ToValue.to_value(input)), .Some(true))?\n}\n\n")
+    } else {
+        out.push("pub fn ${client}.create(input: $input) -> $write {\n")
+        out.push("    claret.TypedWrite.create<$marker, $row, $input>(input)\n}\n\n")
+    }
+    out.push("pub fn ${client}.update(id: $id, patch: ${naming.patch_type}) -> $write {\n")
+    out.push("    claret.TypedWrite.update_record<$marker, $row>(id).patch_input(patch)\n}\n\n")
+    out.push("pub fn ${client}.delete(id: $id) -> $write {\n")
+    out.push("    claret.TypedWrite.delete_record<$marker, $row>(id)\n}\n\n")
+    out.push("pub fn ${client}.validated(schema: claret.Orm, write: $write) -> claret.Statement fails { claret.OrmBuildError } {\n")
+    out.push("    write.build_validated(schema, .Some(true))?\n}\n\n")
+    out
+}
+
 priv fn typegen_render_blood(orm: Orm, options: TypegenOptions) -> str fails { SchemaError } {
     typegen_validate_namespace(options.namespace_name)?
     let used_types: std.BTreeSet<str> = std.BTreeSet.new()
@@ -2130,6 +2179,13 @@ priv fn typegen_render_blood(orm: Orm, options: TypegenOptions) -> str fails { S
     }
     for sec in table_sections {
         out.push(sec)
+    }
+    if options.blood_client {
+        for i in 0..tables.len() {
+            let naming = ctx.table_namings[i]
+            let client = typegen_alloc_ident(mut ctx.used_types, "${naming.row_type}Client", true)
+            out.push(typegen_emit_client(ctx, tables[i], naming, client))
+        }
     }
     out.push(tail_section)
     if !out.ends_with("\n") {

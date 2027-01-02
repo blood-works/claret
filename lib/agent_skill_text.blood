@@ -1,0 +1,95 @@
+namespace claret
+
+/// The compiled CLI carries the complete project skill for offline installs.
+pub fn agent_skill_source() -> str {
+    r#"---
+name: claret
+description: Develop native Blood clients for SurrealDB with Claret. Use for schema or graph changes, typed queries, generated clients, rollout review, migration history and drift checks.
+---
+
+# Claret
+
+Locate the workspace.blood, the consuming package.blood and the nearest
+surrealkit.toml. Read the project's capability and database rules. Use its
+pinned Claret CLI. Check `claret init --help` before assuming support for
+`--blood`. From a Claret source checkout, build with Blood 0.0.28 using
+`blood --frozen pkg fetch` then `blood --frozen build claret_cli.main -o /absolute/path/to/claret`.
+Use the resulting binary on PATH. A running database is unnecessary for generation.
+
+## Create or refresh
+
+In a new empty packages/db-client under a workspace with vendor/claret/lib,
+run `claret init --blood demo.db`. Substitute your namespace. Specify a different
+library location with `--claret-path` relative to the package. For an existing
+package use `claret generate`. To refresh this skill alone use
+`claret skills install`. CI can pass `--no-skills` to init.
+
+Register both packages as members of workspace.blood. In the application add
+.Path dependencies on the generated package and the claret library, with the
+capabilities from their manifests. Keep grants specific. Refresh intentional
+dependency changes with `blood pkg lock` at the root. Check the lock diff.
+
+## Edit and verify offline
+
+- Author DDL under database/schema. Preserve the last reviewed schema in
+  database/baselines before editing. Keep rollout manifests immutable.
+- Put optional query text in database/queries/<snake_case>.surql. These files
+  become private sql_<snake_case>() strings in the package. Bind untrusted
+  values separately. A fragment has no inferred result contract.
+- Keep domain code in separate Blood files. Leave models_generated.blood and
+  queries_generated.blood to the generator. Keep the package name on its own
+  name: line. Run commands from the directory containing package.blood.
+- Check the edited DDL with `claret check database/schema/v1.surql`, adapting
+  the path for other schemas. Run `claret generate` then
+  `claret --json generate --check`. A nonzero exit needs investigation.
+  Inspect the generated diff. From the workspace root run `blood --frozen check`
+  and the affected packages' tests. Verify regeneration is a no-op.
+
+## Consume a typed client
+
+Use the generated namespace directly. For the starter schema, with an open
+Claret session, request options and a caller that propagates failures:
+
+```blood
+let schema = demo.db.orm()?
+let create = demo.db.ExampleClient.create(demo.db.ExampleCreate { label: "hello" })
+let saved = create.run_validated(schema, mut session, .Some(true), options)?
+let query = demo.db.ExampleClient.select().where(demo.db.ExampleTable.label().eq("hello")).limit(2)
+let rows = query.fetch_all(mut session, options)?
+```
+
+Check cardinality and returned fields. Empty rows differ from a failed read.
+For graph links use the generated relation client's relate method with typed
+source and target refs, preserving edge direction. Close sessions and wipe
+credentials on every exit. Reconcile an uncertain write before retrying it.
+
+## Review and migrate
+
+Use a distinct rollout ID per change. For a first rollout from an empty scope:
+
+```sh
+claret plan initial database/baselines/empty.surql database/schema/v1.surql
+claret rollout plan --name initial --before database/baselines/empty.surql
+```
+
+For later changes use the reviewed before-snapshot instead of empty.surql.
+Inspect database/rollouts/initial.manifest.json, including destructive changes,
+relations, indexes and permissions. Review data compatibility and recovery.
+
+Verify the intended host, namespace, database and role before any connection.
+Use disposable loopback development databases for rehearsal. Keep operator
+credentials separate from runtime accounts and out of source and logs. Obtain
+authorization for changes to a shared database. Only on a fresh authorized
+scope use `claret setup`. Inspect `claret status`, then for an approved plan
+use `claret rollout start initial`. Verify expansion and compatibility before
+`claret rollout complete initial`. Check history with `claret status` and drift
+with `claret sync --dry-run`. After a timeout inspect status and the actual
+schema before deciding whether to resume. Stop on drift or ambiguous history.
+
+If generate refuses a file, inspect its header, path and symlinks. Preserve
+custom content separately and regenerate only after resolving ownership.
+For missing symbols compare the generated namespace and table names with
+the consumer dependencies. For connection errors check scope and role without
+printing secrets or falling back to other databases.
+"#
+}
