@@ -107,6 +107,14 @@ Prebuilt SHA-256 checksummed binaries for `macos-arm64` and `linux-x86_64` are a
 
 ---
 
+## Generate a native database package
+
+From an empty directory under `packages/`, run `claret init --blood demo.db`.
+The generated namespace exports `demo.db.orm()`, `demo.db.ExampleClient.select()`
+and `demo.db.ExampleClient.create(...)` immediately. Edit the SurrealQL schema,
+then run `claret generate` or use `claret generate --check` in CI.
+[Workspace setup, typed operations and migration history](docs/blood-project.md).
+
 ## Examples
 
 ### 1. Lossless bound queries & `FromValue` decoding

@@ -1,0 +1,62 @@
+namespace claret_cli
+
+priv fn plan_blood_package(mut planned: Vec<(str, str)>, name: str, library: str) fails { CliFailure } {
+    let files = claret.blood_package_files(name, library) catch {
+        _ => fail exec_fail("expected a valid Blood namespace and a relative Claret library path"),
+    }
+    for pair in files { planned.push(pair.clone()) }
+}
+
+priv fn cmd_generate(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
+    needs { std.sys.Fs, std.sys.Stdio } fails { CliFailure } {
+    let check = g.rest.len() == 2 && g.rest[1] == "--check"
+    if (!check && g.rest.len() != 1) || g.folder.is_some() || !g.schemas.is_empty() {
+        fail usage_fail("expected generate [--check] in a Blood package", invoked, "generate")
+    }
+    let root = effective_project_root(g)
+    let dir = resolve_confined_child_path(root, "database/schema", true)?
+    let _ = resolve_confined_child_path(root, "database/queries", false)?
+    let chunks: Vec<str> = []
+    for file in collect_surql_files(dir)? { chunks.push(file.1.clone()) }
+    if chunks.is_empty() { fail exec_fail("add a .surql definition in database/schema before generating") }
+    let changes = claret.blood_client_changes(root, std.text.join(chunks, "\n")) catch {
+        claret.ProjectError { .. } => fail exec_fail("check package.blood name, query filenames and generated output ownership"),
+        _ => fail exec_fail("invalid Blood namespace or schema. Run claret check on your schema file"),
+    }
+    if check && !changes.is_empty() { fail exec_fail("stale Blood client. Run claret generate") }
+    let written = claret.apply_init_scaffold_on_disk(root, changes, true) catch {
+        e => fail exec_fail(format_project_error(e)),
+    }
+    let message = if json_mode { "{\"command\":\"generate\",\"checked\":$check,\"updated\":${std.json.encode(written)}}\n" }
+        else if written.is_empty() { "Blood client is current.\n" }
+        else { "Updated ${std.text.join(written, ", ")}.\n" }
+    std.sys.Stdio.write_out(message) catch { _ => fail exec_fail("output error") }
+}
+
+priv fn project_skills(root: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env } fails { CliFailure } {
+    claret.install_agent_skill(root, std.sys.Env.var("HOME") ?? "") catch {
+        e => fail exec_fail(format_project_error(e)),
+    }
+}
+
+priv fn report_skill_lines(lines: Vec<str>) needs { std.sys.Stdio } fails { CliFailure } {
+    for line in lines {
+        emit_progress(line, false) catch { _ => fail exec_fail("output error") }
+    }
+}
+
+priv fn cmd_skills(g: ParsedGlobalFlags, invoked: str, json_mode: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CliFailure } {
+    if g.rest.len() != 2 || g.rest[1] != "install" || g.folder.is_some() || !g.schemas.is_empty() {
+        fail usage_fail("expected skills install in the project", invoked, "skills")
+    }
+    let skills = project_skills(effective_project_root(g))?
+    if json_mode {
+        std.sys.Stdio.write_out("{\"command\":\"skills\",\"skills\":${std.json.encode(skills)}}\n") catch {
+            _ => fail exec_fail("output error"),
+        }
+    } else {
+        report_skill_lines(skills)?
+    }
+}

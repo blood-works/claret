@@ -1,0 +1,92 @@
+namespace claret
+
+test "agent skill installs once per harness at the nearest Blood workspace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_harness_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let root = "$home/project"
+        let start = "$root/packages/db"
+        std.sys.Fs.make_dir_all(start)?
+        std.sys.Fs.write("$root/workspace.blood", [])?
+        std.sys.Fs.write("$home/AGENTS.md", [])?
+        assert install_agent_skill(start, home)? == ["skipped no supported project harness"]
+        for dir in [".codex", ".gemini", ".opencode", ".claude"] {
+            std.sys.Fs.create_dir("$root/$dir")?
+        }
+        let shared = ".agents/skills/claret/SKILL.md"
+        let claude = ".claude/skills/claret/SKILL.md"
+        assert install_agent_skill(start, home)? == ["installed $shared", "installed $claude"]
+        assert std.sys.Fs.read_text("$root/$shared")? == skill_document(agent_skill_source())
+        assert std.sys.Fs.read_text("$root/$claude")? == skill_document(agent_skill_source())
+        assert install_agent_skill(start, home)? == ["unchanged $shared", "unchanged $claude"]
+        assert !std.sys.Fs.exists("$home/.agents")?
+        assert !std.sys.Fs.exists("$start/.agents")?
+    }
+}
+
+test "agent skill upgrades only unmodified managed files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_upgrade_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let root = "$home/project"
+        let rel = ".claude/skills/claret/SKILL.md"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.write("$root/CLAUDE.md", [])?
+        assert install_agent_skill(root, home)? == ["installed $rel"]
+        assert !std.sys.Fs.exists("$root/.agents")?
+        let old = skill_document("---\nname: claret\ndescription: fixture\n---\n\nPrevious version.\n")
+        assert old.contains("7685f401e1ee836ee3b886ffee709a243f3a97f0dff0dfb955022f28ff305b26")
+        std.sys.Fs.write("$root/$rel", std.bytes.of_str(old))?
+        assert install_agent_skill(root, home)? == ["updated $rel"]
+        assert std.sys.Fs.read_text("$root/$rel")? == skill_document(agent_skill_source())
+        for custom in ["custom", "edited$old", "$old\n"] {
+            std.sys.Fs.write("$root/$rel", std.bytes.of_str(custom))?
+            assert install_agent_skill(root, home)? == ["preserved $rel"]
+            assert std.sys.Fs.read_text("$root/$rel")? == custom
+        }
+    }
+}
+
+test "agent skill refuses home and ancestor markers beyond the repository" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_scope_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let outer = "$home/outer"
+        let repo = "$outer/repo"
+        let nested = "$repo/db"
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.write("$outer/AGENTS.md", [])?
+        assert install_agent_skill(nested, home)? == ["skipped no supported project harness"]
+        std.sys.Fs.write("$outer/workspace.blood", [])?
+        std.sys.Fs.write("$repo/.git", [])?
+        assert install_agent_skill(nested, home)? == ["skipped no supported project harness"]
+        assert install_agent_skill(outer, outer)? == ["skipped outside project"]
+        assert install_agent_skill(outer, "")? == ["skipped outside project"]
+        assert !std.sys.Fs.exists("$outer/.agents")?
+    }
+}
+
+test "agent skill skips symlinked parents and leaves linked files untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("claret_links_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let root = "$home/repo"
+        std.sys.Fs.make_dir_all("$root/.agents")?
+        std.sys.Fs.make_dir_all("$root/.claude/skills/claret")?
+        std.sys.Fs.symlink(home, "$root/.agents/skills")?
+        std.sys.Fs.write("$home/outside", std.bytes.of_str("personal"))?
+        std.sys.Fs.symlink("$home/outside", "$root/.claude/skills/claret/SKILL.md")?
+        assert install_agent_skill(root, home)? == [
+            "skipped .agents/skills/claret/SKILL.md", "skipped .claude/skills/claret/SKILL.md"
+        ]
+        assert !std.sys.Fs.exists("$home/claret")?
+        assert std.sys.Fs.read_text("$home/outside")? == "personal"
+        std.sys.Fs.symlink(root, "$home/link")?
+        assert (try install_agent_skill("$home/link", home)).is_err()
+        assert (try install_agent_skill("$home/link/.agents", home)).is_err()
+    }
+}

@@ -1,0 +1,39 @@
+namespace claret
+
+test "Blood clients are opt-in and keep model and field names stable" {
+    let schema = schema_parse(r#"
+        DEFINE TABLE book SCHEMAFULL;
+        DEFINE FIELD title ON book TYPE string;
+        DEFINE FIELD author ON book TYPE record<person>;
+        DEFINE TABLE book_client SCHEMAFULL;
+    "#)?
+    let old = schema_typegen(schema, .Blood)?
+    let options = TypegenOptions { blood_client: true }
+    let generated = schema_typegen_with(schema, .Blood, options)?
+    assert !old.contains("pub struct BookClient2 {}")
+    assert generated.contains("pub struct BookClient2 {}")
+    assert generated.contains("pub fn BookClient2.select() -> claret.TypedSelect<BookTable, Book>")
+    assert generated.contains("pub fn BookClient2.by_id(id: claret.Ref<BookTable>)")
+    assert generated.contains("pub fn BookClient2.create(input: BookCreate) -> claret.TypedWrite<BookTable, Book>")
+    assert generated.contains("pub fn BookClient2.update(id: claret.Ref<BookTable>, patch: BookPatch)")
+    assert generated.contains("pub fn BookClient2.delete(id: claret.Ref<BookTable>)")
+    assert generated.contains("write.build_validated(schema, .Some(true))?")
+    assert generated.contains("pub fn BookTable.title()")
+    assert !generated.contains("pub struct PersonClient")
+    assert generated == schema_typegen_with(schema, .Blood, options)?
+    assert schema_typegen_with(schema, .Json, options)? == schema_typegen(schema, .Json)?
+    assert schema_typegen_with(schema, .TypeScript, options)? == schema_typegen(schema, .TypeScript)?
+}
+
+test "Blood clients generate typed relation builders instead of table creates" {
+    let schema = schema_parse(r#"
+        DEFINE TABLE author SCHEMAFULL;
+        DEFINE TABLE wrote TYPE RELATION IN author OUT book ENFORCED SCHEMAFULL;
+        DEFINE FIELD year ON wrote TYPE int;
+    "#)?
+    let generated = schema_typegen_with(schema, .Blood, TypegenOptions { blood_client: true, emit_orm: false })?
+    assert generated.contains("pub fn WroteClient.relate(schema: claret.Orm, source: claret.Ref<AuthorTable>, target: claret.Ref<BookTable>, input: WroteCreate)")
+    assert generated.contains("schema.build_relate(source.record_id(), \"wrote\", target.record_id()")
+    assert !generated.contains("WroteClient.create(")
+    assert !generated.contains("pub fn orm()")
+}
